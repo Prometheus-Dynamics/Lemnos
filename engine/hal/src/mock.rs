@@ -621,6 +621,90 @@ fn with<T, R>(shared: &Shared<T>, f: impl FnOnce(&mut T) -> R) -> R {
     f(&mut shared.borrow_mut())
 }
 
+/// One recorded operation on a [`MockCommandBus`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CommandRecord {
+    /// An 8-bit command byte and its parameter bytes.
+    Command(u8, Vec<u8>),
+    /// A raw data payload write.
+    Data(Vec<u8>),
+}
+
+#[derive(Debug, Default)]
+struct CommandBusState {
+    log: Vec<CommandRecord>,
+    quiet: bool,
+    fail: VecDeque<ErrorKind>,
+}
+
+/// An in-memory [`CommandBus`](crate::CommandBus) double for tests.
+///
+/// Clones share state, so a test keeps one handle to inspect recorded commands and inject errors
+/// while passing another into the driver under test.
+#[derive(Debug, Clone, Default)]
+pub struct MockCommandBus {
+    state: Shared<CommandBusState>,
+}
+
+impl MockCommandBus {
+    /// An empty command bus.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Records writes (`true`, the default) or discards them (`false`, zero-alloc for allocation
+    /// counting tests).
+    pub fn set_logging(&self, on: bool) {
+        with(&self.state, |s| s.quiet = !on);
+    }
+
+    /// Every command and data write recorded so far.
+    pub fn records(&self) -> Vec<CommandRecord> {
+        with(&self.state, |s| s.log.clone())
+    }
+
+    /// Clears the recorded log.
+    pub fn clear_log(&self) {
+        with(&self.state, |s| s.log.clear());
+    }
+
+    /// Makes the next command or data write fail with `kind` (queued; one per call).
+    pub fn fail_next(&self, kind: ErrorKind) {
+        with(&self.state, |s| s.fail.push_back(kind));
+    }
+}
+
+impl crate::CommandBus for MockCommandBus {
+    type Error = ErrorKind;
+
+    fn write_command(&mut self, command: u8, data: &[u8]) -> Result<(), ErrorKind> {
+        with(&self.state, |s| {
+            if let Some(kind) = s.fail.pop_front() {
+                return Err(kind);
+            }
+            if !s.quiet {
+                s.log.push(CommandRecord::Command(command, data.to_vec()));
+            }
+            Ok(())
+        })
+    }
+
+    fn write_data(&mut self, data: &[u8]) -> Result<(), ErrorKind> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        with(&self.state, |s| {
+            if let Some(kind) = s.fail.pop_front() {
+                return Err(kind);
+            }
+            if !s.quiet {
+                s.log.push(CommandRecord::Data(data.to_vec()));
+            }
+            Ok(())
+        })
+    }
+}
+
 /// A delay that only adds up the time asked for.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct MockDelay {

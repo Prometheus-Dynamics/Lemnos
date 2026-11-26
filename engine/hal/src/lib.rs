@@ -7,6 +7,7 @@
 //! - [`register`] adds register maps over I2C and SPI (blocking and async);
 //!   [`asynch::Blocking`] runs async driver code over blocking buses and maps.
 //! - [`power`] adds regulators and clock outputs.
+//! - [`command_bus`] adds a command/data serial bus trait and its 4-wire SPI + D/C adapter.
 //! - [`blocks`] adds what a driver asks of a hardware block (registers,
 //!   interrupts, DMA, clocks, resets), a frame stream, and USB in both roles.
 //! - [`usb_descriptors`] defines and checks the descriptor set a USB function presents.
@@ -28,6 +29,7 @@
 
 mod blocking;
 pub mod blocks;
+pub mod command_bus;
 pub mod erased;
 mod error;
 #[cfg(any(test, feature = "mock"))]
@@ -43,6 +45,7 @@ pub use blocks::{
     Clocks, DmaBuffers, Interrupt, Lend, LendSource, LentBuffer, Parity, Registers, Reset,
     StopBits, StreamEndpoint, TookUp, Uart, UartFormat, UsbDevice, UsbFunction, UsbHost,
 };
+pub use command_bus::{CommandBus, SpiCommandBus, SpiCommandError};
 pub use embedded_hal;
 pub use embedded_hal::{delay, digital, i2c, pwm, spi};
 pub use embedded_hal_async;
