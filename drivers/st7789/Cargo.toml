@@ -1,0 +1,19 @@
+[package]
+name = "lemnos-driver-st7789"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+lemnos-contract-display = { path = "../../contracts/display" }
+lemnos-core = { path = "../../engine/core", default-features = false }
+lemnos-hal = { path = "../../engine/hal", default-features = false }
+
+[dev-dependencies]
+lemnos-hal = { path = "../../engine/hal", features = ["mock"] }
+lemnos-measure = { path = "../../engine/measure", features = ["alloc-count"] }

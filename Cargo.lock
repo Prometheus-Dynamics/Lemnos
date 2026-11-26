@@ -2295,6 +2295,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "lemnos-driver-st7789"
+version = "2.0.1-dev"
+dependencies = [
+ "lemnos-contract-display",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
 name = "lemnos-driver-status-light"
 version = "2.0.1-dev"
 dependencies = [
