@@ -13,17 +13,21 @@
 
 #![no_std]
 
-use lemnos_contract_display::{Display, DisplayInfo, PixelFormat, Window};
-use lemnos_core::{Result, Status, status_of};
+use lemnos_core::status_of;
 use lemnos_hal::delay::DelayNs;
 use lemnos_hal::digital::OutputPin;
 use lemnos_hal::{CommandBus, ErrorKind, HalError};
+
+pub use lemnos_contract_display::{Display, DisplayInfo, PixelFormat, Result, Status, Window};
 
 /// Native GRAM width of the ST7789 controller in pixels.
 pub const GRAM_WIDTH: u16 = 240;
 
 /// Native GRAM height of the ST7789 controller in pixels.
 pub const GRAM_HEIGHT: u16 = 320;
+
+/// Default stack scratch size used by [`St7789::fill_color`] (256 RGB565 pixels per bus write).
+pub const FILL_CHUNK_BYTES: usize = 512;
 
 /// Standard Sitronix ST7789 / MIPI DCS command opcodes.
 pub mod cmd {
@@ -411,16 +415,37 @@ impl<B: CommandBus> St7789<B> {
         self.bus.write_command(command, data).map_err(bus_status)
     }
 
-    /// Fills `window` with one pre-encoded big-endian RGB565 pixel without allocating.
+    /// Fills `window` with one pre-encoded big-endian RGB565 pixel without allocating, using a
+    /// [`FILL_CHUNK_BYTES`]-byte stack buffer.
     pub fn fill_color(&mut self, window: Window, rgb565_be: [u8; 2]) -> Result<()> {
+        let mut chunk = [0u8; FILL_CHUNK_BYTES];
+        self.fill_color_with_buf(window, rgb565_be, &mut chunk)
+    }
+
+    /// Fills `window` with one pre-encoded big-endian RGB565 pixel using a caller-supplied scratch
+    /// buffer (for example a larger static or row buffer to reduce chip-select transactions).
+    ///
+    /// Returns `INVALID_ARGUMENT` if `scratch.len() < 2` or `window` is invalid. An odd trailing
+    /// byte in `scratch` is ignored.
+    pub fn fill_color_with_buf(
+        &mut self,
+        window: Window,
+        rgb565_be: [u8; 2],
+        scratch: &mut [u8],
+    ) -> Result<()> {
+        let usable = scratch.len() & !1;
+        if usable == 0 {
+            return Err(Status::INVALID_ARGUMENT);
+        }
         self.set_window(window)?;
-        let mut chunk = [0u8; 64];
-        for pair in chunk.as_chunks_mut::<2>().0 {
+        let buf = &mut scratch[..usable];
+        let initial = self.remaining_bytes.min(usable);
+        for pair in buf[..initial].as_chunks_mut::<2>().0 {
             *pair = rgb565_be;
         }
         while self.remaining_bytes > 0 {
-            let n = self.remaining_bytes.min(chunk.len());
-            self.write_pixels(&chunk[..n])?;
+            let n = self.remaining_bytes.min(usable);
+            self.write_pixels(&buf[..n])?;
         }
         Ok(())
     }

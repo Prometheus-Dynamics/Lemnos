@@ -1,5 +1,4 @@
-use lemnos_contract_display::{Display, DisplayInfo, PixelFormat, Window};
-use lemnos_core::Status;
+use lemnos_contract_display::{Display, DisplayInfo, PixelFormat, Status, Window};
 use lemnos_driver_st7789::{ColorOrder, PanelConfig, Rotation, St7789, cmd};
 use lemnos_hal::ErrorKind;
 use lemnos_hal::digital::{ErrorType as PinErrorType, OutputPin};
@@ -227,14 +226,32 @@ fn fill_color_and_bus_errors_behave_cleanly() {
     let cfg = PanelConfig::new(172, 320).with_offset(34, 0);
     let mut panel = St7789::new(bus.clone(), cfg).unwrap();
 
-    // Fill 40 pixels (80 bytes -> 64-byte chunk + 16-byte tail).
+    // Fill 300 pixels (100x3 = 600 bytes -> 512-byte chunk + 88-byte tail).
     panel
-        .fill_color(Window::new(0, 0, 40, 1), [0xf8, 0x00])
+        .fill_color(Window::new(0, 0, 100, 3), [0xf8, 0x00])
         .unwrap();
     let records = bus.records();
     assert_eq!(records.len(), 5);
-    assert_eq!(records[3], CommandRecord::Data([0xf8, 0x00].repeat(32)));
-    assert_eq!(records[4], CommandRecord::Data([0xf8, 0x00].repeat(8)));
+    assert_eq!(records[3], CommandRecord::Data([0xf8, 0x00].repeat(256)));
+    assert_eq!(records[4], CommandRecord::Data([0xf8, 0x00].repeat(44)));
+
+    // Caller-supplied scratch buffer: rejects len < 2, rounds odd len down to even pixel bytes.
+    bus.clear_log();
+    let mut tiny = [0u8; 1];
+    assert_eq!(
+        panel.fill_color_with_buf(Window::new(0, 0, 4, 1), [0x07, 0xe0], &mut tiny),
+        Err(Status::INVALID_ARGUMENT)
+    );
+    assert!(bus.records().is_empty());
+
+    let mut odd_scratch = [0u8; 7]; // usable = 6 bytes (3 pixels)
+    panel
+        .fill_color_with_buf(Window::new(0, 0, 5, 1), [0x07, 0xe0], &mut odd_scratch)
+        .unwrap();
+    let records = bus.records();
+    assert_eq!(records.len(), 5);
+    assert_eq!(records[3], CommandRecord::Data([0x07, 0xe0].repeat(3)));
+    assert_eq!(records[4], CommandRecord::Data([0x07, 0xe0].repeat(2)));
 
     // A bus failure propagates as Status and invalidates the active window so the caller must
     // re-establish it instead of writing misaligned pixels.

@@ -8,7 +8,9 @@
 
 #![no_std]
 
-use lemnos_core::{Decode, Encode, Reader, Result, Shape, Status, Writer, contract};
+use lemnos_core::{Decode, Encode, Reader, Shape, Writer, contract};
+
+pub use lemnos_core::{Result, Status};
 
 /// Native pixel encoding expected by [`Display::write_pixels`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
