@@ -1230,6 +1230,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "lemnos-contract-humidity"
+version = "2.0.1-dev"
+dependencies = [
+ "lemnos-core",
+]
+
+[[package]]
 name = "lemnos-contract-image-blend"
 version = "2.0.1-dev"
 dependencies = [
@@ -2552,6 +2559,17 @@ name = "lemnos-driver-sc2336"
 version = "2.0.1-dev"
 dependencies = [
  "lemnos-contract-camera-sensor",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-sht3x"
+version = "2.0.1-dev"
+dependencies = [
+ "lemnos-contract-humidity",
+ "lemnos-contract-temp-sensor",
  "lemnos-core",
  "lemnos-hal",
  "lemnos-measure",
