@@ -11,11 +11,12 @@ workspace = true
 [features]
 default = []
 # Async chip functions and `Bmm150I2c` methods over `embedded-hal-async`.
-async = []
+async = ["lemnos-contract-mag/async"]
 
 [dependencies]
 lemnos-core = { path = "../../engine/core" }
 lemnos-hal = { path = "../../engine/hal" }
+lemnos-contract-mag = { path = "../../contracts/mag", default-features = false }
 lemnos-contract-magnetometer = { path = "../../contracts/magnetometer" }
 lemnos-contract-self-test = { path = "../../contracts/self-test" }
 

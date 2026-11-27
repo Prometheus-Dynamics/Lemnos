@@ -1299,6 +1299,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "lemnos-contract-mag"
+version = "2.0.1-dev"
+dependencies = [
+ "lemnos-core",
+]
+
+[[package]]
 name = "lemnos-contract-magnetometer"
 version = "2.0.1-dev"
 dependencies = [
@@ -1627,6 +1634,7 @@ dependencies = [
 name = "lemnos-driver-bmm150"
 version = "2.0.1-dev"
 dependencies = [
+ "lemnos-contract-mag",
  "lemnos-contract-magnetometer",
  "lemnos-contract-self-test",
  "lemnos-core",
@@ -2060,6 +2068,17 @@ dependencies = [
  "lemnos-measure",
  "lemnos-sim",
  "lemnos-wire",
+]
+
+[[package]]
+name = "lemnos-driver-mmc5603"
+version = "2.0.1-dev"
+dependencies = [
+ "lemnos-contract-mag",
+ "lemnos-contract-temp-sensor",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
 ]
 
 [[package]]

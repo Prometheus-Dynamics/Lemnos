@@ -3,6 +3,9 @@
 //! `embedded-hal` I2C core shared by both the daemon driver and standalone `#![no_std]`
 //! microcontroller firmware ([`Bmm150I2c`]).
 
+#[cfg(feature = "async")]
+pub use lemnos_contract_mag::AsyncMag3Axis;
+pub use lemnos_contract_mag::{Mag3Axis, MagSample};
 use lemnos_contract_magnetometer::Magnetometer;
 use lemnos_core::{Status, Vector3, status_of};
 use lemnos_hal::delay::DelayNs;
@@ -281,6 +284,17 @@ pub struct MagneticFieldFixed {
 }
 
 impl MagneticFieldFixed {
+    /// Converts 1/16 µT axes to integer nanotesla (`nT`, `1 count = 62.5 nT`) with zero floats.
+    /// Returns `None` if any axis overflowed or could not be compensated.
+    pub const fn to_mag_sample(self) -> Option<MagSample> {
+        match (self.x_ut16, self.y_ut16, self.z_ut16) {
+            (Some(x), Some(y), Some(z)) => Some(MagSample {
+                mag_nt: [ut16_to_nt(x), ut16_to_nt(y), ut16_to_nt(z)],
+            }),
+            _ => None,
+        }
+    }
+
     /// The field in tesla. An axis without a value is NaN.
     pub fn to_vector(self) -> Vector3 {
         Vector3 {
@@ -288,6 +302,16 @@ impl MagneticFieldFixed {
             y: tesla(self.y_ut16),
             z: tesla(self.z_ut16),
         }
+    }
+}
+
+/// Converts 1/16 µT counts to rounded nanotesla (`counts * 125 / 2`), pure 32-bit integer math.
+const fn ut16_to_nt(counts: i32) -> i32 {
+    let scaled = counts.saturating_mul(125);
+    if scaled >= 0 {
+        scaled.saturating_add(1) / 2
+    } else {
+        scaled.saturating_sub(1) / 2
     }
 }
 
@@ -568,5 +592,25 @@ impl<B: lemnos_hal::asynch::i2c::I2c> Bmm150I2c<B> {
     /// Async twin of [`read_tesla`](Self::read_tesla).
     pub async fn read_tesla_async(&mut self) -> Result<Vector3, Fault> {
         Ok(self.read_fixed_async().await?.to_vector())
+    }
+}
+
+impl<B: I2c> Mag3Axis for Bmm150I2c<B> {
+    fn read_mag_fixed(&mut self) -> lemnos_core::Result<MagSample> {
+        self.read_fixed()
+            .map_err(Fault::status)?
+            .to_mag_sample()
+            .ok_or(Status::IO)
+    }
+}
+
+#[cfg(feature = "async")]
+impl<B: lemnos_hal::asynch::i2c::I2c> AsyncMag3Axis for Bmm150I2c<B> {
+    async fn read_mag_fixed_async(&mut self) -> lemnos_core::Result<MagSample> {
+        self.read_fixed_async()
+            .await
+            .map_err(Fault::status)?
+            .to_mag_sample()
+            .ok_or(Status::IO)
     }
 }

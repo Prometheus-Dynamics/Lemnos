@@ -106,3 +106,56 @@ fn standalone_mcu_async_core_works_and_allocates_nothing() {
     });
     assert_eq!(allocs, 0);
 }
+
+#[test]
+fn generic_mag3axis_trait_reads_bmm150_without_alloc() {
+    use lemnos_driver_bmm150::chip::{Mag3Axis, MagSample};
+
+    fn read_generic<M: Mag3Axis>(mag: &mut M) -> MagSample {
+        mag.read_mag_fixed().unwrap()
+    }
+
+    let bus = mock_bmm150();
+    let mut mag = Bmm150I2c::new(bus.clone(), DEFAULT_ADDRESS, Settings::default()).unwrap();
+    let mut delay = MockDelay::new();
+    mag.init(&mut delay).unwrap();
+
+    let expected = mag.read_fixed().unwrap().to_mag_sample().unwrap();
+    assert!(expected.mag_nt[0] > 0 && expected.mag_nt[1] < 0 && expected.mag_nt[2] > 0);
+    assert_eq!(read_generic(&mut mag), expected);
+    bus.set_logging(false);
+
+    let (sample, allocs) = allocations(|| {
+        let dyn_mag: &mut dyn Mag3Axis = &mut mag;
+        read_generic(&mut { dyn_mag })
+    });
+    assert_eq!(allocs, 0);
+    assert_eq!(sample, expected);
+}
+
+#[cfg(feature = "async")]
+#[test]
+fn generic_async_mag3axis_reads_bmm150_without_alloc() {
+    use lemnos_driver_bmm150::chip::{AsyncMag3Axis, MagSample};
+    use lemnos_hal::mock::block_on;
+
+    async fn read_generic_async<M: AsyncMag3Axis>(mag: &mut M) -> MagSample {
+        mag.read_mag_fixed_async().await.unwrap()
+    }
+
+    let bus = mock_bmm150().with_pending_polls(1);
+    let mut mag = Bmm150I2c::new(bus.clone(), DEFAULT_ADDRESS, Settings::default()).unwrap();
+    let mut delay = MockDelay::new();
+    block_on(mag.init_async(&mut delay)).unwrap();
+
+    let expected = block_on(mag.read_fixed_async())
+        .unwrap()
+        .to_mag_sample()
+        .unwrap();
+    assert_eq!(block_on(read_generic_async(&mut mag)), expected);
+    bus.set_logging(false);
+
+    let (sample, allocs) = allocations(|| block_on(read_generic_async(&mut mag)));
+    assert_eq!(allocs, 0);
+    assert_eq!(sample, expected);
+}
