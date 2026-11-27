@@ -8,6 +8,11 @@ publish = false
 [lints]
 workspace = true
 
+[features]
+default = []
+# Async methods on `chip::Bmi088I2c` over `embedded-hal-async`.
+async = []
+
 [dependencies]
 lemnos-core = { path = "../../engine/core" }
 lemnos-hal = { path = "../../engine/hal" }
@@ -15,6 +20,8 @@ lemnos-contract-accelerometer = { path = "../../contracts/accelerometer" }
 lemnos-contract-gyroscope = { path = "../../contracts/gyroscope" }
 
 [dev-dependencies]
+lemnos-hal = { path = "../../engine/hal", features = ["mock"] }
+lemnos-measure = { path = "../../engine/measure", features = ["alloc-count"] }
 lemnos-sim = { path = "../../backends/sim" }
 lemnos-wire = { path = "../../engine/wire" }
 

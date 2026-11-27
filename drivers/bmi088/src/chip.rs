@@ -1,10 +1,14 @@
-//! The BMI088's registers, settings and FIFO frames, and the conversion of
-//! counts to SI units. The chip is two dies on one bus, the accelerometer and
-//! the gyroscope, each at its own 7-bit address. This module holds no bus and no
-//! power state: `lib.rs` owns both and lends the bus to each operation.
+//! The BMI088's registers, settings, temperature sensor and FIFO frames, plus SI and
+//! zero-float fixed-point conversions. The chip is two dies on one bus, the accelerometer and
+//! the gyroscope, each at its own 7-bit address. Both the `lemnosd` daemon driver in `lib.rs`
+//! and the standalone `#![no_std]` microcontroller driver [`Bmi088I2c`] share this module.
 
 use core::f32::consts::PI;
-use lemnos_core::{I2c, Status, Vector3, status_of};
+use lemnos_contract_accelerometer::Accelerometer;
+use lemnos_contract_gyroscope::Gyroscope;
+use lemnos_core::{Status, Vector3, status_of};
+use lemnos_hal::delay::DelayNs;
+use lemnos_hal::i2c::I2c;
 use lemnos_hal::register::{AddressWidth, I2cRegisters, RegisterBus, RegisterError};
 use lemnos_hal::{ErrorKind, HalError};
 
@@ -22,6 +26,8 @@ const ACC_DATA: u16 = 0x12;
 /// The accelerometer's sensor time: three bytes, little-endian, one tick per 39.0625 us, wrapping at
 /// 2^24. The chip's own clock, which its samples are taken on.
 const ACC_SENSORTIME: u16 = 0x18;
+/// Die temperature sensor (`TEMP_MSB` at `0x22`, `TEMP_LSB` at `0x23`; 11-bit signed, 0.125 °C/LSB + 23 °C).
+pub const ACC_TEMP_MSB: u16 = 0x22;
 const ACC_FIFO_LENGTH_0: u16 = 0x24;
 const ACC_FIFO_DATA: u16 = 0x26;
 const ACC_CONF: u16 = 0x40;
@@ -200,7 +206,7 @@ pub(crate) fn gyro_setting(range_dps: i64, rate_hz: i64) -> Option<Setting> {
 
 /// Why a die operation failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Failure {
+pub enum Failure {
     /// The chip ID is not this die's.
     WrongChip,
     /// A transfer failed, or a verified write read back a different value.
@@ -208,7 +214,7 @@ pub(crate) enum Failure {
 }
 
 impl Failure {
-    pub(crate) fn status(&self) -> Status {
+    pub fn status(&self) -> Status {
         match self {
             Self::WrongChip => Status::NOT_SUPPORTED,
             Self::Register(error) => status_of(error.kind()),
@@ -216,20 +222,39 @@ impl Failure {
     }
 }
 
-impl From<RegisterError<ErrorKind>> for Failure {
-    fn from(error: RegisterError<ErrorKind>) -> Self {
-        Self::Register(error)
+impl<E: core::fmt::Debug> From<RegisterError<E>> for Failure {
+    fn from(error: RegisterError<E>) -> Self {
+        let erased = match error {
+            RegisterError::Bus { kind, .. } => RegisterError::bus(kind, kind),
+            RegisterError::InvalidWidth(w) => RegisterError::InvalidWidth(w),
+            RegisterError::ValueTooWide { value, bytes } => {
+                RegisterError::ValueTooWide { value, bytes }
+            }
+            RegisterError::AddressTooWide(addr) => RegisterError::AddressTooWide(addr),
+            RegisterError::TooLong(len) => RegisterError::TooLong(len),
+            RegisterError::Mismatch {
+                address,
+                wrote,
+                read,
+            } => RegisterError::Mismatch {
+                address,
+                wrote,
+                read,
+            },
+            other => RegisterError::bus(other.kind(), other.kind()),
+        };
+        Self::Register(erased)
     }
 }
 
-pub(crate) type Step<T> = Result<T, Failure>;
+pub type Step<T> = Result<T, Failure>;
 
-fn bus_regs(bus: &mut I2c, address: u8) -> I2cRegisters<&mut I2c> {
+fn bus_regs<B: I2c>(bus: &mut B, address: u8) -> I2cRegisters<&mut B> {
     I2cRegisters::new(bus, address, AddressWidth::Bits8)
 }
 
 /// Verifies the chip ID of `kind` at `address`.
-pub(crate) fn check_id(bus: &mut I2c, address: u8, kind: Kind) -> Step<()> {
+pub(crate) fn check_id<B: I2c>(bus: &mut B, address: u8, kind: Kind) -> Step<()> {
     let found = bus_regs(bus, address).read8(kind.id_register())?;
     if found == kind.expected_id() {
         Ok(())
@@ -253,7 +278,7 @@ pub(crate) enum Probe {
 
 /// Reads the chip ID of `kind` at `address` once, and writes nothing. A die that does not
 /// acknowledge its address is absent; one that answers another ID is wrong.
-pub(crate) fn probe(bus: &mut I2c, address: u8, kind: Kind) -> Probe {
+pub(crate) fn probe<B: I2c>(bus: &mut B, address: u8, kind: Kind) -> Probe {
     match bus_regs(bus, address).read8(kind.id_register()) {
         Ok(found) if found == kind.expected_id() => Probe::Found,
         Ok(found) => Probe::Wrong {
@@ -269,18 +294,18 @@ pub(crate) fn probe(bus: &mut I2c, address: u8, kind: Kind) -> Probe {
 
 /// Soft-resets a die. The die resets as it takes the byte, so it may not
 /// acknowledge it: the result is ignored, and the chip ID is checked after.
-pub(crate) fn soft_reset(bus: &mut I2c, address: u8, kind: Kind) {
+pub(crate) fn soft_reset<B: I2c>(bus: &mut B, address: u8, kind: Kind) {
     let _ = bus_regs(bus, address).write8(kind.reset_register(), SOFT_RESET);
 }
 
 /// Takes the accelerometer out of its power-on suspend mode (active mode).
-pub(crate) fn accel_power_config(bus: &mut I2c, address: u8) -> Step<()> {
+pub(crate) fn accel_power_config<B: I2c>(bus: &mut B, address: u8) -> Step<()> {
     bus_regs(bus, address).write8(ACC_PWR_CONF, 0x00)?;
     Ok(())
 }
 
 /// Turns the accelerometer on.
-pub(crate) fn accel_power_control(bus: &mut I2c, address: u8) -> Step<()> {
+pub(crate) fn accel_power_control<B: I2c>(bus: &mut B, address: u8) -> Step<()> {
     bus_regs(bus, address).write8(ACC_PWR_CTRL, 0x04)?;
     Ok(())
 }
@@ -288,7 +313,7 @@ pub(crate) fn accel_power_control(bus: &mut I2c, address: u8) -> Step<()> {
 /// Writes `value` to `address` and reads it back, comparing the bits in `mask`.
 /// Other bits are the chip's to define (reserved, or read-only status), so they
 /// are not compared. A mismatch means the chip did not take the write yet.
-pub(crate) fn write_checked<B: RegisterBus<BusError = ErrorKind>>(
+pub(crate) fn write_checked<B: RegisterBus>(
     regs: &mut B,
     address: u16,
     value: u8,
@@ -312,8 +337,8 @@ pub(crate) fn write_checked<B: RegisterBus<BusError = ErrorKind>>(
 /// when the FIFO fills. The accelerometer keeps every sample at its output rate
 /// (no down-sampling). A readback mismatch means the chip is not ready to take
 /// settings yet, so the step is retried.
-pub(crate) fn configure(
-    bus: &mut I2c,
+pub(crate) fn configure<B: I2c>(
+    bus: &mut B,
     address: u8,
     kind: Kind,
     setting: Setting,
@@ -346,14 +371,14 @@ pub(crate) fn configure(
 }
 
 /// The die's latest sample, read straight from its data registers.
-pub(crate) fn read_axes(bus: &mut I2c, address: u8, kind: Kind) -> Step<[i16; 3]> {
+pub(crate) fn read_axes<B: I2c>(bus: &mut B, address: u8, kind: Kind) -> Step<[i16; 3]> {
     let mut bytes = [0u8; 6];
     bus_regs(bus, address).read_burst(kind.data_register(), &mut bytes)?;
     Ok(axes(&bytes))
 }
 
 /// Reads the accelerometer's sensor time, in ticks of 39.0625 us (24 bits).
-pub(crate) fn accel_sensortime(bus: &mut I2c, address: u8) -> Step<u32> {
+pub(crate) fn accel_sensortime<B: I2c>(bus: &mut B, address: u8) -> Step<u32> {
     let mut raw = [0u8; 3];
     bus_regs(bus, address).read_burst(ACC_SENSORTIME, &mut raw)?;
     Ok(u32::from(raw[0]) | (u32::from(raw[1]) << 8) | (u32::from(raw[2]) << 16))
@@ -362,7 +387,7 @@ pub(crate) fn accel_sensortime(bus: &mut I2c, address: u8) -> Step<u32> {
 /// The accelerometer FIFO's fill, in bytes, at most the FIFO's capacity. The
 /// count is 14 bits and an empty FIFO reads 0x8000; a count the FIFO cannot
 /// hold is clamped to what it can.
-pub(crate) fn accel_fifo_bytes(bus: &mut I2c, address: u8) -> Step<usize> {
+pub(crate) fn accel_fifo_bytes<B: I2c>(bus: &mut B, address: u8) -> Step<usize> {
     let mut length = [0u8; 2];
     bus_regs(bus, address).read_burst(ACC_FIFO_LENGTH_0, &mut length)?;
     let bytes = usize::from(length[0]) | (usize::from(length[1] & 0x3f) << 8);
@@ -381,8 +406,8 @@ pub(crate) enum Frame {
 
 /// Reads all `bytes` of the accelerometer FIFO, oldest first, handing each
 /// frame to `each`. A frame that straddles two bursts is carried into the next.
-pub(crate) fn drain_accel(
-    bus: &mut I2c,
+pub(crate) fn drain_accel<B: I2c>(
+    bus: &mut B,
     address: u8,
     bytes: usize,
     each: &mut impl FnMut(Frame),
@@ -447,14 +472,14 @@ pub(crate) fn scan_accel(bytes: &[u8], each: &mut impl FnMut(Frame)) -> usize {
 
 /// The gyroscope FIFO's fill, in frames, at most the FIFO's capacity (the
 /// register's top bit is not a count).
-pub(crate) fn gyro_fifo_frames(bus: &mut I2c, address: u8) -> Step<usize> {
+pub(crate) fn gyro_fifo_frames<B: I2c>(bus: &mut B, address: u8) -> Step<usize> {
     let status = bus_regs(bus, address).read8(GYR_FIFO_STATUS)?;
     Ok(usize::from(status & 0x7f).min(GYRO_FIFO_FRAMES))
 }
 
 /// Reads `frames` gyroscope frames, oldest first, handing each to `each`.
-pub(crate) fn drain_gyro(
-    bus: &mut I2c,
+pub(crate) fn drain_gyro<B: I2c>(
+    bus: &mut B,
     address: u8,
     frames: usize,
     each: &mut impl FnMut([i16; 3]),
@@ -486,5 +511,500 @@ pub(crate) fn to_vector(raw: [i16; 3], scale: f32) -> Vector3 {
         x: f32::from(raw[0]) * scale,
         y: f32::from(raw[1]) * scale,
         z: f32::from(raw[2]) * scale,
+    }
+}
+
+/// Default 7-bit I2C address of the BMI088 accelerometer die (`SDO1` low).
+pub const DEFAULT_ACCEL_ADDRESS: u8 = 0x18;
+/// Default 7-bit I2C address of the BMI088 gyroscope die (`SDO2` low).
+pub const DEFAULT_GYRO_ADDRESS: u8 = 0x68;
+
+/// Datasheet settle delays (milliseconds).
+const ACCEL_RESET_WAIT_MS: u32 = 1;
+const ACCEL_SUSPEND_WAIT_MS: u32 = 1;
+const ACCEL_POWER_ON_WAIT_MS: u32 = 5;
+const GYRO_RESET_WAIT_MS: u32 = 30;
+
+/// BMI088 accelerometer full-scale range (`ACC_RANGE`, `0x41`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[repr(u8)]
+pub enum AccelRange {
+    /// ±3 g.
+    G3 = 0x00,
+    /// ±6 g (default).
+    #[default]
+    G6 = 0x01,
+    /// ±12 g.
+    G12 = 0x02,
+    /// ±24 g.
+    G24 = 0x03,
+}
+
+impl AccelRange {
+    /// Full-scale range in whole `g` (`3`, `6`, `12`, or `24`).
+    pub const fn full_scale_g(self) -> i32 {
+        match self {
+            Self::G3 => 3,
+            Self::G6 => 6,
+            Self::G12 => 12,
+            Self::G24 => 24,
+        }
+    }
+
+    /// SI conversion scale in m/s² per LSB.
+    pub const fn scale_mps2(self) -> f32 {
+        self.full_scale_g() as f32 * STANDARD_GRAVITY / 32_768.0
+    }
+}
+
+/// BMI088 accelerometer output data rate (`ACC_CONF`, `0x40`, normal bandwidth `0xA0 | code`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[repr(u8)]
+pub enum AccelRate {
+    Hz12_5 = 0xA5,
+    Hz25 = 0xA6,
+    Hz50 = 0xA7,
+    #[default]
+    Hz100 = 0xA8,
+    Hz200 = 0xA9,
+    Hz400 = 0xAA,
+    Hz800 = 0xAB,
+    Hz1600 = 0xAC,
+}
+
+/// BMI088 gyroscope full-scale range (`GYR_RANGE`, `0x0F`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[repr(u8)]
+pub enum GyroRange {
+    /// ±2000 deg/s (default).
+    #[default]
+    Dps2000 = 0x00,
+    /// ±1000 deg/s.
+    Dps1000 = 0x01,
+    /// ±500 deg/s.
+    Dps500 = 0x02,
+    /// ±250 deg/s.
+    Dps250 = 0x03,
+    /// ±125 deg/s.
+    Dps125 = 0x04,
+}
+
+impl GyroRange {
+    /// Full-scale range in whole deg/s (`125`, `250`, `500`, `1000`, or `2000`).
+    pub const fn full_scale_dps(self) -> i32 {
+        match self {
+            Self::Dps2000 => 2_000,
+            Self::Dps1000 => 1_000,
+            Self::Dps500 => 500,
+            Self::Dps250 => 250,
+            Self::Dps125 => 125,
+        }
+    }
+
+    /// SI conversion scale in rad/s per LSB.
+    pub const fn scale_rads(self) -> f32 {
+        self.full_scale_dps() as f32 / 32_768.0 * PI / 180.0
+    }
+}
+
+/// BMI088 gyroscope output data rate and paired filter bandwidth (`GYR_BANDWIDTH`, `0x10`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[repr(u8)]
+pub enum GyroRate {
+    #[default]
+    Hz2000 = 0x00,
+    Hz1000 = 0x02,
+    Hz400 = 0x03,
+    Hz200 = 0x04,
+    Hz100 = 0x05,
+}
+
+/// Configuration for a standalone [`Bmi088I2c`] instance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ImuConfig {
+    /// 7-bit I2C address of the accelerometer die (`0x18` or `0x19`).
+    pub accel_address: u8,
+    /// 7-bit I2C address of the gyroscope die (`0x68` or `0x69`).
+    pub gyro_address: u8,
+    /// Accelerometer full-scale range.
+    pub accel_range: AccelRange,
+    /// Accelerometer output data rate.
+    pub accel_rate: AccelRate,
+    /// Gyroscope full-scale range.
+    pub gyro_range: GyroRange,
+    /// Gyroscope output data rate.
+    pub gyro_rate: GyroRate,
+}
+
+impl Default for ImuConfig {
+    fn default() -> Self {
+        Self {
+            accel_address: DEFAULT_ACCEL_ADDRESS,
+            gyro_address: DEFAULT_GYRO_ADDRESS,
+            accel_range: AccelRange::G6,
+            accel_rate: AccelRate::Hz100,
+            gyro_range: GyroRange::Dps2000,
+            gyro_rate: GyroRate::Hz2000,
+        }
+    }
+}
+
+/// One coherent 6-axis + die-temperature reading in pure integer fixed-point units (zero float
+/// codegen on soft-float targets).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct FixedSample {
+    /// Linear acceleration `[x, y, z]` in milli-g (`1000` = `1.000 g`).
+    pub accel_mg: [i32; 3],
+    /// Angular rate `[x, y, z]` in milli-degrees per second (`1000` = `1.000 deg/s`).
+    pub gyro_mdps: [i32; 3],
+    /// Internal die temperature in tenths of a degree Celsius (`230` = `23.0 °C`).
+    pub temp_c_x10: i16,
+}
+
+const fn round_div_i64(num: i64, den: i64) -> i64 {
+    if num >= 0 {
+        (num + den / 2) / den
+    } else {
+        (num - den / 2) / den
+    }
+}
+
+/// Decodes BMI088 `TEMP_MSB` (`0x22`) and `TEMP_LSB` (`0x23`) into tenths of a degree Celsius
+/// (`°C * 10`, pure integer math per Bosch BMI088 datasheet section 5.3.7:
+/// `T = raw_i11 * 0.125 + 23.0`).
+pub const fn decode_temp_c_x10(msb: u8, lsb: u8) -> i16 {
+    let raw_u11 = ((msb as u16) << 3) | ((lsb as u16) >> 5);
+    let raw_i11: i32 = if raw_u11 > 1023 {
+        raw_u11 as i32 - 2048
+    } else {
+        raw_u11 as i32
+    };
+    (230 + round_div_i64(raw_i11 as i64 * 10, 8)) as i16
+}
+
+/// Converts raw accelerometer counts to milli-g (`mg`) using pure integer rounding.
+pub const fn scale_accel_mg(raw: [i16; 3], range: AccelRange) -> [i32; 3] {
+    let mul = range.full_scale_g() as i64 * 1_000;
+    [
+        round_div_i64(raw[0] as i64 * mul, 32_768) as i32,
+        round_div_i64(raw[1] as i64 * mul, 32_768) as i32,
+        round_div_i64(raw[2] as i64 * mul, 32_768) as i32,
+    ]
+}
+
+/// Converts raw gyroscope counts to milli-degrees per second (`mdps`) using pure integer rounding.
+pub const fn scale_gyro_mdps(raw: [i16; 3], range: GyroRange) -> [i32; 3] {
+    let mul = range.full_scale_dps() as i64 * 1_000;
+    [
+        round_div_i64(raw[0] as i64 * mul, 32_768) as i32,
+        round_div_i64(raw[1] as i64 * mul, 32_768) as i32,
+        round_div_i64(raw[2] as i64 * mul, 32_768) as i32,
+    ]
+}
+
+/// Reads the BMI088 die temperature from the accelerometer die (`0x22..=0x23`) in tenths of °C.
+pub fn read_temp_c_x10<B: I2c>(bus: &mut B, accel_address: u8) -> Step<i16> {
+    let mut raw = [0u8; 2];
+    bus_regs(bus, accel_address).read_burst(ACC_TEMP_MSB, &mut raw)?;
+    Ok(decode_temp_c_x10(raw[0], raw[1]))
+}
+
+/// Standalone `#![no_std]` BMI088 driver owning an `embedded-hal` I2C bus (blocking or async).
+///
+/// Shares the exact register map, readback verification, and decoding logic with the `lemnosd`
+/// daemon driver in the crate root.
+#[derive(Debug)]
+pub struct Bmi088I2c<B> {
+    bus: B,
+    config: ImuConfig,
+}
+
+impl<B> Bmi088I2c<B> {
+    /// Creates a driver on `bus` with `config` without touching hardware yet.
+    pub fn new(bus: B, config: ImuConfig) -> Step<Self> {
+        let valid = |a: u8| (0x08..=0x77).contains(&a);
+        if !valid(config.accel_address) || !valid(config.gyro_address) {
+            return Err(Failure::Register(RegisterError::bus(
+                ErrorKind::InvalidInput,
+                ErrorKind::InvalidInput,
+            )));
+        }
+        Ok(Self { bus, config })
+    }
+
+    /// Active IMU configuration.
+    pub const fn config(&self) -> ImuConfig {
+        self.config
+    }
+
+    /// Borrows the underlying I2C bus.
+    pub fn bus(&self) -> &B {
+        &self.bus
+    }
+
+    /// Mutably borrows the underlying I2C bus.
+    pub fn bus_mut(&mut self) -> &mut B {
+        &mut self.bus
+    }
+
+    /// Consumes the driver and returns the underlying I2C bus.
+    pub fn release(self) -> B {
+        self.bus
+    }
+
+    fn accel_setting(&self) -> Setting {
+        Setting {
+            range: self.config.accel_range as u8,
+            rate: self.config.accel_rate as u8,
+            scale: self.config.accel_range.scale_mps2(),
+            period_ns: 0,
+        }
+    }
+
+    fn gyro_setting(&self) -> Setting {
+        Setting {
+            range: self.config.gyro_range as u8,
+            rate: self.config.gyro_rate as u8,
+            scale: self.config.gyro_range.scale_rads(),
+            period_ns: 0,
+        }
+    }
+}
+
+impl<B: I2c> Bmi088I2c<B> {
+    /// Soft-resets, probes chip IDs (`0x1E` accel, `0x0F` gyro), powers up the accelerometer,
+    /// and writes + verifies both dies' range and ODR registers per Bosch datasheet timings.
+    pub fn init<D: DelayNs>(&mut self, delay: &mut D) -> Step<()> {
+        let accel_setting = self.accel_setting();
+        let gyro_setting = self.gyro_setting();
+
+        soft_reset(&mut self.bus, self.config.accel_address, Kind::Accel);
+        delay.delay_ms(ACCEL_RESET_WAIT_MS);
+        check_id(&mut self.bus, self.config.accel_address, Kind::Accel)?;
+        accel_power_config(&mut self.bus, self.config.accel_address)?;
+        delay.delay_ms(ACCEL_SUSPEND_WAIT_MS);
+        accel_power_control(&mut self.bus, self.config.accel_address)?;
+        delay.delay_ms(ACCEL_POWER_ON_WAIT_MS);
+        configure(
+            &mut self.bus,
+            self.config.accel_address,
+            Kind::Accel,
+            accel_setting,
+            false,
+        )?;
+
+        soft_reset(&mut self.bus, self.config.gyro_address, Kind::Gyro);
+        delay.delay_ms(GYRO_RESET_WAIT_MS);
+        check_id(&mut self.bus, self.config.gyro_address, Kind::Gyro)?;
+        configure(
+            &mut self.bus,
+            self.config.gyro_address,
+            Kind::Gyro,
+            gyro_setting,
+            false,
+        )
+    }
+
+    /// Reads raw signed 16-bit accelerometer `[x, y, z]` counts.
+    pub fn read_accel_raw(&mut self) -> Step<[i16; 3]> {
+        read_axes(&mut self.bus, self.config.accel_address, Kind::Accel)
+    }
+
+    /// Reads raw signed 16-bit gyroscope `[x, y, z]` counts.
+    pub fn read_gyro_raw(&mut self) -> Step<[i16; 3]> {
+        read_axes(&mut self.bus, self.config.gyro_address, Kind::Gyro)
+    }
+
+    /// Reads internal die temperature in tenths of a degree Celsius (`°C * 10`, zero float).
+    pub fn read_temp_c_x10(&mut self) -> Step<i16> {
+        read_temp_c_x10(&mut self.bus, self.config.accel_address)
+    }
+
+    /// Reads accelerometer, gyroscope, and die temperature in pure integer fixed-point units
+    /// (zero float codegen).
+    pub fn read_fixed(&mut self) -> Step<FixedSample> {
+        let accel = self.read_accel_raw()?;
+        let gyro = self.read_gyro_raw()?;
+        let temp_c_x10 = self.read_temp_c_x10()?;
+        Ok(FixedSample {
+            accel_mg: scale_accel_mg(accel, self.config.accel_range),
+            gyro_mdps: scale_gyro_mdps(gyro, self.config.gyro_range),
+            temp_c_x10,
+        })
+    }
+
+    /// Reads accelerometer in SI units (m/s²).
+    pub fn read_accel(&mut self) -> Step<Vector3> {
+        Ok(to_vector(
+            self.read_accel_raw()?,
+            self.config.accel_range.scale_mps2(),
+        ))
+    }
+
+    /// Reads gyroscope in SI units (rad/s).
+    pub fn read_gyro(&mut self) -> Step<Vector3> {
+        Ok(to_vector(
+            self.read_gyro_raw()?,
+            self.config.gyro_range.scale_rads(),
+        ))
+    }
+}
+
+impl<B: I2c> Accelerometer for Bmi088I2c<B> {
+    fn read(&mut self) -> lemnos_core::Result<Vector3> {
+        self.read_accel().map_err(|e| e.status())
+    }
+
+    fn read_batch(&mut self, _into: &mut [u8]) -> lemnos_core::Result<usize> {
+        Err(Status::NOT_SUPPORTED)
+    }
+
+    fn read_batch_stamped(&mut self, _into: &mut [u8]) -> lemnos_core::Result<usize> {
+        Err(Status::NOT_SUPPORTED)
+    }
+}
+
+impl<B: I2c> Gyroscope for Bmi088I2c<B> {
+    fn read(&mut self) -> lemnos_core::Result<Vector3> {
+        self.read_gyro().map_err(|e| e.status())
+    }
+
+    fn read_batch(&mut self, _into: &mut [u8]) -> lemnos_core::Result<usize> {
+        Err(Status::NOT_SUPPORTED)
+    }
+
+    fn read_batch_stamped(&mut self, _into: &mut [u8]) -> lemnos_core::Result<usize> {
+        Err(Status::NOT_SUPPORTED)
+    }
+}
+
+#[cfg(feature = "async")]
+async fn write_checked_async<B: lemnos_hal::asynch::RegisterBus>(
+    regs: &mut B,
+    address: u16,
+    value: u8,
+    mask: u8,
+) -> Step<()> {
+    regs.write8(address, value).await?;
+    let read = regs.read8(address).await?;
+    if read & mask == value & mask {
+        Ok(())
+    } else {
+        Err(Failure::Register(RegisterError::Mismatch {
+            address,
+            wrote: u32::from(value),
+            read: u32::from(read),
+        }))
+    }
+}
+
+#[cfg(feature = "async")]
+impl<B: lemnos_hal::asynch::i2c::I2c> Bmi088I2c<B> {
+    /// Async twin of [`init`](Self::init).
+    pub async fn init_async<D: lemnos_hal::asynch::delay::DelayNs>(
+        &mut self,
+        delay: &mut D,
+    ) -> Step<()> {
+        use lemnos_hal::asynch::RegisterBus as _;
+
+        {
+            let mut regs = I2cRegisters::new(
+                &mut self.bus,
+                self.config.accel_address,
+                AddressWidth::Bits8,
+            );
+            let _ = regs.write8(ACC_SOFTRESET, SOFT_RESET).await;
+            delay.delay_ms(ACCEL_RESET_WAIT_MS).await;
+            if regs.read8(ACC_CHIP_ID).await? != ACCEL_CHIP_ID {
+                return Err(Failure::WrongChip);
+            }
+            regs.write8(ACC_PWR_CONF, 0x00).await?;
+            delay.delay_ms(ACCEL_SUSPEND_WAIT_MS).await;
+            regs.write8(ACC_PWR_CTRL, 0x04).await?;
+            delay.delay_ms(ACCEL_POWER_ON_WAIT_MS).await;
+            write_checked_async(&mut regs, ACC_RANGE, self.config.accel_range as u8, 0x03).await?;
+            write_checked_async(&mut regs, ACC_CONF, self.config.accel_rate as u8, 0x0f).await?;
+        }
+
+        {
+            let mut regs =
+                I2cRegisters::new(&mut self.bus, self.config.gyro_address, AddressWidth::Bits8);
+            let _ = regs.write8(GYR_SOFTRESET, SOFT_RESET).await;
+            delay.delay_ms(GYRO_RESET_WAIT_MS).await;
+            if regs.read8(GYR_CHIP_ID).await? != GYRO_CHIP_ID {
+                return Err(Failure::WrongChip);
+            }
+            regs.write8(GYR_LPM1, 0x00).await?;
+            write_checked_async(&mut regs, GYR_RANGE, self.config.gyro_range as u8, 0x07).await?;
+            write_checked_async(&mut regs, GYR_BANDWIDTH, self.config.gyro_rate as u8, 0x07)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Async twin of [`read_accel_raw`](Self::read_accel_raw).
+    pub async fn read_accel_raw_async(&mut self) -> Step<[i16; 3]> {
+        use lemnos_hal::asynch::RegisterBus as _;
+        let mut bytes = [0u8; 6];
+        I2cRegisters::new(
+            &mut self.bus,
+            self.config.accel_address,
+            AddressWidth::Bits8,
+        )
+        .read_burst(ACC_DATA, &mut bytes)
+        .await?;
+        Ok(axes(&bytes))
+    }
+
+    /// Async twin of [`read_gyro_raw`](Self::read_gyro_raw).
+    pub async fn read_gyro_raw_async(&mut self) -> Step<[i16; 3]> {
+        use lemnos_hal::asynch::RegisterBus as _;
+        let mut bytes = [0u8; 6];
+        I2cRegisters::new(&mut self.bus, self.config.gyro_address, AddressWidth::Bits8)
+            .read_burst(GYR_DATA, &mut bytes)
+            .await?;
+        Ok(axes(&bytes))
+    }
+
+    /// Async twin of [`read_temp_c_x10`](Self::read_temp_c_x10).
+    pub async fn read_temp_c_x10_async(&mut self) -> Step<i16> {
+        use lemnos_hal::asynch::RegisterBus as _;
+        let mut raw = [0u8; 2];
+        I2cRegisters::new(
+            &mut self.bus,
+            self.config.accel_address,
+            AddressWidth::Bits8,
+        )
+        .read_burst(ACC_TEMP_MSB, &mut raw)
+        .await?;
+        Ok(decode_temp_c_x10(raw[0], raw[1]))
+    }
+
+    /// Async twin of [`read_fixed`](Self::read_fixed).
+    pub async fn read_fixed_async(&mut self) -> Step<FixedSample> {
+        let accel = self.read_accel_raw_async().await?;
+        let gyro = self.read_gyro_raw_async().await?;
+        let temp_c_x10 = self.read_temp_c_x10_async().await?;
+        Ok(FixedSample {
+            accel_mg: scale_accel_mg(accel, self.config.accel_range),
+            gyro_mdps: scale_gyro_mdps(gyro, self.config.gyro_range),
+            temp_c_x10,
+        })
+    }
+
+    /// Async twin of [`read_accel`](Self::read_accel).
+    pub async fn read_accel_async(&mut self) -> Step<Vector3> {
+        Ok(to_vector(
+            self.read_accel_raw_async().await?,
+            self.config.accel_range.scale_mps2(),
+        ))
+    }
+
+    /// Async twin of [`read_gyro`](Self::read_gyro).
+    pub async fn read_gyro_async(&mut self) -> Step<Vector3> {
+        Ok(to_vector(
+            self.read_gyro_raw_async().await?,
+            self.config.gyro_range.scale_rads(),
+        ))
     }
 }

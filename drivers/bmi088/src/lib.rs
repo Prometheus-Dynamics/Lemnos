@@ -117,7 +117,8 @@
 
 #![no_std]
 
-mod chip;
+pub mod chip;
+pub use chip::{AccelRange, AccelRate, Bmi088I2c, FixedSample, GyroRange, GyroRate, ImuConfig};
 #[cfg(test)]
 mod clock_tests;
 mod gyro_clock;
