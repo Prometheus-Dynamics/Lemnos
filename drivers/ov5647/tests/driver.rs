@@ -231,8 +231,16 @@ fn programs_1080p30_raw8_and_raw10_modes_and_integer_ae_helpers() {
     // set_exposure_us clamps to VTS - 4 and writes exposure registers.
     assert_eq!(cam.set_exposure_us(10_000).unwrap(), 338);
     assert_eq!(cam.set_exposure_us(100_000).unwrap(), 0x0450 - 4);
-    cam.set_vts(2208).unwrap();
-    assert_eq!(cam.frame_rate_hz_x10(), Some(153)); // 15.3 fps when VTS doubled
+    assert_eq!(info.min_vts(), 1084);
+    assert_eq!(info.max_fps_x10(), 312);
+    assert_eq!(info.vts_for_fps_x10(0), None);
+    assert_eq!(cam.set_frame_rate_hz_x10(0), Err(Status::INVALID_ARGUMENT));
+    assert_eq!(cam.set_frame_rate_hz_x10(150).unwrap(), 150);
+    assert_eq!(cam.vts(), 2253);
+    assert_eq!(cam.frame_rate_hz_x10(), Some(150));
+    // Requesting above max clamps cleanly to min_vts / max_fps_x10.
+    assert_eq!(cam.set_frame_rate_hz_x10(1200).unwrap(), info.max_fps_x10());
+    assert_eq!(cam.vts(), info.min_vts());
 
     // Q8.8 fixed-point gain conversion (256 = 1.0x -> reg 16; 384 = 1.5x -> reg 24).
     assert_eq!(gain_q8_to_reg(256), 16);

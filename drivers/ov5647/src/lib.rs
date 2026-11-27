@@ -32,6 +32,9 @@ pub const CHIP_ID: u16 = 0x5647;
 
 /// Minimum exposure in lines per Linux `drivers/media/i2c/ov5647.c`.
 pub const EXPOSURE_MIN: u16 = 4;
+/// Minimum vertical blanking lines per Linux v6.12 `drivers/media/i2c/ov5647.c`
+/// (`OV5647_VBLANK_MIN`).
+pub const VBLANK_MIN: u16 = 4;
 /// Maximum 10-bit analogue gain register value (`16` = 1x gain).
 pub const GAIN_MAX: u16 = 0x03FF;
 /// Maximum 15-bit vertical total size (`VTS`) register value.
@@ -197,6 +200,38 @@ impl ModeInfo {
             u32::MAX
         } else {
             hz_x10 as u32
+        }
+    }
+
+    /// Minimum valid `VTS` for this mode (`height + VBLANK_MIN`, per Linux v6.12
+    /// `OV5647_VBLANK_MIN = 4`).
+    pub const fn min_vts(self) -> u16 {
+        let min = self.height.saturating_add(VBLANK_MIN);
+        if min > VTS_MAX { VTS_MAX } else { min }
+    }
+
+    /// Maximum achievable frame rate in tenths of a hertz (`Hz * 10`) at [`min_vts`](Self::min_vts).
+    pub const fn max_fps_x10(self) -> u32 {
+        self.frame_rate_hz_x10(self.min_vts())
+    }
+
+    /// Pure-integer `VTS` needed to hit `fps_x10` (`Hz * 10`, e.g. `300` = `30.0 fps`), rounded to
+    /// the nearest line and clamped to `[min_vts(), VTS_MAX]`. Returns `None` if `fps_x10 == 0`.
+    pub const fn vts_for_fps_x10(self, fps_x10: u32) -> Option<u16> {
+        if fps_x10 == 0 || self.hts == 0 {
+            return None;
+        }
+        let denom = (self.hts as u64) * (fps_x10 as u64);
+        let num = (self.pixel_rate_hz as u64) * 10;
+        let vts = num.saturating_add(denom / 2) / denom;
+        let min = self.min_vts() as u64;
+        let max = VTS_MAX as u64;
+        if vts < min {
+            Some(min as u16)
+        } else if vts > max {
+            Some(VTS_MAX)
+        } else {
+            Some(vts as u16)
         }
     }
 }
@@ -553,6 +588,19 @@ impl<I: I2c> Ov5647<I> {
         Ok(())
     }
 
+    /// Programs `VTS` to match `fps_x10` (`Hz * 10`, e.g. `300` = `30.0 fps`) for the active
+    /// [`Mode`], clamped to `[min_vts(), VTS_MAX]`, and returns the achieved frame rate (`Hz * 10`).
+    ///
+    /// Returns `INVALID_ARGUMENT` if no mode has been configured yet or `fps_x10 == 0`.
+    pub fn set_frame_rate_hz_x10(&mut self, fps_x10: u32) -> Result<u32> {
+        let info = self.mode.ok_or(Status::INVALID_ARGUMENT)?.info();
+        let vts = info
+            .vts_for_fps_x10(fps_x10)
+            .ok_or(Status::INVALID_ARGUMENT)?;
+        self.set_vts(vts)?;
+        Ok(info.frame_rate_hz_x10(vts))
+    }
+
     /// Enables or disables horizontal mirror in `TIMING_TC_REG21` (`0x3821`, bits `[2:1]`),
     /// preserving the horizontal binning bit.
     pub fn set_hflip(&mut self, flip: bool) -> Result<()> {
@@ -737,6 +785,16 @@ impl<I: lemnos_hal::asynch::i2c::I2c> Ov5647<I> {
         self.write_reg_async(reg::VTS_LO, lo).await?;
         self.vts = vts;
         Ok(())
+    }
+
+    /// Async twin of [`set_frame_rate_hz_x10`](Self::set_frame_rate_hz_x10).
+    pub async fn set_frame_rate_hz_x10_async(&mut self, fps_x10: u32) -> Result<u32> {
+        let info = self.mode.ok_or(Status::INVALID_ARGUMENT)?.info();
+        let vts = info
+            .vts_for_fps_x10(fps_x10)
+            .ok_or(Status::INVALID_ARGUMENT)?;
+        self.set_vts_async(vts).await?;
+        Ok(info.frame_rate_hz_x10(vts))
     }
 
     /// Async twin of [`set_hflip`](Self::set_hflip).

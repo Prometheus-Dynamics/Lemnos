@@ -44,6 +44,8 @@ fn async_configure_stream_and_controls_match_sync() {
         assert_eq!(bus.register(DEFAULT_ADDRESS, reg::PAD_OUT), 0x01);
 
         cam.set_manual_controls_async(true, true).await.unwrap();
+        assert_eq!(cam.set_frame_rate_hz_x10_async(300).await.unwrap(), 300);
+        assert_eq!(cam.vts(), 990);
         cam.set_exposure_async(256).await.unwrap();
         assert_eq!(cam.set_exposure_us_async(10_000).await.unwrap(), 297);
         cam.set_gain_async(32).await.unwrap();
