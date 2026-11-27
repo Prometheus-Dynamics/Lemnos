@@ -1,0 +1,23 @@
+[package]
+name = "lemnos-driver-ov2311"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Generic no_std + async OmniVision OV2311 2 MP global-shutter MIPI-CSI camera driver"
+
+[dependencies]
+lemnos-contract-camera-sensor = { path = "../../contracts/camera-sensor", default-features = false }
+lemnos-core = { path = "../../engine/core", default-features = false }
+lemnos-hal = { path = "../../engine/hal", default-features = false }
+
+[dev-dependencies]
+lemnos-hal = { path = "../../engine/hal", features = ["mock"] }
+lemnos-measure = { path = "../../engine/measure", features = ["alloc-count"] }
+
+[features]
+default = []
+async = ["lemnos-hal/async", "lemnos-contract-camera-sensor/async"]
+
+[lints]
+workspace = true
