@@ -1,0 +1,477 @@
+//! Generic, board-agnostic OmniVision OV5647 5 MP 2-lane MIPI-CSI camera sensor driver over I2C
+//! (SCCB, 16-bit big-endian register addresses).
+//!
+//! Status: `untested on board`.
+//!
+//! The driver speaks only to the sensor's I2C registers. Power rails, input clock (`XVCLK`), reset
+//! and power-down pins, and MIPI-CSI receiver setup belong to the board crate.
+//!
+//! Register addresses, chip ID (`0x5647`), 2-lane MIPI-CSI mode tables (`640x480` 60 fps and
+//! `1296x972` 30 fps 2x2 binned), exposure/gain encodings, `MIPI_CTRL00` LP-11 stream gating and
+//! test-pattern codes follow the OmniVision OV5647 datasheet and upstream Linux kernel v6.12
+//! (`drivers/media/i2c/ov5647.c`).
+
+#![no_std]
+
+mod modes;
+
+use lemnos_core::status_of;
+use lemnos_hal::ErrorKind;
+use lemnos_hal::delay::DelayNs;
+use lemnos_hal::i2c::I2c;
+
+pub use lemnos_core::{Result, Status};
+
+/// Default 7-bit I2C / SCCB address of the OV5647.
+pub const DEFAULT_ADDRESS: u8 = 0x36;
+
+/// Expected 16-bit chip ID read from `CHIP_ID_H` (`0x300A`) and `CHIP_ID_L` (`0x300B`).
+pub const CHIP_ID: u16 = 0x5647;
+
+/// Minimum exposure in lines per Linux `drivers/media/i2c/ov5647.c`.
+pub const EXPOSURE_MIN: u16 = 4;
+/// Maximum 10-bit analogue gain register value (`16` = 1x gain).
+pub const GAIN_MAX: u16 = 0x03FF;
+/// Maximum 15-bit vertical total size (`VTS`) register value.
+pub const VTS_MAX: u16 = 0x7FFF;
+
+/// Software reset settle time in milliseconds.
+const SW_RESET_WAIT_MS: u32 = 5;
+
+/// `SC_CMMN_PLL_CTRL0` (`0x3034`) MIPI bit-mode values (OV5647 datasheet).
+const PLL_CTRL0_RAW8: u8 = 0x18;
+const PLL_CTRL0_RAW10: u8 = 0x1A;
+
+/// `MIPI_CTRL00` (`0x4800`) flags (Linux v6.12 `drivers/media/i2c/ov5647.c`).
+const MIPI_CTRL00_CLOCK_LANE_GATE: u8 = 1 << 5;
+const MIPI_CTRL00_LINE_SYNC_ENABLE: u8 = 1 << 4;
+const MIPI_CTRL00_BUS_IDLE: u8 = 1 << 2;
+const MIPI_CTRL00_CLOCK_LANE_DISABLE: u8 = 1 << 0;
+
+/// Combined sensor + ISP flip bits (`[2:1]`) in `TIMING_TC_REG20` (`0x3820`) and
+/// `TIMING_TC_REG21` (`0x3821`).
+const FLIP_MASK: u8 = 0x06;
+
+/// `AEC_AGC` (`0x3503`) manual control bits.
+const AEC_MANUAL_BIT: u8 = 1 << 0;
+const AGC_MANUAL_BIT: u8 = 1 << 1;
+
+/// OmniVision OV5647 16-bit register addresses (Linux v6.12 `drivers/media/i2c/ov5647.c` and
+/// OV5647 datasheet).
+pub mod reg {
+    /// Software standby (`0x00` = standby, `0x01` = active).
+    pub const SW_STANDBY: u16 = 0x0100;
+    /// Software reset (`0x01` = reset).
+    pub const SW_RESET: u16 = 0x0103;
+    /// Chip ID high byte (`0x56`).
+    pub const CHIP_ID_H: u16 = 0x300A;
+    /// Chip ID low byte (`0x47`).
+    pub const CHIP_ID_L: u16 = 0x300B;
+    /// Pad output enable (`0x00` = MIPI active, `0x01` = disabled).
+    pub const PAD_OUT: u16 = 0x300D;
+    /// PLL control 0 (`0x18` = RAW8, `0x1A` = RAW10).
+    pub const PLL_CTRL0: u16 = 0x3034;
+    /// Exposure bits `[19:16]` (lines `[15:12]`).
+    pub const EXP_HI: u16 = 0x3500;
+    /// Exposure bits `[15:8]` (lines `[11:4]`).
+    pub const EXP_MID: u16 = 0x3501;
+    /// Exposure bits `[7:0]` (lines `[3:0] << 4`).
+    pub const EXP_LO: u16 = 0x3502;
+    /// Manual AEC (bit 0) / AGC (bit 1) control.
+    pub const AEC_AGC: u16 = 0x3503;
+    /// Analogue gain high byte (bits `[1:0]`).
+    pub const GAIN_HI: u16 = 0x350A;
+    /// Analogue gain low byte.
+    pub const GAIN_LO: u16 = 0x350B;
+    /// Vertical total size high byte.
+    pub const VTS_HI: u16 = 0x380E;
+    /// Vertical total size low byte.
+    pub const VTS_LO: u16 = 0x380F;
+    /// Timing control 20 (vertical flip + vertical binning).
+    pub const TIMING_TC_REG20: u16 = 0x3820;
+    /// Timing control 21 (horizontal mirror + horizontal binning).
+    pub const TIMING_TC_REG21: u16 = 0x3821;
+    /// Frame-off control (`0x00` = stream, `0x0F` = halt output).
+    pub const FRAME_OFF_NUMBER: u16 = 0x4202;
+    /// MIPI control 00 (LP-11 bus idle, clock lane gate/disable).
+    pub const MIPI_CTRL00: u16 = 0x4800;
+    /// MIPI control 14 (virtual channel in bits `[7:6]`).
+    pub const MIPI_CTRL14: u16 = 0x4814;
+    /// ISP control 3D (test pattern selection).
+    pub const ISP_CTRL3D: u16 = 0x503D;
+}
+
+/// Raw Bayer pixel bit depth on the 2-lane MIPI-CSI bus.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RawFormat {
+    /// 8-bit `SBGGR8` (MIPI CSI-2 data type `0x2A`).
+    Raw8,
+    /// 10-bit `SBGGR10` packed (MIPI CSI-2 data type `0x2B`).
+    Raw10,
+}
+
+/// Supported 2-lane MIPI-CSI sensor modes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum Mode {
+    /// `640x480` 60 fps, 2x2 binned + subsampled full-FOV, 10-bit `SBGGR10`.
+    #[default]
+    Vga640x480Raw10,
+    /// `640x480` 60 fps, 2x2 binned + subsampled full-FOV, 8-bit `SBGGR8`.
+    Vga640x480Raw8,
+    /// `1296x972` 30 fps, 2x2 binned full-FOV, 10-bit `SBGGR10`.
+    Binned1296x972Raw10,
+    /// `1296x972` 30 fps, 2x2 binned full-FOV, 8-bit `SBGGR8`.
+    Binned1296x972Raw8,
+}
+
+/// Geometry and timing metadata for a [`Mode`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ModeInfo {
+    /// Active output width in pixels.
+    pub width: u16,
+    /// Active output height in pixels.
+    pub height: u16,
+    /// Nominal frames per second at 25 MHz `XVCLK`.
+    pub fps: u16,
+    /// Raw Bayer pixel depth on the MIPI-CSI link.
+    pub format: RawFormat,
+    /// Horizontal total size (`HTS`) in pixels.
+    pub hts: u16,
+    /// Default vertical total size (`VTS`) in lines.
+    pub vts: u16,
+    /// Nominal pixel rate in Hz.
+    pub pixel_rate_hz: u32,
+}
+
+impl Mode {
+    /// Geometry, format and timing parameters for this mode.
+    pub const fn info(self) -> ModeInfo {
+        match self {
+            Self::Vga640x480Raw10 => ModeInfo {
+                width: 640,
+                height: 480,
+                fps: 60,
+                format: RawFormat::Raw10,
+                hts: 1852,
+                vts: 0x01F8,
+                pixel_rate_hz: 55_000_000,
+            },
+            Self::Vga640x480Raw8 => ModeInfo {
+                width: 640,
+                height: 480,
+                fps: 60,
+                format: RawFormat::Raw8,
+                hts: 1852,
+                vts: 0x01F8,
+                pixel_rate_hz: 55_000_000,
+            },
+            Self::Binned1296x972Raw10 => ModeInfo {
+                width: 1296,
+                height: 972,
+                fps: 30,
+                format: RawFormat::Raw10,
+                hts: 1896,
+                vts: 0x059B,
+                pixel_rate_hz: 81_666_700,
+            },
+            Self::Binned1296x972Raw8 => ModeInfo {
+                width: 1296,
+                height: 972,
+                fps: 30,
+                format: RawFormat::Raw8,
+                hts: 1896,
+                vts: 0x059B,
+                pixel_rate_hz: 81_666_700,
+            },
+        }
+    }
+
+    const fn reg_table(self) -> &'static [modes::RegVal] {
+        match self {
+            Self::Vga640x480Raw10 | Self::Vga640x480Raw8 => modes::VGA_640X480_10BPP,
+            Self::Binned1296x972Raw10 | Self::Binned1296x972Raw8 => modes::BINNED_1296X972_10BPP,
+        }
+    }
+}
+
+/// Built-in ISP test patterns (`ISP_CTRL3D`, `0x503D`; Linux v6.12 `ov5647_test_pattern_val`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[repr(u8)]
+pub enum TestPattern {
+    /// Normal sensor pixels.
+    #[default]
+    Disabled = 0x00,
+    /// Vertical colour bars.
+    ColorBars = 0x80,
+    /// Pseudo-random data.
+    RandomData = 0x81,
+    /// Colour squares.
+    ColorSquares = 0x82,
+}
+
+/// Configuration for an [`Ov5647`] instance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SensorConfig {
+    /// 7-bit I2C address (`0x08..=0x77`, default [`DEFAULT_ADDRESS`] = `0x36`).
+    pub address: u8,
+    /// Whether to gate the MIPI clock lane between lines (`MIPI_CTRL00` bits 5 and 4).
+    /// `false` selects continuous clock mode.
+    pub non_continuous_clock: bool,
+    /// MIPI CSI-2 virtual channel (`0..=3`, default `0`).
+    pub virtual_channel: u8,
+}
+
+impl Default for SensorConfig {
+    fn default() -> Self {
+        Self::new(DEFAULT_ADDRESS)
+    }
+}
+
+impl SensorConfig {
+    /// Default configuration at `address`: continuous MIPI clock, virtual channel 0.
+    pub const fn new(address: u8) -> Self {
+        Self {
+            address,
+            non_continuous_clock: false,
+            virtual_channel: 0,
+        }
+    }
+
+    /// Selects non-continuous (`true`) or continuous (`false`) MIPI clock lane mode.
+    pub const fn with_non_continuous_clock(mut self, enabled: bool) -> Self {
+        self.non_continuous_clock = enabled;
+        self
+    }
+
+    /// Sets the MIPI CSI-2 virtual channel (`0..=3`).
+    pub const fn with_virtual_channel(mut self, channel: u8) -> Self {
+        self.virtual_channel = channel;
+        self
+    }
+
+    /// Whether the address (`0x08..=0x77`) and virtual channel (`0..=3`) are valid.
+    pub const fn is_valid(&self) -> bool {
+        self.address >= 0x08 && self.address <= 0x77 && self.virtual_channel <= 3
+    }
+}
+
+/// Generic OmniVision OV5647 2-lane MIPI-CSI camera sensor driver over I2C.
+#[derive(Debug)]
+pub struct Ov5647<I> {
+    bus: I,
+    config: SensorConfig,
+    mode: Option<Mode>,
+}
+
+impl<I> Ov5647<I> {
+    /// Creates a driver on `bus` with `config` without touching hardware yet.
+    ///
+    /// Returns `INVALID_ARGUMENT` if `config` has an invalid 7-bit I2C address or virtual channel.
+    pub fn new(bus: I, config: SensorConfig) -> Result<Self> {
+        if !config.is_valid() {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+        Ok(Self {
+            bus,
+            config,
+            mode: None,
+        })
+    }
+
+    /// The sensor configuration.
+    pub const fn config(&self) -> SensorConfig {
+        self.config
+    }
+
+    /// The currently programmed [`Mode`], if [`configure_mode`](Self::configure_mode) has run.
+    pub const fn mode(&self) -> Option<Mode> {
+        self.mode
+    }
+
+    /// The underlying I2C bus.
+    pub fn bus(&self) -> &I {
+        &self.bus
+    }
+
+    /// The underlying I2C bus, mutably.
+    pub fn bus_mut(&mut self) -> &mut I {
+        &mut self.bus
+    }
+
+    /// Gives the I2C bus back.
+    pub fn release(self) -> I {
+        self.bus
+    }
+}
+
+impl<I: I2c> Ov5647<I> {
+    /// Reads the 16-bit chip ID (`CHIP_ID_H` `0x300A` and `CHIP_ID_L` `0x300B`).
+    pub fn chip_id(&mut self) -> Result<u16> {
+        let hi = self.read_reg(reg::CHIP_ID_H)?;
+        let lo = self.read_reg(reg::CHIP_ID_L)?;
+        Ok(u16::from_be_bytes([hi, lo]))
+    }
+
+    /// Verifies that the device at `config.address` reports [`CHIP_ID`] (`0x5647`) without
+    /// modifying any register. Returns `NO_DEVICE` on a mismatched ID.
+    pub fn probe(&mut self) -> Result<()> {
+        if self.chip_id()? != CHIP_ID {
+            return Err(Status::NO_DEVICE);
+        }
+        Ok(())
+    }
+
+    /// Probes the sensor, writes the verified 2-lane MIPI-CSI register table for `mode`, selects
+    /// RAW8/RAW10 packing and virtual channel, and leaves the MIPI lanes in LP-11 stream-off
+    /// ready for [`stream_on`](Self::stream_on).
+    ///
+    /// If `chip_id()` does not equal `0x5647`, returns `NO_DEVICE` without writing any register.
+    pub fn configure_mode<D: DelayNs>(&mut self, mode: Mode, delay: &mut D) -> Result<()> {
+        self.probe()?;
+
+        for &(addr, val) in mode.reg_table() {
+            self.write_reg(addr, val)?;
+            if addr == reg::SW_RESET && val != 0 {
+                delay.delay_ms(SW_RESET_WAIT_MS);
+            }
+        }
+
+        let pll_ctrl0 = match mode.info().format {
+            RawFormat::Raw8 => PLL_CTRL0_RAW8,
+            RawFormat::Raw10 => PLL_CTRL0_RAW10,
+        };
+        self.write_reg(reg::PLL_CTRL0, pll_ctrl0)?;
+
+        // Program MIPI CSI-2 virtual channel in bits [7:6].
+        let ctrl14 = self.read_reg(reg::MIPI_CTRL14)?;
+        let next_ctrl14 = (ctrl14 & 0x3F) | (self.config.virtual_channel << 6);
+        self.write_reg(reg::MIPI_CTRL14, next_ctrl14)?;
+
+        // Ensure default mode VTS is programmed explicitly.
+        self.set_vts(mode.info().vts)?;
+
+        // Leave MIPI lanes cleanly in LP-11 idle until the caller starts the CSI receiver and
+        // invokes stream_on().
+        self.stream_off()?;
+        self.mode = Some(mode);
+        Ok(())
+    }
+
+    /// Starts MIPI-CSI streaming (`MIPI_CTRL00`, `FRAME_OFF_NUMBER = 0x00`, `PAD_OUT = 0x00`,
+    /// `SW_STANDBY = 0x01`).
+    pub fn stream_on(&mut self) -> Result<()> {
+        let mut ctrl00 = MIPI_CTRL00_BUS_IDLE;
+        if self.config.non_continuous_clock {
+            ctrl00 |= MIPI_CTRL00_CLOCK_LANE_GATE | MIPI_CTRL00_LINE_SYNC_ENABLE;
+        }
+        self.write_reg(reg::SW_STANDBY, 0x01)?;
+        self.write_reg(reg::MIPI_CTRL00, ctrl00)?;
+        self.write_reg(reg::FRAME_OFF_NUMBER, 0x00)?;
+        self.write_reg(reg::PAD_OUT, 0x00)
+    }
+
+    /// Stops MIPI-CSI streaming and puts lanes into LP-11 idle (`MIPI_CTRL00 = 0x25`,
+    /// `FRAME_OFF_NUMBER = 0x0F`, `PAD_OUT = 0x01`).
+    pub fn stream_off(&mut self) -> Result<()> {
+        self.write_reg(
+            reg::MIPI_CTRL00,
+            MIPI_CTRL00_CLOCK_LANE_GATE | MIPI_CTRL00_BUS_IDLE | MIPI_CTRL00_CLOCK_LANE_DISABLE,
+        )?;
+        self.write_reg(reg::FRAME_OFF_NUMBER, 0x0F)?;
+        self.write_reg(reg::PAD_OUT, 0x01)
+    }
+
+    /// Sets manual (`true`) or automatic (`false`) exposure (AEC) and gain (AGC) in `0x3503`.
+    pub fn set_manual_controls(&mut self, manual_exposure: bool, manual_gain: bool) -> Result<()> {
+        let cur = self.read_reg(reg::AEC_AGC)?;
+        let mut next = cur & !(AEC_MANUAL_BIT | AGC_MANUAL_BIT);
+        if manual_exposure {
+            next |= AEC_MANUAL_BIT;
+        }
+        if manual_gain {
+            next |= AGC_MANUAL_BIT;
+        }
+        self.write_reg(reg::AEC_AGC, next)
+    }
+
+    /// Sets exposure in whole lines (`4..=65535`; written to `0x3500..=0x3502` with zero
+    /// fractional-line nibble per Linux `ov5647_s_exposure`).
+    pub fn set_exposure(&mut self, lines: u16) -> Result<()> {
+        if lines < EXPOSURE_MIN {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+        self.write_reg(reg::EXP_HI, ((lines >> 12) & 0x0F) as u8)?;
+        self.write_reg(reg::EXP_MID, ((lines >> 4) & 0xFF) as u8)?;
+        self.write_reg(reg::EXP_LO, ((lines & 0x0F) << 4) as u8)
+    }
+
+    /// Sets 10-bit analogue gain (`0..=1023`, where `16` = 1x gain; written to `0x350A..=0x350B`).
+    pub fn set_gain(&mut self, gain: u16) -> Result<()> {
+        if gain > GAIN_MAX {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+        self.write_reg(reg::GAIN_HI, ((gain >> 8) & 0x03) as u8)?;
+        self.write_reg(reg::GAIN_LO, (gain & 0xFF) as u8)
+    }
+
+    /// Sets vertical total size (`VTS`, `1..=32767`; written to `0x380E..=0x380F`).
+    pub fn set_vts(&mut self, vts: u16) -> Result<()> {
+        if vts == 0 || vts > VTS_MAX {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+        let [hi, lo] = vts.to_be_bytes();
+        self.write_reg(reg::VTS_HI, hi)?;
+        self.write_reg(reg::VTS_LO, lo)
+    }
+
+    /// Enables or disables horizontal mirror in `TIMING_TC_REG21` (`0x3821`, bits `[2:1]`),
+    /// preserving the horizontal binning bit.
+    pub fn set_hflip(&mut self, flip: bool) -> Result<()> {
+        let cur = self.read_reg(reg::TIMING_TC_REG21)?;
+        let next = if flip {
+            cur | FLIP_MASK
+        } else {
+            cur & !FLIP_MASK
+        };
+        self.write_reg(reg::TIMING_TC_REG21, next)
+    }
+
+    /// Enables or disables vertical flip in `TIMING_TC_REG20` (`0x3820`, bits `[2:1]`),
+    /// preserving the vertical binning and upper timing bits.
+    pub fn set_vflip(&mut self, flip: bool) -> Result<()> {
+        let cur = self.read_reg(reg::TIMING_TC_REG20)?;
+        let next = if flip {
+            cur | FLIP_MASK
+        } else {
+            cur & !FLIP_MASK
+        };
+        self.write_reg(reg::TIMING_TC_REG20, next)
+    }
+
+    /// Selects a built-in ISP test pattern (`ISP_CTRL3D`, `0x503D`).
+    pub fn set_test_pattern(&mut self, pattern: TestPattern) -> Result<()> {
+        self.write_reg(reg::ISP_CTRL3D, pattern as u8)
+    }
+
+    /// Reads one 8-bit register at a 16-bit big-endian SCCB/I2C address.
+    pub fn read_reg(&mut self, register: u16) -> Result<u8> {
+        let addr = register.to_be_bytes();
+        let mut out = [0u8; 1];
+        self.bus
+            .write_read(self.config.address, &addr, &mut out)
+            .map_err(i2c_status)?;
+        Ok(out[0])
+    }
+
+    /// Writes one 8-bit register at a 16-bit big-endian SCCB/I2C address.
+    pub fn write_reg(&mut self, register: u16, value: u8) -> Result<()> {
+        let [hi, lo] = register.to_be_bytes();
+        self.bus
+            .write(self.config.address, &[hi, lo, value])
+            .map_err(i2c_status)
+    }
+}
+
+fn i2c_status<E: lemnos_hal::i2c::Error>(err: E) -> Status {
+    status_of(ErrorKind::from_i2c(err.kind()))
+}

@@ -1,0 +1,194 @@
+use lemnos_driver_ov5647::{
+    CHIP_ID, DEFAULT_ADDRESS, EXPOSURE_MIN, GAIN_MAX, Mode, Ov5647, RawFormat, SensorConfig,
+    Status, TestPattern, VTS_MAX, reg,
+};
+use lemnos_hal::ErrorKind;
+use lemnos_hal::mock::{MockDelay, MockI2c};
+use lemnos_hal::register::AddressWidth;
+use lemnos_measure::test_alloc::{Counting, allocations};
+
+#[global_allocator]
+static ALLOCATOR: Counting = Counting;
+
+fn mock_sensor(addr: u8) -> MockI2c {
+    MockI2c::new()
+        .with_target(addr, AddressWidth::Bits16)
+        .with_registers(addr, reg::CHIP_ID_H, &CHIP_ID.to_be_bytes())
+}
+
+#[test]
+fn rejects_invalid_sensor_configs() {
+    let bus = MockI2c::new();
+    assert_eq!(
+        Ov5647::new(bus.clone(), SensorConfig::new(0x00)).unwrap_err(),
+        Status::INVALID_ARGUMENT
+    );
+    assert_eq!(
+        Ov5647::new(bus.clone(), SensorConfig::new(0x78)).unwrap_err(),
+        Status::INVALID_ARGUMENT
+    );
+    assert_eq!(
+        Ov5647::new(
+            bus.clone(),
+            SensorConfig::new(DEFAULT_ADDRESS).with_virtual_channel(4)
+        )
+        .unwrap_err(),
+        Status::INVALID_ARGUMENT
+    );
+    assert!(
+        Ov5647::new(
+            bus,
+            SensorConfig::new(DEFAULT_ADDRESS).with_virtual_channel(3)
+        )
+        .is_ok()
+    );
+}
+
+#[test]
+fn probe_and_configure_refuse_wrong_chip_id_without_writing() {
+    let bus = MockI2c::new()
+        .with_target(DEFAULT_ADDRESS, AddressWidth::Bits16)
+        .with_registers(DEFAULT_ADDRESS, reg::CHIP_ID_H, &[0x12, 0x34]);
+    let mut cam = Ov5647::new(bus.clone(), SensorConfig::default()).unwrap();
+    let mut delay = MockDelay::new();
+
+    assert_eq!(cam.chip_id(), Ok(0x1234));
+    assert_eq!(cam.probe(), Err(Status::NO_DEVICE));
+    assert_eq!(
+        cam.configure_mode(Mode::Vga640x480Raw10, &mut delay),
+        Err(Status::NO_DEVICE)
+    );
+    assert_eq!(delay.total_ns, 0);
+    assert_eq!(bus.register(DEFAULT_ADDRESS, reg::SW_RESET), 0);
+    assert_eq!(cam.mode(), None);
+}
+
+#[test]
+fn configures_vga_and_binned_modes_in_raw8_and_raw10() {
+    for (mode, expected_w, expected_h, expected_pll, expected_vts) in [
+        (Mode::Vga640x480Raw10, 640u16, 480u16, 0x1Au8, 0x01F8u16),
+        (Mode::Vga640x480Raw8, 640, 480, 0x18, 0x01F8),
+        (Mode::Binned1296x972Raw10, 1296, 972, 0x1A, 0x059B),
+        (Mode::Binned1296x972Raw8, 1296, 972, 0x18, 0x059B),
+    ] {
+        let bus = mock_sensor(DEFAULT_ADDRESS);
+        let cfg = SensorConfig::default().with_virtual_channel(2);
+        let mut cam = Ov5647::new(bus.clone(), cfg).unwrap();
+        let mut delay = MockDelay::new();
+
+        cam.configure_mode(mode, &mut delay).unwrap();
+        assert_eq!(cam.mode(), Some(mode));
+        assert_eq!(delay.total_ns, 5 * 1_000_000);
+        assert_eq!(bus.register(DEFAULT_ADDRESS, reg::PLL_CTRL0), expected_pll);
+        assert_eq!(bus.value(DEFAULT_ADDRESS, 0x3808, 2), u32::from(expected_w));
+        assert_eq!(bus.value(DEFAULT_ADDRESS, 0x380A, 2), u32::from(expected_h));
+        assert_eq!(
+            bus.value(DEFAULT_ADDRESS, reg::VTS_HI, 2),
+            u32::from(expected_vts)
+        );
+        // Virtual channel 2 -> bits [7:6] = 0b10 -> 0x80.
+        assert_eq!(bus.register(DEFAULT_ADDRESS, reg::MIPI_CTRL14) & 0xC0, 0x80);
+        // Leaves MIPI lanes in LP-11 stream-off until caller calls stream_on().
+        assert_eq!(bus.register(DEFAULT_ADDRESS, reg::MIPI_CTRL00), 0x25);
+        assert_eq!(bus.register(DEFAULT_ADDRESS, reg::FRAME_OFF_NUMBER), 0x0F);
+        assert_eq!(bus.register(DEFAULT_ADDRESS, reg::PAD_OUT), 0x01);
+    }
+
+    assert_eq!(Mode::Vga640x480Raw8.info().format, RawFormat::Raw8);
+    assert_eq!(Mode::Binned1296x972Raw10.info().fps, 30);
+}
+
+#[test]
+fn controls_stream_exposure_gain_flips_and_test_pattern() {
+    let bus = mock_sensor(DEFAULT_ADDRESS);
+    let cfg = SensorConfig::default().with_non_continuous_clock(true);
+    let mut cam = Ov5647::new(bus.clone(), cfg).unwrap();
+    let mut delay = MockDelay::new();
+    cam.configure_mode(Mode::Vga640x480Raw8, &mut delay)
+        .unwrap();
+
+    // Exposure: 0x1234 lines -> HI=0x01, MID=0x23, LO=0x40; below EXPOSURE_MIN is refused.
+    assert_eq!(
+        cam.set_exposure(EXPOSURE_MIN - 1),
+        Err(Status::INVALID_ARGUMENT)
+    );
+    cam.set_exposure(0x1234).unwrap();
+    assert_eq!(bus.register(DEFAULT_ADDRESS, reg::EXP_HI), 0x01);
+    assert_eq!(bus.register(DEFAULT_ADDRESS, reg::EXP_MID), 0x23);
+    assert_eq!(bus.register(DEFAULT_ADDRESS, reg::EXP_LO), 0x40);
+
+    // Gain: 10-bit max 0x03FF; above GAIN_MAX is refused.
+    assert_eq!(cam.set_gain(GAIN_MAX + 1), Err(Status::INVALID_ARGUMENT));
+    cam.set_gain(0x02A5).unwrap();
+    assert_eq!(bus.register(DEFAULT_ADDRESS, reg::GAIN_HI), 0x02);
+    assert_eq!(bus.register(DEFAULT_ADDRESS, reg::GAIN_LO), 0xA5);
+
+    // VTS bounds.
+    assert_eq!(cam.set_vts(0), Err(Status::INVALID_ARGUMENT));
+    assert_eq!(cam.set_vts(VTS_MAX + 1), Err(Status::INVALID_ARGUMENT));
+
+    // Manual AEC/AGC.
+    cam.set_manual_controls(true, false).unwrap();
+    assert_eq!(bus.register(DEFAULT_ADDRESS, reg::AEC_AGC) & 0x03, 0x01);
+
+    // H/V flips preserve binning bit 0 (0x3820 started at 0x41, 0x3821 at 0x07).
+    cam.set_vflip(true).unwrap();
+    assert_eq!(bus.register(DEFAULT_ADDRESS, reg::TIMING_TC_REG20), 0x47);
+    cam.set_vflip(false).unwrap();
+    assert_eq!(bus.register(DEFAULT_ADDRESS, reg::TIMING_TC_REG20), 0x41);
+    cam.set_hflip(false).unwrap();
+    assert_eq!(bus.register(DEFAULT_ADDRESS, reg::TIMING_TC_REG21), 0x01);
+    cam.set_hflip(true).unwrap();
+    assert_eq!(bus.register(DEFAULT_ADDRESS, reg::TIMING_TC_REG21), 0x07);
+
+    // Test pattern.
+    cam.set_test_pattern(TestPattern::ColorBars).unwrap();
+    assert_eq!(bus.register(DEFAULT_ADDRESS, reg::ISP_CTRL3D), 0x80);
+    cam.set_test_pattern(TestPattern::Disabled).unwrap();
+    assert_eq!(bus.register(DEFAULT_ADDRESS, reg::ISP_CTRL3D), 0x00);
+
+    // Stream on (non-continuous clock -> 0x34) and stream off (-> 0x25).
+    cam.stream_on().unwrap();
+    assert_eq!(bus.register(DEFAULT_ADDRESS, reg::SW_STANDBY), 0x01);
+    assert_eq!(bus.register(DEFAULT_ADDRESS, reg::MIPI_CTRL00), 0x34);
+    assert_eq!(bus.register(DEFAULT_ADDRESS, reg::FRAME_OFF_NUMBER), 0x00);
+    assert_eq!(bus.register(DEFAULT_ADDRESS, reg::PAD_OUT), 0x00);
+
+    cam.stream_off().unwrap();
+    assert_eq!(bus.register(DEFAULT_ADDRESS, reg::MIPI_CTRL00), 0x25);
+    assert_eq!(bus.register(DEFAULT_ADDRESS, reg::FRAME_OFF_NUMBER), 0x0F);
+    assert_eq!(bus.register(DEFAULT_ADDRESS, reg::PAD_OUT), 0x01);
+
+    // Bus error propagation and recovery.
+    bus.fail_next(ErrorKind::Nack);
+    assert_eq!(cam.set_gain(32), Err(Status::IO));
+    assert!(cam.set_gain(32).is_ok());
+}
+
+#[test]
+fn steady_state_control_updates_allocate_nothing() {
+    let bus = mock_sensor(DEFAULT_ADDRESS);
+    bus.set_logging(false);
+    let mut cam = Ov5647::new(bus, SensorConfig::default()).unwrap();
+    let mut delay = MockDelay::new();
+    cam.configure_mode(Mode::Vga640x480Raw10, &mut delay)
+        .unwrap();
+
+    // Warm up the mock's register BTreeMap before counting steady-state allocations.
+    cam.set_exposure(100).unwrap();
+    cam.set_gain(16).unwrap();
+    cam.set_test_pattern(TestPattern::ColorBars).unwrap();
+    cam.stream_on().unwrap();
+    cam.stream_off().unwrap();
+
+    let ((), count) = allocations(|| {
+        for i in 0..100u16 {
+            cam.set_exposure(100 + i).unwrap();
+            cam.set_gain(16 + i).unwrap();
+            cam.set_test_pattern(TestPattern::ColorBars).unwrap();
+            cam.stream_on().unwrap();
+            cam.stream_off().unwrap();
+        }
+    });
+    assert_eq!(count, 0, "steady-state OV5647 control writes allocated");
+}
