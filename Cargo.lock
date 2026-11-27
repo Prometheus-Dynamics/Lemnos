@@ -1164,6 +1164,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "lemnos-contract-battery"
+version = "2.0.1-dev"
+dependencies = [
+ "lemnos-core",
+]
+
+[[package]]
 name = "lemnos-contract-camera-frames"
 version = "2.0.1-dev"
 dependencies = [
@@ -2136,6 +2143,16 @@ dependencies = [
  "lemnos-measure",
  "lemnos-sim",
  "lemnos-wire",
+]
+
+[[package]]
+name = "lemnos-driver-max17048"
+version = "2.0.1-dev"
+dependencies = [
+ "lemnos-contract-battery",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
 ]
 
 [[package]]
