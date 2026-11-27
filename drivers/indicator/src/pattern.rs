@@ -199,25 +199,9 @@ pub fn draw(
     let black = [0u8; 4];
     let on = scaled(pattern.on, pattern.brightness);
     let off = scaled(pattern.off, pattern.brightness);
+    let state = FrameState::new(pattern.kind, count, progress, elapsed_ms);
     for (i, led) in frame.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-        let lit = match pattern.kind {
-            Kind::Off => false,
-            Kind::Solid => true,
-            Kind::Blink { period_ms } => {
-                let half = u64::from(period_ms / 2);
-                (elapsed_ms % (2 * half)) < half
-            }
-            Kind::Chase { period_ms } => {
-                let len = (count / 8).max(1);
-                let pos = chase_pos(count, period_ms, elapsed_ms);
-                (i + count - pos) % count < len
-            }
-            Kind::Bar => match progress {
-                Some(p) => i < bar_lit(p, count),
-                None => false,
-            },
-        };
-        let colour = if lit {
+        let colour = if state.is_lit(i) {
             on
         } else if pattern.kind == Kind::Bar {
             off
@@ -252,25 +236,9 @@ pub fn draw_rgb(
     let off_rgba = scaled(pattern.off, pattern.brightness);
     let on = [on_rgba[0], on_rgba[1], on_rgba[2]];
     let off = [off_rgba[0], off_rgba[1], off_rgba[2]];
+    let state = FrameState::new(pattern.kind, count, progress, elapsed_ms);
     for (i, led) in frame.as_chunks_mut::<3>().0.iter_mut().enumerate() {
-        let lit = match pattern.kind {
-            Kind::Off => false,
-            Kind::Solid => true,
-            Kind::Blink { period_ms } => {
-                let half = u64::from(period_ms / 2);
-                (elapsed_ms % (2 * half)) < half
-            }
-            Kind::Chase { period_ms } => {
-                let len = (count / 8).max(1);
-                let pos = chase_pos(count, period_ms, elapsed_ms);
-                (i + count - pos) % count < len
-            }
-            Kind::Bar => match progress {
-                Some(p) => i < bar_lit(p, count),
-                None => false,
-            },
-        };
-        let colour = if lit {
+        let colour = if state.is_lit(i) {
             on
         } else if pattern.kind == Kind::Bar {
             off
@@ -288,18 +256,106 @@ pub fn sample_rgb(pattern: &Pattern, progress: Option<u16>, elapsed_ms: u64) -> 
     rgb
 }
 
-/// The LED a chase's lit segment starts at: one LED per step, a revolution per period.
-fn chase_pos(count: usize, period_ms: u32, elapsed_ms: u64) -> usize {
-    if count == 0 {
+/// Precomputed per-frame state hoisted outside the per-LED loop.
+enum FrameState {
+    Constant(bool),
+    Chase {
+        count: usize,
+        pos: usize,
+        len: usize,
+    },
+    Bar {
+        lit: usize,
+    },
+}
+
+impl FrameState {
+    fn new(kind: Kind, count: usize, progress: Option<u16>, elapsed_ms: u64) -> Self {
+        match kind {
+            Kind::Off => Self::Constant(false),
+            Kind::Solid => Self::Constant(true),
+            Kind::Blink { period_ms } => {
+                let half = period_ms / 2;
+                let full = half.saturating_mul(2);
+                Self::Constant(rem_u64_by_u16_bound(elapsed_ms, full) < half)
+            }
+            Kind::Chase { period_ms } => Self::Chase {
+                count,
+                pos: chase_pos(count, period_ms, elapsed_ms),
+                len: (count / 8).max(1),
+            },
+            Kind::Bar => Self::Bar {
+                lit: progress.map_or(0, |p| bar_lit(p, count)),
+            },
+        }
+    }
+
+    fn is_lit(&self, i: usize) -> bool {
+        match *self {
+            Self::Constant(on) => on,
+            Self::Chase { count, pos, len } => {
+                if count == 0 {
+                    false
+                } else {
+                    (i + count - pos) % count < len
+                }
+            }
+            Self::Bar { lit } => i < lit,
+        }
+    }
+}
+
+/// Exact `n % d` for `1 <= d <= 65_535` (all valid `period_ms` are `<= 60_000`) using only
+/// 32-bit remainders so 32-bit MCUs emit zero `__umoddi3` libcalls.
+fn rem_u64_by_u16_bound(n: u64, d: u32) -> u32 {
+    if d <= 1 {
         return 0;
     }
-    ((elapsed_ms * count as u64) / u64::from(period_ms)) as usize % count
+    if n <= u32::MAX as u64 {
+        return (n as u32) % d;
+    }
+    let hi = (n >> 32) as u32;
+    let lo = n as u32;
+    let r = hi % d;
+    let r = ((r << 16) | (lo >> 16)) % d;
+    ((r << 16) | (lo & 0xFFFF)) % d
+}
+
+/// Exact `n / d` for `1 <= d <= 65_535` using only 32-bit divisions so 32-bit MCUs emit zero
+/// `__udivdi3` libcalls.
+fn div_u64_by_u16_bound(n: u64, d: u32) -> u64 {
+    if d == 0 {
+        return 0;
+    }
+    if n <= u32::MAX as u64 {
+        return ((n as u32) / d) as u64;
+    }
+    let hi = (n >> 32) as u32;
+    let lo = n as u32;
+    let q_hi = hi / d;
+    let r = hi % d;
+    let mid = (r << 16) | (lo >> 16);
+    let q_mid = mid / d;
+    let r = mid % d;
+    let low = (r << 16) | (lo & 0xFFFF);
+    let q_lo = low / d;
+    ((q_hi as u64) << 32) | ((q_mid as u64) << 16) | (q_lo as u64)
+}
+
+/// The LED a chase's lit segment starts at: one LED per step, a revolution per period.
+fn chase_pos(count: usize, period_ms: u32, elapsed_ms: u64) -> usize {
+    if count == 0 || period_ms == 0 {
+        return 0;
+    }
+    let rem_ms = rem_u64_by_u16_bound(elapsed_ms, period_ms);
+    let step = div_u64_by_u16_bound(u64::from(rem_ms) * count as u64, period_ms) as usize;
+    step % count
 }
 
 /// How many LEDs of a bar are lit at `progress` per mille, rounded to the nearest.
 pub fn bar_lit(progress: u16, count: usize) -> usize {
     let p = u64::from(progress.min(1000));
-    ((p * count as u64 + 500) / 1000) as usize
+    div_u64_by_u16_bound(p * count as u64 + 500, 1000) as usize
 }
 
 /// The first elapsed time (ms since the state began) after `elapsed_ms` at which `pattern` draws
@@ -357,6 +413,17 @@ mod tests {
         let p = parse("blink #ff8000 period=400 brightness=128", 255).unwrap();
         assert_eq!(sample_rgb(&p, None, 0), [128, 64, 0]);
         assert_eq!(sample_rgb(&p, None, 200), [0, 0, 0]);
+        // Elapsed timestamps beyond u32::MAX wrap cleanly with exact period arithmetic.
+        let large_base = 10_000_000_000u64; // 10 billion ms (multiple of 400)
+        assert_eq!(sample_rgb(&p, None, large_base + 50), [128, 64, 0]);
+        assert_eq!(sample_rgb(&p, None, large_base + 250), [0, 0, 0]);
+
+        let chase = parse("chase #00ff00 period=1000", 255).unwrap();
+        let mut frame_lo = [0u8; 24];
+        let mut frame_hi = [0u8; 24];
+        draw_rgb(&chase, 8, None, 375, &mut frame_lo);
+        draw_rgb(&chase, 8, None, 10_000_000_000u64 + 375, &mut frame_hi);
+        assert_eq!(frame_lo, frame_hi);
 
         let mut buf = [0u8; 6];
         draw_rgb(&p, 2, None, 50, &mut buf);

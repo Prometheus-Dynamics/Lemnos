@@ -127,9 +127,9 @@ impl ComplementaryFixed {
         }
 
         let dt = dt_us as i64;
-        let d_roll = round_div_i64(gyro_mdps[0] as i64 * dt, 1_000_000) as i32;
-        let d_pitch = round_div_i64(gyro_mdps[1] as i64 * dt, 1_000_000) as i32;
-        let d_yaw = round_div_i64(gyro_mdps[2] as i64 * dt, 1_000_000) as i32;
+        let d_roll = round_div_1_000_000_i64(gyro_mdps[0] as i64 * dt);
+        let d_pitch = round_div_1_000_000_i64(gyro_mdps[1] as i64 * dt);
+        let d_yaw = round_div_1_000_000_i64(gyro_mdps[2] as i64 * dt);
 
         let roll_pred = wrap_mdeg_180(self.roll_mdeg.saturating_add(d_roll));
         let pitch_pred = clamp_i32(self.pitch_mdeg.saturating_add(d_pitch), -90_000, 90_000);
@@ -144,14 +144,14 @@ impl ComplementaryFixed {
             if let Some(tilt) = tilt_from_accel_mg(accel_mg) {
                 let acc_roll = tilt.roll_deg_x10 as i32 * 100;
                 let acc_pitch = tilt.pitch_deg_x10 as i32 * 100;
-                let accel_w = 256i64 - self.alpha_q8 as i64;
+                let accel_w = 256i32 - self.alpha_q8 as i32;
 
                 let err_roll = wrap_mdeg_180(acc_roll - roll_pred);
-                let corr_roll = round_div_i64(err_roll as i64 * accel_w, 256) as i32;
+                let corr_roll = round_div_256_i32(err_roll * accel_w);
                 self.roll_mdeg = wrap_mdeg_180(roll_pred + corr_roll);
 
                 let err_pitch = acc_pitch - pitch_pred;
-                let corr_pitch = round_div_i64(err_pitch as i64 * accel_w, 256) as i32;
+                let corr_pitch = round_div_256_i32(err_pitch * accel_w);
                 self.pitch_mdeg = clamp_i32(pitch_pred + corr_pitch, -90_000, 90_000);
             } else {
                 self.roll_mdeg = roll_pred;
@@ -166,11 +166,37 @@ impl ComplementaryFixed {
     }
 }
 
-const fn round_div_i64(num: i64, den: i64) -> i64 {
-    if num >= 0 {
-        (num + den / 2) / den
+/// Exact rounded division of a signed 64-bit value by `1_000_000` (`64 * 15_625`) using only
+/// 32-bit divisions so 32-bit MCUs emit zero `__udivdi3` / `__divdi3` libcalls.
+const fn round_div_1_000_000_i64(num: i64) -> i32 {
+    let neg = num < 0;
+    let abs = num.unsigned_abs();
+    // Exact identity: floor((abs + 500_000) / (64 * 15_625)) == floor(((abs + 500_000) >> 6) / 15_625).
+    let m = abs.saturating_add(500_000) >> 6;
+    const D: u32 = 15_625;
+    let hi = (m >> 32) as u32;
+    let lo = m as u32;
+    let q_hi = hi / D;
+    let r_hi = hi % D;
+    let mid = (r_hi << 16) | (lo >> 16);
+    let q_mid = mid / D;
+    let r_mid = mid % D;
+    let low = (r_mid << 16) | (lo & 0xFFFF);
+    let q_lo = low / D;
+    let q = ((q_hi as u64) << 32) | ((q_mid as u64) << 16) | (q_lo as u64);
+    let clamped = if q > i32::MAX as u64 {
+        i32::MAX
     } else {
-        (num - den / 2) / den
+        q as i32
+    };
+    if neg { -clamped } else { clamped }
+}
+
+const fn round_div_256_i32(num: i32) -> i32 {
+    if num >= 0 {
+        (num + 128) >> 8
+    } else {
+        -((-num + 128) >> 8)
     }
 }
 
@@ -196,7 +222,12 @@ const fn wrap_mdeg_180(angle_mdeg: i32) -> i32 {
 }
 
 const fn mdeg_to_deg_x10(mdeg: i32) -> i16 {
-    round_div_i64(mdeg as i64, 100) as i16
+    let q = if mdeg >= 0 {
+        (mdeg + 50) / 100
+    } else {
+        (mdeg - 50) / 100
+    };
+    q as i16
 }
 
 /// Pure-integer four-quadrant `atan2(y, x)` in tenths of a degree (`-1800..=1800`), accurate to
@@ -256,19 +287,26 @@ pub const fn atan2_deg_x10(y: i32, x: i32) -> i16 {
     deg_x10 as i16
 }
 
-/// Pure-integer square root (`floor(sqrt(n))`), zero float codegen.
+/// Pure-integer square root (`floor(sqrt(n))`), zero float and zero 64-bit division codegen.
 pub const fn isqrt_u64(n: u64) -> u32 {
-    if n == 0 {
-        return 0;
+    // Bit-by-bit restoring algorithm: zero divisions, zero panics, exact for all u64.
+    let mut rem = n;
+    let mut root = 0u64;
+    let mut bit = 1u64 << 62;
+    while bit > rem {
+        bit >>= 2;
     }
-    let mut x = 1u64 << ((64 - n.leading_zeros()).div_ceil(2));
-    loop {
-        let next = (x + n / x) >> 1;
-        if next >= x {
-            return x as u32;
+    while bit != 0 {
+        let trial = root + bit;
+        if rem >= trial {
+            rem -= trial;
+            root = (root >> 1) + bit;
+        } else {
+            root >>= 1;
         }
-        x = next;
+        bit >>= 2;
     }
+    root as u32
 }
 
 /// Computes static gravity roll and pitch in tenths of a degree from an integer accelerometer
@@ -453,5 +491,30 @@ mod tests {
         let after_shake = fixed.update([0, 3000, 0], [0, 0, 0], dt_us);
         assert_eq!(after_shake.roll_deg_x10, before.roll_deg_x10);
         assert_eq!(after_shake.pitch_deg_x10, before.pitch_deg_x10);
+    }
+
+    #[test]
+    fn round_div_1_000_000_matches_exact_64bit_division() {
+        for &val in &[
+            0i64,
+            499_999,
+            500_000,
+            1_000_000,
+            -499_999,
+            -500_000,
+            -1_499_999,
+            -1_500_000,
+            2_000_000_000_000,
+            -2_000_000_000_000,
+            123_456_789_012_345,
+            -123_456_789_012_345,
+        ] {
+            let expected = if val >= 0 {
+                (val + 500_000) / 1_000_000
+            } else {
+                (val - 500_000) / 1_000_000
+            };
+            assert_eq!(round_div_1_000_000_i64(val), expected as i32, "val={val}");
+        }
     }
 }
