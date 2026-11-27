@@ -1,5 +1,5 @@
-//! Generic, board-agnostic Goodix GT911 5-point capacitive touch controller driver over I2C
-//! (16-bit big-endian register addresses).
+//! Generic, board-agnostic Goodix GT911 (5-point) and GT9271 (10-point) capacitive touch
+//! controller driver over I2C (16-bit big-endian register addresses).
 //!
 //! Status: `untested on board`.
 //!
@@ -9,8 +9,8 @@
 //!
 //! Register addresses (`0x8140` product info block, `0x814E` coordinate status, `0x814F` 8-byte
 //! contact records, `0x8047` configuration table) and buffer-ready handshake (writing `0x00` back
-//! to `0x814E` after reading) follow the Goodix GT911 Programming Guide and upstream Linux kernel
-//! v6.12 (`drivers/input/touchscreen/goodix.{h,c}`).
+//! to `0x814E` after reading) follow the Goodix GT911/GT9271 Programming Guides and upstream Linux
+//! kernel v6.12 (`drivers/input/touchscreen/goodix.{h,c}`).
 
 #![no_std]
 
@@ -27,8 +27,12 @@ pub const ADDR_SECONDARY: u8 = 0x14;
 /// Default 7-bit I2C address (`ADDR_PRIMARY`).
 pub const DEFAULT_ADDRESS: u8 = ADDR_PRIMARY;
 
-/// Maximum simultaneous touch contacts reported by the GT911.
-pub const MAX_POINTS: usize = 5;
+/// Maximum simultaneous touch contacts reported by GT911.
+pub const GT911_MAX_POINTS: usize = 5;
+/// Maximum simultaneous touch contacts reported by GT9271.
+pub const GT9271_MAX_POINTS: usize = 10;
+/// Maximum simultaneous touch contacts supported in [`TouchReport`] (GT9271 capacity, zero-alloc).
+pub const MAX_POINTS: usize = GT9271_MAX_POINTS;
 
 /// Bytes per contact record starting at [`reg::POINT_1`].
 const POINT_BYTES: usize = 8;
@@ -61,14 +65,33 @@ pub mod reg {
     /// Coordinate status register (bit 7 = ready, bits `[3:0]` = point count; write `0x00` to
     /// clear after reading).
     pub const STATUS: u16 = 0x814E;
-    /// Start of the 5 x 8-byte touch contact records (`0x814F..=0x8176`).
+    /// Start of the 8-byte touch contact records (`0x814F..`, 5 slots on GT911, 10 on GT9271).
     pub const POINT_1: u16 = 0x814F;
+}
+
+/// Supported Goodix GT9xx controller family variants sharing the `0x8140..=0x814E` register map.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Controller {
+    /// GT911-class controller (up to 5 simultaneous touch points).
+    Gt911,
+    /// GT9271-class controller (up to 10 simultaneous touch points).
+    Gt9271,
+}
+
+impl Controller {
+    /// Maximum simultaneous touch contacts supported by this controller variant.
+    pub const fn max_points(self) -> usize {
+        match self {
+            Self::Gt911 => GT911_MAX_POINTS,
+            Self::Gt9271 => GT9271_MAX_POINTS,
+        }
+    }
 }
 
 /// Product identity and active resolution read from `0x8140..=0x814A`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ProductInfo {
-    /// 4-byte ASCII product ID (typically `b"911\0"` for GT911).
+    /// 4-byte ASCII product ID (typically `b"911\0"` for GT911 or `b"9271"` for GT9271).
     pub product_id: [u8; 4],
     /// Firmware version (little-endian `u16` from `0x8144..=0x8145`).
     pub firmware_version: u16,
@@ -95,9 +118,33 @@ impl ProductInfo {
     pub const fn is_gt911(&self) -> bool {
         self.product_id[0] == b'9' && self.product_id[1] == b'1' && self.product_id[2] == b'1'
     }
+
+    /// Whether the product ID identifies a GT9271 controller (`"9271"`).
+    pub const fn is_gt9271(&self) -> bool {
+        self.product_id[0] == b'9'
+            && self.product_id[1] == b'2'
+            && self.product_id[2] == b'7'
+            && self.product_id[3] == b'1'
+    }
+
+    /// Identifies a supported GT9xx controller variant from the product ID bytes.
+    pub const fn controller(&self) -> Option<Controller> {
+        if self.is_gt911() {
+            Some(Controller::Gt911)
+        } else if self.is_gt9271()
+            || (self.product_id[0] == b'9'
+                && self.product_id[1] == b'2'
+                && (self.product_id[2] == b'7' || self.product_id[2] == b'8')
+                && self.product_id[3] == 0)
+        {
+            Some(Controller::Gt9271)
+        } else {
+            None
+        }
+    }
 }
 
-/// One active touch contact decoded from an 8-byte GT911 point record.
+/// One active touch contact decoded from an 8-byte GT9xx point record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct TouchPoint {
     /// Hardware tracking identifier (`0..=15`).
@@ -113,7 +160,7 @@ pub struct TouchPoint {
 /// Fixed-capacity snapshot of up to [`MAX_POINTS`] simultaneous touch contacts (zero allocation).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct TouchReport {
-    /// Number of valid entries in `points` (`0..=5`; `0` indicates all fingers released).
+    /// Number of valid entries in `points` (`0..=10`; `0` indicates all fingers released).
     pub count: u8,
     /// Large-area touch (for example palm) detected (`STATUS` bit 6).
     pub large_detect: bool,
@@ -123,7 +170,7 @@ pub struct TouchReport {
 }
 
 impl TouchReport {
-    /// The active touch points in this report (`0..=5`).
+    /// The active touch points in this report (`0..=10`).
     pub fn points(&self) -> &[TouchPoint] {
         &self.points[..usize::from(self.count).min(MAX_POINTS)]
     }
@@ -134,27 +181,53 @@ impl TouchReport {
     }
 }
 
-/// Generic Goodix GT911 capacitive touch controller driver over I2C.
+/// Generic Goodix GT911 / GT9271 capacitive touch controller driver over I2C.
 #[derive(Debug)]
 pub struct Gt911<I> {
     bus: I,
     address: u8,
+    max_points: u8,
+    controller: Option<Controller>,
 }
 
 impl<I> Gt911<I> {
     /// Creates a driver on `bus` at 7-bit I2C `address` without touching hardware yet.
     ///
+    /// Defaults to [`MAX_POINTS`] (10) accepted contacts; call [`with_controller`](Self::with_controller)
+    /// or [`probe`](Self::probe) to narrow to a specific variant's limit (5 for GT911, 10 for GT9271).
     /// Returns `INVALID_ARGUMENT` if `address` is outside `0x08..=0x77`.
     pub fn new(bus: I, address: u8) -> Result<Self> {
         if !(0x08..=0x77).contains(&address) {
             return Err(Status::INVALID_ARGUMENT);
         }
-        Ok(Self { bus, address })
+        Ok(Self {
+            bus,
+            address,
+            max_points: MAX_POINTS as u8,
+            controller: None,
+        })
+    }
+
+    /// Configures the expected controller variant and its maximum contact count.
+    pub const fn with_controller(mut self, controller: Controller) -> Self {
+        self.controller = Some(controller);
+        self.max_points = controller.max_points() as u8;
+        self
     }
 
     /// The configured 7-bit I2C address.
     pub const fn address(&self) -> u8 {
         self.address
+    }
+
+    /// The detected or configured controller variant, if known.
+    pub const fn controller(&self) -> Option<Controller> {
+        self.controller
+    }
+
+    /// Maximum simultaneous touch points accepted by [`poll`](Self::poll).
+    pub const fn max_points(&self) -> usize {
+        self.max_points as usize
     }
 
     /// The underlying I2C bus.
@@ -174,15 +247,23 @@ impl<I> Gt911<I> {
 }
 
 impl<I: I2c> Gt911<I> {
-    /// Probes the standard GT911 addresses ([`ADDR_PRIMARY`] `0x5D`, then [`ADDR_SECONDARY`]
-    /// `0x14`) and returns a driver bound to the first address whose product ID starts with
-    /// `"911"`. Returns `NO_DEVICE` if neither address answers as a GT911.
+    /// Probes the standard GT9xx addresses ([`ADDR_PRIMARY`] `0x5D`, then [`ADDR_SECONDARY`]
+    /// `0x14`) and returns a driver bound to the first address whose product ID identifies a
+    /// supported controller (`"911"` for GT911 or `"9271"` for GT9271), setting `max_points`
+    /// accordingly. Returns `NO_DEVICE` if neither address answers as a supported controller.
     pub fn probe(mut bus: I) -> Result<Self> {
         for addr in [ADDR_PRIMARY, ADDR_SECONDARY] {
-            let mut candidate = Self { bus, address: addr };
+            let mut candidate = Self {
+                bus,
+                address: addr,
+                max_points: MAX_POINTS as u8,
+                controller: None,
+            };
             if let Ok(info) = candidate.read_info()
-                && info.is_gt911()
+                && let Some(controller) = info.controller()
             {
+                candidate.controller = Some(controller);
+                candidate.max_points = controller.max_points() as u8;
                 return Ok(candidate);
             }
             bus = candidate.bus;
@@ -232,7 +313,7 @@ impl<I: I2c> Gt911<I> {
 
         let count = status & STATUS_TOUCH_MASK;
         let count_usize = usize::from(count);
-        if count_usize > MAX_POINTS {
+        if count_usize > self.max_points() || count_usize > MAX_POINTS {
             let _ = self.clear_status();
             return Err(Status::IO);
         }
