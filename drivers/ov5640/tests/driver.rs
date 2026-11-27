@@ -1,0 +1,173 @@
+use lemnos_driver_ov5640::{
+    AGAIN_MAX, AGAIN_MIN, CHIP_ID, CameraControl, DEFAULT_ADDRESS, EXPOSURE_MARGIN, Interface,
+    Mode, Ov5640, PixelFormat, RegVal, SensorConfig, Status, TestPattern, reg,
+    unpack_exposure_lines,
+};
+use lemnos_hal::ErrorKind;
+use lemnos_hal::mock::{MockDelay, MockI2c};
+use lemnos_hal::register::AddressWidth;
+use lemnos_measure::test_alloc::{Counting, allocations};
+
+#[global_allocator]
+static ALLOC: Counting = Counting;
+
+fn mock_ov5640(addr: u8) -> MockI2c {
+    MockI2c::new()
+        .with_target(addr, AddressWidth::Bits16)
+        .with_registers(addr, reg::CHIP_ID_HI, &[0x56, 0x40])
+}
+
+#[test]
+fn validates_address_and_probes_chip_id_non_destructively() {
+    let bus = MockI2c::new();
+    assert_eq!(
+        Ov5640::new(bus.clone(), SensorConfig::new(0x00)).unwrap_err(),
+        Status::INVALID_ARGUMENT
+    );
+    assert_eq!(
+        Ov5640::new(bus.clone(), SensorConfig::new(0x78)).unwrap_err(),
+        Status::INVALID_ARGUMENT
+    );
+
+    let wrong = MockI2c::new()
+        .with_target(DEFAULT_ADDRESS, AddressWidth::Bits16)
+        .with_registers(DEFAULT_ADDRESS, reg::CHIP_ID_HI, &[0x12, 0x34]);
+    let mut cam = Ov5640::with_default_address(wrong.clone());
+    let mut delay = MockDelay::new();
+    assert_eq!(cam.chip_id(), Ok(0x1234));
+    assert_eq!(cam.probe(), Err(Status::NO_DEVICE));
+    assert_eq!(
+        cam.configure_mode(Mode::Hd720p, &mut delay),
+        Err(Status::NO_DEVICE)
+    );
+    assert_eq!(delay.total_ns, 0);
+    assert_eq!(wrong.register(DEFAULT_ADDRESS, reg::SYSTEM_CTRL0), 0);
+}
+
+#[test]
+fn configure_modes_interfaces_formats_flips_and_test_pattern() {
+    let bus = mock_ov5640(DEFAULT_ADDRESS);
+    let mut cam = Ov5640::new(
+        bus.clone(),
+        SensorConfig::default()
+            .with_interface_and_format(Interface::Dvp, PixelFormat::Jpeg)
+            .with_flips(true, true),
+    )
+    .unwrap();
+    let mut delay = MockDelay::new();
+
+    // 720p @ 60 FPS on DVP + JPEG
+    cam.configure_mode(Mode::Hd720p, &mut delay).unwrap();
+    assert_eq!(delay.total_ns, 10_000_000);
+    assert_eq!(cam.chip_id(), Ok(CHIP_ID));
+    assert!(!cam.is_streaming());
+    assert_eq!(bus.register(DEFAULT_ADDRESS, reg::IO_MIPI_CTRL00), 0x58);
+    assert_eq!(bus.register(DEFAULT_ADDRESS, reg::PAD_OUTPUT_EN01), 0xFF);
+    assert_eq!(bus.register(DEFAULT_ADDRESS, reg::FORMAT_CONTROL00), 0x30);
+    assert_eq!(bus.register(DEFAULT_ADDRESS, reg::ISP_FORMAT_MUX), 0x00);
+    assert_eq!(bus.register(DEFAULT_ADDRESS, reg::TIMING_TC_REG20), 0x47);
+    assert_eq!(bus.register(DEFAULT_ADDRESS, reg::TIMING_TC_REG21), 0x07);
+    assert_eq!(
+        bus.register(DEFAULT_ADDRESS, reg::SYSTEM_CTRL0),
+        reg::SYS_STANDBY
+    );
+
+    // JPEG quality bounds
+    assert_eq!(cam.set_jpeg_quality(3), Err(Status::INVALID_ARGUMENT));
+    assert_eq!(cam.set_jpeg_quality(64), Err(Status::INVALID_ARGUMENT));
+    cam.set_jpeg_quality(12).unwrap();
+    assert_eq!(bus.register(DEFAULT_ADDRESS, reg::JPEG_QS), 12);
+
+    // Switch formats: RGB565, RAW8, YUV422
+    cam.set_pixel_format(PixelFormat::Rgb565).unwrap();
+    assert_eq!(bus.register(DEFAULT_ADDRESS, reg::FORMAT_CONTROL00), 0x61);
+    assert_eq!(bus.register(DEFAULT_ADDRESS, reg::ISP_FORMAT_MUX), 0x01);
+    cam.set_pixel_format(PixelFormat::Raw8).unwrap();
+    assert_eq!(bus.register(DEFAULT_ADDRESS, reg::FORMAT_CONTROL00), 0xF8);
+    assert_eq!(bus.register(DEFAULT_ADDRESS, reg::ISP_FORMAT_MUX), 0x02);
+
+    // VGA @ 60 FPS and 1080p @ 30 FPS
+    cam.configure_mode(Mode::Vga640x480, &mut delay).unwrap();
+    assert_eq!(cam.vts(), 540);
+    cam.configure_mode(Mode::Fhd1080p, &mut delay).unwrap();
+    assert_eq!(cam.vts(), 1_120);
+
+    // Shrinking VTS clamps exposure
+    cam.set_vts(1_500).unwrap();
+    cam.set_exposure_lines(1_400).unwrap();
+    assert_eq!(cam.exposure_lines(), 1_400);
+    cam.set_vts(1_120).unwrap();
+    assert_eq!(cam.exposure_lines(), 1_120 - EXPOSURE_MARGIN);
+    assert_eq!(
+        unpack_exposure_lines([
+            bus.register(DEFAULT_ADDRESS, reg::EXPOSURE_HI),
+            bus.register(DEFAULT_ADDRESS, reg::EXPOSURE_MID),
+            bus.register(DEFAULT_ADDRESS, reg::EXPOSURE_LO),
+        ]),
+        1_120 - EXPOSURE_MARGIN
+    );
+
+    cam.set_test_pattern(TestPattern::ColorBars).unwrap();
+    assert_eq!(cam.test_pattern(), TestPattern::ColorBars);
+    assert_eq!(bus.register(DEFAULT_ADDRESS, reg::PRE_ISP_TEST_SET1), 0x80);
+
+    let custom = [RegVal::new(0x4800, 0x24)];
+    cam.init_with_table(&custom, Mode::Hd720p.info(), &mut delay)
+        .unwrap();
+    assert_eq!(bus.register(DEFAULT_ADDRESS, 0x4800), 0x24);
+}
+
+#[test]
+fn polymorphic_camera_control_and_error_recovery() {
+    let bus = mock_ov5640(DEFAULT_ADDRESS);
+    let mut cam = Ov5640::with_default_address(bus.clone());
+    let mut delay = MockDelay::new();
+    cam.configure_mode(Mode::Fhd1080p, &mut delay).unwrap();
+    assert_eq!(bus.register(DEFAULT_ADDRESS, reg::IO_MIPI_CTRL00), 0x45);
+
+    {
+        let ctrl: &mut dyn CameraControl = &mut cam;
+        ctrl.stream_on().unwrap();
+        assert_eq!(ctrl.set_frame_rate_hz_x10(300), Ok(300));
+        assert_eq!(ctrl.set_frame_rate_hz_x10(0), Err(Status::INVALID_ARGUMENT));
+        // 1080p: 168 lines = 5000 us exact
+        assert_eq!(ctrl.set_exposure_us(5_000), Ok(168));
+        assert_eq!(ctrl.set_gain_q8(512), Ok(0x0020));
+        assert_eq!(ctrl.set_gain_q8(0), Ok(AGAIN_MIN));
+        assert_eq!(ctrl.set_gain_q8(u16::MAX), Ok(AGAIN_MAX));
+        ctrl.set_hflip(true).unwrap();
+        ctrl.set_vflip(false).unwrap();
+        ctrl.stream_off().unwrap();
+    }
+    assert!(!cam.is_streaming());
+
+    bus.fail_next(ErrorKind::Busy);
+    assert_eq!(cam.stream_on(), Err(Status::BUSY));
+    assert!(cam.stream_on().is_ok());
+}
+
+#[test]
+fn steady_state_operations_allocate_nothing() {
+    let bus = mock_ov5640(DEFAULT_ADDRESS);
+    let mut cam = Ov5640::with_default_address(bus.clone());
+    let mut delay = MockDelay::new();
+    cam.configure_mode(Mode::Hd720p, &mut delay).unwrap();
+    // Warm up MockI2c's register BTreeMap before measuring steady-state allocations.
+    CameraControl::stream_on(&mut cam).unwrap();
+    CameraControl::set_exposure_us(&mut cam, 4_000).unwrap();
+    CameraControl::set_gain_q8(&mut cam, 384).unwrap();
+    CameraControl::set_frame_rate_hz_x10(&mut cam, 300).unwrap();
+    cam.set_pixel_format(PixelFormat::Yuv422).unwrap();
+    CameraControl::stream_off(&mut cam).unwrap();
+    bus.set_logging(false);
+
+    let ((), allocs) = allocations(|| {
+        assert!(CameraControl::stream_on(&mut cam).is_ok());
+        assert!(CameraControl::set_exposure_us(&mut cam, 4_000).is_ok());
+        assert!(CameraControl::set_gain_q8(&mut cam, 384).is_ok());
+        assert!(CameraControl::set_frame_rate_hz_x10(&mut cam, 300).is_ok());
+        assert!(cam.set_pixel_format(PixelFormat::Yuv422).is_ok());
+        assert!(CameraControl::stream_off(&mut cam).is_ok());
+    });
+    assert_eq!(allocs, 0);
+}
