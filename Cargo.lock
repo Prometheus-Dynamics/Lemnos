@@ -1230,6 +1230,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "lemnos-contract-eeprom"
+version = "2.0.1-dev"
+dependencies = [
+ "lemnos-core",
+]
+
+[[package]]
 name = "lemnos-contract-fan"
 version = "2.0.1-dev"
 dependencies = [
@@ -1672,6 +1679,16 @@ version = "2.0.1-dev"
 dependencies = [
  "lemnos-allwinner-fel-blob",
  "libc",
+]
+
+[[package]]
+name = "lemnos-driver-at24c"
+version = "2.0.1-dev"
+dependencies = [
+ "lemnos-contract-eeprom",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
 ]
 
 [[package]]
