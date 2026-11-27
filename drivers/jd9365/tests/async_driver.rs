@@ -62,3 +62,41 @@ fn async_steady_state_allocates_nothing() {
     });
     assert_eq!(allocs, 0);
 }
+
+#[test]
+fn async_non_zero_page_table_entries_keep_parameters() {
+    use lemnos_hal::mock::DsiRecord;
+
+    let bus = jd9365_bus();
+    let cfg = PanelConfig {
+        verify_id: false,
+        ..PanelConfig::default()
+    };
+    let mut panel = Jd9365::new(bus.clone(), cfg);
+    let mut delay = MockDelay::new();
+    let table = [
+        InitCmd::new(cmd::SWITCH_PAGE, &[0x02]),
+        InitCmd::new(0x11, &[0x4B]),
+        InitCmd::new(0x29, &[0x48]),
+    ];
+
+    block_on(panel.init_async(&table, &mut delay)).unwrap();
+    let records = bus.records();
+    assert_eq!(
+        records[0..3],
+        [
+            DsiRecord::Write(cmd::SWITCH_PAGE, vec![0x02]),
+            DsiRecord::Write(0x11, vec![0x4B]),
+            DsiRecord::Write(0x29, vec![0x48]),
+        ]
+    );
+    assert_eq!(records[3], DsiRecord::Write(cmd::SWITCH_PAGE, vec![0x00]));
+    assert_eq!(
+        records[records.len() - 2..],
+        [
+            DsiRecord::Write(cmd::SLPOUT, vec![]),
+            DsiRecord::Write(cmd::DISPON, vec![]),
+        ]
+    );
+    assert_eq!(delay.total_ns, 140_000_000);
+}

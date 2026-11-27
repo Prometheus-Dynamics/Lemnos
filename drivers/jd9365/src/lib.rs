@@ -325,7 +325,10 @@ impl<B: DsiCommandBus> Jd9365<B> {
     ///
     /// 1. When `config.verify_id` is set, probes `RDDID` (`0x04`) and returns `NO_DEVICE`
     ///    before sending any writes if the ID does not match `[0x93, 0x65, 0x04]`.
-    /// 2. Replays every entry in `table` with its per-command delay.
+    /// 2. Replays every entry in `table` verbatim with its per-command delay (never stripping
+    ///    parameter bytes by opcode, so non-zero page registers that share `0x11` / `0x29`
+    ///    opcodes — such as Page 2 GIP registers `(0x11, 0x4B)` and `(0x29, 0x48)` — are sent as
+    ///    1-parameter DCS writes rather than 0-parameter `SLPOUT` / `DISPON`).
     /// 3. Switches to Page 0, unlocks it, and writes `config.lanes` to `0x80`.
     /// 4. Writes `COLMOD` (`0x3A`) and optional `MADCTL` (`0x36`).
     /// 5. Sends `SLPOUT` (`0x11`, 120 ms wait) and `DISPON` (`0x29`, 20 ms wait).

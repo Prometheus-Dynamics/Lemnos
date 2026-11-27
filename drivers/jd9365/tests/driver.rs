@@ -216,3 +216,54 @@ fn steady_state_operations_allocate_nothing() {
     });
     assert_eq!(allocs, 0);
 }
+
+#[test]
+fn non_zero_page_table_entries_matching_slpout_or_dispon_keep_parameters() {
+    use lemnos_hal::dsi::{DT_DCS_SHORT_WRITE_0, DT_DCS_SHORT_WRITE_1, dcs_write_data_type};
+
+    let bus = jd9365_bus();
+    let cfg = PanelConfig {
+        lanes: DsiLanes::Lanes2,
+        format: ColorFormat::Rgb888,
+        madctl: None,
+        verify_id: false,
+    };
+    let mut panel = Jd9365::new(bus.clone(), cfg);
+    let mut delay = MockDelay::new();
+
+    // Page 2 GIP registers 0x11 and 0x29 share opcodes with Page 0 SLPOUT/DISPON,
+    // but carry 1 parameter byte each and must NOT be stripped to 0-param writes.
+    let table = [
+        InitCmd::new(cmd::SWITCH_PAGE, &[0x02]),
+        InitCmd::new(0x11, &[0x4B]),
+        InitCmd::new(0x29, &[0x48]),
+    ];
+
+    panel.init(&table, &mut delay).unwrap();
+
+    let records = bus.records();
+    assert_eq!(
+        records[0..3],
+        [
+            DsiRecord::Write(cmd::SWITCH_PAGE, vec![0x02]),
+            DsiRecord::Write(0x11, vec![0x4B]),
+            DsiRecord::Write(0x29, vec![0x48]),
+        ]
+    );
+    assert_eq!(dcs_write_data_type(1), DT_DCS_SHORT_WRITE_1);
+    assert_eq!(dcs_write_data_type(0), DT_DCS_SHORT_WRITE_0);
+
+    // After table replay, init switches back to Page 0, sets lanes + COLMOD, and sends
+    // 0-parameter SLPOUT (0x11) and DISPON (0x29).
+    let tail = &records[3..];
+    assert_eq!(tail[0], DsiRecord::Write(cmd::SWITCH_PAGE, vec![0x00]));
+    assert_eq!(
+        tail[tail.len() - 2..],
+        [
+            DsiRecord::Write(cmd::SLPOUT, vec![]),
+            DsiRecord::Write(cmd::DISPON, vec![]),
+        ]
+    );
+    // Exactly 120 ms (Page 0 SLPOUT) + 20 ms (Page 0 DISPON); zero spurious delay on Page 2.
+    assert_eq!(delay.total_ns, 140_000_000);
+}
