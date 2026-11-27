@@ -27,7 +27,10 @@ mod quat;
 #[cfg(test)]
 mod testutil;
 
-pub use fixed::{TiltFixed, atan2_deg_x10, heading_deg_x10, tilt_from_accel_mg};
+pub use fixed::{
+    AttitudeFixed, ComplementaryFixed, DEFAULT_ALPHA_Q8, TiltFixed, atan2_deg_x10, heading_deg_x10,
+    tilt_from_accel_mg,
+};
 pub use orientation::{Algorithm, Mode, Orientation, OrientationConfig, Output};
 pub use quat::Quat;
 

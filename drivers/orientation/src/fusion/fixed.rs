@@ -18,6 +18,187 @@ pub struct TiltFixed {
     pub pitch_deg_x10: i16,
 }
 
+/// 3-axis Euler attitude in tenths of a degree (`deg * 10`), produced by [`ComplementaryFixed`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct AttitudeFixed {
+    /// Roll around X in tenths of a degree (`-1800..=1800`).
+    pub roll_deg_x10: i16,
+    /// Pitch around Y in tenths of a degree (`-900..=900`).
+    pub pitch_deg_x10: i16,
+    /// Integrated yaw around Z in tenths of a degree (`-1800..=1800`, wraparound-safe).
+    pub yaw_deg_x10: i16,
+}
+
+/// Default gyroscope weight in Q0.8 (`250 / 256 ≈ 0.977`; accel weight `6 / 256 ≈ 0.023`).
+pub const DEFAULT_ALPHA_Q8: u8 = 250;
+
+/// Accelerometer plausibility bounds for gravity correction (`0.5 g` .. `1.5 g` in milli-g²).
+const ACCEL_MIN_NORM_SQ: u64 = 500 * 500;
+const ACCEL_MAX_NORM_SQ: u64 = 1_500 * 1_500;
+
+/// Pure-integer, zero-float 6-DOF complementary attitude filter for soft-float `#![no_std]` MCUs.
+///
+/// Fuses milli-g accelerometer readings (`[ax, ay, az]`) and milli-degrees-per-second gyroscope
+/// readings (`[gx, gy, gz]`) over variable `dt_us` microseconds into smooth, drift-corrected
+/// roll, pitch, and wraparound-safe yaw in tenths of a degree.
+///
+/// Internally maintains millidegree (`deg * 1000`) state so high-rate IMU steps (100–400 Hz)
+/// integrate cleanly without deadband truncation. Rejects gravity correction while acceleration
+/// magnitude is outside `0.5 g..=1.5 g` (impact/shaking).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ComplementaryFixed {
+    alpha_q8: u8,
+    initialized: bool,
+    roll_mdeg: i32,
+    pitch_mdeg: i32,
+    yaw_mdeg: i32,
+}
+
+impl Default for ComplementaryFixed {
+    fn default() -> Self {
+        Self::new(DEFAULT_ALPHA_Q8)
+    }
+}
+
+impl ComplementaryFixed {
+    /// Creates a new filter with gyroscope weight `alpha_q8` (`0..=255`, representing
+    /// `alpha_q8 / 256`; accelerometer weight is `(256 - alpha_q8) / 256`).
+    pub const fn new(alpha_q8: u8) -> Self {
+        Self {
+            alpha_q8,
+            initialized: false,
+            roll_mdeg: 0,
+            pitch_mdeg: 0,
+            yaw_mdeg: 0,
+        }
+    }
+
+    /// Configured gyroscope weight in Q0.8 (`alpha_q8 / 256`).
+    pub const fn alpha_q8(&self) -> u8 {
+        self.alpha_q8
+    }
+
+    /// Whether the filter has been seeded by at least one sample.
+    pub const fn is_initialized(&self) -> bool {
+        self.initialized
+    }
+
+    /// Resets attitude and clears the initialized flag so the next sample re-seeds from gravity.
+    pub const fn reset(&mut self) {
+        self.initialized = false;
+        self.roll_mdeg = 0;
+        self.pitch_mdeg = 0;
+        self.yaw_mdeg = 0;
+    }
+
+    /// Sets the integrated yaw angle in tenths of a degree (wrapped to `-1800..=1800`).
+    pub const fn set_yaw_deg_x10(&mut self, yaw_deg_x10: i16) {
+        self.yaw_mdeg = wrap_mdeg_180(yaw_deg_x10 as i32 * 100);
+    }
+
+    /// Returns the current estimated attitude in tenths of a degree.
+    pub const fn attitude(&self) -> AttitudeFixed {
+        AttitudeFixed {
+            roll_deg_x10: mdeg_to_deg_x10(self.roll_mdeg),
+            pitch_deg_x10: mdeg_to_deg_x10(self.pitch_mdeg),
+            yaw_deg_x10: mdeg_to_deg_x10(self.yaw_mdeg),
+        }
+    }
+
+    /// Advances the filter by `dt_us` microseconds using integer accelerometer (`accel_mg`,
+    /// milli-g) and gyroscope (`gyro_mdps`, milli-deg/s) readings, returning the updated attitude.
+    ///
+    /// On the first call, roll and pitch seed directly from gravity when `accel_mg` is non-zero
+    /// (with `yaw = 0`).
+    pub const fn update(
+        &mut self,
+        accel_mg: [i32; 3],
+        gyro_mdps: [i32; 3],
+        dt_us: u32,
+    ) -> AttitudeFixed {
+        if !self.initialized {
+            if let Some(tilt) = tilt_from_accel_mg(accel_mg) {
+                self.roll_mdeg = tilt.roll_deg_x10 as i32 * 100;
+                self.pitch_mdeg = tilt.pitch_deg_x10 as i32 * 100;
+                self.yaw_mdeg = 0;
+                self.initialized = true;
+            }
+            return self.attitude();
+        }
+
+        let dt = dt_us as i64;
+        let d_roll = round_div_i64(gyro_mdps[0] as i64 * dt, 1_000_000) as i32;
+        let d_pitch = round_div_i64(gyro_mdps[1] as i64 * dt, 1_000_000) as i32;
+        let d_yaw = round_div_i64(gyro_mdps[2] as i64 * dt, 1_000_000) as i32;
+
+        let roll_pred = wrap_mdeg_180(self.roll_mdeg.saturating_add(d_roll));
+        let pitch_pred = clamp_i32(self.pitch_mdeg.saturating_add(d_pitch), -90_000, 90_000);
+        self.yaw_mdeg = wrap_mdeg_180(self.yaw_mdeg.saturating_add(d_yaw));
+
+        // Apply gravity correction only when total acceleration is near 1 g (0.5 g..=1.5 g).
+        let ax = accel_mg[0] as i64;
+        let ay = accel_mg[1] as i64;
+        let az = accel_mg[2] as i64;
+        let norm_sq = (ax * ax) as u64 + (ay * ay) as u64 + (az * az) as u64;
+        if norm_sq >= ACCEL_MIN_NORM_SQ && norm_sq <= ACCEL_MAX_NORM_SQ {
+            if let Some(tilt) = tilt_from_accel_mg(accel_mg) {
+                let acc_roll = tilt.roll_deg_x10 as i32 * 100;
+                let acc_pitch = tilt.pitch_deg_x10 as i32 * 100;
+                let accel_w = 256i64 - self.alpha_q8 as i64;
+
+                let err_roll = wrap_mdeg_180(acc_roll - roll_pred);
+                let corr_roll = round_div_i64(err_roll as i64 * accel_w, 256) as i32;
+                self.roll_mdeg = wrap_mdeg_180(roll_pred + corr_roll);
+
+                let err_pitch = acc_pitch - pitch_pred;
+                let corr_pitch = round_div_i64(err_pitch as i64 * accel_w, 256) as i32;
+                self.pitch_mdeg = clamp_i32(pitch_pred + corr_pitch, -90_000, 90_000);
+            } else {
+                self.roll_mdeg = roll_pred;
+                self.pitch_mdeg = pitch_pred;
+            }
+        } else {
+            self.roll_mdeg = roll_pred;
+            self.pitch_mdeg = pitch_pred;
+        }
+
+        self.attitude()
+    }
+}
+
+const fn round_div_i64(num: i64, den: i64) -> i64 {
+    if num >= 0 {
+        (num + den / 2) / den
+    } else {
+        (num - den / 2) / den
+    }
+}
+
+const fn clamp_i32(v: i32, lo: i32, hi: i32) -> i32 {
+    if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+/// Wraps a millidegree angle into `(-180_000, +180_000]`.
+const fn wrap_mdeg_180(angle_mdeg: i32) -> i32 {
+    let mut a = angle_mdeg % 360_000;
+    if a > 180_000 {
+        a -= 360_000;
+    } else if a <= -180_000 {
+        a += 360_000;
+    }
+    a
+}
+
+const fn mdeg_to_deg_x10(mdeg: i32) -> i16 {
+    round_div_i64(mdeg as i64, 100) as i16
+}
+
 /// Pure-integer four-quadrant `atan2(y, x)` in tenths of a degree (`-1800..=1800`), accurate to
 /// within `0.1°` across the full `[-180°, +180°]` circle using 15-iteration integer CORDIC.
 ///
@@ -192,5 +373,85 @@ mod tests {
         assert_eq!(heading_deg_x10(0, 100), Some(900));
         assert_eq!(heading_deg_x10(-100, 0), Some(1800));
         assert_eq!(heading_deg_x10(0, -100), Some(2700));
+    }
+
+    #[test]
+    fn complementary_fixed_matches_float_reference_and_wraps_yaw_cleanly() {
+        let alpha_q8 = 245u8;
+        let alpha = f64::from(alpha_q8) / 256.0;
+        let dt_us = 10_000u32; // 100 Hz
+        let dt_s = 0.01f64;
+
+        let mut fixed = ComplementaryFixed::new(alpha_q8);
+        // Seed at level [0, 0, 1000 mg].
+        let a0 = fixed.update([0, 0, 1000], [0, 0, 0], dt_us);
+        assert_eq!(
+            a0,
+            AttitudeFixed {
+                roll_deg_x10: 0,
+                pitch_deg_x10: 0,
+                yaw_deg_x10: 0,
+            }
+        );
+
+        // Simulate 2 seconds of smooth roll ramp + gyro bias, comparing to float reference.
+        let mut ref_roll = 0.0f64;
+        let mut ref_pitch = 0.0f64;
+        let mut ref_yaw = 0.0f64;
+        for step in 0..200 {
+            let target_roll = 30.0 * (f64::from(step) / 200.0);
+            let target_pitch = -15.0 * (f64::from(step) / 200.0);
+            let rad_r = target_roll.to_radians();
+            let rad_p = target_pitch.to_radians();
+            let ax = (-rad_p.sin() * 1000.0).round() as i32;
+            let ay = (rad_p.cos() * rad_r.sin() * 1000.0).round() as i32;
+            let az = (rad_p.cos() * rad_r.cos() * 1000.0).round() as i32;
+            // Include +2 deg/s gyro bias on roll to verify drift correction, +100 deg/s yaw.
+            let gx_mdps = 17_000;
+            let gy_mdps = -7_500;
+            let gz_mdps = 100_000;
+
+            let got = fixed.update([ax, ay, az], [gx_mdps, gy_mdps, gz_mdps], dt_us);
+
+            let acc_r = f64::from(ay).atan2(f64::from(az)).to_degrees();
+            let acc_p = f64::from(-ax)
+                .atan2(f64::from(ay).hypot(f64::from(az)))
+                .to_degrees();
+            ref_roll =
+                alpha * (ref_roll + (f64::from(gx_mdps) / 1000.0) * dt_s) + (1.0 - alpha) * acc_r;
+            ref_pitch =
+                alpha * (ref_pitch + (f64::from(gy_mdps) / 1000.0) * dt_s) + (1.0 - alpha) * acc_p;
+            ref_yaw += (f64::from(gz_mdps) / 1000.0) * dt_s;
+            while ref_yaw > 180.0 {
+                ref_yaw -= 360.0;
+            }
+            while ref_yaw <= -180.0 {
+                ref_yaw += 360.0;
+            }
+
+            assert!(
+                (f64::from(got.roll_deg_x10) / 10.0 - ref_roll).abs() < 0.3,
+                "step {step}: roll got={} ref={ref_roll}",
+                got.roll_deg_x10
+            );
+            assert!(
+                (f64::from(got.pitch_deg_x10) / 10.0 - ref_pitch).abs() < 0.3,
+                "step {step}: pitch got={} ref={ref_pitch}",
+                got.pitch_deg_x10
+            );
+            let yaw_diff = (f64::from(got.yaw_deg_x10) / 10.0 - ref_yaw).abs();
+            let yaw_err = yaw_diff.min((360.0 - yaw_diff).abs());
+            assert!(
+                yaw_err < 0.2,
+                "step {step}: yaw got={} ref={ref_yaw}",
+                got.yaw_deg_x10
+            );
+        }
+
+        // High-g shake (> 1.5 g) ignores bogus accel tilt and keeps pure gyro prediction.
+        let before = fixed.attitude();
+        let after_shake = fixed.update([0, 3000, 0], [0, 0, 0], dt_us);
+        assert_eq!(after_shake.roll_deg_x10, before.roll_deg_x10);
+        assert_eq!(after_shake.pitch_deg_x10, before.pitch_deg_x10);
     }
 }

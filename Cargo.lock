@@ -1974,6 +1974,7 @@ dependencies = [
  "lemnos-contract-magnetometer",
  "lemnos-contract-orientation",
  "lemnos-core",
+ "lemnos-measure",
  "lemnos-sim",
 ]
 
