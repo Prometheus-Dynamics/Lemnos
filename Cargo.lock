@@ -1129,6 +1129,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "lemnos-contract-accel"
+version = "2.0.1-dev"
+dependencies = [
+ "lemnos-core",
+]
+
+[[package]]
 name = "lemnos-contract-accelerometer"
 version = "2.0.1-dev"
 dependencies = [
@@ -1689,6 +1696,16 @@ name = "lemnos-driver-ads1115"
 version = "2.0.1-dev"
 dependencies = [
  "lemnos-contract-adc",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-adxl345"
+version = "2.0.1-dev"
+dependencies = [
+ "lemnos-contract-accel",
  "lemnos-core",
  "lemnos-hal",
  "lemnos-measure",
