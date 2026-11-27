@@ -17,6 +17,9 @@ use lemnos_core::status_of;
 use lemnos_hal::ErrorKind;
 use lemnos_hal::i2c::I2c;
 
+#[cfg(feature = "async")]
+pub use lemnos_contract_rtc::AsyncRtcClock;
+pub use lemnos_contract_rtc::{DateTime, RtcClock};
 pub use lemnos_core::{Result, Status};
 
 /// Fixed 7-bit I2C address of the PCF85063 family.
@@ -65,42 +68,6 @@ pub enum LoadCapacitance {
     Pf7,
     /// 12.5 pF internal load capacitance (`CAP_SEL = 1`).
     Pf12_5,
-}
-
-/// Calendar date and 24-hour wall-clock time (`2000..=2099`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct DateTime {
-    /// Full year (`2000..=2099`).
-    pub year: u16,
-    /// Month (`1..=12`).
-    pub month: u8,
-    /// Day of month (`1..=31`).
-    pub day: u8,
-    /// Day of week (`0..=6`, user-defined epoch, typically `0` = Sunday).
-    pub weekday: u8,
-    /// Hour in 24-hour format (`0..=23`).
-    pub hour: u8,
-    /// Minute (`0..=59`).
-    pub minute: u8,
-    /// Second (`0..=59`).
-    pub second: u8,
-}
-
-impl DateTime {
-    /// Whether every field is within valid calendar and clock ranges (including leap years).
-    pub const fn is_valid(&self) -> bool {
-        if self.year < 2000 || self.year > 2099 {
-            return false;
-        }
-        if self.month < 1 || self.month > 12 {
-            return false;
-        }
-        let max_day = days_in_month(self.year, self.month);
-        if self.day < 1 || self.day > max_day {
-            return false;
-        }
-        self.weekday <= 6 && self.hour <= 23 && self.minute <= 59 && self.second <= 59
-    }
 }
 
 /// Reading returned by [`Pcf85063::read_time_raw`]: decoded time plus the oscillator-stop flag.
@@ -407,39 +374,43 @@ impl<I: lemnos_hal::asynch::i2c::I2c> Pcf85063<I> {
     }
 }
 
-const fn is_leap_year(year: u16) -> bool {
-    (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400)
-}
-
-const fn days_in_month(year: u16, month: u8) -> u8 {
-    match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 => {
-            if is_leap_year(year) {
-                29
-            } else {
-                28
-            }
-        }
-        _ => 0,
-    }
-}
-
 const fn bin_to_bcd(value: u8) -> u8 {
     ((value / 10) << 4) | (value % 10)
 }
 
 const fn bcd_to_bin(bcd: u8) -> Option<u8> {
-    let hi = bcd >> 4;
-    let lo = bcd & 0x0F;
-    if hi > 9 || lo > 9 {
-        None
-    } else {
-        Some(hi * 10 + lo)
-    }
+    lemnos_contract_rtc::bcd_to_dec(bcd)
 }
 
 fn i2c_status<E: lemnos_hal::i2c::Error>(err: E) -> Status {
     status_of(ErrorKind::from_i2c(err.kind()))
+}
+
+impl<I: I2c> RtcClock for Pcf85063<I> {
+    fn read_time(&mut self) -> Result<DateTime> {
+        Pcf85063::read_time(self)
+    }
+
+    fn set_time(&mut self, dt: DateTime) -> Result<()> {
+        Pcf85063::set_time(self, dt)
+    }
+
+    fn is_oscillator_stopped(&mut self) -> Result<bool> {
+        Pcf85063::is_oscillator_stopped(self)
+    }
+}
+
+#[cfg(feature = "async")]
+impl<I: lemnos_hal::asynch::i2c::I2c> AsyncRtcClock for Pcf85063<I> {
+    async fn read_time_async(&mut self) -> Result<DateTime> {
+        Pcf85063::read_time_async(self).await
+    }
+
+    async fn set_time_async(&mut self, dt: DateTime) -> Result<()> {
+        Pcf85063::set_time_async(self, dt).await
+    }
+
+    async fn is_oscillator_stopped_async(&mut self) -> Result<bool> {
+        Pcf85063::is_oscillator_stopped_async(self).await
+    }
 }

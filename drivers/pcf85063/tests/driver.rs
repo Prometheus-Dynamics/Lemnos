@@ -154,3 +154,32 @@ fn steady_state_time_reads_allocate_nothing() {
     });
     assert_eq!(count, 0, "steady-state PCF85063 reads allocated");
 }
+
+#[test]
+fn generic_rtc_clock_trait_drives_pcf85063_without_alloc() {
+    use lemnos_driver_pcf85063::RtcClock;
+
+    fn sync_generic<R: RtcClock>(rtc: &mut R, dt: DateTime) -> DateTime {
+        rtc.set_time(dt).unwrap();
+        assert!(!rtc.is_oscillator_stopped().unwrap());
+        rtc.read_time().unwrap()
+    }
+
+    let bus = mock_rtc();
+    let mut rtc = Pcf85063::with_default_address(bus.clone());
+    let dt = DateTime {
+        year: 2026,
+        month: 11,
+        day: 27,
+        weekday: 5,
+        hour: 12,
+        minute: 0,
+        second: 0,
+    };
+    assert_eq!(sync_generic(&mut rtc, dt), dt);
+    bus.set_logging(false);
+
+    let (got, allocs) = allocations(|| sync_generic(&mut rtc, dt));
+    assert_eq!(allocs, 0);
+    assert_eq!(got, dt);
+}
