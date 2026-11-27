@@ -1,6 +1,8 @@
 //! The layers: idle, the application's frames, a state, the lamp test, locate. The top one is on
 //! the LEDs, the others keep what they are given, and what is under shows when the top one ends.
 
+#![cfg(feature = "alloc")]
+
 mod support;
 
 use lemnos_contract_indicator::{Indicator as IndicatorContract, MAX_LOCATE_SECONDS, NO_PROGRESS};

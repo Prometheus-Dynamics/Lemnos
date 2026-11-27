@@ -1,5 +1,7 @@
 //! The indicator on a fake `pixels/1` device, ticked at times the test chooses.
 
+#![cfg(feature = "alloc")]
+
 mod support;
 
 use lemnos_contract_indicator::{Indicator as _, NO_PROGRESS};

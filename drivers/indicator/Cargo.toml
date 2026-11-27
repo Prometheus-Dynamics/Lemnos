@@ -8,11 +8,22 @@ publish = false
 [lints]
 workspace = true
 
+[features]
+default = ["alloc"]
+# The Lemnos `Indicator` host/daemon driver (allocates frame buffers once in `start`).
+# Turn off for pure zero-alloc `no_std` LED pattern parsing/rendering on targets without a heap.
+alloc = [
+    "dep:lemnos-core",
+    "dep:lemnos-contract-indicator",
+    "dep:lemnos-contract-pixels",
+    "dep:lemnos-contract-self-test",
+]
+
 [dependencies]
-lemnos-core = { path = "../../engine/core" }
-lemnos-contract-indicator = { path = "../../contracts/indicator" }
-lemnos-contract-pixels = { path = "../../contracts/pixels" }
-lemnos-contract-self-test = { path = "../../contracts/self-test" }
+lemnos-core = { path = "../../engine/core", optional = true }
+lemnos-contract-indicator = { path = "../../contracts/indicator", optional = true }
+lemnos-contract-pixels = { path = "../../contracts/pixels", optional = true }
+lemnos-contract-self-test = { path = "../../contracts/self-test", optional = true }
 
 [dev-dependencies]
 lemnos-core = { path = "../../engine/core", features = ["std"] }

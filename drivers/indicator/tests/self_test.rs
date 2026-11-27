@@ -1,6 +1,8 @@
 //! The `lamp` self-test on a fake `pixels/1` device: an operator confirms, the state is shown and
 //! put back, and nothing else may change the LEDs while it runs.
 
+#![cfg(feature = "alloc")]
+
 mod support;
 
 use lemnos_contract_indicator::{Indicator as _, NO_PROGRESS};

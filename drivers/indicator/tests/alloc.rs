@@ -1,5 +1,7 @@
 //! Steady state allocates nothing: a blink, a chase and a bar ticked for a long while.
 
+#![cfg(feature = "alloc")]
+
 mod support;
 
 use lemnos_contract_indicator::{Indicator as _, NO_PROGRESS};

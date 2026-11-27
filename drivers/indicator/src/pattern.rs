@@ -4,6 +4,7 @@
 //! `#rrggbb`), then its options: `period=MS` (blink and chase), `off=#rrggbb` (bar's unlit colour),
 //! `brightness=N` (0 to 255, every kind). See the crate's documentation for what each one looks like.
 
+#[cfg(feature = "alloc")]
 use alloc::vec::Vec;
 
 /// The shortest period a blink or chase may have, in milliseconds.
@@ -227,6 +228,66 @@ pub fn draw(
     }
 }
 
+/// Draws `pattern` on `count` LEDs into an RGB `frame` (3 bytes per LED: `r, g, b`), at
+/// `elapsed_ms` since the state began, with zero allocation (suitable for driving WS2812 strips
+/// directly on `#![no_std]` MCUs).
+///
+/// # Panics
+///
+/// When `frame` is not `count * 3` bytes.
+pub fn draw_rgb(
+    pattern: &Pattern,
+    count: usize,
+    progress: Option<u16>,
+    elapsed_ms: u64,
+    frame: &mut [u8],
+) {
+    assert_eq!(
+        frame.len(),
+        count * 3,
+        "the RGB frame is sized for the strip"
+    );
+    let black = [0u8; 3];
+    let on_rgba = scaled(pattern.on, pattern.brightness);
+    let off_rgba = scaled(pattern.off, pattern.brightness);
+    let on = [on_rgba[0], on_rgba[1], on_rgba[2]];
+    let off = [off_rgba[0], off_rgba[1], off_rgba[2]];
+    for (i, led) in frame.as_chunks_mut::<3>().0.iter_mut().enumerate() {
+        let lit = match pattern.kind {
+            Kind::Off => false,
+            Kind::Solid => true,
+            Kind::Blink { period_ms } => {
+                let half = u64::from(period_ms / 2);
+                (elapsed_ms % (2 * half)) < half
+            }
+            Kind::Chase { period_ms } => {
+                let len = (count / 8).max(1);
+                let pos = chase_pos(count, period_ms, elapsed_ms);
+                (i + count - pos) % count < len
+            }
+            Kind::Bar => match progress {
+                Some(p) => i < bar_lit(p, count),
+                None => false,
+            },
+        };
+        let colour = if lit {
+            on
+        } else if pattern.kind == Kind::Bar {
+            off
+        } else {
+            black
+        };
+        led.copy_from_slice(&colour);
+    }
+}
+
+/// Samples a single-LED RGB color `[r, g, b]` for `pattern` at `elapsed_ms` (zero allocation).
+pub fn sample_rgb(pattern: &Pattern, progress: Option<u16>, elapsed_ms: u64) -> [u8; 3] {
+    let mut rgb = [0u8; 3];
+    draw_rgb(pattern, 1, progress, elapsed_ms, &mut rgb);
+    rgb
+}
+
 /// The LED a chase's lit segment starts at: one LED per step, a revolution per period.
 fn chase_pos(count: usize, period_ms: u32, elapsed_ms: u64) -> usize {
     if count == 0 {
@@ -263,16 +324,21 @@ pub fn next_change(pattern: &Pattern, count: usize, elapsed_ms: u64) -> Option<u
     }
 }
 
+/// The default pattern strings for the six indicator states (`idle`, `receiving`, `writing`,
+/// `verifying`, `done`, `failed`), zero-alloc.
+pub const DEFAULTS: [&str; 6] = [
+    "off",
+    "blink #0040ff period=800",
+    "bar #00c040 off=#001000",
+    "chase #ffc000 period=1200",
+    "solid #00ff00",
+    "blink #ff0000 period=400",
+];
+
 /// The patterns for every state, in [`lemnos_contract_indicator::STATES`]'s order.
+#[cfg(feature = "alloc")]
 pub fn defaults() -> Vec<&'static str> {
-    alloc::vec![
-        "off",
-        "blink #0040ff period=800",
-        "bar #00c040 off=#001000",
-        "chase #ffc000 period=1200",
-        "solid #00ff00",
-        "blink #ff0000 period=400",
-    ]
+    DEFAULTS.to_vec()
 }
 
 #[cfg(test)]
@@ -281,9 +347,20 @@ mod tests {
 
     #[test]
     fn the_built_in_patterns_all_parse() {
-        for text in defaults() {
+        for text in DEFAULTS {
             parse(text, 255).unwrap_or_else(|e| panic!("{text}: {e:?}"));
         }
+    }
+
+    #[test]
+    fn draw_rgb_and_sample_rgb_render_without_alloc() {
+        let p = parse("blink #ff8000 period=400 brightness=128", 255).unwrap();
+        assert_eq!(sample_rgb(&p, None, 0), [128, 64, 0]);
+        assert_eq!(sample_rgb(&p, None, 200), [0, 0, 0]);
+
+        let mut buf = [0u8; 6];
+        draw_rgb(&p, 2, None, 50, &mut buf);
+        assert_eq!(buf, [128, 64, 0, 128, 64, 0]);
     }
 
     #[test]
