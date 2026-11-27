@@ -2866,6 +2866,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "lemnos-driver-sht4x"
+version = "2.0.1-dev"
+dependencies = [
+ "lemnos-contract-humidity",
+ "lemnos-contract-temp-sensor",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
 name = "lemnos-driver-ssd1306"
 version = "2.0.1-dev"
 dependencies = [
