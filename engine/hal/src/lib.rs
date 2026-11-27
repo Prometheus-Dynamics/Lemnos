@@ -8,6 +8,7 @@
 //!   [`asynch::Blocking`] runs async driver code over blocking buses and maps.
 //! - [`power`] adds regulators and clock outputs.
 //! - [`command_bus`] adds a command/data serial bus trait and its 4-wire SPI + D/C adapter.
+//! - [`dsi`] adds a MIPI-DSI DCS command write and BTA read trait.
 //! - [`blocks`] adds what a driver asks of a hardware block (registers,
 //!   interrupts, DMA, clocks, resets), a frame stream, and USB in both roles.
 //! - [`usb_descriptors`] defines and checks the descriptor set a USB function presents.
@@ -30,6 +31,7 @@
 mod blocking;
 pub mod blocks;
 pub mod command_bus;
+pub mod dsi;
 pub mod erased;
 mod error;
 #[cfg(any(test, feature = "mock"))]
@@ -48,6 +50,7 @@ pub use blocks::{
 #[cfg(feature = "async")]
 pub use command_bus::{AsyncCommandBus, AsyncSpiCommandBus};
 pub use command_bus::{CommandBus, SpiCommandBus, SpiCommandError};
+pub use dsi::DsiCommandBus;
 pub use embedded_hal;
 pub use embedded_hal::{delay, digital, i2c, pwm, spi};
 pub use embedded_hal_async;

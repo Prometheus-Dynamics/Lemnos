@@ -739,6 +739,107 @@ impl crate::CommandBus for MockCommandBus {
     }
 }
 
+/// One recorded operation on a [`MockDsiCommandBus`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DsiRecord {
+    /// A DCS write command byte and its parameter bytes.
+    Write(u8, Vec<u8>),
+    /// A DCS BTA read for this command byte and requested length.
+    Read(u8, usize),
+}
+
+#[derive(Debug, Default)]
+struct DsiBusState {
+    responses: BTreeMap<u8, Vec<u8>>,
+    log: Vec<DsiRecord>,
+    quiet: bool,
+    fail: VecDeque<ErrorKind>,
+}
+
+/// An in-memory [`DsiCommandBus`](crate::DsiCommandBus) double for tests.
+///
+/// Clones share state, so a test keeps one handle to inspect recorded DCS packets,
+/// update BTA read responses, and inject errors while passing another into the driver
+/// under test.
+#[derive(Debug, Clone, Default)]
+pub struct MockDsiCommandBus {
+    state: Shared<DsiBusState>,
+}
+
+impl MockDsiCommandBus {
+    /// An empty MIPI-DSI command bus.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Presets the bytes returned when `dcs_read` queries `command`.
+    pub fn with_read_response(self, command: u8, bytes: &[u8]) -> Self {
+        self.set_read_response(command, bytes);
+        self
+    }
+
+    /// Updates the bytes returned when `dcs_read` queries `command`.
+    pub fn set_read_response(&self, command: u8, bytes: &[u8]) {
+        with(&self.state, |s| {
+            s.responses.insert(command, bytes.to_vec());
+        });
+    }
+
+    /// Records operations (`true`, the default) or discards them (`false`, zero-alloc for
+    /// allocation counting tests).
+    pub fn set_logging(&self, on: bool) {
+        with(&self.state, |s| s.quiet = !on);
+    }
+
+    /// Every DCS write and read recorded so far.
+    pub fn records(&self) -> Vec<DsiRecord> {
+        with(&self.state, |s| s.log.clone())
+    }
+
+    /// Clears the recorded log (configured read responses stay).
+    pub fn clear_log(&self) {
+        with(&self.state, |s| s.log.clear());
+    }
+
+    /// Makes the next DCS write or read fail with `kind` (queued; one per call).
+    pub fn fail_next(&self, kind: ErrorKind) {
+        with(&self.state, |s| s.fail.push_back(kind));
+    }
+}
+
+impl crate::DsiCommandBus for MockDsiCommandBus {
+    type Error = ErrorKind;
+
+    fn dcs_write(&mut self, command: u8, params: &[u8]) -> Result<(), ErrorKind> {
+        with(&self.state, |s| {
+            if let Some(kind) = s.fail.pop_front() {
+                return Err(kind);
+            }
+            if !s.quiet {
+                s.log.push(DsiRecord::Write(command, params.to_vec()));
+            }
+            Ok(())
+        })
+    }
+
+    fn dcs_read(&mut self, command: u8, out: &mut [u8]) -> Result<(), ErrorKind> {
+        with(&self.state, |s| {
+            if let Some(kind) = s.fail.pop_front() {
+                return Err(kind);
+            }
+            if !s.quiet {
+                s.log.push(DsiRecord::Read(command, out.len()));
+            }
+            out.fill(0);
+            if let Some(bytes) = s.responses.get(&command) {
+                let n = out.len().min(bytes.len());
+                out[..n].copy_from_slice(&bytes[..n]);
+            }
+            Ok(())
+        })
+    }
+}
+
 /// A delay that only adds up the time asked for.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct MockDelay {
