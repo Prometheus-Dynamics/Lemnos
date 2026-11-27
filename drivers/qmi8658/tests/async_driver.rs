@@ -54,6 +54,11 @@ fn async_init_and_reads_match_sync_behavior() {
         let temp = imu.read_temperature_c_async().await.unwrap();
         assert!((temp - 25.5).abs() < 1e-3);
 
+        let fixed = imu.read_fixed_async().await.unwrap();
+        assert_eq!(fixed.accel_mg, [0, 0, 1_000]);
+        assert_eq!(fixed.gyro_mdps, [1_000, -1_000, 0]);
+        assert_eq!(fixed.temp_c_x10, 255);
+
         bus.fail_next(ErrorKind::Busy);
         assert_eq!(imu.read_accel_async().await, Err(Status::BUSY));
         bus.fail_next(ErrorKind::Nack);
@@ -79,6 +84,7 @@ fn async_steady_state_reads_allocate_nothing() {
         block_on(async {
             let _ = imu.data_ready_async().await.unwrap();
             let _ = imu.read_sample_async().await.unwrap();
+            let _ = imu.read_fixed_async().await.unwrap();
             let _ = imu.read_accel_async().await.unwrap();
             let _ = imu.read_gyro_async().await.unwrap();
             let _ = imu.read_temperature_c_async().await.unwrap();

@@ -111,6 +111,16 @@ impl AccelRange {
         }
     }
 
+    /// Exact integer sensitivity in LSB per `g` for zero-float fixed-point scaling.
+    pub const fn lsb_per_g_int(self) -> i32 {
+        match self {
+            Self::G2 => 16_384,
+            Self::G4 => 8_192,
+            Self::G8 => 4_096,
+            Self::G16 => 2_048,
+        }
+    }
+
     /// Conversion scale from one signed 16-bit count to m/s².
     pub const fn mps2_per_lsb(self) -> f32 {
         STANDARD_GRAVITY / self.lsb_per_g()
@@ -152,6 +162,20 @@ impl GyroRange {
             Self::Dps512 => 64.0,
             Self::Dps1024 => 32.0,
             Self::Dps2048 => 16.0,
+        }
+    }
+
+    /// Exact integer sensitivity in LSB per deg/s for zero-float fixed-point scaling.
+    pub const fn lsb_per_dps_int(self) -> i32 {
+        match self {
+            Self::Dps16 => 2_048,
+            Self::Dps32 => 1_024,
+            Self::Dps64 => 512,
+            Self::Dps128 => 256,
+            Self::Dps256 => 128,
+            Self::Dps512 => 64,
+            Self::Dps1024 => 32,
+            Self::Dps2048 => 16,
         }
     }
 
@@ -314,6 +338,18 @@ pub struct ImuSample {
     pub gyro: Vector3,
 }
 
+/// One coherent 6-axis + die-temperature reading in pure integer fixed-point units (zero float
+/// codegen on soft-float targets).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct FixedSample {
+    /// Linear acceleration `[x, y, z]` in milli-g (`1000` = `1.000 g`).
+    pub accel_mg: [i32; 3],
+    /// Angular rate `[x, y, z]` in milli-degrees per second (`1000` = `1.000 deg/s`).
+    pub gyro_mdps: [i32; 3],
+    /// Internal die temperature in tenths of a degree Celsius (`255` = `25.5 °C`).
+    pub temp_c_x10: i16,
+}
+
 /// Generic QST QMI8658-family 6-axis I2C IMU driver.
 #[derive(Debug)]
 pub struct Qmi8658<I> {
@@ -445,6 +481,18 @@ impl<I: I2c> Qmi8658<I> {
         Ok(f32::from(raw) / 256.0)
     }
 
+    /// Reads die temperature and all 6 IMU axes in one contiguous 14-byte burst (`0x33..=0x40`)
+    /// using pure integer fixed-point math (zero float codegen).
+    pub fn read_fixed(&mut self) -> Result<FixedSample> {
+        let mut buf = [0u8; 14];
+        self.read_burst(reg::TEMP_L, &mut buf)?;
+        Ok(decode_fixed_sample(
+            &buf,
+            self.config.accel_range,
+            self.config.gyro_range,
+        ))
+    }
+
     fn read_reg(&mut self, register: u8) -> Result<u8> {
         let mut out = [0u8; 1];
         self.read_burst(register, &mut out)?;
@@ -561,6 +609,17 @@ impl<I: lemnos_hal::asynch::i2c::I2c> Qmi8658<I> {
         Ok(f32::from(raw) / 256.0)
     }
 
+    /// Async twin of [`read_fixed`](Self::read_fixed).
+    pub async fn read_fixed_async(&mut self) -> Result<FixedSample> {
+        let mut buf = [0u8; 14];
+        self.read_burst_async(reg::TEMP_L, &mut buf).await?;
+        Ok(decode_fixed_sample(
+            &buf,
+            self.config.accel_range,
+            self.config.gyro_range,
+        ))
+    }
+
     async fn read_reg_async(&mut self, register: u8) -> Result<u8> {
         let mut out = [0u8; 1];
         self.read_burst_async(register, &mut out).await?;
@@ -623,6 +682,40 @@ fn scale_axes(raw: [i16; 3], scale: f32) -> Vector3 {
         x: f32::from(raw[0]) * scale,
         y: f32::from(raw[1]) * scale,
         z: f32::from(raw[2]) * scale,
+    }
+}
+
+const fn round_div_i64(num: i64, den: i64) -> i64 {
+    if num >= 0 {
+        (num + den / 2) / den
+    } else {
+        (num - den / 2) / den
+    }
+}
+
+fn decode_fixed_sample(
+    buf: &[u8; 14],
+    accel_range: AccelRange,
+    gyro_range: GyroRange,
+) -> FixedSample {
+    let temp_raw = i16::from_le_bytes([buf[0], buf[1]]);
+    let accel_raw = decode_axes(&[buf[2], buf[3], buf[4], buf[5], buf[6], buf[7]]);
+    let gyro_raw = decode_axes(&[buf[8], buf[9], buf[10], buf[11], buf[12], buf[13]]);
+
+    let accel_div = i64::from(accel_range.lsb_per_g_int());
+    let gyro_div = i64::from(gyro_range.lsb_per_dps_int());
+    FixedSample {
+        accel_mg: [
+            round_div_i64(i64::from(accel_raw[0]) * 1_000, accel_div) as i32,
+            round_div_i64(i64::from(accel_raw[1]) * 1_000, accel_div) as i32,
+            round_div_i64(i64::from(accel_raw[2]) * 1_000, accel_div) as i32,
+        ],
+        gyro_mdps: [
+            round_div_i64(i64::from(gyro_raw[0]) * 1_000, gyro_div) as i32,
+            round_div_i64(i64::from(gyro_raw[1]) * 1_000, gyro_div) as i32,
+            round_div_i64(i64::from(gyro_raw[2]) * 1_000, gyro_div) as i32,
+        ],
+        temp_c_x10: round_div_i64(i64::from(temp_raw) * 10, 256) as i16,
     }
 }
 

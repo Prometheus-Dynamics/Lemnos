@@ -1,7 +1,7 @@
 use core::f32::consts::PI;
 use lemnos_driver_qmi8658::{
-    ADDR_HIGH, ADDR_LOW, AccelRange, Accelerometer, DataReady, GyroRange, Gyroscope, ImuConfig,
-    Odr, Qmi8658, Status, WHO_AM_I_ID, reg,
+    ADDR_HIGH, ADDR_LOW, AccelRange, Accelerometer, DataReady, FixedSample, GyroRange, Gyroscope,
+    ImuConfig, Odr, Qmi8658, Status, WHO_AM_I_ID, reg,
 };
 use lemnos_hal::ErrorKind;
 use lemnos_hal::mock::{MockDelay, MockI2c};
@@ -225,8 +225,51 @@ fn steady_state_reads_allocate_nothing() {
             let _ = Accelerometer::read(&mut imu).unwrap();
             let _ = Gyroscope::read(&mut imu).unwrap();
             let _ = imu.read_sample().unwrap();
+            let _ = imu.read_fixed().unwrap();
             let _ = imu.read_temperature_c().unwrap();
         }
     });
     assert_eq!(count, 0, "steady-state QMI8658 reads allocated");
+}
+
+#[test]
+fn read_fixed_scales_all_axes_and_temperature_without_floats() {
+    // 14 contiguous bytes from TEMP_L (0x33..=0x40):
+    // temp = -10.5 C = -2688 = 0xF580 (LE: [0x80, 0xF5])
+    // accel @ ±8g (4096 LSB/g): [+4096, -2048, 0] -> [+1000, -500, 0] mg
+    // gyro @ ±512dps (64 LSB/dps): [+64, -128, +32] -> [+1000, -2000, +500] mdps
+    let mut payload = [0u8; 14];
+    payload[0..2].copy_from_slice(&(-2688_i16).to_le_bytes());
+    payload[2..4].copy_from_slice(&4096_i16.to_le_bytes());
+    payload[4..6].copy_from_slice(&(-2048_i16).to_le_bytes());
+    payload[6..8].copy_from_slice(&0_i16.to_le_bytes());
+    payload[8..10].copy_from_slice(&64_i16.to_le_bytes());
+    payload[10..12].copy_from_slice(&(-128_i16).to_le_bytes());
+    payload[12..14].copy_from_slice(&32_i16.to_le_bytes());
+
+    let bus = mock_chip(ADDR_HIGH).with_registers(ADDR_HIGH, u16::from(reg::TEMP_L), &payload);
+    let mut imu = Qmi8658::new(bus, ImuConfig::new(ADDR_HIGH)).unwrap();
+    assert_eq!(
+        imu.read_fixed().unwrap(),
+        FixedSample {
+            accel_mg: [1_000, -500, 0],
+            gyro_mdps: [1_000, -2_000, 500],
+            temp_c_x10: -105,
+        }
+    );
+
+    // Extreme i16::MIN values do not overflow at max full-scale ranges (±16g, ±2048dps).
+    let mut extremes = [0u8; 14];
+    extremes[0..2].copy_from_slice(&i16::MIN.to_le_bytes());
+    extremes[2..4].copy_from_slice(&i16::MIN.to_le_bytes());
+    extremes[8..10].copy_from_slice(&i16::MIN.to_le_bytes());
+    let bus2 = mock_chip(ADDR_HIGH).with_registers(ADDR_HIGH, u16::from(reg::TEMP_L), &extremes);
+    let cfg2 = ImuConfig::new(ADDR_HIGH)
+        .with_accel(AccelRange::G16, Odr::Hz250)
+        .with_gyro(GyroRange::Dps2048, Odr::Hz250);
+    let mut imu2 = Qmi8658::new(bus2, cfg2).unwrap();
+    let fixed = imu2.read_fixed().unwrap();
+    assert_eq!(fixed.accel_mg[0], -16_000);
+    assert_eq!(fixed.gyro_mdps[0], -2_048_000);
+    assert_eq!(fixed.temp_c_x10, -1_280);
 }
