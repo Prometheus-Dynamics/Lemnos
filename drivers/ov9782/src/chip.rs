@@ -11,7 +11,7 @@ use lemnos_contract_camera_sensor::{
 };
 use lemnos_core::{Result, Status, status_of};
 use lemnos_hal::ErrorKind;
-use lemnos_hal::i2c::I2c;
+use lemnos_hal::i2c::{Error as I2cError, I2c};
 
 /// The 7-bit I2C address of the sensor at its default SCCB id.
 pub const DEFAULT_ADDRESS: u8 = 0x60;
@@ -495,6 +495,106 @@ impl ModeEntry {
             frame_offset_ps,
         }
     }
+
+    /// Frame period in system clocks: `(frame_length - 1) * HTS + GLOBAL_LINE_DEFAULT`.
+    pub const fn frame_period_clks(&self, frame_length: u32, continuous_clock: bool) -> u64 {
+        let hts = line_length(continuous_clock) as u64;
+        (frame_length.saturating_sub(1) as u64) * hts + GLOBAL_LINE_DEFAULT
+    }
+
+    /// Pure-integer frame rate in tenths of a hertz (`Hz * 10`, e.g. `1206` = `120.6 fps`) at
+    /// `frame_length` lines (returns `0` if `frame_length == 0`).
+    pub const fn frame_rate_hz_x10(&self, frame_length: u32, continuous_clock: bool) -> u32 {
+        if frame_length == 0 {
+            return 0;
+        }
+        let period = self.frame_period_clks(frame_length, continuous_clock);
+        let num = self.depth.sys_clk_hz * 10;
+        let hz_x10 = num.saturating_add(period / 2) / period;
+        if hz_x10 > u32::MAX as u64 {
+            u32::MAX
+        } else {
+            hz_x10 as u32
+        }
+    }
+
+    /// Maximum achievable frame rate in tenths of a hertz (`Hz * 10`) at `frame_length_min()`.
+    pub const fn max_fps_x10(&self, continuous_clock: bool) -> u32 {
+        self.frame_rate_hz_x10(self.frame_length_min(), continuous_clock)
+    }
+
+    /// Pure-integer frame length (lines) needed to hit `fps_x10` (`Hz * 10`), rounded to the
+    /// nearest line and clamped to `[frame_length_min(), frame_length_max()]`. Returns `None` if
+    /// `fps_x10 == 0`.
+    pub const fn frame_length_for_fps_x10(
+        &self,
+        fps_x10: u32,
+        continuous_clock: bool,
+    ) -> Option<u32> {
+        if fps_x10 == 0 {
+            return None;
+        }
+        let hts = line_length(continuous_clock) as u64;
+        let num = self.depth.sys_clk_hz * 10;
+        let target_clks = num.saturating_add(fps_x10 as u64 / 2) / (fps_x10 as u64);
+        let lines = if target_clks <= GLOBAL_LINE_DEFAULT {
+            1
+        } else {
+            1 + (target_clks - GLOBAL_LINE_DEFAULT).saturating_add(hts / 2) / hts
+        };
+        let min = self.frame_length_min() as u64;
+        let max = self.frame_length_max() as u64;
+        if lines < min {
+            Some(min as u32)
+        } else if lines > max {
+            Some(max as u32)
+        } else {
+            Some(lines as u32)
+        }
+    }
+
+    /// Pure-integer conversion from exposure time in microseconds to OV9782 raw exposure units
+    /// (sixteenths of a line, clamped to `>= EXPOSURE_MIN`).
+    pub const fn exposure_us_to_raw(&self, exposure_us: u32, continuous_clock: bool) -> u32 {
+        let hts = line_length(continuous_clock) as u128;
+        let denom = 1_000_000u128 * hts;
+        let num = (exposure_us as u128) * (self.depth.sys_clk_hz as u128) * 16;
+        let raw = num.saturating_add(denom / 2) / denom;
+        if raw < EXPOSURE_MIN as u128 {
+            EXPOSURE_MIN
+        } else if raw > 0x000F_FFFF {
+            0x000F_FFFF
+        } else {
+            raw as u32
+        }
+    }
+
+    /// Pure-integer conversion from OV9782 raw exposure units (sixteenths of a line) to
+    /// microseconds.
+    pub const fn raw_to_exposure_us(&self, raw: u32, continuous_clock: bool) -> u32 {
+        let hts = line_length(continuous_clock) as u128;
+        let denom = 16u128 * (self.depth.sys_clk_hz as u128);
+        let num = (raw as u128) * hts * 1_000_000;
+        let us = num.saturating_add(denom / 2) / denom;
+        if us > u32::MAX as u128 {
+            u32::MAX
+        } else {
+            us as u32
+        }
+    }
+}
+
+/// Converts a Q8.8 fixed-point gain (`256` = `1.0x`, `512` = `2.0x`) to the OV9782 linear Q4.4
+/// analogue gain code (`0x10..=0xFF`, where `0x10` = `1.0x`).
+pub const fn gain_q8_to_code(gain_q8: u16) -> u8 {
+    let code = (gain_q8 as u32 + 8) >> 4;
+    if code < ANALOGUE_GAIN_RANGE.min {
+        ANALOGUE_GAIN_RANGE.min as u8
+    } else if code > ANALOGUE_GAIN_RANGE.max {
+        ANALOGUE_GAIN_RANGE.max as u8
+    } else {
+        code as u8
+    }
 }
 
 /// The sensor as a whole.
@@ -515,7 +615,337 @@ pub const fn exposure_max(frame_length: u32) -> u32 {
 
 /// The one way to write a register: 16-bit address, one data byte, one transaction. Refuses
 /// [`OTP_PROGRAM`] so no sequence, table or future caller can reach it.
-pub fn write<B: I2c<Error = ErrorKind>>(
+pub fn write<B: I2c>(bus: &mut B, address: u8, register: u16, value: u8) -> Result<()> {
+    if register == OTP_PROGRAM {
+        return Err(Status::NOT_PERMITTED);
+    }
+    let [high, low] = register.to_be_bytes();
+    bus.write(address, &[high, low, value]).map_err(i2c_status)
+}
+
+/// Reads two consecutive registers, most significant first.
+/// The bind's one ID read: the chip ID register, or the bus fault's kind. Nothing is written.
+pub fn read_id<B: I2c>(bus: &mut B, address: u8) -> core::result::Result<u16, ErrorKind> {
+    let mut value = [0; 2];
+    bus.write_read(address, &CHIP_ID.to_be_bytes(), &mut value)
+        .map_err(|err| ErrorKind::from_i2c(err.kind()))?;
+    Ok(u16::from_be_bytes(value))
+}
+
+pub fn read_u16<B: I2c>(bus: &mut B, address: u8, register: u16) -> Result<u16> {
+    let mut value = [0; 2];
+    bus.write_read(address, &register.to_be_bytes(), &mut value)
+        .map_err(i2c_status)?;
+    Ok(u16::from_be_bytes(value))
+}
+
+fn i2c_status<E: I2cError>(err: E) -> Status {
+    status_of(ErrorKind::from_i2c(err.kind()))
+}
+
+/// Standalone `#![no_std]` OV9782 global-shutter camera driver owning an `embedded-hal` I2C bus
+/// (blocking or async).
+///
+/// Shares the exact verified register tables, mode descriptors, and `OTP_PROGRAM` write guard
+/// with the `lemnosd` daemon driver in the crate root.
+#[derive(Debug)]
+pub struct Ov9782I2c<B> {
+    bus: B,
+    address: u8,
+    continuous_clock: bool,
+    mode_index: Option<usize>,
+    frame_length: u32,
+    exposure: u32,
+    analogue_gain: u8,
+    flip_horizontal: bool,
+    flip_vertical: bool,
+    test_pattern: u8,
+}
+
+impl<B> Ov9782I2c<B> {
+    /// Creates a driver on `bus` at 7-bit `address` (`0x08..=0x77`, default [`DEFAULT_ADDRESS`]
+    /// = `0x60`) without touching hardware yet.
+    pub fn new(bus: B, address: u8, continuous_clock: bool) -> Result<Self> {
+        if !(0x08..=0x77).contains(&address) {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+        Ok(Self {
+            bus,
+            address,
+            continuous_clock,
+            mode_index: None,
+            frame_length: 0,
+            exposure: DEFAULT_EXPOSURE_LINES << EXPOSURE_FRACTION_BITS,
+            analogue_gain: ANALOGUE_GAIN_RANGE.unity as u8,
+            flip_horizontal: false,
+            flip_vertical: false,
+            test_pattern: 0,
+        })
+    }
+
+    /// Configured 7-bit I2C address.
+    pub const fn address(&self) -> u8 {
+        self.address
+    }
+
+    /// Whether continuous MIPI clock mode is configured.
+    pub const fn continuous_clock(&self) -> bool {
+        self.continuous_clock
+    }
+
+    /// Currently configured mode entry, if [`configure_mode`](Self::configure_mode) has run.
+    pub fn mode(&self) -> Option<&'static ModeEntry> {
+        self.mode_index.map(|i| &MODES[i])
+    }
+
+    /// Active frame length in lines (`0` before `configure_mode`).
+    pub const fn frame_length(&self) -> u32 {
+        self.frame_length
+    }
+
+    /// Pure-integer active frame rate in tenths of a hertz (`Hz * 10`), if a mode is configured.
+    pub fn frame_rate_hz_x10(&self) -> Option<u32> {
+        self.mode()
+            .map(|m| m.frame_rate_hz_x10(self.frame_length, self.continuous_clock))
+    }
+
+    /// Borrows the underlying I2C bus.
+    pub fn bus(&self) -> &B {
+        &self.bus
+    }
+
+    /// Mutably borrows the underlying I2C bus.
+    pub fn bus_mut(&mut self) -> &mut B {
+        &mut self.bus
+    }
+
+    /// Consumes the driver and returns the underlying I2C bus.
+    pub fn release(self) -> B {
+        self.bus
+    }
+
+    fn format_regs(&self, entry: &ModeEntry) -> (u8, u8) {
+        let bit = |on: bool| if on { FLIP_BIT } else { 0 };
+        (
+            entry.window.format1 | bit(self.flip_vertical),
+            entry.window.format2 | bit(self.flip_horizontal),
+        )
+    }
+
+    fn pattern_reg(pattern: u8) -> Result<u8> {
+        if pattern == 0 {
+            Ok(0)
+        } else {
+            TEST_PATTERNS
+                .get(usize::from(pattern - 1))
+                .copied()
+                .ok_or(Status::INVALID_ARGUMENT)
+        }
+    }
+}
+
+impl<B: I2c> Ov9782I2c<B> {
+    /// Non-destructively verifies that the chip ID is in [`CHIP_IDS`] (`0x9782` or `0x9281`).
+    pub fn probe(&mut self) -> Result<u16> {
+        let id = read_u16(&mut self.bus, self.address, CHIP_ID)?;
+        if !CHIP_IDS.contains(&id) {
+            return Err(Status::NO_DEVICE);
+        }
+        Ok(id)
+    }
+
+    /// Probes the sensor, puts it in standby, programs `MODES[mode_index]`, and leaves it in
+    /// standby ready for [`stream_on`](Self::stream_on).
+    pub fn configure_mode(&mut self, mode_index: usize) -> Result<&'static ModeEntry> {
+        let entry = MODES.get(mode_index).ok_or(Status::NOT_FOUND)?;
+        self.probe()?;
+
+        let frame_length = entry.frame_length_default();
+        let exposure = (DEFAULT_EXPOSURE_LINES << EXPOSURE_FRACTION_BITS)
+            .clamp(EXPOSURE_MIN, exposure_max(frame_length));
+        let gain = ANALOGUE_GAIN_RANGE.unity as u8;
+
+        self.write_reg(MODE_SELECT, STANDBY)?;
+        self.write_reg(
+            MIPI_CTRL00,
+            if self.continuous_clock {
+                0
+            } else {
+                GATED_CLOCK
+            },
+        )?;
+        for &(register, value) in COMMON {
+            self.write_reg(register, value)?;
+        }
+
+        self.write_reg(PLL2_MULTIPLIER, entry.depth.pll2_multiplier)?;
+        self.write_reg(ANA_CORE_2, entry.depth.ana_core_2)?;
+
+        let w = &entry.window;
+        self.write_reg(0x3778, w.analog)?;
+        self.write_multi(0x3800, w.array[0].into(), 2)?;
+        self.write_multi(0x3802, w.array[1].into(), 2)?;
+        self.write_multi(0x3804, w.array[2].into(), 2)?;
+        self.write_multi(0x3806, w.array[3].into(), 2)?;
+        self.write_multi(0x3808, w.width.into(), 2)?;
+        self.write_multi(0x380a, w.height.into(), 2)?;
+        self.write_multi(0x3810, w.offset.0.into(), 2)?;
+        self.write_multi(0x3812, w.offset.1.into(), 2)?;
+        self.write_reg(0x3814, w.x_inc)?;
+        self.write_reg(0x3815, w.y_inc)?;
+        let (f1, f2) = self.format_regs(entry);
+        self.write_reg(FORMAT1, f1)?;
+        self.write_reg(FORMAT2, f2)?;
+        self.write_reg(DIGITAL_BINNING, w.digital_binning)?;
+        self.write_reg(0x4003, w.blc.target)?;
+        self.write_reg(0x4008, w.blc.up.0)?;
+        self.write_reg(0x4009, w.blc.up.1)?;
+        self.write_reg(0x400c, w.blc.down.0)?;
+        self.write_reg(0x400d, w.blc.down.1)?;
+        self.write_reg(0x4507, w.blc.read_4507)?;
+        self.write_reg(0x4509, w.blc.read_4509)?;
+
+        self.write_multi(LINE_LENGTH, line_length(self.continuous_clock), 2)?;
+        self.write_multi(FRAME_LENGTH, frame_length, 2)?;
+        self.write_multi(EXPOSURE, exposure, 3)?;
+        self.write_reg(ANALOGUE_GAIN, gain)?;
+        self.write_reg(FRAME_OFF_COUNT, FIRST_FRAMES_MASKED)?;
+        let pat = Self::pattern_reg(self.test_pattern)?;
+        self.write_reg(TEST_PATTERN, pat)?;
+
+        self.mode_index = Some(mode_index);
+        self.frame_length = frame_length;
+        self.exposure = exposure;
+        self.analogue_gain = gain;
+        Ok(entry)
+    }
+
+    /// Starts global-shutter streaming (`MODE_SELECT = STREAMING`).
+    pub fn stream_on(&mut self) -> Result<()> {
+        self.write_reg(MODE_SELECT, STREAMING)
+    }
+
+    /// Stops streaming (`MODE_SELECT = STANDBY`).
+    pub fn stream_off(&mut self) -> Result<()> {
+        self.write_reg(MODE_SELECT, STANDBY)
+    }
+
+    /// Sets raw exposure in sixteenths of a line, clamped to `[EXPOSURE_MIN, exposure_max(vts)]`.
+    pub fn set_exposure_raw(&mut self, raw: u32) -> Result<u32> {
+        let _ = self.mode().ok_or(Status::FAILED_PRECONDITION)?;
+        let clamped = raw.clamp(EXPOSURE_MIN, exposure_max(self.frame_length));
+        self.write_multi(EXPOSURE, clamped, 3)?;
+        self.exposure = clamped;
+        Ok(clamped)
+    }
+
+    /// Sets exposure in microseconds using pure integer math, returning the programmed raw
+    /// sixteenths-of-a-line value.
+    pub fn set_exposure_us(&mut self, exposure_us: u32) -> Result<u32> {
+        let entry = self.mode().ok_or(Status::FAILED_PRECONDITION)?;
+        let raw = entry.exposure_us_to_raw(exposure_us, self.continuous_clock);
+        self.set_exposure_raw(raw)
+    }
+
+    /// Sets linear Q4.4 analogue gain code (`0x10..=0xFF`, clamped).
+    pub fn set_gain_code(&mut self, code: u8) -> Result<u8> {
+        let clamped = code.clamp(ANALOGUE_GAIN_RANGE.min as u8, ANALOGUE_GAIN_RANGE.max as u8);
+        self.write_reg(ANALOGUE_GAIN, clamped)?;
+        self.analogue_gain = clamped;
+        Ok(clamped)
+    }
+
+    /// Sets analogue gain from Q8.8 fixed-point (`256` = `1.0x`), returning the programmed code.
+    pub fn set_gain_q8(&mut self, gain_q8: u16) -> Result<u8> {
+        self.set_gain_code(gain_q8_to_code(gain_q8))
+    }
+
+    /// Sets frame length (`VTS`) clamped to the active mode's bounds, pulling exposure in first if
+    /// the frame is shortening so exposure never exceeds `frame_length - EXPOSURE_MARGIN`.
+    pub fn set_frame_length(&mut self, lines: u32) -> Result<u32> {
+        let entry = self.mode().ok_or(Status::FAILED_PRECONDITION)?;
+        let applied = lines.clamp(entry.frame_length_min(), entry.frame_length_max());
+        let max_exp = exposure_max(applied);
+        if self.exposure > max_exp {
+            self.write_multi(EXPOSURE, max_exp, 3)?;
+            self.exposure = max_exp;
+        }
+        self.write_multi(FRAME_LENGTH, applied, 2)?;
+        self.frame_length = applied;
+        Ok(applied)
+    }
+
+    /// Programs frame length to match `fps_x10` (`Hz * 10`), returning the achieved `Hz * 10`.
+    pub fn set_frame_rate_hz_x10(&mut self, fps_x10: u32) -> Result<u32> {
+        let entry = self.mode().ok_or(Status::FAILED_PRECONDITION)?;
+        let lines = entry
+            .frame_length_for_fps_x10(fps_x10, self.continuous_clock)
+            .ok_or(Status::INVALID_ARGUMENT)?;
+        let applied = self.set_frame_length(lines)?;
+        Ok(entry.frame_rate_hz_x10(applied, self.continuous_clock))
+    }
+
+    /// Atomically updates exposure (raw sixteenths-of-a-line) and gain code under OV9782 Group 0
+    /// hold (`GROUP_HOLD_START` -> writes -> `GROUP_HOLD_END` -> `GROUP_LAUNCH`) so both latch on
+    /// the exact same global-shutter frame.
+    pub fn set_exposure_gain_atomic(
+        &mut self,
+        exposure_raw: u32,
+        gain_code: u8,
+    ) -> Result<(u32, u8)> {
+        let _ = self.mode().ok_or(Status::FAILED_PRECONDITION)?;
+        let exp = exposure_raw.clamp(EXPOSURE_MIN, exposure_max(self.frame_length));
+        let gain = gain_code.clamp(ANALOGUE_GAIN_RANGE.min as u8, ANALOGUE_GAIN_RANGE.max as u8);
+        self.write_reg(GROUP_ACCESS, GROUP_HOLD_START)?;
+        let body = self
+            .write_multi(EXPOSURE, exp, 3)
+            .and_then(|()| self.write_reg(ANALOGUE_GAIN, gain))
+            .and_then(|()| self.write_reg(GROUP_ACCESS, GROUP_HOLD_END));
+        if let Err(err) = body {
+            let _ = self.write_reg(GROUP_ACCESS, GROUP_HOLD_END);
+            return Err(err);
+        }
+        self.write_reg(GROUP_ACCESS, GROUP_LAUNCH)?;
+        self.exposure = exp;
+        self.analogue_gain = gain;
+        Ok((exp, gain))
+    }
+
+    /// Updates horizontal mirror and vertical flip in `FORMAT1` / `FORMAT2`.
+    pub fn set_flips(&mut self, horizontal: bool, vertical: bool) -> Result<()> {
+        let entry = self.mode().ok_or(Status::FAILED_PRECONDITION)?;
+        self.flip_horizontal = horizontal;
+        self.flip_vertical = vertical;
+        let (f1, f2) = self.format_regs(entry);
+        self.write_reg(FORMAT1, f1)?;
+        self.write_reg(FORMAT2, f2)
+    }
+
+    /// Selects test pattern `0` (disabled) or `1..=7` ([`TEST_PATTERNS`]).
+    pub fn set_test_pattern(&mut self, pattern: u8) -> Result<()> {
+        let reg_val = Self::pattern_reg(pattern)?;
+        self.write_reg(TEST_PATTERN, reg_val)?;
+        self.test_pattern = pattern;
+        Ok(())
+    }
+
+    /// Writes one register via [`write`] (refuses [`OTP_PROGRAM`]).
+    pub fn write_reg(&mut self, register: u16, value: u8) -> Result<()> {
+        write(&mut self.bus, self.address, register, value)
+    }
+
+    fn write_multi(&mut self, register: u16, value: u32, count: u16) -> Result<()> {
+        for offset in 0..count {
+            let shift = 8 * u32::from(count - 1 - offset);
+            self.write_reg(register + offset, (value >> shift) as u8)?;
+        }
+        Ok(())
+    }
+}
+
+/// Async twin of [`write`] (refuses [`OTP_PROGRAM`]).
+#[cfg(feature = "async")]
+pub async fn write_async<B: lemnos_hal::asynch::i2c::I2c>(
     bus: &mut B,
     address: u8,
     register: u16,
@@ -525,23 +955,226 @@ pub fn write<B: I2c<Error = ErrorKind>>(
         return Err(Status::NOT_PERMITTED);
     }
     let [high, low] = register.to_be_bytes();
-    bus.write(address, &[high, low, value]).map_err(status_of)
+    bus.write(address, &[high, low, value])
+        .await
+        .map_err(i2c_status)
 }
 
-/// Reads two consecutive registers, most significant first.
-/// The bind's one ID read: the chip ID register, or the bus fault's kind. Nothing is written.
-pub fn read_id<B: I2c<Error = ErrorKind>>(
+/// Async twin of [`read_u16`].
+#[cfg(feature = "async")]
+pub async fn read_u16_async<B: lemnos_hal::asynch::i2c::I2c>(
     bus: &mut B,
     address: u8,
-) -> core::result::Result<u16, ErrorKind> {
+    register: u16,
+) -> Result<u16> {
     let mut value = [0; 2];
-    bus.write_read(address, &CHIP_ID.to_be_bytes(), &mut value)?;
+    bus.write_read(address, &register.to_be_bytes(), &mut value)
+        .await
+        .map_err(i2c_status)?;
     Ok(u16::from_be_bytes(value))
 }
 
-pub fn read_u16<B: I2c<Error = ErrorKind>>(bus: &mut B, address: u8, register: u16) -> Result<u16> {
-    let mut value = [0; 2];
-    bus.write_read(address, &register.to_be_bytes(), &mut value)
-        .map_err(status_of)?;
-    Ok(u16::from_be_bytes(value))
+#[cfg(feature = "async")]
+impl<B: lemnos_hal::asynch::i2c::I2c> Ov9782I2c<B> {
+    /// Async twin of [`probe`](Self::probe).
+    pub async fn probe_async(&mut self) -> Result<u16> {
+        let id = read_u16_async(&mut self.bus, self.address, CHIP_ID).await?;
+        if !CHIP_IDS.contains(&id) {
+            return Err(Status::NO_DEVICE);
+        }
+        Ok(id)
+    }
+
+    /// Async twin of [`configure_mode`](Self::configure_mode).
+    pub async fn configure_mode_async(&mut self, mode_index: usize) -> Result<&'static ModeEntry> {
+        let entry = MODES.get(mode_index).ok_or(Status::NOT_FOUND)?;
+        self.probe_async().await?;
+
+        let frame_length = entry.frame_length_default();
+        let exposure = (DEFAULT_EXPOSURE_LINES << EXPOSURE_FRACTION_BITS)
+            .clamp(EXPOSURE_MIN, exposure_max(frame_length));
+        let gain = ANALOGUE_GAIN_RANGE.unity as u8;
+
+        self.write_reg_async(MODE_SELECT, STANDBY).await?;
+        self.write_reg_async(
+            MIPI_CTRL00,
+            if self.continuous_clock {
+                0
+            } else {
+                GATED_CLOCK
+            },
+        )
+        .await?;
+        for &(register, value) in COMMON {
+            self.write_reg_async(register, value).await?;
+        }
+
+        self.write_reg_async(PLL2_MULTIPLIER, entry.depth.pll2_multiplier)
+            .await?;
+        self.write_reg_async(ANA_CORE_2, entry.depth.ana_core_2)
+            .await?;
+
+        let w = &entry.window;
+        self.write_reg_async(0x3778, w.analog).await?;
+        self.write_multi_async(0x3800, w.array[0].into(), 2).await?;
+        self.write_multi_async(0x3802, w.array[1].into(), 2).await?;
+        self.write_multi_async(0x3804, w.array[2].into(), 2).await?;
+        self.write_multi_async(0x3806, w.array[3].into(), 2).await?;
+        self.write_multi_async(0x3808, w.width.into(), 2).await?;
+        self.write_multi_async(0x380a, w.height.into(), 2).await?;
+        self.write_multi_async(0x3810, w.offset.0.into(), 2).await?;
+        self.write_multi_async(0x3812, w.offset.1.into(), 2).await?;
+        self.write_reg_async(0x3814, w.x_inc).await?;
+        self.write_reg_async(0x3815, w.y_inc).await?;
+        let (f1, f2) = self.format_regs(entry);
+        self.write_reg_async(FORMAT1, f1).await?;
+        self.write_reg_async(FORMAT2, f2).await?;
+        self.write_reg_async(DIGITAL_BINNING, w.digital_binning)
+            .await?;
+        self.write_reg_async(0x4003, w.blc.target).await?;
+        self.write_reg_async(0x4008, w.blc.up.0).await?;
+        self.write_reg_async(0x4009, w.blc.up.1).await?;
+        self.write_reg_async(0x400c, w.blc.down.0).await?;
+        self.write_reg_async(0x400d, w.blc.down.1).await?;
+        self.write_reg_async(0x4507, w.blc.read_4507).await?;
+        self.write_reg_async(0x4509, w.blc.read_4509).await?;
+
+        self.write_multi_async(LINE_LENGTH, line_length(self.continuous_clock), 2)
+            .await?;
+        self.write_multi_async(FRAME_LENGTH, frame_length, 2)
+            .await?;
+        self.write_multi_async(EXPOSURE, exposure, 3).await?;
+        self.write_reg_async(ANALOGUE_GAIN, gain).await?;
+        self.write_reg_async(FRAME_OFF_COUNT, FIRST_FRAMES_MASKED)
+            .await?;
+        let pat = Self::pattern_reg(self.test_pattern)?;
+        self.write_reg_async(TEST_PATTERN, pat).await?;
+
+        self.mode_index = Some(mode_index);
+        self.frame_length = frame_length;
+        self.exposure = exposure;
+        self.analogue_gain = gain;
+        Ok(entry)
+    }
+
+    /// Async twin of [`stream_on`](Self::stream_on).
+    pub async fn stream_on_async(&mut self) -> Result<()> {
+        self.write_reg_async(MODE_SELECT, STREAMING).await
+    }
+
+    /// Async twin of [`stream_off`](Self::stream_off).
+    pub async fn stream_off_async(&mut self) -> Result<()> {
+        self.write_reg_async(MODE_SELECT, STANDBY).await
+    }
+
+    /// Async twin of [`set_exposure_raw`](Self::set_exposure_raw).
+    pub async fn set_exposure_raw_async(&mut self, raw: u32) -> Result<u32> {
+        let _ = self.mode().ok_or(Status::FAILED_PRECONDITION)?;
+        let clamped = raw.clamp(EXPOSURE_MIN, exposure_max(self.frame_length));
+        self.write_multi_async(EXPOSURE, clamped, 3).await?;
+        self.exposure = clamped;
+        Ok(clamped)
+    }
+
+    /// Async twin of [`set_exposure_us`](Self::set_exposure_us).
+    pub async fn set_exposure_us_async(&mut self, exposure_us: u32) -> Result<u32> {
+        let entry = self.mode().ok_or(Status::FAILED_PRECONDITION)?;
+        let raw = entry.exposure_us_to_raw(exposure_us, self.continuous_clock);
+        self.set_exposure_raw_async(raw).await
+    }
+
+    /// Async twin of [`set_gain_code`](Self::set_gain_code).
+    pub async fn set_gain_code_async(&mut self, code: u8) -> Result<u8> {
+        let clamped = code.clamp(ANALOGUE_GAIN_RANGE.min as u8, ANALOGUE_GAIN_RANGE.max as u8);
+        self.write_reg_async(ANALOGUE_GAIN, clamped).await?;
+        self.analogue_gain = clamped;
+        Ok(clamped)
+    }
+
+    /// Async twin of [`set_gain_q8`](Self::set_gain_q8).
+    pub async fn set_gain_q8_async(&mut self, gain_q8: u16) -> Result<u8> {
+        self.set_gain_code_async(gain_q8_to_code(gain_q8)).await
+    }
+
+    /// Async twin of [`set_frame_length`](Self::set_frame_length).
+    pub async fn set_frame_length_async(&mut self, lines: u32) -> Result<u32> {
+        let entry = self.mode().ok_or(Status::FAILED_PRECONDITION)?;
+        let applied = lines.clamp(entry.frame_length_min(), entry.frame_length_max());
+        let max_exp = exposure_max(applied);
+        if self.exposure > max_exp {
+            self.write_multi_async(EXPOSURE, max_exp, 3).await?;
+            self.exposure = max_exp;
+        }
+        self.write_multi_async(FRAME_LENGTH, applied, 2).await?;
+        self.frame_length = applied;
+        Ok(applied)
+    }
+
+    /// Async twin of [`set_frame_rate_hz_x10`](Self::set_frame_rate_hz_x10).
+    pub async fn set_frame_rate_hz_x10_async(&mut self, fps_x10: u32) -> Result<u32> {
+        let entry = self.mode().ok_or(Status::FAILED_PRECONDITION)?;
+        let lines = entry
+            .frame_length_for_fps_x10(fps_x10, self.continuous_clock)
+            .ok_or(Status::INVALID_ARGUMENT)?;
+        let applied = self.set_frame_length_async(lines).await?;
+        Ok(entry.frame_rate_hz_x10(applied, self.continuous_clock))
+    }
+
+    /// Async twin of [`set_exposure_gain_atomic`](Self::set_exposure_gain_atomic).
+    pub async fn set_exposure_gain_atomic_async(
+        &mut self,
+        exposure_raw: u32,
+        gain_code: u8,
+    ) -> Result<(u32, u8)> {
+        let _ = self.mode().ok_or(Status::FAILED_PRECONDITION)?;
+        let exp = exposure_raw.clamp(EXPOSURE_MIN, exposure_max(self.frame_length));
+        let gain = gain_code.clamp(ANALOGUE_GAIN_RANGE.min as u8, ANALOGUE_GAIN_RANGE.max as u8);
+        self.write_reg_async(GROUP_ACCESS, GROUP_HOLD_START).await?;
+        let res = async {
+            self.write_multi_async(EXPOSURE, exp, 3).await?;
+            self.write_reg_async(ANALOGUE_GAIN, gain).await?;
+            self.write_reg_async(GROUP_ACCESS, GROUP_HOLD_END).await
+        }
+        .await;
+        if let Err(err) = res {
+            let _ = self.write_reg_async(GROUP_ACCESS, GROUP_HOLD_END).await;
+            return Err(err);
+        }
+        self.write_reg_async(GROUP_ACCESS, GROUP_LAUNCH).await?;
+        self.exposure = exp;
+        self.analogue_gain = gain;
+        Ok((exp, gain))
+    }
+
+    /// Async twin of [`set_flips`](Self::set_flips).
+    pub async fn set_flips_async(&mut self, horizontal: bool, vertical: bool) -> Result<()> {
+        let entry = self.mode().ok_or(Status::FAILED_PRECONDITION)?;
+        self.flip_horizontal = horizontal;
+        self.flip_vertical = vertical;
+        let (f1, f2) = self.format_regs(entry);
+        self.write_reg_async(FORMAT1, f1).await?;
+        self.write_reg_async(FORMAT2, f2).await
+    }
+
+    /// Async twin of [`set_test_pattern`](Self::set_test_pattern).
+    pub async fn set_test_pattern_async(&mut self, pattern: u8) -> Result<()> {
+        let reg_val = Self::pattern_reg(pattern)?;
+        self.write_reg_async(TEST_PATTERN, reg_val).await?;
+        self.test_pattern = pattern;
+        Ok(())
+    }
+
+    /// Async twin of [`write_reg`](Self::write_reg).
+    pub async fn write_reg_async(&mut self, register: u16, value: u8) -> Result<()> {
+        write_async(&mut self.bus, self.address, register, value).await
+    }
+
+    async fn write_multi_async(&mut self, register: u16, value: u32, count: u16) -> Result<()> {
+        for offset in 0..count {
+            let shift = 8 * u32::from(count - 1 - offset);
+            self.write_reg_async(register + offset, (value >> shift) as u8)
+                .await?;
+        }
+        Ok(())
+    }
 }

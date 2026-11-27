@@ -2011,6 +2011,7 @@ dependencies = [
  "lemnos-contract-camera-sensor",
  "lemnos-core",
  "lemnos-hal",
+ "lemnos-measure",
  "lemnos-wire",
 ]
 
