@@ -1136,6 +1136,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "lemnos-contract-adc"
+version = "2.0.1-dev"
+dependencies = [
+ "lemnos-core",
+]
+
+[[package]]
 name = "lemnos-contract-audio-codec"
 version = "2.0.1-dev"
 dependencies = [
@@ -1626,6 +1633,16 @@ version = "2.0.1-dev"
 dependencies = [
  "lemnos-linux-sys",
  "libc",
+]
+
+[[package]]
+name = "lemnos-driver-ads1115"
+version = "2.0.1-dev"
+dependencies = [
+ "lemnos-contract-adc",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
 ]
 
 [[package]]
