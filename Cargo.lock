@@ -1385,6 +1385,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "lemnos-contract-touch"
+version = "2.0.1-dev"
+dependencies = [
+ "lemnos-core",
+]
+
+[[package]]
 name = "lemnos-contract-usb-function"
 version = "2.0.1-dev"
 dependencies = [
@@ -1636,6 +1643,7 @@ dependencies = [
 name = "lemnos-driver-ft5x06"
 version = "2.0.1-dev"
 dependencies = [
+ "lemnos-contract-touch",
  "lemnos-core",
  "lemnos-hal",
  "lemnos-measure",
@@ -1709,6 +1717,7 @@ dependencies = [
 name = "lemnos-driver-gt911"
 version = "2.0.1-dev"
 dependencies = [
+ "lemnos-contract-touch",
  "lemnos-core",
  "lemnos-hal",
  "lemnos-measure",

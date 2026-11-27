@@ -18,6 +18,9 @@ use lemnos_core::status_of;
 use lemnos_hal::ErrorKind;
 use lemnos_hal::i2c::I2c;
 
+#[cfg(feature = "async")]
+pub use lemnos_contract_touch::AsyncTouchController;
+pub use lemnos_contract_touch::{TouchController, TouchEvent, TouchSample};
 pub use lemnos_core::{Result, Status};
 
 /// Primary 7-bit I2C address (`INT` held low during reset).
@@ -472,4 +475,41 @@ impl<I: lemnos_hal::asynch::i2c::I2c> Gt911<I> {
 
 fn i2c_status<E: lemnos_hal::i2c::Error>(err: E) -> Status {
     status_of(ErrorKind::from_i2c(err.kind()))
+}
+
+fn to_contract_report(report: TouchReport) -> lemnos_contract_touch::TouchReport {
+    let mut out = lemnos_contract_touch::TouchReport::empty();
+    for p in report.points() {
+        let _ = out.push(TouchSample {
+            id: p.id,
+            event: TouchEvent::Contact,
+            x: p.x,
+            y: p.y,
+            size: p.size,
+        });
+    }
+    out
+}
+
+impl<I: I2c> TouchController for Gt911<I> {
+    fn max_points(&self) -> usize {
+        Gt911::max_points(self)
+    }
+
+    fn poll_touch(&mut self) -> Result<Option<lemnos_contract_touch::TouchReport>> {
+        self.poll().map(|opt| opt.map(to_contract_report))
+    }
+}
+
+#[cfg(feature = "async")]
+impl<I: lemnos_hal::asynch::i2c::I2c> AsyncTouchController for Gt911<I> {
+    fn max_points(&self) -> usize {
+        Gt911::max_points(self)
+    }
+
+    async fn poll_touch_async(&mut self) -> Result<Option<lemnos_contract_touch::TouchReport>> {
+        self.poll_async()
+            .await
+            .map(|opt| opt.map(to_contract_report))
+    }
 }

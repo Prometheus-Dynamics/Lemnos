@@ -12,9 +12,10 @@ workspace = true
 [features]
 default = []
 # Async methods over `embedded-hal-async` (`lemnos_hal::asynch::i2c::I2c`).
-async = []
+async = ["lemnos-contract-touch/async"]
 
 [dependencies]
+lemnos-contract-touch = { path = "../../contracts/touch", default-features = false }
 lemnos-core = { path = "../../engine/core", default-features = false }
 lemnos-hal = { path = "../../engine/hal", default-features = false }
 

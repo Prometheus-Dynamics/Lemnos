@@ -19,6 +19,9 @@ use lemnos_core::status_of;
 use lemnos_hal::ErrorKind;
 use lemnos_hal::i2c::I2c;
 
+#[cfg(feature = "async")]
+pub use lemnos_contract_touch::AsyncTouchController;
+pub use lemnos_contract_touch::{TouchController, TouchSample};
 pub use lemnos_core::{Result, Status};
 
 /// Default 7-bit I2C address of FocalTech FT5x06 / FT6x36 controllers.
@@ -476,6 +479,50 @@ impl<I: lemnos_hal::asynch::i2c::I2c> Ft5x06<I> {
 
 fn i2c_status<E: lemnos_hal::i2c::Error>(err: E) -> Status {
     status_of(ErrorKind::from_i2c(err.kind()))
+}
+
+fn to_contract_event(event: TouchEvent) -> lemnos_contract_touch::TouchEvent {
+    match event {
+        TouchEvent::Down => lemnos_contract_touch::TouchEvent::Down,
+        TouchEvent::Up => lemnos_contract_touch::TouchEvent::Up,
+        TouchEvent::Contact => lemnos_contract_touch::TouchEvent::Contact,
+        TouchEvent::Reserved => lemnos_contract_touch::TouchEvent::Unknown,
+    }
+}
+
+fn to_contract_report(report: TouchReport) -> lemnos_contract_touch::TouchReport {
+    let mut out = lemnos_contract_touch::TouchReport::empty();
+    for p in report.points() {
+        let _ = out.push(TouchSample {
+            id: p.id,
+            event: to_contract_event(p.event),
+            x: p.x,
+            y: p.y,
+            size: u16::from(p.weight),
+        });
+    }
+    out
+}
+
+impl<I: I2c> TouchController for Ft5x06<I> {
+    fn max_points(&self) -> usize {
+        Ft5x06::max_points(self)
+    }
+
+    fn poll_touch(&mut self) -> Result<Option<lemnos_contract_touch::TouchReport>> {
+        self.poll().map(|r| Some(to_contract_report(r)))
+    }
+}
+
+#[cfg(feature = "async")]
+impl<I: lemnos_hal::asynch::i2c::I2c> AsyncTouchController for Ft5x06<I> {
+    fn max_points(&self) -> usize {
+        Ft5x06::max_points(self)
+    }
+
+    async fn poll_touch_async(&mut self) -> Result<Option<lemnos_contract_touch::TouchReport>> {
+        self.poll_async().await.map(|r| Some(to_contract_report(r)))
+    }
 }
 
 #[cfg(test)]

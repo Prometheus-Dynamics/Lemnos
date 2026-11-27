@@ -233,3 +233,31 @@ fn steady_state_polling_allocates_nothing() {
     });
     assert_eq!(count, 0, "steady-state GT911 polling allocated");
 }
+
+#[test]
+fn generic_touch_controller_trait_polls_gt911_without_alloc() {
+    use lemnos_driver_gt911::{TouchController, TouchEvent};
+
+    fn poll_generic<T: TouchController>(dev: &mut T) -> (usize, u16, u16) {
+        let report = dev.poll_touch().unwrap().unwrap();
+        assert_eq!(report.len(), 1);
+        let p = report.points()[0];
+        assert_eq!(p.event, TouchEvent::Contact);
+        (dev.max_points(), p.x, p.y)
+    }
+
+    let pt = encode_point(1, 512, 300, 24);
+    let bus = mock_gt911(ADDR_PRIMARY, 1024, 600)
+        .with_registers(ADDR_PRIMARY, reg::POINT_1, &pt)
+        .with_registers(ADDR_PRIMARY, reg::STATUS, &[0x81]);
+    let mut touch = Gt911::probe(bus.clone()).unwrap();
+    let _ = poll_generic(&mut touch);
+    let _ = bus
+        .clone()
+        .with_registers(ADDR_PRIMARY, reg::STATUS, &[0x81]);
+    bus.set_logging(false);
+
+    let (got, allocs) = allocations(|| poll_generic(&mut touch));
+    assert_eq!(allocs, 0);
+    assert_eq!(got, (GT911_MAX_POINTS, 512, 300));
+}

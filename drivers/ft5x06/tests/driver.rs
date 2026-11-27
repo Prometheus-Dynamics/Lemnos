@@ -178,3 +178,32 @@ fn steady_state_polling_allocates_nothing() {
     assert_eq!(allocs, 0);
     assert_eq!(report.count, 2);
 }
+
+#[test]
+fn generic_touch_controller_trait_polls_ft5x06_without_alloc() {
+    use lemnos_driver_ft5x06::TouchController;
+
+    fn poll_generic<T: TouchController>(dev: &mut T) -> (usize, usize, u16, u16) {
+        let report = dev.poll_touch().unwrap().unwrap();
+        let p = report.points()[0];
+        (dev.max_points(), report.len(), p.x, p.y)
+    }
+
+    let bus = mock_ft5x06(0x55, VENDOR_ID_FOCALTECH);
+    let mut frame = [0u8; 2 + 5 * 6];
+    frame[1] = 2;
+    frame[2..8].copy_from_slice(&encode_point(TouchEvent::Down, 0, 320, 240, 20, 2));
+    frame[8..14].copy_from_slice(&encode_point(TouchEvent::Contact, 1, 640, 480, 30, 3));
+    let _ = bus
+        .clone()
+        .with_registers(DEFAULT_ADDRESS, reg::GEST_ID as u16, &frame);
+
+    let mut touch = Ft5x06::new(bus.clone(), DEFAULT_ADDRESS).unwrap();
+    touch.probe().unwrap();
+    let _ = poll_generic(&mut touch);
+    bus.set_logging(false);
+
+    let (got, allocs) = allocations(|| poll_generic(&mut touch));
+    assert_eq!(allocs, 0);
+    assert_eq!(got, (5, 2, 320, 240));
+}

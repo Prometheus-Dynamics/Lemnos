@@ -80,3 +80,25 @@ fn async_steady_state_poll_allocates_nothing() {
     });
     assert_eq!(allocs, 0);
 }
+
+#[test]
+fn generic_async_touch_controller_trait_polls_gt9271_without_alloc() {
+    use lemnos_driver_gt911::AsyncTouchController;
+
+    async fn poll_generic_async<T: AsyncTouchController>(dev: &mut T) -> (usize, usize) {
+        let report = dev.poll_touch_async().await.unwrap().unwrap();
+        (dev.max_points(), report.len())
+    }
+
+    let bus = mock_gt9271(ADDR_SECONDARY);
+    let mut touch = block_on(Gt911::probe_async(bus.clone())).unwrap();
+    let _ = block_on(poll_generic_async(&mut touch));
+    let _ = bus
+        .clone()
+        .with_registers(ADDR_SECONDARY, reg::STATUS, &[0x81]);
+    bus.set_logging(false);
+
+    let (got, allocs) = allocations(|| block_on(poll_generic_async(&mut touch)));
+    assert_eq!(allocs, 0);
+    assert_eq!(got, (10, 1));
+}
