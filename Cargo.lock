@@ -2504,6 +2504,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "lemnos-driver-pcf8574"
+version = "2.0.1-dev"
+dependencies = [
+ "lemnos-contract-io-expander",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
 name = "lemnos-driver-pisp"
 version = "2.0.1-dev"
 dependencies = [
