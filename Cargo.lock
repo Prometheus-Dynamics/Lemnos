@@ -1215,6 +1215,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "lemnos-contract-dac"
+version = "2.0.1-dev"
+dependencies = [
+ "lemnos-core",
+]
+
+[[package]]
 name = "lemnos-contract-display"
 version = "2.0.1-dev"
 dependencies = [
@@ -2157,6 +2164,16 @@ name = "lemnos-driver-max17048"
 version = "2.0.1-dev"
 dependencies = [
  "lemnos-contract-battery",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-mcp4725"
+version = "2.0.1-dev"
+dependencies = [
+ "lemnos-contract-dac",
  "lemnos-core",
  "lemnos-hal",
  "lemnos-measure",
