@@ -354,6 +354,7 @@ impl<B> St7789<B> {
     }
 
     /// Checks that `pixels` is an even number of bytes and fits within the active window budget.
+    #[inline]
     fn check_pixels(&self, pixels: &[u8]) -> Result<()> {
         if !pixels
             .len()
@@ -384,11 +385,32 @@ impl<B: CommandBus> St7789<B> {
     /// Runs the standard ST7789 initialization sequence (`SWRESET`, `SLPOUT`, `COLMOD=RGB565`,
     /// `MADCTL`, `INVON`/`INVOFF`, `NORON`, `DISPON`).
     pub fn init<D: DelayNs>(&mut self, delay: &mut D) -> Result<()> {
+        self.init_with_setup(delay, false, |_| Ok(()))
+    }
+
+    /// Runs the ST7789 initialization sequence with optional software reset (`skip_swreset`) and a
+    /// pre-`DISPON` hook `setup` (invoked after `SLPOUT`, `COLMOD`, `MADCTL`, and
+    /// `INVON`/`INVOFF`, and before `NORON` + `DISPON`).
+    ///
+    /// Use this when a panel has already been hardware-reset (`skip_swreset = true`) or requires
+    /// glass-specific power, VCOM, gate, porch, or gamma registers before display output turns on.
+    pub fn init_with_setup<D, F>(
+        &mut self,
+        delay: &mut D,
+        skip_swreset: bool,
+        setup: F,
+    ) -> Result<()>
+    where
+        D: DelayNs,
+        F: FnOnce(&mut B) -> core::result::Result<(), B::Error>,
+    {
         self.remaining_bytes = 0;
-        self.bus
-            .write_command(cmd::SWRESET, &[])
-            .map_err(bus_status)?;
-        delay.delay_ms(SWRESET_WAIT_MS);
+        if !skip_swreset {
+            self.bus
+                .write_command(cmd::SWRESET, &[])
+                .map_err(bus_status)?;
+            delay.delay_ms(SWRESET_WAIT_MS);
+        }
 
         self.bus
             .write_command(cmd::SLPOUT, &[])
@@ -408,6 +430,8 @@ impl<B: CommandBus> St7789<B> {
             cmd::INVOFF
         };
         self.bus.write_command(inv_cmd, &[]).map_err(bus_status)?;
+
+        setup(&mut self.bus).map_err(bus_status)?;
 
         self.bus
             .write_command(cmd::NORON, &[])
@@ -531,6 +555,7 @@ impl<B: CommandBus> Display for St7789<B> {
         Ok(())
     }
 
+    #[inline]
     fn write_pixels(&mut self, pixels: &[u8]) -> Result<()> {
         if pixels.is_empty() {
             return Ok(());
@@ -567,12 +592,31 @@ impl<B: lemnos_hal::AsyncCommandBus> St7789<B> {
         &mut self,
         delay: &mut D,
     ) -> Result<()> {
-        self.remaining_bytes = 0;
-        self.bus
-            .write_command(cmd::SWRESET, &[])
+        self.init_with_setup_async(delay, false, async |_| Ok(()))
             .await
-            .map_err(bus_status)?;
-        delay.delay_ms(SWRESET_WAIT_MS).await;
+    }
+
+    /// Runs the ST7789 initialization sequence asynchronously with optional software reset
+    /// (`skip_swreset`) and an async pre-`DISPON` hook `setup` (invoked after `SLPOUT`, `COLMOD`,
+    /// `MADCTL`, and `INVON`/`INVOFF`, and before `NORON` + `DISPON`).
+    pub async fn init_with_setup_async<D, F>(
+        &mut self,
+        delay: &mut D,
+        skip_swreset: bool,
+        setup: F,
+    ) -> Result<()>
+    where
+        D: lemnos_hal::asynch::delay::DelayNs,
+        F: core::ops::AsyncFnOnce(&mut B) -> core::result::Result<(), B::Error>,
+    {
+        self.remaining_bytes = 0;
+        if !skip_swreset {
+            self.bus
+                .write_command(cmd::SWRESET, &[])
+                .await
+                .map_err(bus_status)?;
+            delay.delay_ms(SWRESET_WAIT_MS).await;
+        }
 
         self.bus
             .write_command(cmd::SLPOUT, &[])
@@ -598,6 +642,8 @@ impl<B: lemnos_hal::AsyncCommandBus> St7789<B> {
             .write_command(inv_cmd, &[])
             .await
             .map_err(bus_status)?;
+
+        setup(&mut self.bus).await.map_err(bus_status)?;
 
         self.bus
             .write_command(cmd::NORON, &[])
@@ -703,6 +749,7 @@ impl<B: lemnos_hal::AsyncCommandBus> St7789<B> {
 
     /// Streams pre-encoded `Rgb565Be` pixel bytes into the active window asynchronously (suitable
     /// for DMA ping-pong row transfers).
+    #[inline]
     pub async fn write_pixels_async(&mut self, pixels: &[u8]) -> Result<()> {
         if pixels.is_empty() {
             return Ok(());

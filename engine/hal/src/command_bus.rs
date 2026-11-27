@@ -104,12 +104,20 @@ impl<S: fmt::Debug, D: fmt::Debug> core::error::Error for SpiCommandError<S, D> 
 pub struct SpiCommandBus<SPI, DC> {
     spi: SPI,
     dc: DC,
+    /// Last driven D/C state (`Some(true)` = data, `Some(false)` = command, `None` = unknown).
+    /// Avoids redundant pin writes across consecutive `write_data` chunks during streaming blits;
+    /// cleared on any error or mutable pin access.
+    dc_data: Option<bool>,
 }
 
 impl<SPI, DC> SpiCommandBus<SPI, DC> {
     /// Wraps an SPI device and its data/command output pin (low = command, high = data).
     pub const fn new(spi: SPI, dc: DC) -> Self {
-        Self { spi, dc }
+        Self {
+            spi,
+            dc,
+            dc_data: None,
+        }
     }
 
     /// The underlying SPI device.
@@ -127,8 +135,9 @@ impl<SPI, DC> SpiCommandBus<SPI, DC> {
         &self.dc
     }
 
-    /// The data/command pin, mutably.
+    /// The data/command pin, mutably (invalidates cached D/C state).
     pub fn dc_mut(&mut self) -> &mut DC {
+        self.dc_data = None;
         &mut self.dc
     }
 
@@ -136,27 +145,58 @@ impl<SPI, DC> SpiCommandBus<SPI, DC> {
     pub fn release(self) -> (SPI, DC) {
         (self.spi, self.dc)
     }
+
+    #[inline]
+    fn set_dc<S>(&mut self, data_mode: bool) -> Result<(), SpiCommandError<S, DC::Error>>
+    where
+        DC: OutputPin,
+    {
+        if self.dc_data == Some(data_mode) {
+            return Ok(());
+        }
+        let res = if data_mode {
+            self.dc.set_high()
+        } else {
+            self.dc.set_low()
+        };
+        if let Err(err) = res {
+            self.dc_data = None;
+            return Err(SpiCommandError::pin(err));
+        }
+        self.dc_data = Some(data_mode);
+        Ok(())
+    }
 }
 
 impl<SPI: SpiDevice, DC: OutputPin> CommandBus for SpiCommandBus<SPI, DC> {
     type Error = SpiCommandError<SPI::Error, DC::Error>;
 
     fn write_command(&mut self, command: u8, data: &[u8]) -> Result<(), Self::Error> {
-        self.dc.set_low().map_err(SpiCommandError::pin)?;
-        self.spi.write(&[command]).map_err(SpiCommandError::spi)?;
+        self.set_dc(false)?;
+        if let Err(err) = self.spi.write(&[command]) {
+            self.dc_data = None;
+            return Err(SpiCommandError::spi(err));
+        }
         if !data.is_empty() {
-            self.dc.set_high().map_err(SpiCommandError::pin)?;
-            self.spi.write(data).map_err(SpiCommandError::spi)?;
+            self.set_dc(true)?;
+            if let Err(err) = self.spi.write(data) {
+                self.dc_data = None;
+                return Err(SpiCommandError::spi(err));
+            }
         }
         Ok(())
     }
 
+    #[inline]
     fn write_data(&mut self, data: &[u8]) -> Result<(), Self::Error> {
         if data.is_empty() {
             return Ok(());
         }
-        self.dc.set_high().map_err(SpiCommandError::pin)?;
-        self.spi.write(data).map_err(SpiCommandError::spi)?;
+        self.set_dc(true)?;
+        if let Err(err) = self.spi.write(data) {
+            self.dc_data = None;
+            return Err(SpiCommandError::spi(err));
+        }
         Ok(())
     }
 }
@@ -173,13 +213,20 @@ impl<SPI: SpiDevice, DC: OutputPin> CommandBus for SpiCommandBus<SPI, DC> {
 pub struct AsyncSpiCommandBus<SPI, DC> {
     spi: SPI,
     dc: DC,
+    /// Last driven D/C state; skips redundant pin writes across consecutive DMA `write_data`
+    /// chunks and clears on any error or mutable pin access.
+    dc_data: Option<bool>,
 }
 
 #[cfg(feature = "async")]
 impl<SPI, DC> AsyncSpiCommandBus<SPI, DC> {
     /// Wraps an async SPI device and its data/command output pin (low = command, high = data).
     pub const fn new(spi: SPI, dc: DC) -> Self {
-        Self { spi, dc }
+        Self {
+            spi,
+            dc,
+            dc_data: None,
+        }
     }
 
     /// The underlying async SPI device.
@@ -197,14 +244,36 @@ impl<SPI, DC> AsyncSpiCommandBus<SPI, DC> {
         &self.dc
     }
 
-    /// The data/command pin, mutably.
+    /// The data/command pin, mutably (invalidates cached D/C state).
     pub fn dc_mut(&mut self) -> &mut DC {
+        self.dc_data = None;
         &mut self.dc
     }
 
     /// Gives the SPI device and data/command pin back.
     pub fn release(self) -> (SPI, DC) {
         (self.spi, self.dc)
+    }
+
+    #[inline]
+    fn set_dc<S>(&mut self, data_mode: bool) -> Result<(), SpiCommandError<S, DC::Error>>
+    where
+        DC: OutputPin,
+    {
+        if self.dc_data == Some(data_mode) {
+            return Ok(());
+        }
+        let res = if data_mode {
+            self.dc.set_high()
+        } else {
+            self.dc.set_low()
+        };
+        if let Err(err) = res {
+            self.dc_data = None;
+            return Err(SpiCommandError::pin(err));
+        }
+        self.dc_data = Some(data_mode);
+        Ok(())
     }
 }
 
@@ -242,24 +311,31 @@ impl<SPI: embedded_hal_async::spi::SpiDevice, DC: OutputPin> AsyncCommandBus
     type Error = SpiCommandError<SPI::Error, DC::Error>;
 
     async fn write_command(&mut self, command: u8, data: &[u8]) -> Result<(), Self::Error> {
-        self.dc.set_low().map_err(SpiCommandError::pin)?;
-        self.spi
-            .write(&[command])
-            .await
-            .map_err(SpiCommandError::spi)?;
+        self.set_dc(false)?;
+        if let Err(err) = self.spi.write(&[command]).await {
+            self.dc_data = None;
+            return Err(SpiCommandError::spi(err));
+        }
         if !data.is_empty() {
-            self.dc.set_high().map_err(SpiCommandError::pin)?;
-            self.spi.write(data).await.map_err(SpiCommandError::spi)?;
+            self.set_dc(true)?;
+            if let Err(err) = self.spi.write(data).await {
+                self.dc_data = None;
+                return Err(SpiCommandError::spi(err));
+            }
         }
         Ok(())
     }
 
+    #[inline]
     async fn write_data(&mut self, data: &[u8]) -> Result<(), Self::Error> {
         if data.is_empty() {
             return Ok(());
         }
-        self.dc.set_high().map_err(SpiCommandError::pin)?;
-        self.spi.write(data).await.map_err(SpiCommandError::spi)?;
+        self.set_dc(true)?;
+        if let Err(err) = self.spi.write(data).await {
+            self.dc_data = None;
+            return Err(SpiCommandError::spi(err));
+        }
         Ok(())
     }
 }
@@ -357,6 +433,8 @@ mod tests {
         bus.write_command(0x36, &[0x60]).unwrap();
         bus.write_command(0x2c, &[]).unwrap();
         bus.write_data(&[0xf8, 0x00, 0x07, 0xe0]).unwrap();
+        // Consecutive data chunks skip redundant DC writes on the streaming hot path.
+        bus.write_data(&[0x00, 0x1f]).unwrap();
 
         assert_eq!(
             log.borrow().events,
@@ -369,6 +447,7 @@ mod tests {
                 Event::Write(vec![0x2c]),
                 Event::Dc(true),
                 Event::Write(vec![0xf8, 0x00, 0x07, 0xe0]),
+                Event::Write(vec![0x00, 0x1f]),
             ]
         );
     }
@@ -442,6 +521,8 @@ mod tests {
             bus.write_command(0x2c, &[]).await.unwrap();
             bus.write_data(&[]).await.unwrap();
             bus.write_data(&[0xf8, 0x00]).await.unwrap();
+            // Consecutive DMA data chunks skip redundant DC writes.
+            bus.write_data(&[0x07, 0xe0]).await.unwrap();
         });
         assert_eq!(
             log.borrow().events,
@@ -454,6 +535,7 @@ mod tests {
                 Event::Write(vec![0x2c]),
                 Event::Dc(true),
                 Event::Write(vec![0xf8, 0x00]),
+                Event::Write(vec![0x07, 0xe0]),
             ]
         );
 

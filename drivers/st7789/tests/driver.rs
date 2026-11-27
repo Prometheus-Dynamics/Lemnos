@@ -109,6 +109,54 @@ fn init_and_hard_reset_send_datasheet_sequence() {
 }
 
 #[test]
+fn init_with_setup_skips_swreset_and_injects_regs_before_dispon() {
+    use lemnos_hal::CommandBus;
+
+    let bus = MockCommandBus::new();
+    let cfg = PanelConfig::new(172, 320)
+        .with_offset(34, 0)
+        .with_color_order(ColorOrder::Bgr)
+        .with_invert(true);
+    let mut panel = St7789::new(bus.clone(), cfg).unwrap();
+    let mut delay = MockDelay::new();
+
+    panel
+        .init_with_setup(&mut delay, true, |bus| {
+            bus.write_command(0xB2, &[0x0C, 0x0C, 0x00, 0x33, 0x33])?;
+            bus.write_command(0xBB, &[0x35])
+        })
+        .unwrap();
+
+    // No 150 ms SWRESET delay: only SLPOUT (120) + NORON (10) + DISPON (10).
+    assert_eq!(delay.total_ns, (120 + 10 + 10) * 1_000_000);
+    assert_eq!(
+        bus.records(),
+        vec![
+            CommandRecord::Command(cmd::SLPOUT, vec![]),
+            CommandRecord::Command(cmd::COLMOD, vec![0x55]),
+            CommandRecord::Command(cmd::MADCTL, vec![0x08]),
+            CommandRecord::Command(cmd::INVON, vec![]),
+            CommandRecord::Command(0xB2, vec![0x0C, 0x0C, 0x00, 0x33, 0x33]),
+            CommandRecord::Command(0xBB, vec![0x35]),
+            CommandRecord::Command(cmd::NORON, vec![]),
+            CommandRecord::Command(cmd::DISPON, vec![]),
+        ]
+    );
+
+    // An error from the setup hook stops before DISPON and maps cleanly to Status.
+    bus.clear_log();
+    let err = panel
+        .init_with_setup(&mut delay, true, |_| Err(ErrorKind::Timeout))
+        .unwrap_err();
+    assert_eq!(err, Status::TIMED_OUT);
+    assert!(
+        !bus.records()
+            .iter()
+            .any(|r| matches!(r, CommandRecord::Command(cmd::DISPON, _)))
+    );
+}
+
+#[test]
 fn rotations_and_offsets_cover_symmetric_and_asymmetric_panels() {
     // Symmetric 172x320 panel inside 240x320 GRAM (x_offset=34, y_offset=0).
     let base = PanelConfig::new(172, 320).with_offset(34, 0);

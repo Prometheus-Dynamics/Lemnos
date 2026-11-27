@@ -104,3 +104,36 @@ fn async_steady_state_frame_writes_allocate_nothing() {
     });
     assert_eq!(count, 0, "async steady-state ST7789 frame writes allocated");
 }
+
+#[test]
+fn async_init_with_setup_skips_swreset_and_injects_regs_before_dispon() {
+    use lemnos_hal::AsyncCommandBus;
+
+    let bus = MockCommandBus::new().with_pending_polls(1);
+    let cfg = PanelConfig::new(172, 320)
+        .with_offset(34, 0)
+        .with_invert(true);
+    let mut panel = St7789::new(bus.clone(), cfg).unwrap();
+    let mut delay = MockDelay::new();
+
+    block_on(panel.init_with_setup_async(&mut delay, true, async |bus| {
+        bus.write_command(0xB7, &[0x35]).await?;
+        bus.write_command(0xC0, &[0x2C]).await
+    }))
+    .unwrap();
+
+    assert_eq!(delay.total_ns, (120 + 10 + 10) * 1_000_000);
+    assert_eq!(
+        bus.records(),
+        vec![
+            CommandRecord::Command(cmd::SLPOUT, vec![]),
+            CommandRecord::Command(cmd::COLMOD, vec![0x55]),
+            CommandRecord::Command(cmd::MADCTL, vec![0x00]),
+            CommandRecord::Command(cmd::INVON, vec![]),
+            CommandRecord::Command(0xB7, vec![0x35]),
+            CommandRecord::Command(0xC0, vec![0x2C]),
+            CommandRecord::Command(cmd::NORON, vec![]),
+            CommandRecord::Command(cmd::DISPON, vec![]),
+        ]
+    );
+}
