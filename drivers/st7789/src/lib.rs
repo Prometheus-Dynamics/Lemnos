@@ -303,9 +303,66 @@ impl<B> St7789<B> {
         &mut self.bus
     }
 
+    /// Active geometry and native wire pixel format (`PixelFormat::Rgb565Be`) in the current
+    /// rotation. Works for both blocking and async buses.
+    pub const fn display_info(&self) -> DisplayInfo {
+        let (width, height) = self.config.active_size();
+        DisplayInfo {
+            width,
+            height,
+            format: PixelFormat::Rgb565Be,
+        }
+    }
+
     /// Gives the command bus back.
     pub fn release(self) -> B {
         self.bus
+    }
+
+    /// Validates `window` and computes big-endian `CASET`/`RASET` parameter bytes and total
+    /// expected pixel byte count.
+    fn compute_window(&self, window: Window) -> Result<([u8; 4], [u8; 4], usize)> {
+        let (w, h) = self.config.active_size();
+        if !window.fits_in(w, h) {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+        let (x_end, y_end) = window.end_inclusive().ok_or(Status::INVALID_ARGUMENT)?;
+        let (col_off, row_off) = self.config.active_offsets();
+        let xs = window
+            .x
+            .checked_add(col_off)
+            .ok_or(Status::INVALID_ARGUMENT)?;
+        let xe = x_end.checked_add(col_off).ok_or(Status::INVALID_ARGUMENT)?;
+        let ys = window
+            .y
+            .checked_add(row_off)
+            .ok_or(Status::INVALID_ARGUMENT)?;
+        let ye = y_end.checked_add(row_off).ok_or(Status::INVALID_ARGUMENT)?;
+        let total_bytes = window
+            .checked_pixel_bytes(PixelFormat::Rgb565Be)
+            .ok_or(Status::INVALID_ARGUMENT)?;
+
+        let [xs_hi, xs_lo] = xs.to_be_bytes();
+        let [xe_hi, xe_lo] = xe.to_be_bytes();
+        let [ys_hi, ys_lo] = ys.to_be_bytes();
+        let [ye_hi, ye_lo] = ye.to_be_bytes();
+        Ok((
+            [xs_hi, xs_lo, xe_hi, xe_lo],
+            [ys_hi, ys_lo, ye_hi, ye_lo],
+            total_bytes,
+        ))
+    }
+
+    /// Checks that `pixels` is an even number of bytes and fits within the active window budget.
+    fn check_pixels(&self, pixels: &[u8]) -> Result<()> {
+        if !pixels
+            .len()
+            .is_multiple_of(PixelFormat::Rgb565Be.bytes_per_pixel())
+            || pixels.len() > self.remaining_bytes
+        {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+        Ok(())
     }
 }
 
@@ -453,47 +510,18 @@ impl<B: CommandBus> St7789<B> {
 
 impl<B: CommandBus> Display for St7789<B> {
     fn info(&mut self) -> Result<DisplayInfo> {
-        let (width, height) = self.config.active_size();
-        Ok(DisplayInfo {
-            width,
-            height,
-            format: PixelFormat::Rgb565Be,
-        })
+        Ok(self.display_info())
     }
 
     fn set_window(&mut self, window: Window) -> Result<()> {
-        let (w, h) = self.config.active_size();
-        if !window.fits_in(w, h) {
-            return Err(Status::INVALID_ARGUMENT);
-        }
-        let (x_end, y_end) = window.end_inclusive().ok_or(Status::INVALID_ARGUMENT)?;
-        let (col_off, row_off) = self.config.active_offsets();
-        let xs = window
-            .x
-            .checked_add(col_off)
-            .ok_or(Status::INVALID_ARGUMENT)?;
-        let xe = x_end.checked_add(col_off).ok_or(Status::INVALID_ARGUMENT)?;
-        let ys = window
-            .y
-            .checked_add(row_off)
-            .ok_or(Status::INVALID_ARGUMENT)?;
-        let ye = y_end.checked_add(row_off).ok_or(Status::INVALID_ARGUMENT)?;
-        let total_bytes = window
-            .checked_pixel_bytes(PixelFormat::Rgb565Be)
-            .ok_or(Status::INVALID_ARGUMENT)?;
-
+        let (caset, raset, total_bytes) = self.compute_window(window)?;
         self.remaining_bytes = 0;
 
-        let [xs_hi, xs_lo] = xs.to_be_bytes();
-        let [xe_hi, xe_lo] = xe.to_be_bytes();
-        let [ys_hi, ys_lo] = ys.to_be_bytes();
-        let [ye_hi, ye_lo] = ye.to_be_bytes();
-
         self.bus
-            .write_command(cmd::CASET, &[xs_hi, xs_lo, xe_hi, xe_lo])
+            .write_command(cmd::CASET, &caset)
             .map_err(bus_status)?;
         self.bus
-            .write_command(cmd::RASET, &[ys_hi, ys_lo, ye_hi, ye_lo])
+            .write_command(cmd::RASET, &raset)
             .map_err(bus_status)?;
         self.bus
             .write_command(cmd::RAMWR, &[])
@@ -507,18 +535,217 @@ impl<B: CommandBus> Display for St7789<B> {
         if pixels.is_empty() {
             return Ok(());
         }
-        if !pixels
-            .len()
-            .is_multiple_of(PixelFormat::Rgb565Be.bytes_per_pixel())
-            || pixels.len() > self.remaining_bytes
-        {
-            return Err(Status::INVALID_ARGUMENT);
-        }
+        self.check_pixels(pixels)?;
         if let Err(err) = self.bus.write_data(pixels) {
             self.remaining_bytes = 0;
             return Err(bus_status(err));
         }
         self.remaining_bytes -= pixels.len();
+        Ok(())
+    }
+}
+
+#[cfg(feature = "async")]
+impl<B: lemnos_hal::AsyncCommandBus> St7789<B> {
+    /// Pulses an active-low hardware reset pin asynchronously (low 10 ms, then high + 120 ms wait).
+    pub async fn hard_reset_async<P: OutputPin, D: lemnos_hal::asynch::delay::DelayNs>(
+        &mut self,
+        rst: &mut P,
+        delay: &mut D,
+    ) -> Result<()> {
+        self.remaining_bytes = 0;
+        rst.set_low().map_err(pin_status)?;
+        delay.delay_ms(HARD_RESET_LOW_MS).await;
+        rst.set_high().map_err(pin_status)?;
+        delay.delay_ms(HARD_RESET_WAIT_MS).await;
+        Ok(())
+    }
+
+    /// Runs the standard ST7789 initialization sequence asynchronously over
+    /// [`AsyncCommandBus`](lemnos_hal::AsyncCommandBus).
+    pub async fn init_async<D: lemnos_hal::asynch::delay::DelayNs>(
+        &mut self,
+        delay: &mut D,
+    ) -> Result<()> {
+        self.remaining_bytes = 0;
+        self.bus
+            .write_command(cmd::SWRESET, &[])
+            .await
+            .map_err(bus_status)?;
+        delay.delay_ms(SWRESET_WAIT_MS).await;
+
+        self.bus
+            .write_command(cmd::SLPOUT, &[])
+            .await
+            .map_err(bus_status)?;
+        delay.delay_ms(SLPOUT_WAIT_MS).await;
+
+        self.bus
+            .write_command(cmd::COLMOD, &[COLMOD_RGB565])
+            .await
+            .map_err(bus_status)?;
+        self.bus
+            .write_command(cmd::MADCTL, &[self.config.madctl()])
+            .await
+            .map_err(bus_status)?;
+
+        let inv_cmd = if self.config.invert {
+            cmd::INVON
+        } else {
+            cmd::INVOFF
+        };
+        self.bus
+            .write_command(inv_cmd, &[])
+            .await
+            .map_err(bus_status)?;
+
+        self.bus
+            .write_command(cmd::NORON, &[])
+            .await
+            .map_err(bus_status)?;
+        delay.delay_ms(MODE_WAIT_MS).await;
+
+        self.bus
+            .write_command(cmd::DISPON, &[])
+            .await
+            .map_err(bus_status)?;
+        delay.delay_ms(MODE_WAIT_MS).await;
+        Ok(())
+    }
+
+    /// Switches display output on (`DISPON`) or off (`DISPOFF`) asynchronously.
+    pub async fn set_display_on_async(&mut self, on: bool) -> Result<()> {
+        self.remaining_bytes = 0;
+        let opcode = if on { cmd::DISPON } else { cmd::DISPOFF };
+        self.bus
+            .write_command(opcode, &[])
+            .await
+            .map_err(bus_status)
+    }
+
+    /// Enters (`SLPIN`) or exits (`SLPOUT`) sleep mode asynchronously.
+    pub async fn set_sleep_async<D: lemnos_hal::asynch::delay::DelayNs>(
+        &mut self,
+        sleep: bool,
+        delay: &mut D,
+    ) -> Result<()> {
+        self.remaining_bytes = 0;
+        if sleep {
+            self.bus
+                .write_command(cmd::SLPIN, &[])
+                .await
+                .map_err(bus_status)?;
+            delay.delay_ms(SLPIN_WAIT_MS).await;
+        } else {
+            self.bus
+                .write_command(cmd::SLPOUT, &[])
+                .await
+                .map_err(bus_status)?;
+            delay.delay_ms(SLPOUT_WAIT_MS).await;
+        }
+        Ok(())
+    }
+
+    /// Updates display colour inversion (`INVON` / `INVOFF`) asynchronously.
+    pub async fn set_inversion_async(&mut self, invert: bool) -> Result<()> {
+        self.remaining_bytes = 0;
+        let opcode = if invert { cmd::INVON } else { cmd::INVOFF };
+        self.bus
+            .write_command(opcode, &[])
+            .await
+            .map_err(bus_status)?;
+        self.config.invert = invert;
+        Ok(())
+    }
+
+    /// Updates logical rotation and writes `MADCTL` asynchronously.
+    pub async fn set_rotation_async(&mut self, rotation: Rotation) -> Result<()> {
+        self.remaining_bytes = 0;
+        let next = self.config.with_rotation(rotation);
+        self.bus
+            .write_command(cmd::MADCTL, &[next.madctl()])
+            .await
+            .map_err(bus_status)?;
+        self.config = next;
+        Ok(())
+    }
+
+    /// Sends a raw controller command and optional parameters asynchronously.
+    pub async fn write_command_async(&mut self, command: u8, data: &[u8]) -> Result<()> {
+        self.remaining_bytes = 0;
+        self.bus
+            .write_command(command, data)
+            .await
+            .map_err(bus_status)
+    }
+
+    /// Selects the destination address window and enters `RAMWR` mode asynchronously.
+    pub async fn set_window_async(&mut self, window: Window) -> Result<()> {
+        let (caset, raset, total_bytes) = self.compute_window(window)?;
+        self.remaining_bytes = 0;
+
+        self.bus
+            .write_command(cmd::CASET, &caset)
+            .await
+            .map_err(bus_status)?;
+        self.bus
+            .write_command(cmd::RASET, &raset)
+            .await
+            .map_err(bus_status)?;
+        self.bus
+            .write_command(cmd::RAMWR, &[])
+            .await
+            .map_err(bus_status)?;
+
+        self.remaining_bytes = total_bytes;
+        Ok(())
+    }
+
+    /// Streams pre-encoded `Rgb565Be` pixel bytes into the active window asynchronously (suitable
+    /// for DMA ping-pong row transfers).
+    pub async fn write_pixels_async(&mut self, pixels: &[u8]) -> Result<()> {
+        if pixels.is_empty() {
+            return Ok(());
+        }
+        self.check_pixels(pixels)?;
+        if let Err(err) = self.bus.write_data(pixels).await {
+            self.remaining_bytes = 0;
+            return Err(bus_status(err));
+        }
+        self.remaining_bytes -= pixels.len();
+        Ok(())
+    }
+
+    /// Fills `window` with one pre-encoded big-endian RGB565 pixel asynchronously using a
+    /// [`FILL_CHUNK_BYTES`]-byte stack buffer.
+    pub async fn fill_color_async(&mut self, window: Window, rgb565_be: [u8; 2]) -> Result<()> {
+        let mut chunk = [0u8; FILL_CHUNK_BYTES];
+        self.fill_color_with_buf_async(window, rgb565_be, &mut chunk)
+            .await
+    }
+
+    /// Fills `window` with one pre-encoded big-endian RGB565 pixel asynchronously using a
+    /// caller-supplied scratch buffer (such as a DMA-capable buffer).
+    pub async fn fill_color_with_buf_async(
+        &mut self,
+        window: Window,
+        rgb565_be: [u8; 2],
+        scratch: &mut [u8],
+    ) -> Result<()> {
+        let usable = scratch.len() & !1;
+        if usable == 0 {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+        self.set_window_async(window).await?;
+        let buf = &mut scratch[..usable];
+        let initial = self.remaining_bytes.min(usable);
+        for pair in buf[..initial].as_chunks_mut::<2>().0 {
+            *pair = rgb565_be;
+        }
+        while self.remaining_bytes > 0 {
+            let n = self.remaining_bytes.min(usable);
+            self.write_pixels_async(&buf[..n]).await?;
+        }
         Ok(())
     }
 }

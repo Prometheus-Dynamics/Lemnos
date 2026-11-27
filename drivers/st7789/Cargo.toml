@@ -9,6 +9,11 @@ publish = false
 [lints]
 workspace = true
 
+[features]
+default = []
+# Async DMA-friendly methods over `lemnos_hal::AsyncCommandBus`.
+async = ["lemnos-hal/async"]
+
 [dependencies]
 lemnos-contract-display = { path = "../../contracts/display" }
 lemnos-core = { path = "../../engine/core", default-features = false }
