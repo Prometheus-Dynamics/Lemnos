@@ -1,0 +1,176 @@
+#![cfg(feature = "async")]
+
+use std::collections::{BTreeMap, VecDeque};
+use std::future::Future;
+use std::pin::pin;
+use std::task::{Context, Poll, Waker};
+
+use lemnos_driver_ar0144::{
+    Ar0144, AsyncCameraControl, CHIP_ID, DEFAULT_ADDRESS, Mode, Status, TestPattern, reg,
+};
+use lemnos_hal::asynch::i2c::{Error, ErrorKind, ErrorType, I2c as AsyncI2c, Operation};
+use lemnos_hal::mock::MockDelay;
+use lemnos_measure::test_alloc::{Counting, allocations};
+
+#[global_allocator]
+static ALLOC: Counting = Counting;
+
+fn block_on<F: Future>(fut: F) -> F::Output {
+    let waker = Waker::noop();
+    let mut cx = Context::from_waker(waker);
+    let mut fut = pin!(fut);
+    match fut.as_mut().poll(&mut cx) {
+        Poll::Ready(val) => val,
+        Poll::Pending => panic!("sync mock future returned Pending"),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MockErr(ErrorKind);
+
+impl Error for MockErr {
+    fn kind(&self) -> ErrorKind {
+        self.0
+    }
+}
+
+#[derive(Debug)]
+struct MockAsyncAr0144Bus {
+    expected_addr: u8,
+    regs: BTreeMap<u16, u16>,
+    fail_queue: VecDeque<ErrorKind>,
+}
+
+impl MockAsyncAr0144Bus {
+    fn new(addr: u8) -> Self {
+        let mut regs = BTreeMap::new();
+        regs.insert(reg::CHIP_VERSION, CHIP_ID);
+        Self {
+            expected_addr: addr,
+            regs,
+            fail_queue: VecDeque::new(),
+        }
+    }
+}
+
+impl ErrorType for MockAsyncAr0144Bus {
+    type Error = MockErr;
+}
+
+impl AsyncI2c for MockAsyncAr0144Bus {
+    async fn transaction(
+        &mut self,
+        address: u8,
+        operations: &mut [Operation<'_>],
+    ) -> Result<(), MockErr> {
+        if let Some(kind) = self.fail_queue.pop_front() {
+            return Err(MockErr(kind));
+        }
+        if address != self.expected_addr {
+            return Err(MockErr(ErrorKind::Other));
+        }
+        let mut active_reg: Option<u16> = None;
+        for op in operations {
+            match op {
+                Operation::Write(bytes) => match bytes.len() {
+                    2 => active_reg = Some(u16::from_be_bytes([bytes[0], bytes[1]])),
+                    4 => {
+                        let r = u16::from_be_bytes([bytes[0], bytes[1]]);
+                        let v = u16::from_be_bytes([bytes[2], bytes[3]]);
+                        self.regs.insert(r, v);
+                    }
+                    other => panic!("unexpected async AR0144 write length: {other}"),
+                },
+                Operation::Read(buf) => {
+                    assert_eq!(buf.len(), 2);
+                    let r = active_reg.expect("16-bit reg addr must precede read");
+                    let v = self.regs.get(&r).copied().unwrap_or(0);
+                    buf.copy_from_slice(&v.to_be_bytes());
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+async fn run_ae_step<C: AsyncCameraControl>(cam: &mut C) -> (u32, u16, u32) {
+    cam.stream_on_async().await.unwrap();
+    let fps = cam.set_frame_rate_hz_x10_async(600).await.unwrap();
+    let exp = cam.set_exposure_us_async(2_004).await.unwrap();
+    let gain = cam.set_gain_q8_async(512).await.unwrap();
+    cam.set_hflip_async(true).await.unwrap();
+    cam.set_vflip_async(true).await.unwrap();
+    cam.stream_off_async().await.unwrap();
+    (exp, gain, fps)
+}
+
+#[test]
+fn async_lifecycle_and_camera_control_work() {
+    let mut cam = Ar0144::with_default_address(MockAsyncAr0144Bus::new(DEFAULT_ADDRESS));
+    let mut delay = MockDelay::new();
+
+    block_on(async {
+        cam.configure_mode_async(Mode::Full1280x800Fps120, &mut delay)
+            .await
+            .unwrap();
+        let (exp, gain, fps) = run_ae_step(&mut cam).await;
+        // At 148.5 MHz, 2004 us = 200 lines!
+        assert_eq!(exp, 200);
+        assert_eq!(gain, 0x0010);
+        assert_eq!(fps, 600);
+
+        cam.set_test_pattern_async(TestPattern::ColorBars)
+            .await
+            .unwrap();
+        assert_eq!(cam.bus().regs.get(&reg::TEST_PATTERN_MODE), Some(&2));
+
+        let grouped = cam
+            .set_exposure_and_gain_grouped_async(250, 0x0020)
+            .await
+            .unwrap();
+        assert_eq!(grouped, (250, 0x0020));
+
+        cam.bus_mut()
+            .fail_queue
+            .push_back(ErrorKind::ArbitrationLoss);
+        assert_eq!(cam.stream_on_async().await, Err(Status::BUSY));
+    });
+    assert_eq!(delay.total_ns, 20_000_000);
+}
+
+#[test]
+fn async_steady_state_allocates_nothing() {
+    let mut cam = Ar0144::with_default_address(MockAsyncAr0144Bus::new(DEFAULT_ADDRESS));
+    let mut delay = MockDelay::new();
+    block_on(async {
+        cam.configure_mode_async(Mode::Full1280x800Fps60, &mut delay)
+            .await
+            .unwrap();
+        cam.set_exposure_and_gain_grouped_async(200, 0x0010)
+            .await
+            .unwrap();
+    });
+
+    let ((), allocs) = allocations(|| {
+        block_on(async {
+            assert!(AsyncCameraControl::stream_on_async(&mut cam).await.is_ok());
+            assert!(
+                AsyncCameraControl::set_exposure_us_async(&mut cam, 2_004)
+                    .await
+                    .is_ok()
+            );
+            assert!(
+                AsyncCameraControl::set_gain_q8_async(&mut cam, 512)
+                    .await
+                    .is_ok()
+            );
+            assert!(
+                AsyncCameraControl::set_frame_rate_hz_x10_async(&mut cam, 300)
+                    .await
+                    .is_ok()
+            );
+            assert!(AsyncCameraControl::stream_off_async(&mut cam).await.is_ok());
+        });
+    });
+    assert_eq!(allocs, 0);
+}

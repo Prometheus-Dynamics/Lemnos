@@ -1682,6 +1682,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "lemnos-driver-ar0144"
+version = "2.0.1-dev"
+dependencies = [
+ "lemnos-contract-camera-sensor",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
 name = "lemnos-driver-at24c"
 version = "2.0.1-dev"
 dependencies = [

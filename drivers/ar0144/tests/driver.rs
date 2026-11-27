@@ -1,0 +1,235 @@
+use std::collections::{BTreeMap, VecDeque};
+
+use lemnos_driver_ar0144::{
+    AGAIN_MAX, AGAIN_MIN, ALT_ADDRESS, Ar0144, CHIP_ID, CameraControl, DEFAULT_ADDRESS,
+    EXPOSURE_MARGIN, Mode, PixelDepth, RegVal16, SensorConfig, Status, TestPattern, reg,
+};
+use lemnos_hal::i2c::{Error, ErrorKind, ErrorType, I2c, Operation};
+use lemnos_hal::mock::MockDelay;
+use lemnos_measure::test_alloc::{Counting, allocations};
+
+#[global_allocator]
+static ALLOC: Counting = Counting;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MockErr(ErrorKind);
+
+impl Error for MockErr {
+    fn kind(&self) -> ErrorKind {
+        self.0
+    }
+}
+
+#[derive(Debug)]
+struct MockAr0144Bus {
+    expected_addr: u8,
+    regs: BTreeMap<u16, u16>,
+    writes: Vec<(u16, u16)>,
+    record: bool,
+    fail_queue: VecDeque<ErrorKind>,
+}
+
+impl MockAr0144Bus {
+    fn new(addr: u8) -> Self {
+        let mut regs = BTreeMap::new();
+        regs.insert(reg::CHIP_VERSION, CHIP_ID);
+        Self {
+            expected_addr: addr,
+            regs,
+            writes: Vec::new(),
+            record: true,
+            fail_queue: VecDeque::new(),
+        }
+    }
+
+    fn reg(&self, addr: u16) -> u16 {
+        self.regs.get(&addr).copied().unwrap_or(0)
+    }
+}
+
+impl ErrorType for MockAr0144Bus {
+    type Error = MockErr;
+}
+
+impl I2c for MockAr0144Bus {
+    fn transaction(
+        &mut self,
+        address: u8,
+        operations: &mut [Operation<'_>],
+    ) -> Result<(), MockErr> {
+        if let Some(kind) = self.fail_queue.pop_front() {
+            return Err(MockErr(kind));
+        }
+        if address != self.expected_addr {
+            return Err(MockErr(ErrorKind::Other));
+        }
+        let mut active_reg: Option<u16> = None;
+        for op in operations {
+            match op {
+                Operation::Write(bytes) => match bytes.len() {
+                    2 => active_reg = Some(u16::from_be_bytes([bytes[0], bytes[1]])),
+                    4 => {
+                        let r = u16::from_be_bytes([bytes[0], bytes[1]]);
+                        let v = u16::from_be_bytes([bytes[2], bytes[3]]);
+                        self.regs.insert(r, v);
+                        if self.record {
+                            self.writes.push((r, v));
+                        }
+                    }
+                    other => panic!("unexpected AR0144 I2C write length: {other}"),
+                },
+                Operation::Read(buf) => {
+                    assert_eq!(buf.len(), 2);
+                    let r = active_reg.expect("16-bit register address must precede read");
+                    let v = self.reg(r);
+                    buf.copy_from_slice(&v.to_be_bytes());
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn validates_address_lanes_and_probes_non_destructively() {
+    assert_eq!(
+        Ar0144::new(MockAr0144Bus::new(0x00), SensorConfig::new(0x00)).unwrap_err(),
+        Status::INVALID_ARGUMENT
+    );
+    assert_eq!(
+        Ar0144::new(MockAr0144Bus::new(0x78), SensorConfig::new(0x78)).unwrap_err(),
+        Status::INVALID_ARGUMENT
+    );
+    assert_eq!(
+        Ar0144::new(
+            MockAr0144Bus::new(ALT_ADDRESS),
+            SensorConfig::new(ALT_ADDRESS).with_link(PixelDepth::Raw10, 4)
+        )
+        .unwrap_err(),
+        Status::INVALID_ARGUMENT
+    );
+
+    let mut wrong = MockAr0144Bus::new(DEFAULT_ADDRESS);
+    wrong.regs.insert(reg::CHIP_VERSION, 0x1234);
+    let mut cam = Ar0144::with_default_address(wrong);
+    let mut delay = MockDelay::new();
+    assert_eq!(cam.chip_id(), Ok(0x1234));
+    assert_eq!(cam.probe(), Err(Status::NO_DEVICE));
+    assert_eq!(
+        cam.configure_mode(Mode::Full1280x800Fps60, &mut delay),
+        Err(Status::NO_DEVICE)
+    );
+    assert_eq!(delay.total_ns, 0);
+    assert!(cam.bus().writes.is_empty());
+}
+
+#[test]
+fn configure_modes_grouped_updates_flips_and_test_pattern() {
+    let mut cam = Ar0144::new(
+        MockAr0144Bus::new(ALT_ADDRESS),
+        SensorConfig::new(ALT_ADDRESS)
+            .with_link(PixelDepth::Raw10, 1)
+            .with_flips(true, true),
+    )
+    .unwrap();
+    let mut delay = MockDelay::new();
+
+    cam.configure_mode(Mode::Binned640x400Fps120, &mut delay)
+        .unwrap();
+    assert_eq!(delay.total_ns, 20_000_000);
+    assert_eq!(cam.bus().reg(reg::SERIAL_FORMAT), 0x0201);
+    assert_eq!(cam.bus().reg(reg::DATA_FORMAT_BITS), 0x0A0A);
+    assert_eq!(cam.bus().reg(reg::X_ODD_INC), 0x0003);
+    assert_eq!(cam.bus().reg(reg::Y_ODD_INC), 0x0003);
+    assert_eq!(cam.bus().reg(reg::FRAME_LENGTH_LINES), 415);
+    assert_eq!(
+        cam.bus().reg(reg::READ_MODE),
+        reg::READ_MODE_BIN2X2 | reg::READ_MODE_HFLIP | reg::READ_MODE_VFLIP
+    );
+
+    // Grouped parameter hold atomic exposure + gain
+    cam.bus_mut().writes.clear();
+    let (exp, gain) = cam.set_exposure_and_gain_grouped(300, 0x0028).unwrap();
+    assert_eq!((exp, gain), (300, 0x0028));
+    assert_eq!(
+        cam.bus().writes,
+        vec![
+            (reg::GROUPED_PARAMETER_HOLD, 0x0001),
+            (reg::COARSE_INTEGRATION_TIME, 300),
+            (reg::ANALOG_GAIN, 0x0028),
+            (reg::GROUPED_PARAMETER_HOLD, 0x0000),
+        ]
+    );
+
+    // Shrinking VTS clamps exposure
+    cam.set_vts(800).unwrap();
+    cam.set_exposure_lines(700).unwrap();
+    assert_eq!(cam.exposure_lines(), 700);
+    cam.set_vts(415).unwrap();
+    assert_eq!(cam.exposure_lines(), 415 - EXPOSURE_MARGIN);
+
+    cam.set_test_pattern(TestPattern::WalkingOnes).unwrap();
+    assert_eq!(cam.test_pattern(), TestPattern::WalkingOnes);
+    assert_eq!(cam.bus().reg(reg::TEST_PATTERN_MODE), 256);
+
+    let custom = [RegVal16::new(0x302A, 0x0005)];
+    cam.init_with_table(&custom, Mode::Full1280x800Fps120.info(), &mut delay)
+        .unwrap();
+    assert_eq!(cam.bus().reg(0x302A), 0x0005);
+}
+
+#[test]
+fn polymorphic_camera_control_and_error_recovery() {
+    let mut cam = Ar0144::with_default_address(MockAr0144Bus::new(DEFAULT_ADDRESS));
+    let mut delay = MockDelay::new();
+    cam.configure_mode(Mode::Full1280x800Fps60, &mut delay)
+        .unwrap();
+
+    {
+        let ctrl: &mut dyn CameraControl = &mut cam;
+        ctrl.stream_on().unwrap();
+        assert_eq!(ctrl.set_frame_rate_hz_x10(300), Ok(300));
+        assert_eq!(ctrl.set_frame_rate_hz_x10(0), Err(Status::INVALID_ARGUMENT));
+        // 100 lines @ 1488 / 74.25 MHz = 2004 us
+        assert_eq!(ctrl.set_exposure_us(2_004), Ok(100));
+        assert_eq!(ctrl.set_gain_q8(768), Ok(0x0018));
+        assert_eq!(ctrl.set_gain_q8(0), Ok(AGAIN_MIN));
+        assert_eq!(ctrl.set_gain_q8(u16::MAX), Ok(AGAIN_MAX));
+        ctrl.set_hflip(true).unwrap();
+        ctrl.set_vflip(false).unwrap();
+        ctrl.stream_off().unwrap();
+    }
+    assert!(!cam.is_streaming());
+    assert_eq!(cam.bus().reg(reg::RESET_REGISTER), reg::RESET_STANDBY_BASE);
+
+    cam.bus_mut()
+        .fail_queue
+        .push_back(ErrorKind::ArbitrationLoss);
+    assert_eq!(cam.stream_on(), Err(Status::BUSY));
+    assert!(cam.stream_on().is_ok());
+    assert_eq!(
+        cam.bus().reg(reg::RESET_REGISTER),
+        reg::RESET_STANDBY_BASE | reg::STREAM_BIT
+    );
+}
+
+#[test]
+fn steady_state_operations_allocate_nothing() {
+    let mut cam = Ar0144::with_default_address(MockAr0144Bus::new(DEFAULT_ADDRESS));
+    let mut delay = MockDelay::new();
+    cam.configure_mode(Mode::Full1280x800Fps60, &mut delay)
+        .unwrap();
+    // Warm up BTreeMap keys in the test mock before counting allocations.
+    cam.set_exposure_and_gain_grouped(200, 0x0010).unwrap();
+    cam.bus_mut().record = false;
+
+    let ((), allocs) = allocations(|| {
+        assert!(CameraControl::stream_on(&mut cam).is_ok());
+        assert!(CameraControl::set_exposure_us(&mut cam, 2_004).is_ok());
+        assert!(CameraControl::set_gain_q8(&mut cam, 512).is_ok());
+        assert!(CameraControl::set_frame_rate_hz_x10(&mut cam, 300).is_ok());
+        assert!(cam.set_exposure_and_gain_grouped(150, 0x0018).is_ok());
+        assert!(CameraControl::stream_off(&mut cam).is_ok());
+    });
+    assert_eq!(allocs, 0);
+}
