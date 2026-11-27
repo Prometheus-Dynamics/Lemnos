@@ -253,4 +253,24 @@ fn programs_1080p30_raw8_and_raw10_modes_and_integer_ae_helpers() {
     // Raw10 selects PLL_CTRL0 = 0x1A.
     cam.configure_mode(Mode::Hd1080pRaw10, &mut delay).unwrap();
     assert_eq!(bus.register(DEFAULT_ADDRESS, reg::PLL_CTRL0), 0x1A);
+
+    // Full 5 MP 2592x1944 15 fps (RAW8 & RAW10).
+    cam.configure_mode(Mode::Full2592x1944Raw8, &mut delay)
+        .unwrap();
+    let full = Mode::Full2592x1944Raw8.info();
+    assert_eq!((full.width, full.height, full.fps), (2592, 1944, 15));
+    assert_eq!(
+        (full.hts, full.vts, full.pixel_rate_hz),
+        (2844, 0x07B0, 87_500_000)
+    );
+    assert_eq!(bus.value(DEFAULT_ADDRESS, 0x3808, 2), 2592);
+    assert_eq!(bus.value(DEFAULT_ADDRESS, 0x380A, 2), 1944);
+    assert_eq!(bus.value(DEFAULT_ADDRESS, 0x380C, 2), 2844);
+    assert_eq!(bus.value(DEFAULT_ADDRESS, reg::VTS_HI, 2), 0x07B0);
+    assert_eq!(bus.register(DEFAULT_ADDRESS, reg::PLL_CTRL0), 0x18);
+    assert_eq!(cam.frame_rate_hz_x10(), Some(156));
+
+    cam.configure_mode(Mode::Full2592x1944Raw10, &mut delay)
+        .unwrap();
+    assert_eq!(bus.register(DEFAULT_ADDRESS, reg::PLL_CTRL0), 0x1A);
 }

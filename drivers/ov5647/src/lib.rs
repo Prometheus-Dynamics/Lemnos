@@ -9,9 +9,10 @@
 //! and power-down pins, and MIPI-CSI receiver setup belong to the board crate.
 //!
 //! Register addresses, chip ID (`0x5647`), 2-lane MIPI-CSI mode tables (`640x480` 60 fps,
-//! `1296x972` 30 fps 2x2 binned, and `1920x1080` 30 fps center-cropped), exposure/gain encodings,
-//! `MIPI_CTRL00` LP-11 stream gating and test-pattern codes follow the OmniVision OV5647 datasheet
-//! and upstream Linux kernel v6.12 (`drivers/media/i2c/ov5647.c`).
+//! `1296x972` 30 fps 2x2 binned, `1920x1080` 30 fps center-cropped, and `2592x1944` 15 fps full
+//! resolution), exposure/gain encodings, `MIPI_CTRL00` LP-11 stream gating and test-pattern codes
+//! follow the OmniVision OV5647 datasheet and upstream Linux kernel v6.12
+//! (`drivers/media/i2c/ov5647.c`).
 
 #![no_std]
 
@@ -131,6 +132,10 @@ pub enum Mode {
     Hd1080pRaw10,
     /// `1920x1080` 30 fps, center-cropped Full HD, 8-bit `SBGGR8`.
     Hd1080pRaw8,
+    /// `2592x1944` 15 fps, full-resolution full-FOV 5 MP, 10-bit `SBGGR10`.
+    Full2592x1944Raw10,
+    /// `2592x1944` 15 fps, full-resolution full-FOV 5 MP, 8-bit `SBGGR8`.
+    Full2592x1944Raw8,
 }
 
 /// Geometry and timing metadata for a [`Mode`].
@@ -305,6 +310,24 @@ impl Mode {
                 vts: 0x0450,
                 pixel_rate_hz: 81_666_700,
             },
+            Self::Full2592x1944Raw10 => ModeInfo {
+                width: 2592,
+                height: 1944,
+                fps: 15,
+                format: RawFormat::Raw10,
+                hts: 2844,
+                vts: 0x07B0,
+                pixel_rate_hz: 87_500_000,
+            },
+            Self::Full2592x1944Raw8 => ModeInfo {
+                width: 2592,
+                height: 1944,
+                fps: 15,
+                format: RawFormat::Raw8,
+                hts: 2844,
+                vts: 0x07B0,
+                pixel_rate_hz: 87_500_000,
+            },
         }
     }
 
@@ -313,6 +336,7 @@ impl Mode {
             Self::Vga640x480Raw10 | Self::Vga640x480Raw8 => modes::VGA_640X480_10BPP,
             Self::Binned1296x972Raw10 | Self::Binned1296x972Raw8 => modes::BINNED_1296X972_10BPP,
             Self::Hd1080pRaw10 | Self::Hd1080pRaw8 => modes::HD_1920X1080_10BPP,
+            Self::Full2592x1944Raw10 | Self::Full2592x1944Raw8 => modes::FULL_2592X1944_10BPP,
         }
     }
 }
