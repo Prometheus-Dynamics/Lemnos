@@ -85,3 +85,45 @@ fn async_steady_state_link_poll_allocates_nothing() {
     });
     assert_eq!(allocs, 0);
 }
+
+#[test]
+fn polymorphic_async_ethernet_phy_contract_works() {
+    use lemnos_contract_net_phy::{
+        AsyncEthernetPhy, Duplex as PhyDuplex, LinkMode as PhyLinkMode, LinkSpeed as PhyLinkSpeed,
+    };
+
+    async fn check<P: AsyncEthernetPhy>(mut phy: P) {
+        assert_eq!(phy.read_id_async().await.unwrap().raw(), PHY_ID_IP101G);
+        let status = phy.link_status_async().await.unwrap();
+        assert!(status.up && status.autoneg_complete);
+        assert_eq!(
+            status.mode,
+            Some(PhyLinkMode {
+                speed: PhyLinkSpeed::Mbps100,
+                duplex: PhyDuplex::Full,
+            })
+        );
+        assert_eq!(
+            phy.force_mode_async(PhyLinkSpeed::Mbps1000, PhyDuplex::Full)
+                .await,
+            Err(Status::NOT_SUPPORTED)
+        );
+        phy.force_mode_async(PhyLinkSpeed::Mbps100, PhyDuplex::Half)
+            .await
+            .unwrap();
+        assert_eq!(
+            phy.link_status_async().await.unwrap().mode,
+            Some(PhyLinkMode {
+                speed: PhyLinkSpeed::Mbps100,
+                duplex: PhyDuplex::Half,
+            })
+        );
+        phy.start_autoneg_async().await.unwrap();
+        phy.set_power_down_async(true).await.unwrap();
+    }
+
+    let bus = mock_ip101(DEFAULT_ADDRESS);
+    let mut phy = Ip101::new(bus.clone(), DEFAULT_ADDRESS).unwrap();
+    block_on(check(&mut phy));
+    assert_ne!(bus.register(DEFAULT_ADDRESS, reg::BMCR) & bmcr::PDOWN, 0);
+}

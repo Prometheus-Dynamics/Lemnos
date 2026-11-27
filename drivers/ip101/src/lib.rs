@@ -443,6 +443,35 @@ impl<B: MdioBus> Ip101<B> {
     }
 }
 
+impl<B: MdioBus> lemnos_contract_net_phy::EthernetPhy for Ip101<B> {
+    fn read_id(&mut self) -> Result<lemnos_contract_net_phy::PhyId> {
+        Ip101::read_id(self).map(to_contract_phy_id)
+    }
+
+    fn link_status(&mut self) -> Result<lemnos_contract_net_phy::LinkStatus> {
+        Ip101::link_status(self).map(to_contract_link_status)
+    }
+
+    fn start_autoneg(&mut self) -> Result<()> {
+        Ip101::start_autoneg(self)
+    }
+
+    fn force_mode(
+        &mut self,
+        speed: lemnos_contract_net_phy::LinkSpeed,
+        duplex: lemnos_contract_net_phy::Duplex,
+    ) -> Result<()> {
+        let Some(speed) = from_contract_link_speed(speed) else {
+            return Err(Status::NOT_SUPPORTED);
+        };
+        Ip101::force_mode(self, speed, from_contract_duplex(duplex))
+    }
+
+    fn set_power_down(&mut self, down: bool) -> Result<()> {
+        Ip101::set_power_down(self, down)
+    }
+}
+
 #[cfg(feature = "async")]
 impl<B: lemnos_hal::AsyncMdioBus> Ip101<B> {
     /// Async twin of [`scan`](Self::scan).
@@ -625,6 +654,89 @@ impl<B: lemnos_hal::AsyncMdioBus> Ip101<B> {
             .write(self.address, register, value)
             .await
             .map_err(mdio_status)
+    }
+}
+
+#[cfg(feature = "async")]
+impl<B: lemnos_hal::AsyncMdioBus> lemnos_contract_net_phy::AsyncEthernetPhy for Ip101<B> {
+    async fn read_id_async(&mut self) -> Result<lemnos_contract_net_phy::PhyId> {
+        Ip101::read_id_async(self).await.map(to_contract_phy_id)
+    }
+
+    async fn link_status_async(&mut self) -> Result<lemnos_contract_net_phy::LinkStatus> {
+        Ip101::link_status_async(self)
+            .await
+            .map(to_contract_link_status)
+    }
+
+    async fn start_autoneg_async(&mut self) -> Result<()> {
+        Ip101::start_autoneg_async(self).await
+    }
+
+    async fn force_mode_async(
+        &mut self,
+        speed: lemnos_contract_net_phy::LinkSpeed,
+        duplex: lemnos_contract_net_phy::Duplex,
+    ) -> Result<()> {
+        let Some(speed) = from_contract_link_speed(speed) else {
+            return Err(Status::NOT_SUPPORTED);
+        };
+        Ip101::force_mode_async(self, speed, from_contract_duplex(duplex)).await
+    }
+
+    async fn set_power_down_async(&mut self, down: bool) -> Result<()> {
+        Ip101::set_power_down_async(self, down).await
+    }
+}
+
+const fn to_contract_phy_id(id: PhyId) -> lemnos_contract_net_phy::PhyId {
+    lemnos_contract_net_phy::PhyId {
+        id1: id.id1,
+        id2: id.id2,
+    }
+}
+
+const fn to_contract_link_speed(speed: LinkSpeed) -> lemnos_contract_net_phy::LinkSpeed {
+    match speed {
+        LinkSpeed::Mbps10 => lemnos_contract_net_phy::LinkSpeed::Mbps10,
+        LinkSpeed::Mbps100 => lemnos_contract_net_phy::LinkSpeed::Mbps100,
+    }
+}
+
+const fn to_contract_duplex(duplex: Duplex) -> lemnos_contract_net_phy::Duplex {
+    match duplex {
+        Duplex::Half => lemnos_contract_net_phy::Duplex::Half,
+        Duplex::Full => lemnos_contract_net_phy::Duplex::Full,
+    }
+}
+
+const fn to_contract_link_status(status: LinkStatus) -> lemnos_contract_net_phy::LinkStatus {
+    let mode = match status.mode {
+        Some(mode) => Some(lemnos_contract_net_phy::LinkMode {
+            speed: to_contract_link_speed(mode.speed),
+            duplex: to_contract_duplex(mode.duplex),
+        }),
+        None => None,
+    };
+    lemnos_contract_net_phy::LinkStatus {
+        up: status.up,
+        autoneg_complete: status.autoneg_complete,
+        mode,
+    }
+}
+
+const fn from_contract_link_speed(speed: lemnos_contract_net_phy::LinkSpeed) -> Option<LinkSpeed> {
+    match speed {
+        lemnos_contract_net_phy::LinkSpeed::Mbps10 => Some(LinkSpeed::Mbps10),
+        lemnos_contract_net_phy::LinkSpeed::Mbps100 => Some(LinkSpeed::Mbps100),
+        lemnos_contract_net_phy::LinkSpeed::Mbps1000 => None,
+    }
+}
+
+const fn from_contract_duplex(duplex: lemnos_contract_net_phy::Duplex) -> Duplex {
+    match duplex {
+        lemnos_contract_net_phy::Duplex::Half => Duplex::Half,
+        lemnos_contract_net_phy::Duplex::Full => Duplex::Full,
     }
 }
 

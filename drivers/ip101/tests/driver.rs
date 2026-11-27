@@ -240,3 +240,58 @@ fn steady_state_link_polling_allocates_nothing() {
     });
     assert_eq!(allocs, 0);
 }
+
+#[test]
+fn polymorphic_ethernet_phy_contract_works() {
+    use lemnos_contract_net_phy::{
+        Duplex as PhyDuplex, EthernetPhy, LinkMode as PhyLinkMode, LinkSpeed as PhyLinkSpeed,
+        LinkStatus as PhyLinkStatus,
+    };
+
+    fn check(phy: &mut dyn EthernetPhy) {
+        let id = phy.read_id().unwrap();
+        assert_eq!(id.raw(), PHY_ID_IP101G);
+        assert_eq!(
+            phy.link_status().unwrap(),
+            PhyLinkStatus {
+                up: true,
+                autoneg_complete: true,
+                mode: Some(PhyLinkMode {
+                    speed: PhyLinkSpeed::Mbps100,
+                    duplex: PhyDuplex::Full,
+                }),
+            }
+        );
+
+        assert_eq!(
+            phy.force_mode(PhyLinkSpeed::Mbps1000, PhyDuplex::Full),
+            Err(Status::NOT_SUPPORTED)
+        );
+        phy.force_mode(PhyLinkSpeed::Mbps10, PhyDuplex::Half)
+            .unwrap();
+        assert_eq!(
+            phy.link_status().unwrap().mode,
+            Some(PhyLinkMode {
+                speed: PhyLinkSpeed::Mbps10,
+                duplex: PhyDuplex::Half,
+            })
+        );
+        phy.start_autoneg().unwrap();
+        phy.set_power_down(true).unwrap();
+    }
+
+    let bus = mock_ip101(DEFAULT_ADDRESS)
+        .with_register(
+            DEFAULT_ADDRESS,
+            reg::BMSR,
+            bmsr::ANEGCAPABLE | bmsr::ANEGCOMPLETE | bmsr::LSTATUS,
+        )
+        .with_register(
+            DEFAULT_ADDRESS,
+            reg::LPA,
+            advertise::CSMA | advertise::FULL_100,
+        );
+    let mut phy = Ip101::new(bus.clone(), DEFAULT_ADDRESS).unwrap();
+    check(&mut phy);
+    assert_ne!(bus.register(DEFAULT_ADDRESS, reg::BMCR) & bmcr::PDOWN, 0);
+}

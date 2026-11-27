@@ -1398,6 +1398,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "lemnos-contract-net-phy"
+version = "2.0.1-dev"
+dependencies = [
+ "lemnos-core",
+]
+
+[[package]]
 name = "lemnos-contract-npu"
 version = "2.0.1-dev"
 dependencies = [
@@ -2229,6 +2236,7 @@ dependencies = [
 name = "lemnos-driver-ip101"
 version = "2.0.1-dev"
 dependencies = [
+ "lemnos-contract-net-phy",
  "lemnos-core",
  "lemnos-hal",
  "lemnos-measure",
@@ -2474,6 +2482,16 @@ name = "lemnos-driver-mcp4725"
 version = "2.0.1-dev"
 dependencies = [
  "lemnos-contract-dac",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-mdio-phy"
+version = "2.0.1-dev"
+dependencies = [
+ "lemnos-contract-net-phy",
  "lemnos-core",
  "lemnos-hal",
  "lemnos-measure",
