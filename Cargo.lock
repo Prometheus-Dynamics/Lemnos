@@ -2865,6 +2865,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "lemnos-driver-sc202cs"
+version = "2.0.1-dev"
+dependencies = [
+ "lemnos-contract-camera-sensor",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
 name = "lemnos-driver-sc2336"
 version = "2.0.1-dev"
 dependencies = [
