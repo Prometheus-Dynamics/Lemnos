@@ -512,13 +512,12 @@ impl ModeEntry {
             return 0;
         }
         let period = self.frame_period_clks(frame_length, continuous_clock);
-        let num = self.depth.sys_clk_hz * 10;
-        let hz_x10 = num.saturating_add(period / 2) / period;
-        if hz_x10 > u32::MAX as u64 {
-            u32::MAX
-        } else {
-            hz_x10 as u32
+        let num = self.depth.sys_clk_mhz() * 10_000_000;
+        if period > (num as u64) * 2 {
+            return 0;
         }
+        let p32 = period as u32;
+        (num + p32 / 2) / p32
     }
 
     /// Maximum achievable frame rate in tenths of a hertz (`Hz * 10`) at `frame_length_min()`.
@@ -537,33 +536,39 @@ impl ModeEntry {
         if fps_x10 == 0 {
             return None;
         }
-        let hts = line_length(continuous_clock) as u64;
-        let num = self.depth.sys_clk_hz * 10;
-        let target_clks = num.saturating_add(fps_x10 as u64 / 2) / (fps_x10 as u64);
-        let lines = if target_clks <= GLOBAL_LINE_DEFAULT {
+        let hts = line_length(continuous_clock);
+        let num = self.depth.sys_clk_mhz() * 10_000_000;
+        let target_clks = if fps_x10 > num * 2 {
+            0
+        } else {
+            (num + fps_x10 / 2) / fps_x10
+        };
+        let global_line = GLOBAL_LINE_DEFAULT as u32;
+        let lines = if target_clks <= global_line {
             1
         } else {
-            1 + (target_clks - GLOBAL_LINE_DEFAULT).saturating_add(hts / 2) / hts
+            1 + (target_clks - global_line + hts / 2) / hts
         };
-        let min = self.frame_length_min() as u64;
-        let max = self.frame_length_max() as u64;
+        let min = self.frame_length_min();
+        let max = self.frame_length_max();
         if lines < min {
-            Some(min as u32)
+            Some(min)
         } else if lines > max {
-            Some(max as u32)
+            Some(max)
         } else {
-            Some(lines as u32)
+            Some(lines)
         }
     }
 
     /// Pure-integer conversion from exposure time in microseconds to OV9782 raw exposure units
     /// (sixteenths of a line, clamped to `>= EXPOSURE_MIN`).
     pub const fn exposure_us_to_raw(&self, exposure_us: u32, continuous_clock: bool) -> u32 {
-        let hts = line_length(continuous_clock) as u128;
-        let denom = 1_000_000u128 * hts;
-        let num = (exposure_us as u128) * (self.depth.sys_clk_hz as u128) * 16;
-        let raw = num.saturating_add(denom / 2) / denom;
-        if raw < EXPOSURE_MIN as u128 {
+        // Cancel the 1_000_000 factor from `sys_clk_hz` (80 MHz / 96 MHz) so arithmetic stays
+        // in 32-bit chunked division with zero `__udivti3` / `__udivdi3` helpers on 32-bit MCUs.
+        let hts = line_length(continuous_clock) as u16;
+        let num = (exposure_us as u64) * (self.depth.sys_clk_mhz() as u64) * 16;
+        let raw = div_u64_by_u16(num + (hts as u64) / 2, hts);
+        if raw < EXPOSURE_MIN as u64 {
             EXPOSURE_MIN
         } else if raw > 0x000F_FFFF {
             0x000F_FFFF
@@ -575,16 +580,43 @@ impl ModeEntry {
     /// Pure-integer conversion from OV9782 raw exposure units (sixteenths of a line) to
     /// microseconds.
     pub const fn raw_to_exposure_us(&self, raw: u32, continuous_clock: bool) -> u32 {
-        let hts = line_length(continuous_clock) as u128;
-        let denom = 16u128 * (self.depth.sys_clk_hz as u128);
-        let num = (raw as u128) * hts * 1_000_000;
-        let us = num.saturating_add(denom / 2) / denom;
-        if us > u32::MAX as u128 {
+        let hts = line_length(continuous_clock) as u64;
+        let denom = 16 * (self.depth.sys_clk_mhz() as u16);
+        let num = (raw as u64) * hts;
+        let us = div_u64_by_u16(num + (denom as u64) / 2, denom);
+        if us > u32::MAX as u64 {
             u32::MAX
         } else {
             us as u32
         }
     }
+}
+
+impl Depth {
+    /// System clock in MHz (`80` for RAW10, `96` for RAW8).
+    const fn sys_clk_mhz(&self) -> u32 {
+        if self.bit_depth == 8 { 96 } else { 80 }
+    }
+}
+
+/// Exact `n / d` for `d != 0` using only 32-bit unsigned divisions (3-step 16-bit chunking),
+/// avoiding 64-bit `__udivdi3` runtime helpers on 32-bit MCUs.
+const fn div_u64_by_u16(n: u64, d: u16) -> u64 {
+    let d32 = d as u32;
+    if n <= u32::MAX as u64 {
+        return ((n as u32) / d32) as u64;
+    }
+    let hi = (n >> 32) as u32;
+    let q_hi = hi / d32;
+    let r1 = hi % d32;
+    let mid = ((n >> 16) as u32) & 0xFFFF;
+    let t1 = (r1 << 16) | mid;
+    let q_mid = t1 / d32;
+    let r2 = t1 % d32;
+    let lo = (n as u32) & 0xFFFF;
+    let t2 = (r2 << 16) | lo;
+    let q_lo = t2 / d32;
+    ((q_hi as u64) << 32) | ((q_mid as u64) << 16) | (q_lo as u64)
 }
 
 /// Converts a Q8.8 fixed-point gain (`256` = `1.0x`, `512` = `2.0x`) to the OV9782 linear Q4.4

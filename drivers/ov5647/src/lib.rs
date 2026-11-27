@@ -169,7 +169,10 @@ impl ModeInfo {
             return EXPOSURE_MIN;
         }
         let num = (exposure_us as u64) * (self.pixel_rate_hz as u64);
-        let lines = num.saturating_add(denom / 2) / denom;
+        let lines = div_u64_by_u16(
+            div_u64_by_1_000_000(num.saturating_add(denom / 2)),
+            self.hts,
+        );
         if lines < EXPOSURE_MIN as u64 {
             EXPOSURE_MIN
         } else if lines > u16::MAX as u64 {
@@ -187,7 +190,7 @@ impl ModeInfo {
             return 0;
         }
         let num = (lines as u64) * (self.hts as u64) * 1_000_000u64;
-        let us = num.saturating_add(rate / 2) / rate;
+        let us = div_u64_fallback(num.saturating_add(rate / 2), rate);
         if us > u32::MAX as u64 {
             u32::MAX
         } else {
@@ -203,7 +206,7 @@ impl ModeInfo {
             return 0;
         }
         let num = (self.pixel_rate_hz as u64) * 10;
-        let hz_x10 = num.saturating_add(denom / 2) / denom;
+        let hz_x10 = div_u64_by_u16(div_u64_by_u16(num.saturating_add(denom / 2), self.hts), vts);
         if hz_x10 > u32::MAX as u64 {
             u32::MAX
         } else {
@@ -231,7 +234,12 @@ impl ModeInfo {
         }
         let denom = (self.hts as u64) * (fps_x10 as u64);
         let num = (self.pixel_rate_hz as u64) * 10;
-        let vts = num.saturating_add(denom / 2) / denom;
+        let step1 = div_u64_by_u16(num.saturating_add(denom / 2), self.hts);
+        let vts = if fps_x10 <= u16::MAX as u32 {
+            div_u64_by_u16(step1, fps_x10 as u16)
+        } else {
+            div_u64_fallback(step1, fps_x10 as u64)
+        };
         let min = self.min_vts() as u64;
         let max = VTS_MAX as u64;
         if vts < min {
@@ -242,6 +250,51 @@ impl ModeInfo {
             Some(vts as u16)
         }
     }
+}
+
+/// Exact `n / 1_000_000` using only 32-bit unsigned divisions (`1_000_000 = 64 * 15_625`),
+/// avoiding 64-bit `__udivdi3` runtime helpers on 32-bit MCUs.
+const fn div_u64_by_1_000_000(n: u64) -> u64 {
+    div_u64_by_u16(n >> 6, 15_625)
+}
+
+/// Exact `n / d` for `d != 0` using only 32-bit unsigned divisions (3-step 16-bit chunking),
+/// avoiding 64-bit `__udivdi3` runtime helpers on 32-bit MCUs.
+const fn div_u64_by_u16(n: u64, d: u16) -> u64 {
+    let d32 = d as u32;
+    if n <= u32::MAX as u64 {
+        return ((n as u32) / d32) as u64;
+    }
+    let hi = (n >> 32) as u32;
+    let q_hi = hi / d32;
+    let r1 = hi % d32;
+    let mid = ((n >> 16) as u32) & 0xFFFF;
+    let t1 = (r1 << 16) | mid;
+    let q_mid = t1 / d32;
+    let r2 = t1 % d32;
+    let lo = (n as u32) & 0xFFFF;
+    let t2 = (r2 << 16) | lo;
+    let q_lo = t2 / d32;
+    ((q_hi as u64) << 32) | ((q_mid as u64) << 16) | (q_lo as u64)
+}
+
+/// Exact `n / d` (`d != 0`) without calling `__udivdi3` on 32-bit targets.
+const fn div_u64_fallback(n: u64, d: u64) -> u64 {
+    if n <= u32::MAX as u64 && d <= u32::MAX as u64 {
+        return ((n as u32) / (d as u32)) as u64;
+    }
+    let mut q = 0u64;
+    let mut r = 0u64;
+    let mut bit = 64u32;
+    while bit > 0 {
+        bit -= 1;
+        r = (r << 1) | ((n >> bit) & 1);
+        if r >= d {
+            r -= d;
+            q |= 1u64 << bit;
+        }
+    }
+    q
 }
 
 /// Converts a Q8.8 fixed-point gain (`256` = `1.0x`, `512` = `2.0x`) to the OV5647's 10-bit Q4.4

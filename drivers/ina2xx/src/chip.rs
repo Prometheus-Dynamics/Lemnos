@@ -156,17 +156,29 @@ impl ReadingFixed {
 
     /// Shunt voltage rounded to the nearest microvolt (`uV`, signed).
     pub const fn shunt_uv(self) -> i32 {
-        round_div_i64(self.shunt_voltage_nv as i64, 1_000) as i32
+        round_div_i32(self.shunt_voltage_nv, 1_000)
     }
 
     /// Current rounded to the nearest milliampere (`mA`, signed).
     pub const fn current_ma(self) -> i32 {
-        round_div_i64(self.current_na, 1_000_000) as i32
+        let mag = self.current_na.unsigned_abs();
+        let ma = div_u64_by_1_000_000(mag.saturating_add(500_000));
+        if self.current_na < 0 {
+            if ma >= (i32::MIN.unsigned_abs() as u64) {
+                i32::MIN
+            } else {
+                -(ma as i32)
+            }
+        } else if ma > i32::MAX as u64 {
+            i32::MAX
+        } else {
+            ma as i32
+        }
     }
 
     /// Power rounded to the nearest milliwatt (`mW`).
     pub const fn power_mw(self) -> u32 {
-        let mw = self.power_nw.saturating_add(500_000) / 1_000_000;
+        let mw = div_u64_by_1_000_000(self.power_nw.saturating_add(500_000));
         if mw > u32::MAX as u64 {
             u32::MAX
         } else {
@@ -177,7 +189,7 @@ impl ReadingFixed {
     /// Die temperature rounded to tenths of a degree Celsius (`°C * 10`, INA238 only).
     pub const fn die_temp_c_x10(self) -> Option<i16> {
         match self.die_temperature_mc {
-            Some(mc) => Some(round_div_i64(mc as i64, 100) as i16),
+            Some(mc) => Some(round_div_i32(mc, 100) as i16),
             None => None,
         }
     }
@@ -194,12 +206,32 @@ impl ReadingFixed {
     }
 }
 
-const fn round_div_i64(num: i64, den: i64) -> i64 {
-    if num >= 0 {
-        (num + den / 2) / den
-    } else {
-        (num - den / 2) / den
+/// Exact `n / 1_000_000` using only 32-bit unsigned divisions (`1_000_000 = 64 * 15_625`),
+/// avoiding 64-bit `__udivdi3` runtime helpers on 32-bit MCUs.
+const fn div_u64_by_1_000_000(n: u64) -> u64 {
+    const D: u32 = 15_625;
+    let m = n >> 6;
+    if m <= u32::MAX as u64 {
+        return ((m as u32) / D) as u64;
     }
+    let hi = (m >> 32) as u32;
+    let q_hi = hi / D;
+    let r1 = hi % D;
+    let mid = ((m >> 16) as u32) & 0xFFFF;
+    let t1 = (r1 << 16) | mid;
+    let q_mid = t1 / D;
+    let r2 = t1 % D;
+    let lo = (m as u32) & 0xFFFF;
+    let t2 = (r2 << 16) | lo;
+    let q_lo = t2 / D;
+    ((q_hi as u64) << 32) | ((q_mid as u64) << 16) | (q_lo as u64)
+}
+
+/// Signed half-away-from-zero division by an even positive 32-bit divisor, with zero overflow.
+const fn round_div_i32(num: i32, den: u32) -> i32 {
+    let mag = num.unsigned_abs();
+    let q = (mag / den) + if mag % den >= den / 2 { 1 } else { 0 };
+    if num < 0 { -(q as i32) } else { q as i32 }
 }
 
 /// The error of an INA2xx operation.
@@ -899,5 +931,45 @@ fn div_u64_matches_native_division() {
         (1 << 40, 10_000_000_000),
     ] {
         assert_eq!(div_u64(n, d), n / d);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn chunked_div_and_rounding_match_native() {
+    for n in [
+        0u64,
+        1,
+        499_999,
+        500_000,
+        999_999,
+        1_000_000,
+        1_500_000,
+        (u32::MAX as u64) << 6,
+        ((u32::MAX as u64) << 6) + 63,
+        ((u32::MAX as u64) << 6) + 64,
+        123_456_789_012_345_678,
+        u64::MAX - 1,
+        u64::MAX,
+    ] {
+        assert_eq!(div_u64_by_1_000_000(n), n / 1_000_000, "n={n}");
+    }
+    for num in [
+        0i32,
+        499,
+        500,
+        -499,
+        -500,
+        -1_500,
+        1_499,
+        i32::MAX,
+        i32::MIN,
+    ] {
+        let expected = if num >= 0 {
+            ((num as i64 + 500) / 1_000) as i32
+        } else {
+            ((num as i64 - 500) / 1_000) as i32
+        };
+        assert_eq!(round_div_i32(num, 1_000), expected, "num={num}");
     }
 }
