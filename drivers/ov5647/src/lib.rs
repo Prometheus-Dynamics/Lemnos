@@ -8,10 +8,10 @@
 //! The driver speaks only to the sensor's I2C registers. Power rails, input clock (`XVCLK`), reset
 //! and power-down pins, and MIPI-CSI receiver setup belong to the board crate.
 //!
-//! Register addresses, chip ID (`0x5647`), 2-lane MIPI-CSI mode tables (`640x480` 60 fps and
-//! `1296x972` 30 fps 2x2 binned), exposure/gain encodings, `MIPI_CTRL00` LP-11 stream gating and
-//! test-pattern codes follow the OmniVision OV5647 datasheet and upstream Linux kernel v6.12
-//! (`drivers/media/i2c/ov5647.c`).
+//! Register addresses, chip ID (`0x5647`), 2-lane MIPI-CSI mode tables (`640x480` 60 fps,
+//! `1296x972` 30 fps 2x2 binned, and `1920x1080` 30 fps center-cropped), exposure/gain encodings,
+//! `MIPI_CTRL00` LP-11 stream gating and test-pattern codes follow the OmniVision OV5647 datasheet
+//! and upstream Linux kernel v6.12 (`drivers/media/i2c/ov5647.c`).
 
 #![no_std]
 
@@ -124,6 +124,10 @@ pub enum Mode {
     Binned1296x972Raw10,
     /// `1296x972` 30 fps, 2x2 binned full-FOV, 8-bit `SBGGR8`.
     Binned1296x972Raw8,
+    /// `1920x1080` 30 fps, center-cropped Full HD, 10-bit `SBGGR10`.
+    Hd1080pRaw10,
+    /// `1920x1080` 30 fps, center-cropped Full HD, 8-bit `SBGGR8`.
+    Hd1080pRaw8,
 }
 
 /// Geometry and timing metadata for a [`Mode`].
@@ -143,6 +147,69 @@ pub struct ModeInfo {
     pub vts: u16,
     /// Nominal pixel rate in Hz.
     pub pixel_rate_hz: u32,
+}
+
+impl ModeInfo {
+    /// Pure-integer conversion from exposure time in microseconds to sensor exposure lines
+    /// (rounded to the nearest line, clamped to `EXPOSURE_MIN..=u16::MAX`).
+    pub const fn exposure_us_to_lines(self, exposure_us: u32) -> u16 {
+        let denom = 1_000_000u64 * self.hts as u64;
+        if denom == 0 {
+            return EXPOSURE_MIN;
+        }
+        let num = (exposure_us as u64) * (self.pixel_rate_hz as u64);
+        let lines = num.saturating_add(denom / 2) / denom;
+        if lines < EXPOSURE_MIN as u64 {
+            EXPOSURE_MIN
+        } else if lines > u16::MAX as u64 {
+            u16::MAX
+        } else {
+            lines as u16
+        }
+    }
+
+    /// Pure-integer conversion from sensor exposure `lines` to microseconds (rounded to nearest
+    /// microsecond, saturating at `u32::MAX`).
+    pub const fn lines_to_exposure_us(self, lines: u16) -> u32 {
+        let rate = self.pixel_rate_hz as u64;
+        if rate == 0 {
+            return 0;
+        }
+        let num = (lines as u64) * (self.hts as u64) * 1_000_000u64;
+        let us = num.saturating_add(rate / 2) / rate;
+        if us > u32::MAX as u64 {
+            u32::MAX
+        } else {
+            us as u32
+        }
+    }
+
+    /// Pure-integer frame rate in tenths of a hertz (`Hz * 10`, e.g. `300` = `30.0 fps`) for a
+    /// given vertical total size `vts` (returns `0` if `vts == 0` or `hts == 0`).
+    pub const fn frame_rate_hz_x10(self, vts: u16) -> u32 {
+        let denom = (self.hts as u64) * (vts as u64);
+        if denom == 0 {
+            return 0;
+        }
+        let num = (self.pixel_rate_hz as u64) * 10;
+        let hz_x10 = num.saturating_add(denom / 2) / denom;
+        if hz_x10 > u32::MAX as u64 {
+            u32::MAX
+        } else {
+            hz_x10 as u32
+        }
+    }
+}
+
+/// Converts a Q8.8 fixed-point gain (`256` = `1.0x`, `512` = `2.0x`) to the OV5647's 10-bit Q4.4
+/// analogue gain register value (`16` = `1.0x`, clamped to `0..=GAIN_MAX`).
+pub const fn gain_q8_to_reg(gain_q8: u16) -> u16 {
+    let reg = (gain_q8 as u32 + 8) >> 4;
+    if reg > GAIN_MAX as u32 {
+        GAIN_MAX
+    } else {
+        reg as u16
+    }
 }
 
 impl Mode {
@@ -185,6 +252,24 @@ impl Mode {
                 vts: 0x059B,
                 pixel_rate_hz: 81_666_700,
             },
+            Self::Hd1080pRaw10 => ModeInfo {
+                width: 1920,
+                height: 1080,
+                fps: 30,
+                format: RawFormat::Raw10,
+                hts: 2416,
+                vts: 0x0450,
+                pixel_rate_hz: 81_666_700,
+            },
+            Self::Hd1080pRaw8 => ModeInfo {
+                width: 1920,
+                height: 1080,
+                fps: 30,
+                format: RawFormat::Raw8,
+                hts: 2416,
+                vts: 0x0450,
+                pixel_rate_hz: 81_666_700,
+            },
         }
     }
 
@@ -192,6 +277,7 @@ impl Mode {
         match self {
             Self::Vga640x480Raw10 | Self::Vga640x480Raw8 => modes::VGA_640X480_10BPP,
             Self::Binned1296x972Raw10 | Self::Binned1296x972Raw8 => modes::BINNED_1296X972_10BPP,
+            Self::Hd1080pRaw10 | Self::Hd1080pRaw8 => modes::HD_1920X1080_10BPP,
         }
     }
 }
@@ -263,6 +349,7 @@ pub struct Ov5647<I> {
     bus: I,
     config: SensorConfig,
     mode: Option<Mode>,
+    vts: u16,
 }
 
 impl<I> Ov5647<I> {
@@ -277,6 +364,7 @@ impl<I> Ov5647<I> {
             bus,
             config,
             mode: None,
+            vts: 0,
         })
     }
 
@@ -288,6 +376,26 @@ impl<I> Ov5647<I> {
     /// The currently programmed [`Mode`], if [`configure_mode`](Self::configure_mode) has run.
     pub const fn mode(&self) -> Option<Mode> {
         self.mode
+    }
+
+    /// The currently programmed vertical total size (`VTS`), or `0` before `configure_mode`.
+    pub const fn vts(&self) -> u16 {
+        self.vts
+    }
+
+    /// Pure-integer active frame rate in tenths of a hertz (`Hz * 10`), if a mode is configured.
+    pub const fn frame_rate_hz_x10(&self) -> Option<u32> {
+        match self.mode {
+            Some(mode) => Some(mode.info().frame_rate_hz_x10(self.vts)),
+            None => None,
+        }
+    }
+
+    fn clamp_exposure_us(&self, exposure_us: u32) -> Result<u16> {
+        let mode = self.mode.ok_or(Status::INVALID_ARGUMENT)?;
+        let lines = mode.info().exposure_us_to_lines(exposure_us);
+        let max_lines = self.vts.saturating_sub(4).max(EXPOSURE_MIN);
+        Ok(lines.min(max_lines))
     }
 
     /// The underlying I2C bus.
@@ -416,6 +524,23 @@ impl<I: I2c> Ov5647<I> {
         self.write_reg(reg::GAIN_LO, (gain & 0xFF) as u8)
     }
 
+    /// Sets exposure in microseconds using pure-integer math against the active [`Mode`] timing,
+    /// clamped to `EXPOSURE_MIN..=(vts - 4)`. Returns the programmed exposure in lines, or
+    /// `INVALID_ARGUMENT` if no mode has been configured yet.
+    pub fn set_exposure_us(&mut self, exposure_us: u32) -> Result<u16> {
+        let lines = self.clamp_exposure_us(exposure_us)?;
+        self.set_exposure(lines)?;
+        Ok(lines)
+    }
+
+    /// Sets analogue gain from a Q8.8 fixed-point multiplier (`256` = `1.0x`, `512` = `2.0x`),
+    /// returning the programmed 10-bit register value (`0..=GAIN_MAX`).
+    pub fn set_gain_q8(&mut self, gain_q8: u16) -> Result<u16> {
+        let reg_val = gain_q8_to_reg(gain_q8);
+        self.set_gain(reg_val)?;
+        Ok(reg_val)
+    }
+
     /// Sets vertical total size (`VTS`, `1..=32767`; written to `0x380E..=0x380F`).
     pub fn set_vts(&mut self, vts: u16) -> Result<()> {
         if vts == 0 || vts > VTS_MAX {
@@ -423,7 +548,9 @@ impl<I: I2c> Ov5647<I> {
         }
         let [hi, lo] = vts.to_be_bytes();
         self.write_reg(reg::VTS_HI, hi)?;
-        self.write_reg(reg::VTS_LO, lo)
+        self.write_reg(reg::VTS_LO, lo)?;
+        self.vts = vts;
+        Ok(())
     }
 
     /// Enables or disables horizontal mirror in `TIMING_TC_REG21` (`0x3821`, bits `[2:1]`),
@@ -586,6 +713,20 @@ impl<I: lemnos_hal::asynch::i2c::I2c> Ov5647<I> {
             .await
     }
 
+    /// Async twin of [`set_exposure_us`](Self::set_exposure_us).
+    pub async fn set_exposure_us_async(&mut self, exposure_us: u32) -> Result<u16> {
+        let lines = self.clamp_exposure_us(exposure_us)?;
+        self.set_exposure_async(lines).await?;
+        Ok(lines)
+    }
+
+    /// Async twin of [`set_gain_q8`](Self::set_gain_q8).
+    pub async fn set_gain_q8_async(&mut self, gain_q8: u16) -> Result<u16> {
+        let reg_val = gain_q8_to_reg(gain_q8);
+        self.set_gain_async(reg_val).await?;
+        Ok(reg_val)
+    }
+
     /// Async twin of [`set_vts`](Self::set_vts).
     pub async fn set_vts_async(&mut self, vts: u16) -> Result<()> {
         if vts == 0 || vts > VTS_MAX {
@@ -593,7 +734,9 @@ impl<I: lemnos_hal::asynch::i2c::I2c> Ov5647<I> {
         }
         let [hi, lo] = vts.to_be_bytes();
         self.write_reg_async(reg::VTS_HI, hi).await?;
-        self.write_reg_async(reg::VTS_LO, lo).await
+        self.write_reg_async(reg::VTS_LO, lo).await?;
+        self.vts = vts;
+        Ok(())
     }
 
     /// Async twin of [`set_hflip`](Self::set_hflip).

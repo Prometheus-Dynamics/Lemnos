@@ -1,6 +1,6 @@
 use lemnos_driver_ov5647::{
     CHIP_ID, DEFAULT_ADDRESS, EXPOSURE_MIN, GAIN_MAX, Mode, Ov5647, RawFormat, SensorConfig,
-    Status, TestPattern, VTS_MAX, reg,
+    Status, TestPattern, VTS_MAX, gain_q8_to_reg, reg,
 };
 use lemnos_hal::ErrorKind;
 use lemnos_hal::mock::{MockDelay, MockI2c};
@@ -184,11 +184,65 @@ fn steady_state_control_updates_allocate_nothing() {
     let ((), count) = allocations(|| {
         for i in 0..100u16 {
             cam.set_exposure(100 + i).unwrap();
+            cam.set_exposure_us(5_000 + u32::from(i) * 10).unwrap();
             cam.set_gain(16 + i).unwrap();
+            cam.set_gain_q8(256 + i).unwrap();
             cam.set_test_pattern(TestPattern::ColorBars).unwrap();
             cam.stream_on().unwrap();
             cam.stream_off().unwrap();
         }
     });
     assert_eq!(count, 0, "steady-state OV5647 control writes allocated");
+}
+
+#[test]
+fn programs_1080p30_raw8_and_raw10_modes_and_integer_ae_helpers() {
+    let bus = mock_sensor(DEFAULT_ADDRESS);
+    let mut cam = Ov5647::new(bus.clone(), SensorConfig::default()).unwrap();
+    let mut delay = MockDelay::new();
+
+    // set_exposure_us requires an active mode first.
+    assert_eq!(cam.set_exposure_us(10_000), Err(Status::INVALID_ARGUMENT));
+    assert_eq!(cam.frame_rate_hz_x10(), None);
+
+    cam.configure_mode(Mode::Hd1080pRaw8, &mut delay).unwrap();
+    let info = Mode::Hd1080pRaw8.info();
+    assert_eq!((info.width, info.height, info.fps), (1920, 1080, 30));
+    assert_eq!(info.format, RawFormat::Raw8);
+    assert_eq!(
+        (info.hts, info.vts, info.pixel_rate_hz),
+        (2416, 0x0450, 81_666_700)
+    );
+    assert_eq!(bus.value(DEFAULT_ADDRESS, 0x3808, 2), 1920);
+    assert_eq!(bus.value(DEFAULT_ADDRESS, 0x380A, 2), 1080);
+    assert_eq!(bus.value(DEFAULT_ADDRESS, 0x380C, 2), 2416);
+    assert_eq!(bus.value(DEFAULT_ADDRESS, reg::VTS_HI, 2), 0x0450);
+    assert_eq!(bus.register(DEFAULT_ADDRESS, reg::PLL_CTRL0), 0x18);
+    assert_eq!(cam.frame_rate_hz_x10(), Some(306)); // 30.6 fps
+
+    // Pure-integer exposure math round-trips within 1 line (~29.6 us at 1080p30).
+    let lines_10ms = info.exposure_us_to_lines(10_000);
+    assert_eq!(lines_10ms, 338);
+    let us_back = info.lines_to_exposure_us(lines_10ms);
+    assert!((9_970..=10_030).contains(&us_back));
+    assert_eq!(info.exposure_us_to_lines(0), EXPOSURE_MIN);
+    assert_eq!(info.frame_rate_hz_x10(0), 0);
+
+    // set_exposure_us clamps to VTS - 4 and writes exposure registers.
+    assert_eq!(cam.set_exposure_us(10_000).unwrap(), 338);
+    assert_eq!(cam.set_exposure_us(100_000).unwrap(), 0x0450 - 4);
+    cam.set_vts(2208).unwrap();
+    assert_eq!(cam.frame_rate_hz_x10(), Some(153)); // 15.3 fps when VTS doubled
+
+    // Q8.8 fixed-point gain conversion (256 = 1.0x -> reg 16; 384 = 1.5x -> reg 24).
+    assert_eq!(gain_q8_to_reg(256), 16);
+    assert_eq!(gain_q8_to_reg(384), 24);
+    assert_eq!(gain_q8_to_reg(512), 32);
+    assert_eq!(gain_q8_to_reg(u16::MAX), GAIN_MAX);
+    assert_eq!(cam.set_gain_q8(384).unwrap(), 24);
+    assert_eq!(bus.value(DEFAULT_ADDRESS, reg::GAIN_HI, 2), 24);
+
+    // Raw10 selects PLL_CTRL0 = 0x1A.
+    cam.configure_mode(Mode::Hd1080pRaw10, &mut delay).unwrap();
+    assert_eq!(bus.register(DEFAULT_ADDRESS, reg::PLL_CTRL0), 0x1A);
 }

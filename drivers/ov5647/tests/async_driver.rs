@@ -45,7 +45,9 @@ fn async_configure_stream_and_controls_match_sync() {
 
         cam.set_manual_controls_async(true, true).await.unwrap();
         cam.set_exposure_async(256).await.unwrap();
+        assert_eq!(cam.set_exposure_us_async(10_000).await.unwrap(), 297);
         cam.set_gain_async(32).await.unwrap();
+        assert_eq!(cam.set_gain_q8_async(512).await.unwrap(), 32);
         cam.set_hflip_async(true).await.unwrap();
         cam.set_vflip_async(true).await.unwrap();
 
