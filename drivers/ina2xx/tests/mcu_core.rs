@@ -85,3 +85,67 @@ fn ina260_async_init_read_and_zero_alloc_proof() {
     });
     assert_eq!(allocs, 0);
 }
+
+#[test]
+fn generic_power_monitor_trait_reads_ina260_without_alloc() {
+    use lemnos_driver_ina2xx::chip::{InaI2c, PowerMonitor, PowerSample};
+
+    fn read_generic<P: PowerMonitor>(dev: &mut P) -> PowerSample {
+        dev.read_power().unwrap()
+    }
+
+    let bus = mock_ina260();
+    let mut dev = InaI2c::new(
+        bus.clone(),
+        Model::Ina260,
+        DEFAULT_ADDRESS,
+        Calibration::from_micro(0, 0),
+    )
+    .unwrap();
+    dev.init().unwrap();
+    let expected = PowerSample {
+        bus_mv: 5_000,
+        shunt_uv: 2_500,
+        current_ma: 1_250,
+        power_mw: 6_250,
+    };
+    assert_eq!(read_generic(&mut dev), expected);
+    bus.set_logging(false);
+
+    let (sample, allocs) = allocations(|| read_generic(&mut dev));
+    assert_eq!(allocs, 0);
+    assert_eq!(sample, expected);
+}
+
+#[cfg(feature = "async")]
+#[test]
+fn generic_async_power_monitor_trait_reads_ina260_without_alloc() {
+    use lemnos_driver_ina2xx::chip::{AsyncPowerMonitor, InaI2c, PowerSample};
+    use lemnos_hal::mock::block_on;
+
+    async fn read_generic_async<P: AsyncPowerMonitor>(dev: &mut P) -> PowerSample {
+        dev.read_power_async().await.unwrap()
+    }
+
+    let bus = mock_ina260().with_pending_polls(1);
+    let mut dev = InaI2c::new(
+        bus.clone(),
+        Model::Ina260,
+        DEFAULT_ADDRESS,
+        Calibration::from_micro(0, 0),
+    )
+    .unwrap();
+    block_on(dev.init_async()).unwrap();
+    let expected = PowerSample {
+        bus_mv: 5_000,
+        shunt_uv: 2_500,
+        current_ma: 1_250,
+        power_mw: 6_250,
+    };
+    assert_eq!(block_on(read_generic_async(&mut dev)), expected);
+    bus.set_logging(false);
+
+    let (sample, allocs) = allocations(|| block_on(read_generic_async(&mut dev)));
+    assert_eq!(allocs, 0);
+    assert_eq!(sample, expected);
+}

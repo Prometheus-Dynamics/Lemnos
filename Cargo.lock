@@ -1308,6 +1308,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "lemnos-contract-power"
+version = "2.0.1-dev"
+dependencies = [
+ "lemnos-core",
+]
+
+[[package]]
 name = "lemnos-contract-power-monitor"
 version = "2.0.1-dev"
 dependencies = [
@@ -1794,6 +1801,7 @@ dependencies = [
 name = "lemnos-driver-ina2xx"
 version = "2.0.1-dev"
 dependencies = [
+ "lemnos-contract-power",
  "lemnos-contract-power-monitor",
  "lemnos-contract-self-test",
  "lemnos-core",

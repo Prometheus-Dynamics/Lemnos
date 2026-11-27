@@ -12,6 +12,10 @@
 //! explicitly.
 
 use core::fmt;
+#[cfg(feature = "async")]
+pub use lemnos_contract_power::AsyncPowerMonitor;
+pub use lemnos_contract_power::{PowerMonitor, PowerSample};
+use lemnos_core::status_of;
 use lemnos_hal::i2c::{Error as I2cError, I2c, Operation};
 use lemnos_hal::register::{
     AddressWidth, Endian, I2cRegisters, RegWrite, RegisterBus, RegisterError, decode_value,
@@ -130,6 +134,18 @@ pub struct ReadingMilli {
     pub power_mw: u32,
     /// Die temperature in tenths of a degree Celsius (`°C * 10`, INA238 only).
     pub die_temp_c_x10: Option<i16>,
+}
+
+impl ReadingMilli {
+    /// Converts this reading into a contract-level fixed-point [`PowerSample`].
+    pub const fn to_power_sample(self) -> PowerSample {
+        PowerSample {
+            bus_mv: self.bus_mv,
+            shunt_uv: self.shunt_uv,
+            current_ma: self.current_ma,
+            power_mw: self.power_mw,
+        }
+    }
 }
 
 impl ReadingFixed {
@@ -753,6 +769,122 @@ impl Ina {
         bus: &mut B,
     ) -> Result<ReadingMilli, Error<B::Error>> {
         Ok(self.read_fixed_async(bus).await?.to_milli())
+    }
+}
+
+/// Standalone `#![no_std]` INA2xx driver owning an I2C bus and implementing [`PowerMonitor`]
+/// (and [`AsyncPowerMonitor`] under `feature = "async"`).
+#[derive(Debug)]
+pub struct InaI2c<B> {
+    bus: B,
+    chip: Ina,
+}
+
+impl<B> InaI2c<B> {
+    /// Creates a standalone driver on `bus` for `model` at `address` with `calibration`.
+    pub fn new(
+        bus: B,
+        model: Model,
+        address: u8,
+        calibration: Calibration,
+    ) -> Result<Self, ConfigError> {
+        Ok(Self {
+            bus,
+            chip: Ina::new(model, address, calibration)?,
+        })
+    }
+
+    /// Wraps an already-constructed [`Ina`] together with `bus`.
+    pub const fn from_chip(bus: B, chip: Ina) -> Self {
+        Self { bus, chip }
+    }
+
+    /// The underlying register-level [`Ina`].
+    pub const fn chip(&self) -> &Ina {
+        &self.chip
+    }
+
+    /// The underlying register-level [`Ina`], mutably.
+    pub fn chip_mut(&mut self) -> &mut Ina {
+        &mut self.chip
+    }
+
+    /// The underlying I2C bus.
+    pub fn bus(&self) -> &B {
+        &self.bus
+    }
+
+    /// The underlying I2C bus, mutably.
+    pub fn bus_mut(&mut self) -> &mut B {
+        &mut self.bus
+    }
+
+    /// Gives the I2C bus back.
+    pub fn release(self) -> B {
+        self.bus
+    }
+}
+
+impl<B: I2c> InaI2c<B> {
+    /// Verifies manufacturer/device IDs and writes the configuration and calibration registers.
+    pub fn init(&mut self) -> Result<(), Error<B::Error>> {
+        self.chip.init(&mut self.bus)
+    }
+
+    /// Verifies IDs without writing registers (for host-owned chips).
+    pub fn attach(&mut self) -> Result<(), Error<B::Error>> {
+        self.chip.attach(&mut self.bus)
+    }
+
+    /// Reads the latest conversion in fixed-point nano/micro units.
+    pub fn read_fixed(&mut self) -> Result<ReadingFixed, Error<B::Error>> {
+        self.chip.read_fixed(&mut self.bus)
+    }
+
+    /// Reads the latest conversion in compact milli/micro integer units.
+    pub fn read_milli(&mut self) -> Result<ReadingMilli, Error<B::Error>> {
+        self.chip.read_milli(&mut self.bus)
+    }
+}
+
+impl<B: I2c> PowerMonitor for InaI2c<B> {
+    fn read_power(&mut self) -> lemnos_core::Result<PowerSample> {
+        self.read_milli()
+            .map(ReadingMilli::to_power_sample)
+            .map_err(|err| status_of(err.kind()))
+    }
+}
+
+#[cfg(feature = "async")]
+impl<B: lemnos_hal::asynch::i2c::I2c> InaI2c<B> {
+    /// Async twin of [`init`](Self::init).
+    pub async fn init_async(&mut self) -> Result<(), Error<B::Error>> {
+        self.chip.init_async(&mut self.bus).await
+    }
+
+    /// Async twin of [`attach`](Self::attach).
+    pub async fn attach_async(&mut self) -> Result<(), Error<B::Error>> {
+        self.chip.attach_async(&mut self.bus).await
+    }
+
+    /// Async twin of [`read_fixed`](Self::read_fixed).
+    pub async fn read_fixed_async(&mut self) -> Result<ReadingFixed, Error<B::Error>> {
+        self.chip.read_fixed_async(&mut self.bus).await
+    }
+
+    /// Async twin of [`read_milli`](Self::read_milli).
+    pub async fn read_milli_async(&mut self) -> Result<ReadingMilli, Error<B::Error>> {
+        self.chip.read_milli_async(&mut self.bus).await
+    }
+}
+
+#[cfg(feature = "async")]
+impl<B: lemnos_hal::asynch::i2c::I2c> AsyncPowerMonitor for InaI2c<B> {
+    async fn read_power_async(&mut self) -> lemnos_core::Result<PowerSample> {
+        self.read_milli_async()
+            .await
+            .map(ReadingMilli::to_power_sample)
+            .map_err(|err| status_of(err.kind()))
     }
 }
 
