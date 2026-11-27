@@ -1,0 +1,242 @@
+use lemnos_driver_ip101::{
+    DEFAULT_ADDRESS, DEFAULT_PAGE, Duplex, Ip101, LinkMode, LinkSpeed, LinkStatus, PHY_ID_IP101G,
+    PHY_ID1, PHY_ID2_IP101G, Status, advertise, bmcr, bmsr, reg,
+};
+use lemnos_hal::ErrorKind;
+use lemnos_hal::digital::{ErrorType as PinErrorType, OutputPin};
+use lemnos_hal::mock::{MockDelay, MockMdioBus};
+use lemnos_measure::test_alloc::{Counting, allocations};
+
+#[global_allocator]
+static ALLOCATOR: Counting = Counting;
+
+#[derive(Default)]
+struct TestPin {
+    log: Vec<bool>,
+    fail: Option<ErrorKind>,
+}
+
+impl PinErrorType for TestPin {
+    type Error = ErrorKind;
+}
+
+impl OutputPin for TestPin {
+    fn set_low(&mut self) -> Result<(), ErrorKind> {
+        if let Some(kind) = self.fail {
+            return Err(kind);
+        }
+        self.log.push(false);
+        Ok(())
+    }
+
+    fn set_high(&mut self) -> Result<(), ErrorKind> {
+        if let Some(kind) = self.fail {
+            return Err(kind);
+        }
+        self.log.push(true);
+        Ok(())
+    }
+}
+
+fn mock_ip101(addr: u8) -> MockMdioBus {
+    MockMdioBus::new()
+        .with_register(addr, reg::BMCR, bmcr::ANENABLE)
+        .with_register(addr, reg::BMSR, bmsr::ANEGCAPABLE | bmsr::ERCAP)
+        .with_register(addr, reg::PHYSID1, PHY_ID1)
+        .with_register(addr, reg::PHYSID2, PHY_ID2_IP101G)
+        .with_register(
+            addr,
+            reg::ADVERTISE,
+            advertise::CSMA | advertise::ALL_10_100,
+        )
+}
+
+#[test]
+fn validates_address_probes_oui_and_scans_bus() {
+    let bus = mock_ip101(DEFAULT_ADDRESS);
+    assert_eq!(
+        Ip101::new(bus.clone(), 32).unwrap_err(),
+        Status::INVALID_ARGUMENT
+    );
+
+    let mut phy = Ip101::scan(bus.clone()).unwrap();
+    assert_eq!(phy.address(), DEFAULT_ADDRESS);
+    let id = phy.probe().unwrap();
+    assert_eq!(id.raw(), PHY_ID_IP101G);
+    assert_eq!(id.oui(), 0x00_90C3);
+    assert_eq!(id.model(), 0x05);
+    assert_eq!(id.revision(), 0x04);
+    assert!(id.is_ip101g());
+
+    // Wrong OUI fails probe and init without writing any register.
+    let bad_bus = MockMdioBus::new()
+        .with_register(0, reg::PHYSID1, 0x0007)
+        .with_register(0, reg::PHYSID2, 0xC0F0);
+    assert_eq!(Ip101::scan(bad_bus.clone()).unwrap_err(), Status::NO_DEVICE);
+    let mut bad = Ip101::new(bad_bus.clone(), 0).unwrap();
+    let mut delay = MockDelay::new();
+    assert_eq!(bad.init(&mut delay), Err(Status::NO_DEVICE));
+    assert_eq!(delay.total_ns, 0);
+}
+
+#[test]
+fn init_runs_soft_reset_polling_page_select_and_autoneg() {
+    let bus = mock_ip101(DEFAULT_ADDRESS);
+    // Simulate BMCR.RESET staying high for 2 polls then clearing on the 3rd.
+    bus.queue_reads(
+        DEFAULT_ADDRESS,
+        reg::BMCR,
+        &[bmcr::RESET, bmcr::RESET, bmcr::ANENABLE],
+    );
+    let mut phy = Ip101::new(bus.clone(), DEFAULT_ADDRESS).unwrap();
+    let mut delay = MockDelay::new();
+
+    let id = phy.init(&mut delay).unwrap();
+    assert_eq!(id.raw(), PHY_ID_IP101G);
+    // 3 * 5 ms = 15 ms
+    assert_eq!(delay.total_ns, 15_000_000);
+    assert_eq!(bus.register(DEFAULT_ADDRESS, reg::PAGE_CTRL), DEFAULT_PAGE);
+    assert_eq!(
+        bus.register(DEFAULT_ADDRESS, reg::ADVERTISE),
+        advertise::CSMA | advertise::ALL_10_100
+    );
+    assert_ne!(
+        bus.register(DEFAULT_ADDRESS, reg::BMCR) & (bmcr::ANENABLE | bmcr::ANRESTART),
+        0
+    );
+
+    // Stuck BMCR.RESET times out cleanly after 100 polls (500 ms).
+    let stuck_bus = mock_ip101(DEFAULT_ADDRESS);
+    let mut stuck = Ip101::new(stuck_bus, DEFAULT_ADDRESS).unwrap();
+    let mut timeout_delay = MockDelay::new();
+    assert_eq!(stuck.soft_reset(&mut timeout_delay), Err(Status::TIMED_OUT));
+    assert_eq!(timeout_delay.total_ns, 500_000_000);
+}
+
+#[test]
+fn link_status_reads_bmsr_twice_and_resolves_autoneg_and_forced_modes() {
+    let bus = mock_ip101(DEFAULT_ADDRESS);
+    let mut phy = Ip101::new(bus.clone(), DEFAULT_ADDRESS).unwrap();
+
+    // Link initially down.
+    assert_eq!(
+        phy.link_status().unwrap(),
+        LinkStatus {
+            up: false,
+            autoneg_complete: false,
+            mode: None,
+        }
+    );
+
+    // Latched-low first BMSR read followed by live link-up second read -> 100M Full.
+    bus.queue_reads(
+        DEFAULT_ADDRESS,
+        reg::BMSR,
+        &[
+            bmsr::ANEGCAPABLE,
+            bmsr::ANEGCAPABLE | bmsr::ANEGCOMPLETE | bmsr::LSTATUS,
+        ],
+    );
+    bus.set_register(
+        DEFAULT_ADDRESS,
+        reg::LPA,
+        advertise::CSMA | advertise::FULL_100 | advertise::HALF_100 | advertise::FULL_10,
+    );
+    assert_eq!(
+        phy.link_status().unwrap(),
+        LinkStatus {
+            up: true,
+            autoneg_complete: true,
+            mode: Some(LinkMode {
+                speed: LinkSpeed::Mbps100,
+                duplex: Duplex::Full,
+            }),
+        }
+    );
+
+    // Partner only supports 10M Half -> resolves to 10M Half.
+    bus.set_register(
+        DEFAULT_ADDRESS,
+        reg::BMSR,
+        bmsr::ANEGCAPABLE | bmsr::ANEGCOMPLETE | bmsr::LSTATUS,
+    );
+    bus.set_register(
+        DEFAULT_ADDRESS,
+        reg::LPA,
+        advertise::CSMA | advertise::HALF_10,
+    );
+    assert_eq!(
+        phy.link_status().unwrap().mode,
+        Some(LinkMode {
+            speed: LinkSpeed::Mbps10,
+            duplex: Duplex::Half,
+        })
+    );
+
+    // Forced 100M Half disables AN and resolves directly from BMCR.
+    phy.force_mode(LinkSpeed::Mbps100, Duplex::Half).unwrap();
+    assert_eq!(
+        phy.link_status().unwrap().mode,
+        Some(LinkMode {
+            speed: LinkSpeed::Mbps100,
+            duplex: Duplex::Half,
+        })
+    );
+}
+
+#[test]
+fn hard_reset_power_loopback_and_errors() {
+    let mut rst = TestPin::default();
+    let mut delay = MockDelay::new();
+    Ip101::<MockMdioBus>::hard_reset(&mut rst, &mut delay).unwrap();
+    assert_eq!(rst.log, vec![false, true]);
+    assert_eq!(delay.total_ns, 60_000_000);
+
+    let bus = mock_ip101(DEFAULT_ADDRESS);
+    let mut phy = Ip101::new(bus.clone(), DEFAULT_ADDRESS).unwrap();
+    phy.set_power_down(true).unwrap();
+    assert_ne!(bus.register(DEFAULT_ADDRESS, reg::BMCR) & bmcr::PDOWN, 0);
+    phy.set_power_down(false).unwrap();
+    assert_eq!(bus.register(DEFAULT_ADDRESS, reg::BMCR) & bmcr::PDOWN, 0);
+
+    phy.set_loopback(true).unwrap();
+    assert_ne!(bus.register(DEFAULT_ADDRESS, reg::BMCR) & bmcr::LOOPBACK, 0);
+    phy.set_loopback(false).unwrap();
+    assert_eq!(bus.register(DEFAULT_ADDRESS, reg::BMCR) & bmcr::LOOPBACK, 0);
+
+    assert_eq!(phy.read_reg(32), Err(Status::INVALID_ARGUMENT));
+    assert_eq!(phy.write_reg(32, 0), Err(Status::INVALID_ARGUMENT));
+
+    bus.fail_next(ErrorKind::Timeout);
+    assert_eq!(phy.link_status(), Err(Status::TIMED_OUT));
+}
+
+#[test]
+fn steady_state_link_polling_allocates_nothing() {
+    let bus = mock_ip101(DEFAULT_ADDRESS)
+        .with_register(
+            DEFAULT_ADDRESS,
+            reg::BMSR,
+            bmsr::ANEGCAPABLE | bmsr::ANEGCOMPLETE | bmsr::LSTATUS,
+        )
+        .with_register(
+            DEFAULT_ADDRESS,
+            reg::LPA,
+            advertise::CSMA | advertise::FULL_100,
+        );
+    bus.set_logging(false);
+    let mut phy = Ip101::new(bus, DEFAULT_ADDRESS).unwrap();
+
+    let (_, allocs) = allocations(|| {
+        let status = phy.link_status().unwrap();
+        assert!(status.up);
+        assert_eq!(
+            status.mode,
+            Some(LinkMode {
+                speed: LinkSpeed::Mbps100,
+                duplex: Duplex::Full,
+            })
+        );
+    });
+    assert_eq!(allocs, 0);
+}
