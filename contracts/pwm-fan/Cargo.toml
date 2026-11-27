@@ -1,0 +1,18 @@
+[package]
+name = "lemnos-contract-pwm-fan"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[features]
+default = []
+# Opt-in async trait twin (`AsyncFanControl`) for interrupt-/DMA-driven hosts.
+async = []
+
+[dependencies]
+lemnos-core = { path = "../../engine/core", default-features = false }

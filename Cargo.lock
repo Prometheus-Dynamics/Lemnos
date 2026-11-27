@@ -1427,6 +1427,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "lemnos-contract-pwm-fan"
+version = "2.0.1-dev"
+dependencies = [
+ "lemnos-core",
+]
+
+[[package]]
 name = "lemnos-contract-rangefinder"
 version = "2.0.1-dev"
 dependencies = [
@@ -1876,6 +1883,17 @@ dependencies = [
 name = "lemnos-driver-ek79007"
 version = "2.0.1-dev"
 dependencies = [
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-emc2101"
+version = "2.0.1-dev"
+dependencies = [
+ "lemnos-contract-pwm-fan",
+ "lemnos-contract-temp-sensor",
  "lemnos-core",
  "lemnos-hal",
  "lemnos-measure",
