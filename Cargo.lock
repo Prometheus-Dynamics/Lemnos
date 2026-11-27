@@ -1383,6 +1383,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "lemnos-contract-mcu-registry"
+version = "2.0.1-dev"
+dependencies = [
+ "lemnos-core",
+ "lemnos-measure",
+]
+
+[[package]]
 name = "lemnos-contract-named-files"
 version = "2.0.1-dev"
 dependencies = [
