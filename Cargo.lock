@@ -2173,6 +2173,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "lemnos-driver-lsm6dso"
+version = "2.0.1-dev"
+dependencies = [
+ "lemnos-contract-imu",
+ "lemnos-contract-temp-sensor",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
 name = "lemnos-driver-m2m-decode"
 version = "2.0.1-dev"
 dependencies = [
