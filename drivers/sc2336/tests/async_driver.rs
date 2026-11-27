@@ -1,0 +1,65 @@
+#![cfg(feature = "async")]
+
+use lemnos_driver_sc2336::{
+    AsyncCameraControl, CHIP_ID, DEFAULT_ADDRESS, Mode, RegVal, Sc2336, Status, TestPattern, reg,
+};
+use lemnos_hal::ErrorKind;
+use lemnos_hal::mock::{MockDelay, MockI2c, block_on};
+use lemnos_hal::register::AddressWidth;
+use lemnos_measure::test_alloc::{Counting, allocations};
+
+#[global_allocator]
+static ALLOCATOR: Counting = Counting;
+
+fn mock_sc2336() -> MockI2c {
+    MockI2c::new()
+        .with_target(DEFAULT_ADDRESS, AddressWidth::Bits16)
+        .with_registers(DEFAULT_ADDRESS, reg::CHIP_ID_HI, &[0xCB, 0x3A])
+        .with_registers(DEFAULT_ADDRESS, reg::FLIP_MIRROR, &[0x00])
+        .with_registers(DEFAULT_ADDRESS, reg::TEST_PATTERN, &[0x00])
+        .with_pending_polls(1)
+}
+
+#[test]
+fn async_init_controls_and_polymorphic_camera_control_allocate_nothing() {
+    async fn run_ae_async<C: AsyncCameraControl>(cam: &mut C) {
+        cam.stream_on_async().await.unwrap();
+        assert_eq!(cam.set_exposure_us_async(10_000).await.unwrap(), 338);
+        assert_eq!(cam.set_gain_q8_async(1024).await.unwrap(), 1024);
+        assert_eq!(cam.set_frame_rate_hz_x10_async(300).await.unwrap(), 300);
+        cam.set_hflip_async(true).await.unwrap();
+        cam.set_vflip_async(true).await.unwrap();
+        cam.stream_off_async().await.unwrap();
+    }
+
+    let bus = mock_sc2336();
+    let mut cam = Sc2336::with_default_address(bus.clone());
+    let mut delay = MockDelay::new();
+    let table = [RegVal::new(0x36E9, 0x80)];
+
+    block_on(async {
+        assert_eq!(cam.chip_id_async().await, Ok(CHIP_ID));
+        cam.init_with_table_async(&table, Mode::Hd1080pRaw10.info(), &mut delay)
+            .await
+            .unwrap();
+        let (exp, gain) = cam
+            .set_exposure_and_gain_atomic_async(400, 512)
+            .await
+            .unwrap();
+        assert_eq!((exp, gain), (400, 512));
+        cam.set_test_pattern_async(TestPattern::ColorBars)
+            .await
+            .unwrap();
+        run_ae_async(&mut cam).await;
+
+        bus.fail_next(ErrorKind::Busy);
+        assert_eq!(cam.stream_on_async().await, Err(Status::BUSY));
+    });
+    assert_eq!(delay.total_ns, 10_000_000);
+
+    bus.set_logging(false);
+    let (_, allocs) = allocations(|| {
+        block_on(run_ae_async(&mut cam));
+    });
+    assert_eq!(allocs, 0, "async SC2336 AsyncCameraControl loop allocated");
+}
