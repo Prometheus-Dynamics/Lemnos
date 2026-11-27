@@ -23,11 +23,11 @@
 
 #![no_std]
 
-mod chip;
+pub mod chip;
 #[cfg(test)]
 mod tests;
 
-pub use chip::{DataRate, Preset};
+pub use chip::{Bmm150I2c, DataRate, MagneticFieldFixed, Preset};
 
 use chip::{Fault, Settings, Trim};
 use lemnos_contract_magnetometer::Magnetometer;

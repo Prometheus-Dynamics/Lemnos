@@ -1,7 +1,12 @@
-//! The BMM150's registers, factory trim, modes and compensation. The driver in
-//! `lib.rs` owns the bus and the power state; this module is the chip alone.
+//! The BMM150's registers, factory trim, modes and compensation. The daemon driver in
+//! `lib.rs` owns its bus and tick-driven power state; this module is the generic
+//! `embedded-hal` I2C core shared by both the daemon driver and standalone `#![no_std]`
+//! microcontroller firmware ([`Bmm150I2c`]).
 
-use lemnos_core::{I2c, Status, Vector3, status_of};
+use lemnos_contract_magnetometer::Magnetometer;
+use lemnos_core::{Status, Vector3, status_of};
+use lemnos_hal::delay::DelayNs;
+use lemnos_hal::i2c::I2c;
 use lemnos_hal::register::{AddressWidth, I2cRegisters, RegisterBus, RegisterError};
 use lemnos_hal::{ErrorKind, HalError};
 
@@ -126,8 +131,8 @@ pub enum Fault {
     PoweredDown,
 }
 
-impl From<RegisterError<ErrorKind>> for Fault {
-    fn from(error: RegisterError<ErrorKind>) -> Self {
+impl<E: core::fmt::Debug> From<RegisterError<E>> for Fault {
+    fn from(error: RegisterError<E>) -> Self {
         Self::Bus(error.kind())
     }
 }
@@ -294,16 +299,19 @@ fn tesla(ut16: Option<i32>) -> f32 {
     }
 }
 
+/// Minimum start-up wait after setting the power-control bit (`0x4B = 0x01`), in milliseconds.
+pub const POWER_ON_MS: u32 = 3;
+
 /// Powers the chip up. It needs about 3 ms before its registers answer, so
-/// the caller waits for its next read before calling [`start_up`].
-pub fn power_on(bus: &mut I2c, address: u8) -> Result<(), Fault> {
+/// the caller waits before calling [`start_up`].
+pub fn power_on<B: I2c>(bus: &mut B, address: u8) -> Result<(), Fault> {
     I2cRegisters::new(bus, address, AddressWidth::Bits8).write8(REG_POWER, 0x01)?;
     Ok(())
 }
 
 /// Checks the chip ID, reads the factory trim and starts normal mode with
 /// `settings`.
-pub fn start_up(bus: &mut I2c, address: u8, settings: Settings) -> Result<Trim, Fault> {
+pub fn start_up<B: I2c>(bus: &mut B, address: u8, settings: Settings) -> Result<Trim, Fault> {
     let mut regs = I2cRegisters::new(bus, address, AddressWidth::Bits8);
     let trim = identify(&mut regs)?;
     let (rep_xy, rep_z) = settings.preset.registers();
@@ -316,7 +324,7 @@ pub fn start_up(bus: &mut I2c, address: u8, settings: Settings) -> Result<Trim, 
 /// For a chip the operating system's driver runs: checks that it is powered and is the chip,
 /// and reads its factory trim, with nothing written but register addresses. It measures as its
 /// owner set it up.
-pub fn attach(bus: &mut I2c, address: u8) -> Result<Trim, Fault> {
+pub fn attach<B: I2c>(bus: &mut B, address: u8) -> Result<Trim, Fault> {
     let mut regs = I2cRegisters::new(bus, address, AddressWidth::Bits8);
     if regs.read8(REG_POWER)? & 0x01 == 0 {
         return Err(Fault::PoweredDown);
@@ -325,7 +333,7 @@ pub fn attach(bus: &mut I2c, address: u8) -> Result<Trim, Fault> {
 }
 
 /// Checks the chip ID and reads the factory trim.
-fn identify(regs: &mut I2cRegisters<&mut I2c>) -> Result<Trim, Fault> {
+fn identify<B: I2c>(regs: &mut I2cRegisters<&mut B>) -> Result<Trim, Fault> {
     if regs.read8(REG_CHIP_ID)? != CHIP_ID {
         return Err(Fault::WrongChip);
     }
@@ -339,19 +347,226 @@ fn identify(regs: &mut I2cRegisters<&mut I2c>) -> Result<Trim, Fault> {
 /// Whether the chip is out of suspend mode (the power control bit, 0x4B bit 0), read with nothing
 /// written. In suspend mode, the state after power-on, only that register answers: the chip ID and
 /// every other register read 0x00.
-pub fn powered(bus: &mut I2c, address: u8) -> Result<bool, Fault> {
+pub fn powered<B: I2c>(bus: &mut B, address: u8) -> Result<bool, Fault> {
     Ok(I2cRegisters::new(bus, address, AddressWidth::Bits8).read8(REG_POWER)? & 0x01 != 0)
 }
 
 /// The chip ID, read with nothing written. A self-test reads it this way, so a failed read
 /// leaves the driver's own power-up state as it was.
-pub fn chip_id(bus: &mut I2c, address: u8) -> Result<u8, Fault> {
+pub fn chip_id<B: I2c>(bus: &mut B, address: u8) -> Result<u8, Fault> {
     Ok(I2cRegisters::new(bus, address, AddressWidth::Bits8).read8(REG_CHIP_ID)?)
 }
 
 /// Reads the data registers without compensation.
-pub fn read_raw(bus: &mut I2c, address: u8) -> Result<RawSample, Fault> {
+pub fn read_raw<B: I2c>(bus: &mut B, address: u8) -> Result<RawSample, Fault> {
     let mut bytes = [0u8; 8];
     I2cRegisters::new(bus, address, AddressWidth::Bits8).read_burst(REG_DATA, &mut bytes)?;
     Ok(RawSample::from_registers(bytes))
+}
+
+/// Standalone `#![no_std]` BMM150 driver owning an `embedded-hal` I2C bus (blocking or async).
+///
+/// Shares the exact register, trim, and Bosch integer compensation implementation with the
+/// `lemnosd` daemon driver in the crate root.
+#[derive(Debug)]
+pub struct Bmm150I2c<B> {
+    bus: B,
+    address: u8,
+    settings: Settings,
+    trim: Option<Trim>,
+}
+
+impl<B> Bmm150I2c<B> {
+    /// Creates a driver at 7-bit `address` (`0x08..=0x77`, typically `0x10..=0x13`) without
+    /// touching the bus yet. Call [`init`](Self::init) before reading samples.
+    pub fn new(bus: B, address: u8, settings: Settings) -> Result<Self, Fault> {
+        if !(0x08..=0x77).contains(&address) {
+            return Err(Fault::Bus(ErrorKind::InvalidInput));
+        }
+        Ok(Self {
+            bus,
+            address,
+            settings,
+            trim: None,
+        })
+    }
+
+    /// Configured 7-bit I2C address.
+    pub const fn address(&self) -> u8 {
+        self.address
+    }
+
+    /// Measurement preset and output data rate.
+    pub const fn settings(&self) -> Settings {
+        self.settings
+    }
+
+    /// Cached factory trim loaded by [`init`](Self::init), if initialized.
+    pub const fn trim(&self) -> Option<Trim> {
+        self.trim
+    }
+
+    /// Borrows the underlying I2C bus.
+    pub fn bus(&self) -> &B {
+        &self.bus
+    }
+
+    /// Mutably borrows the underlying I2C bus.
+    pub fn bus_mut(&mut self) -> &mut B {
+        &mut self.bus
+    }
+
+    /// Consumes the driver and returns the underlying I2C bus.
+    pub fn release(self) -> B {
+        self.bus
+    }
+}
+
+impl<B: I2c> Bmm150I2c<B> {
+    /// Powers the chip up, waits [`POWER_ON_MS`] (3 ms), verifies chip ID `0x32`, loads factory
+    /// trim, and starts normal mode with the configured [`Settings`].
+    pub fn init<D: DelayNs>(&mut self, delay: &mut D) -> Result<Trim, Fault> {
+        power_on(&mut self.bus, self.address)?;
+        delay.delay_ms(POWER_ON_MS);
+        let trim = start_up(&mut self.bus, self.address, self.settings)?;
+        self.trim = Some(trim);
+        Ok(trim)
+    }
+
+    /// Reads the chip ID register (`0x40`; expected [`CHIP_ID`] = `0x32`).
+    pub fn chip_id(&mut self) -> Result<u8, Fault> {
+        chip_id(&mut self.bus, self.address)
+    }
+
+    /// Reads raw uncompensated data registers (`0x42..=0x49`).
+    pub fn read_raw(&mut self) -> Result<RawSample, Fault> {
+        read_raw(&mut self.bus, self.address)
+    }
+
+    /// Reads and compensates the magnetic field in pure integer 1/16 µT units (zero float
+    /// codegen). Returns `Err(Fault::PoweredDown)` if [`init`](Self::init) has not succeeded yet.
+    pub fn read_fixed(&mut self) -> Result<MagneticFieldFixed, Fault> {
+        let trim = self.trim.ok_or(Fault::PoweredDown)?;
+        let raw = self.read_raw()?;
+        Ok(trim.compensate_fixed(raw))
+    }
+
+    /// Reads and compensates the magnetic field in tesla (`Vector3`).
+    pub fn read_tesla(&mut self) -> Result<Vector3, Fault> {
+        Ok(self.read_fixed()?.to_vector())
+    }
+}
+
+impl<B: I2c> Magnetometer for Bmm150I2c<B> {
+    fn read(&mut self) -> lemnos_core::Result<Vector3> {
+        self.read_tesla().map_err(Fault::status)
+    }
+}
+
+/// Async twin of [`power_on`].
+#[cfg(feature = "async")]
+pub async fn power_on_async<B: lemnos_hal::asynch::i2c::I2c>(
+    bus: &mut B,
+    address: u8,
+) -> Result<(), Fault> {
+    use lemnos_hal::asynch::RegisterBus as _;
+    I2cRegisters::new(bus, address, AddressWidth::Bits8)
+        .write8(REG_POWER, 0x01)
+        .await?;
+    Ok(())
+}
+
+/// Async twin of [`start_up`].
+#[cfg(feature = "async")]
+pub async fn start_up_async<B: lemnos_hal::asynch::i2c::I2c>(
+    bus: &mut B,
+    address: u8,
+    settings: Settings,
+) -> Result<Trim, Fault> {
+    use lemnos_hal::asynch::RegisterBus as _;
+    let mut regs = I2cRegisters::new(bus, address, AddressWidth::Bits8);
+    let trim = identify_async(&mut regs).await?;
+    let (rep_xy, rep_z) = settings.preset.registers();
+    regs.write8(REG_REP_XY, rep_xy).await?;
+    regs.write8(REG_REP_Z, rep_z).await?;
+    regs.write8(REG_OP_MODE, settings.op_mode()).await?;
+    Ok(trim)
+}
+
+#[cfg(feature = "async")]
+async fn identify_async<B: lemnos_hal::asynch::i2c::I2c>(
+    regs: &mut I2cRegisters<&mut B>,
+) -> Result<Trim, Fault> {
+    use lemnos_hal::asynch::RegisterBus as _;
+    if regs.read8(REG_CHIP_ID).await? != CHIP_ID {
+        return Err(Fault::WrongChip);
+    }
+    let (mut x1y1, mut z4x2y2, mut rest) = ([0u8; 2], [0u8; 4], [0u8; 10]);
+    regs.read_burst(REG_TRIM_X1, &mut x1y1).await?;
+    regs.read_burst(REG_TRIM_Z4, &mut z4x2y2).await?;
+    regs.read_burst(REG_TRIM_Z2, &mut rest).await?;
+    Ok(Trim::from_registers(x1y1, z4x2y2, rest))
+}
+
+/// Async twin of [`chip_id`].
+#[cfg(feature = "async")]
+pub async fn chip_id_async<B: lemnos_hal::asynch::i2c::I2c>(
+    bus: &mut B,
+    address: u8,
+) -> Result<u8, Fault> {
+    use lemnos_hal::asynch::RegisterBus as _;
+    Ok(I2cRegisters::new(bus, address, AddressWidth::Bits8)
+        .read8(REG_CHIP_ID)
+        .await?)
+}
+
+/// Async twin of [`read_raw`].
+#[cfg(feature = "async")]
+pub async fn read_raw_async<B: lemnos_hal::asynch::i2c::I2c>(
+    bus: &mut B,
+    address: u8,
+) -> Result<RawSample, Fault> {
+    use lemnos_hal::asynch::RegisterBus as _;
+    let mut bytes = [0u8; 8];
+    I2cRegisters::new(bus, address, AddressWidth::Bits8)
+        .read_burst(REG_DATA, &mut bytes)
+        .await?;
+    Ok(RawSample::from_registers(bytes))
+}
+
+#[cfg(feature = "async")]
+impl<B: lemnos_hal::asynch::i2c::I2c> Bmm150I2c<B> {
+    /// Async twin of [`init`](Self::init).
+    pub async fn init_async<D: lemnos_hal::asynch::delay::DelayNs>(
+        &mut self,
+        delay: &mut D,
+    ) -> Result<Trim, Fault> {
+        power_on_async(&mut self.bus, self.address).await?;
+        delay.delay_ms(POWER_ON_MS).await;
+        let trim = start_up_async(&mut self.bus, self.address, self.settings).await?;
+        self.trim = Some(trim);
+        Ok(trim)
+    }
+
+    /// Async twin of [`chip_id`](Self::chip_id).
+    pub async fn chip_id_async(&mut self) -> Result<u8, Fault> {
+        chip_id_async(&mut self.bus, self.address).await
+    }
+
+    /// Async twin of [`read_raw`](Self::read_raw).
+    pub async fn read_raw_async(&mut self) -> Result<RawSample, Fault> {
+        read_raw_async(&mut self.bus, self.address).await
+    }
+
+    /// Async twin of [`read_fixed`](Self::read_fixed).
+    pub async fn read_fixed_async(&mut self) -> Result<MagneticFieldFixed, Fault> {
+        let trim = self.trim.ok_or(Fault::PoweredDown)?;
+        let raw = self.read_raw_async().await?;
+        Ok(trim.compensate_fixed(raw))
+    }
+
+    /// Async twin of [`read_tesla`](Self::read_tesla).
+    pub async fn read_tesla_async(&mut self) -> Result<Vector3, Fault> {
+        Ok(self.read_fixed_async().await?.to_vector())
+    }
 }
