@@ -2452,6 +2452,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "lemnos-driver-ms5611"
+version = "2.0.1-dev"
+dependencies = [
+ "lemnos-contract-barometer",
+ "lemnos-contract-temp-sensor",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
 name = "lemnos-driver-named-files"
 version = "2.0.1-dev"
 dependencies = [
