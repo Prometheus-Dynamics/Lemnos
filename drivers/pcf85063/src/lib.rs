@@ -284,6 +284,129 @@ impl<I: I2c> Pcf85063<I> {
     }
 }
 
+#[cfg(feature = "async")]
+impl<I: lemnos_hal::asynch::i2c::I2c> Pcf85063<I> {
+    /// Async twin of [`soft_reset`](Self::soft_reset).
+    pub async fn soft_reset_async(&mut self) -> Result<()> {
+        self.write_reg_async(reg::CTRL1, CTRL1_SOFTWARE_RESET).await
+    }
+
+    /// Async twin of [`set_load_capacitance`](Self::set_load_capacitance).
+    pub async fn set_load_capacitance_async(&mut self, cap: LoadCapacitance) -> Result<()> {
+        let cur = self.read_reg_async(reg::CTRL1).await?;
+        let next = match cap {
+            LoadCapacitance::Pf7 => cur & !CTRL1_CAP_SEL,
+            LoadCapacitance::Pf12_5 => cur | CTRL1_CAP_SEL,
+        };
+        self.write_reg_async(reg::CTRL1, next).await
+    }
+
+    /// Async twin of [`is_oscillator_stopped`](Self::is_oscillator_stopped).
+    pub async fn is_oscillator_stopped_async(&mut self) -> Result<bool> {
+        Ok(self.read_reg_async(reg::SECONDS).await? & SECONDS_OS != 0)
+    }
+
+    /// Async twin of [`read_time_raw`](Self::read_time_raw).
+    pub async fn read_time_raw_async(&mut self) -> Result<TimeReading> {
+        let mut regs = [0u8; 7];
+        self.read_burst_async(reg::SECONDS, &mut regs).await?;
+
+        let oscillator_stopped = regs[0] & SECONDS_OS != 0;
+        let second = bcd_to_bin(regs[0] & 0x7F).ok_or(Status::IO)?;
+        let minute = bcd_to_bin(regs[1] & 0x7F).ok_or(Status::IO)?;
+        let hour = bcd_to_bin(regs[2] & 0x3F).ok_or(Status::IO)?;
+        let day = bcd_to_bin(regs[3] & 0x3F).ok_or(Status::IO)?;
+        let weekday = regs[4] & 0x07;
+        let month = bcd_to_bin(regs[5] & 0x1F).ok_or(Status::IO)?;
+        let year = 2000u16 + u16::from(bcd_to_bin(regs[6]).ok_or(Status::IO)?);
+
+        let datetime = DateTime {
+            year,
+            month,
+            day,
+            weekday,
+            hour,
+            minute,
+            second,
+        };
+        if !datetime.is_valid() {
+            return Err(Status::IO);
+        }
+        Ok(TimeReading {
+            datetime,
+            oscillator_stopped,
+        })
+    }
+
+    /// Async twin of [`read_time`](Self::read_time).
+    pub async fn read_time_async(&mut self) -> Result<DateTime> {
+        let reading = self.read_time_raw_async().await?;
+        if reading.oscillator_stopped {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+        Ok(reading.datetime)
+    }
+
+    /// Async twin of [`set_time`](Self::set_time).
+    pub async fn set_time_async(&mut self, dt: DateTime) -> Result<()> {
+        if !dt.is_valid() {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+
+        let ctrl1 = self.read_reg_async(reg::CTRL1).await?;
+        let stopped = (ctrl1 & !CTRL1_EXT_TEST) | CTRL1_STOP;
+        self.write_reg_async(reg::CTRL1, stopped).await?;
+
+        let payload = [
+            reg::SECONDS,
+            bin_to_bcd(dt.second) & 0x7F,
+            bin_to_bcd(dt.minute),
+            bin_to_bcd(dt.hour),
+            bin_to_bcd(dt.day),
+            dt.weekday & 0x07,
+            bin_to_bcd(dt.month),
+            bin_to_bcd((dt.year - 2000) as u8),
+        ];
+        self.bus
+            .write(self.address, &payload)
+            .await
+            .map_err(i2c_status)?;
+
+        self.write_reg_async(reg::CTRL1, stopped & !CTRL1_STOP)
+            .await
+    }
+
+    /// Async twin of [`read_ram`](Self::read_ram).
+    pub async fn read_ram_async(&mut self) -> Result<u8> {
+        self.read_reg_async(reg::RAM_BYTE).await
+    }
+
+    /// Async twin of [`write_ram`](Self::write_ram).
+    pub async fn write_ram_async(&mut self, value: u8) -> Result<()> {
+        self.write_reg_async(reg::RAM_BYTE, value).await
+    }
+
+    async fn read_reg_async(&mut self, register: u8) -> Result<u8> {
+        let mut out = [0u8; 1];
+        self.read_burst_async(register, &mut out).await?;
+        Ok(out[0])
+    }
+
+    async fn read_burst_async(&mut self, start: u8, buf: &mut [u8]) -> Result<()> {
+        self.bus
+            .write_read(self.address, &[start], buf)
+            .await
+            .map_err(i2c_status)
+    }
+
+    async fn write_reg_async(&mut self, register: u8, value: u8) -> Result<()> {
+        self.bus
+            .write(self.address, &[register, value])
+            .await
+            .map_err(i2c_status)
+    }
+}
+
 const fn is_leap_year(year: u16) -> bool {
     (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400)
 }

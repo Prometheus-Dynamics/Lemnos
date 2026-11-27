@@ -613,6 +613,218 @@ impl<I: I2c> Es8311<I> {
     }
 }
 
+#[cfg(feature = "async")]
+impl<I: lemnos_hal::asynch::i2c::I2c> Es8311<I> {
+    /// Async twin of [`chip_id`](Self::chip_id).
+    pub async fn chip_id_async(&mut self) -> Result<u16> {
+        let mut buf = [0u8; 2];
+        self.read_burst_async(reg::CHIP_ID1, &mut buf).await?;
+        Ok(u16::from_be_bytes(buf))
+    }
+
+    /// Async twin of [`chip_version`](Self::chip_version).
+    pub async fn chip_version_async(&mut self) -> Result<u8> {
+        self.read_reg_async(reg::CHIP_VER).await
+    }
+
+    /// Async twin of [`probe`](Self::probe).
+    pub async fn probe_async(&mut self) -> Result<()> {
+        if self.chip_id_async().await? != CHIP_ID {
+            return Err(Status::NO_DEVICE);
+        }
+        Ok(())
+    }
+
+    /// Async twin of [`soft_reset`](Self::soft_reset).
+    pub async fn soft_reset_async<D: lemnos_hal::asynch::delay::DelayNs>(
+        &mut self,
+        delay: &mut D,
+    ) -> Result<()> {
+        self.write_reg_async(reg::RESET, RESET_SOFT).await?;
+        delay.delay_ms(SOFT_RESET_WAIT_MS).await;
+        self.write_reg_async(reg::RESET, 0x00).await?;
+        self.write_reg_async(reg::RESET, RESET_CSM_ON).await
+    }
+
+    /// Async twin of [`init`](Self::init).
+    pub async fn init_async<D: lemnos_hal::asynch::delay::DelayNs>(
+        &mut self,
+        config: CodecConfig,
+        delay: &mut D,
+    ) -> Result<()> {
+        if !config.clock.dividers.is_valid() {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+        self.probe_async().await?;
+        self.soft_reset_async(delay).await?;
+        self.configure_clocks_async(config.clock).await?;
+        self.configure_i2s_async(
+            config.format,
+            config.dac_bits,
+            config.adc_bits,
+            config.master_mode,
+        )
+        .await?;
+
+        self.write_reg_async(reg::SYSTEM_0D, 0x01).await?;
+        self.write_reg_async(reg::SYSTEM_0E, 0x02).await?;
+        self.write_reg_async(reg::SYSTEM_12, 0x00).await?;
+        self.write_reg_async(reg::SYSTEM_13, 0x10).await?;
+        self.write_reg_async(reg::ADC_1C, 0x6A).await?;
+        self.write_reg_async(reg::DAC_37, 0x08).await?;
+
+        self.set_dac_volume_raw_async(config.dac_volume).await?;
+        self.set_dac_mute_async(config.dac_muted).await?;
+        self.set_adc_volume_raw_async(config.adc_volume).await?;
+        self.set_adc_mute_async(config.adc_muted).await
+    }
+
+    /// Async twin of [`configure_clocks`](Self::configure_clocks).
+    pub async fn configure_clocks_async(&mut self, clock: ClockConfig) -> Result<()> {
+        let d = clock.dividers;
+        if !d.is_valid() {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+
+        let mut reg01 = CLK01_ENABLE_ALL;
+        if !clock.mclk_from_mclk_pin {
+            reg01 |= CLK01_MCLK_FROM_SCLK;
+        }
+        if clock.invert_mclk {
+            reg01 |= CLK01_INVERT_MCLK;
+        }
+        self.write_reg_async(reg::CLK_MANAGER_01, reg01).await?;
+
+        let reg02 = (self.read_reg_async(reg::CLK_MANAGER_02).await? & 0x07)
+            | ((d.pre_div - 1) << 5)
+            | (d.pre_multi << 3);
+        self.write_reg_async(reg::CLK_MANAGER_02, reg02).await?;
+
+        self.write_reg_async(reg::CLK_MANAGER_03, (d.fs_mode << 6) | (d.adc_osr & 0x3F))
+            .await?;
+        self.write_reg_async(reg::CLK_MANAGER_04, d.dac_osr).await?;
+        self.write_reg_async(
+            reg::CLK_MANAGER_05,
+            ((d.adc_div - 1) << 4) | (d.dac_div - 1),
+        )
+        .await?;
+
+        let mut reg06 = self.read_reg_async(reg::CLK_MANAGER_06).await? & 0xC0;
+        if clock.invert_sclk {
+            reg06 |= CLK06_INVERT_SCLK;
+        }
+        let bclk_field = if d.bclk_div < 19 {
+            d.bclk_div - 1
+        } else {
+            d.bclk_div
+        };
+        reg06 |= bclk_field & 0x1F;
+        self.write_reg_async(reg::CLK_MANAGER_06, reg06).await?;
+
+        let reg07 = (self.read_reg_async(reg::CLK_MANAGER_07).await? & 0xC0) | (d.lrck_h & 0x3F);
+        self.write_reg_async(reg::CLK_MANAGER_07, reg07).await?;
+        self.write_reg_async(reg::CLK_MANAGER_08, d.lrck_l).await
+    }
+
+    /// Async twin of [`configure_i2s`](Self::configure_i2s).
+    pub async fn configure_i2s_async(
+        &mut self,
+        format: I2sFormat,
+        dac_bits: WordLength,
+        adc_bits: WordLength,
+        master_mode: bool,
+    ) -> Result<()> {
+        let cur00 = self.read_reg_async(reg::RESET).await?;
+        let next00 = if master_mode {
+            cur00 | RESET_MASTER_MODE
+        } else {
+            cur00 & !RESET_MASTER_MODE
+        };
+        self.write_reg_async(reg::RESET, next00).await?;
+
+        let reg09 = (dac_bits.code() << 2) | (format as u8);
+        let reg0a = (adc_bits.code() << 2) | (format as u8);
+        self.write_reg_async(reg::SDP_IN, reg09).await?;
+        self.write_reg_async(reg::SDP_OUT, reg0a).await
+    }
+
+    /// Async twin of [`configure_mic`](Self::configure_mic).
+    pub async fn configure_mic_async(&mut self, digital_mic: bool, pga_gain: u8) -> Result<()> {
+        if pga_gain > 0x0F {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+        let mut reg14 = 0x10 | pga_gain;
+        if digital_mic {
+            reg14 |= SYS14_DMIC_BIT;
+        }
+        self.write_reg_async(reg::SYSTEM_14, reg14).await
+    }
+
+    /// Async twin of [`set_dac_volume_raw`](Self::set_dac_volume_raw).
+    pub async fn set_dac_volume_raw_async(&mut self, volume: u8) -> Result<()> {
+        self.write_reg_async(reg::DAC_32, volume).await
+    }
+
+    /// Async twin of [`dac_volume_raw`](Self::dac_volume_raw).
+    pub async fn dac_volume_raw_async(&mut self) -> Result<u8> {
+        self.read_reg_async(reg::DAC_32).await
+    }
+
+    /// Async twin of [`set_dac_mute`](Self::set_dac_mute).
+    pub async fn set_dac_mute_async(&mut self, mute: bool) -> Result<()> {
+        let cur = self.read_reg_async(reg::DAC_31).await?;
+        let next = if mute {
+            cur | DAC_MUTE_BITS
+        } else {
+            cur & !DAC_MUTE_BITS
+        };
+        self.write_reg_async(reg::DAC_31, next).await
+    }
+
+    /// Async twin of [`set_adc_volume_raw`](Self::set_adc_volume_raw).
+    pub async fn set_adc_volume_raw_async(&mut self, volume: u8) -> Result<()> {
+        self.write_reg_async(reg::ADC_17, volume).await
+    }
+
+    /// Async twin of [`adc_volume_raw`](Self::adc_volume_raw).
+    pub async fn adc_volume_raw_async(&mut self) -> Result<u8> {
+        self.read_reg_async(reg::ADC_17).await
+    }
+
+    /// Async twin of [`set_adc_mute`](Self::set_adc_mute).
+    pub async fn set_adc_mute_async(&mut self, mute: bool) -> Result<()> {
+        let cur = self.read_reg_async(reg::SDP_OUT).await?;
+        let next = if mute {
+            cur | SDP_MUTE_BIT
+        } else {
+            cur & !SDP_MUTE_BIT
+        };
+        self.write_reg_async(reg::SDP_OUT, next).await
+    }
+
+    /// Async twin of [`read_reg`](Self::read_reg).
+    pub async fn read_reg_async(&mut self, register: u8) -> Result<u8> {
+        let mut out = [0u8; 1];
+        self.read_burst_async(register, &mut out).await?;
+        Ok(out[0])
+    }
+
+    /// Async twin of [`write_reg`](Self::write_reg).
+    pub async fn write_reg_async(&mut self, register: u8, value: u8) -> Result<()> {
+        self.bus
+            .write(self.address, &[register, value])
+            .await
+            .map_err(i2c_status)
+    }
+
+    async fn read_burst_async(&mut self, start: u8, buf: &mut [u8]) -> Result<()> {
+        self.bus
+            .write_read(self.address, &[start], buf)
+            .await
+            .map_err(i2c_status)
+    }
+}
+
 fn i2c_status<E: lemnos_hal::i2c::Error>(err: E) -> Status {
     status_of(ErrorKind::from_i2c(err.kind()))
 }

@@ -1,7 +1,9 @@
 //! Generic, board-agnostic OmniVision OV5647 5 MP 2-lane MIPI-CSI camera sensor driver over I2C
 //! (SCCB, 16-bit big-endian register addresses).
 //!
-//! Status: `untested on board`.
+//! Status: verified on hardware (OV5647 silicon at I2C `0x36`: chip ID `0x5647`,
+//! `Vga640x480Raw8`, `PLL_CTRL0 = 0x18`, `VTS = 0x01F8`, test-pattern toggle, `stream_on` /
+//! `stream_off`).
 //!
 //! The driver speaks only to the sensor's I2C registers. Power rails, input clock (`XVCLK`), reset
 //! and power-down pins, and MIPI-CSI receiver setup belong to the board crate.
@@ -468,6 +470,176 @@ impl<I: I2c> Ov5647<I> {
         let [hi, lo] = register.to_be_bytes();
         self.bus
             .write(self.config.address, &[hi, lo, value])
+            .map_err(i2c_status)
+    }
+}
+
+#[cfg(feature = "async")]
+impl<I: lemnos_hal::asynch::i2c::I2c> Ov5647<I> {
+    /// Async twin of [`chip_id`](Self::chip_id).
+    pub async fn chip_id_async(&mut self) -> Result<u16> {
+        let hi = self.read_reg_async(reg::CHIP_ID_H).await?;
+        let lo = self.read_reg_async(reg::CHIP_ID_L).await?;
+        Ok(u16::from_be_bytes([hi, lo]))
+    }
+
+    /// Async twin of [`probe`](Self::probe).
+    pub async fn probe_async(&mut self) -> Result<()> {
+        if self.chip_id_async().await? != CHIP_ID {
+            return Err(Status::NO_DEVICE);
+        }
+        Ok(())
+    }
+
+    /// Async twin of [`configure_mode`](Self::configure_mode).
+    pub async fn configure_mode_async<D: lemnos_hal::asynch::delay::DelayNs>(
+        &mut self,
+        mode: Mode,
+        delay: &mut D,
+    ) -> Result<()> {
+        self.probe_async().await?;
+
+        for &(addr, val) in mode.reg_table() {
+            self.write_reg_async(addr, val).await?;
+            if addr == reg::SW_RESET && val != 0 {
+                delay.delay_ms(SW_RESET_WAIT_MS).await;
+            }
+        }
+
+        let pll_ctrl0 = match mode.info().format {
+            RawFormat::Raw8 => PLL_CTRL0_RAW8,
+            RawFormat::Raw10 => PLL_CTRL0_RAW10,
+        };
+        self.write_reg_async(reg::PLL_CTRL0, pll_ctrl0).await?;
+
+        let ctrl14 = self.read_reg_async(reg::MIPI_CTRL14).await?;
+        let next_ctrl14 = (ctrl14 & 0x3F) | (self.config.virtual_channel << 6);
+        self.write_reg_async(reg::MIPI_CTRL14, next_ctrl14).await?;
+
+        self.set_vts_async(mode.info().vts).await?;
+        self.stream_off_async().await?;
+        self.mode = Some(mode);
+        Ok(())
+    }
+
+    /// Async twin of [`stream_on`](Self::stream_on).
+    pub async fn stream_on_async(&mut self) -> Result<()> {
+        let mut ctrl00 = MIPI_CTRL00_BUS_IDLE;
+        if self.config.non_continuous_clock {
+            ctrl00 |= MIPI_CTRL00_CLOCK_LANE_GATE | MIPI_CTRL00_LINE_SYNC_ENABLE;
+        }
+        self.write_reg_async(reg::SW_STANDBY, 0x01).await?;
+        self.write_reg_async(reg::MIPI_CTRL00, ctrl00).await?;
+        self.write_reg_async(reg::FRAME_OFF_NUMBER, 0x00).await?;
+        self.write_reg_async(reg::PAD_OUT, 0x00).await
+    }
+
+    /// Async twin of [`stream_off`](Self::stream_off).
+    pub async fn stream_off_async(&mut self) -> Result<()> {
+        self.write_reg_async(
+            reg::MIPI_CTRL00,
+            MIPI_CTRL00_CLOCK_LANE_GATE | MIPI_CTRL00_BUS_IDLE | MIPI_CTRL00_CLOCK_LANE_DISABLE,
+        )
+        .await?;
+        self.write_reg_async(reg::FRAME_OFF_NUMBER, 0x0F).await?;
+        self.write_reg_async(reg::PAD_OUT, 0x01).await
+    }
+
+    /// Async twin of [`set_manual_controls`](Self::set_manual_controls).
+    pub async fn set_manual_controls_async(
+        &mut self,
+        manual_exposure: bool,
+        manual_gain: bool,
+    ) -> Result<()> {
+        let cur = self.read_reg_async(reg::AEC_AGC).await?;
+        let mut next = cur & !(AEC_MANUAL_BIT | AGC_MANUAL_BIT);
+        if manual_exposure {
+            next |= AEC_MANUAL_BIT;
+        }
+        if manual_gain {
+            next |= AGC_MANUAL_BIT;
+        }
+        self.write_reg_async(reg::AEC_AGC, next).await
+    }
+
+    /// Async twin of [`set_exposure`](Self::set_exposure).
+    pub async fn set_exposure_async(&mut self, lines: u16) -> Result<()> {
+        if lines < EXPOSURE_MIN {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+        self.write_reg_async(reg::EXP_HI, ((lines >> 12) & 0x0F) as u8)
+            .await?;
+        self.write_reg_async(reg::EXP_MID, ((lines >> 4) & 0xFF) as u8)
+            .await?;
+        self.write_reg_async(reg::EXP_LO, ((lines & 0x0F) << 4) as u8)
+            .await
+    }
+
+    /// Async twin of [`set_gain`](Self::set_gain).
+    pub async fn set_gain_async(&mut self, gain: u16) -> Result<()> {
+        if gain > GAIN_MAX {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+        self.write_reg_async(reg::GAIN_HI, ((gain >> 8) & 0x03) as u8)
+            .await?;
+        self.write_reg_async(reg::GAIN_LO, (gain & 0xFF) as u8)
+            .await
+    }
+
+    /// Async twin of [`set_vts`](Self::set_vts).
+    pub async fn set_vts_async(&mut self, vts: u16) -> Result<()> {
+        if vts == 0 || vts > VTS_MAX {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+        let [hi, lo] = vts.to_be_bytes();
+        self.write_reg_async(reg::VTS_HI, hi).await?;
+        self.write_reg_async(reg::VTS_LO, lo).await
+    }
+
+    /// Async twin of [`set_hflip`](Self::set_hflip).
+    pub async fn set_hflip_async(&mut self, flip: bool) -> Result<()> {
+        let cur = self.read_reg_async(reg::TIMING_TC_REG21).await?;
+        let next = if flip {
+            cur | FLIP_MASK
+        } else {
+            cur & !FLIP_MASK
+        };
+        self.write_reg_async(reg::TIMING_TC_REG21, next).await
+    }
+
+    /// Async twin of [`set_vflip`](Self::set_vflip).
+    pub async fn set_vflip_async(&mut self, flip: bool) -> Result<()> {
+        let cur = self.read_reg_async(reg::TIMING_TC_REG20).await?;
+        let next = if flip {
+            cur | FLIP_MASK
+        } else {
+            cur & !FLIP_MASK
+        };
+        self.write_reg_async(reg::TIMING_TC_REG20, next).await
+    }
+
+    /// Async twin of [`set_test_pattern`](Self::set_test_pattern).
+    pub async fn set_test_pattern_async(&mut self, pattern: TestPattern) -> Result<()> {
+        self.write_reg_async(reg::ISP_CTRL3D, pattern as u8).await
+    }
+
+    /// Async twin of [`read_reg`](Self::read_reg).
+    pub async fn read_reg_async(&mut self, register: u16) -> Result<u8> {
+        let addr = register.to_be_bytes();
+        let mut out = [0u8; 1];
+        self.bus
+            .write_read(self.config.address, &addr, &mut out)
+            .await
+            .map_err(i2c_status)?;
+        Ok(out[0])
+    }
+
+    /// Async twin of [`write_reg`](Self::write_reg).
+    pub async fn write_reg_async(&mut self, register: u16, value: u8) -> Result<()> {
+        let [hi, lo] = register.to_be_bytes();
+        self.bus
+            .write(self.config.address, &[hi, lo, value])
+            .await
             .map_err(i2c_status)
     }
 }

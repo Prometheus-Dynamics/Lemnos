@@ -1,0 +1,82 @@
+#![cfg(feature = "async")]
+
+use lemnos_driver_ov5647::{
+    CHIP_ID, DEFAULT_ADDRESS, Mode, Ov5647, SensorConfig, Status, TestPattern, reg,
+};
+use lemnos_hal::ErrorKind;
+use lemnos_hal::mock::{MockDelay, MockI2c, block_on};
+use lemnos_hal::register::AddressWidth;
+use lemnos_measure::test_alloc::{Counting, allocations};
+
+#[global_allocator]
+static ALLOCATOR: Counting = Counting;
+
+fn mock_ov5647() -> MockI2c {
+    MockI2c::new()
+        .with_target(DEFAULT_ADDRESS, AddressWidth::Bits16)
+        .with_registers(DEFAULT_ADDRESS, reg::CHIP_ID_H, &[0x56, 0x47])
+        .with_pending_polls(1)
+}
+
+#[test]
+fn async_configure_stream_and_controls_match_sync() {
+    let bus = mock_ov5647();
+    let mut cam = Ov5647::new(bus.clone(), SensorConfig::default()).unwrap();
+    let mut delay = MockDelay::new();
+
+    block_on(async {
+        assert_eq!(cam.chip_id_async().await.unwrap(), CHIP_ID);
+        cam.configure_mode_async(Mode::Vga640x480Raw8, &mut delay)
+            .await
+            .unwrap();
+        assert_eq!(cam.mode(), Some(Mode::Vga640x480Raw8));
+        assert_eq!(bus.register(DEFAULT_ADDRESS, reg::PLL_CTRL0), 0x18);
+        assert_eq!(bus.value(DEFAULT_ADDRESS, reg::VTS_HI, 2), 0x01F8);
+
+        cam.set_test_pattern_async(TestPattern::ColorBars)
+            .await
+            .unwrap();
+        assert_eq!(bus.register(DEFAULT_ADDRESS, reg::ISP_CTRL3D), 0x80);
+
+        cam.stream_on_async().await.unwrap();
+        assert_eq!(bus.register(DEFAULT_ADDRESS, reg::PAD_OUT), 0x00);
+        cam.stream_off_async().await.unwrap();
+        assert_eq!(bus.register(DEFAULT_ADDRESS, reg::PAD_OUT), 0x01);
+
+        cam.set_manual_controls_async(true, true).await.unwrap();
+        cam.set_exposure_async(256).await.unwrap();
+        cam.set_gain_async(32).await.unwrap();
+        cam.set_hflip_async(true).await.unwrap();
+        cam.set_vflip_async(true).await.unwrap();
+
+        bus.fail_next(ErrorKind::Busy);
+        assert_eq!(cam.stream_on_async().await, Err(Status::BUSY));
+    });
+}
+
+#[test]
+fn async_steady_state_controls_allocate_nothing() {
+    let bus = mock_ov5647();
+    let mut cam = Ov5647::new(bus.clone(), SensorConfig::default()).unwrap();
+    let mut delay = MockDelay::new();
+    block_on(async {
+        cam.configure_mode_async(Mode::Vga640x480Raw8, &mut delay)
+            .await
+            .unwrap();
+        cam.set_exposure_async(100).await.unwrap();
+        cam.set_gain_async(16).await.unwrap();
+        cam.stream_on_async().await.unwrap();
+        cam.stream_off_async().await.unwrap();
+    });
+    bus.set_logging(false);
+
+    let (_, allocs) = allocations(|| {
+        block_on(async {
+            cam.set_exposure_async(200).await.unwrap();
+            cam.set_gain_async(32).await.unwrap();
+            cam.stream_on_async().await.unwrap();
+            cam.stream_off_async().await.unwrap();
+        });
+    });
+    assert_eq!(allocs, 0);
+}
