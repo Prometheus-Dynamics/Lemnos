@@ -19,6 +19,7 @@
 //! Timestamps are `u64` microseconds on any monotonic clock. The driver in
 //! the parent module has no clock, so it supplies its own (see `lib.rs`).
 
+pub mod fixed;
 mod math;
 mod orientation;
 mod quat;
@@ -26,6 +27,7 @@ mod quat;
 #[cfg(test)]
 mod testutil;
 
+pub use fixed::{TiltFixed, atan2_deg_x10, heading_deg_x10, tilt_from_accel_mg};
 pub use orientation::{Algorithm, Mode, Orientation, OrientationConfig, Output};
 pub use quat::Quat;
 
