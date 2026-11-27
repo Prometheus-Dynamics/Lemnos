@@ -1150,6 +1150,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "lemnos-contract-barometer"
+version = "2.0.1-dev"
+dependencies = [
+ "lemnos-core",
+]
+
+[[package]]
 name = "lemnos-contract-camera-frames"
 version = "2.0.1-dev"
 dependencies = [
@@ -1641,6 +1648,17 @@ dependencies = [
  "lemnos-hal",
  "lemnos-measure",
  "lemnos-sim",
+]
+
+[[package]]
+name = "lemnos-driver-bmp390"
+version = "2.0.1-dev"
+dependencies = [
+ "lemnos-contract-barometer",
+ "lemnos-contract-temp-sensor",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
 ]
 
 [[package]]
