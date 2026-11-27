@@ -1,0 +1,98 @@
+#![cfg(feature = "async")]
+
+use lemnos_driver_imx219::{
+    CHIP_ID, DEFAULT_ADDRESS, Imx219, Mode, SensorConfig, Status, TestPattern, reg,
+};
+use lemnos_hal::ErrorKind;
+use lemnos_hal::mock::{MockDelay, MockI2c, block_on};
+use lemnos_hal::register::AddressWidth;
+use lemnos_measure::test_alloc::{Counting, allocations};
+
+#[global_allocator]
+static ALLOCATOR: Counting = Counting;
+
+fn mock_imx219() -> MockI2c {
+    MockI2c::new()
+        .with_target(DEFAULT_ADDRESS, AddressWidth::Bits16)
+        .with_registers(DEFAULT_ADDRESS, reg::CHIP_ID_H, &[0x02, 0x19])
+        .with_pending_polls(1)
+}
+
+#[test]
+fn async_configure_stream_and_controls_match_sync() {
+    let bus = mock_imx219();
+    let mut cam = Imx219::new(bus.clone(), SensorConfig::default()).unwrap();
+    let mut delay = MockDelay::new();
+
+    block_on(async {
+        assert_eq!(cam.chip_id_async().await.unwrap(), CHIP_ID);
+        cam.configure_mode_async(Mode::Hd1080pRaw10, &mut delay)
+            .await
+            .unwrap();
+        assert_eq!(cam.mode(), Some(Mode::Hd1080pRaw10));
+        assert_eq!(bus.value(DEFAULT_ADDRESS, reg::X_OUTPUT_SIZE_H, 2), 1920);
+        assert_eq!(bus.value(DEFAULT_ADDRESS, reg::Y_OUTPUT_SIZE_H, 2), 1080);
+        assert_eq!(bus.register(DEFAULT_ADDRESS, reg::BINNING_MODE_H), 0x00);
+        assert_eq!(bus.register(DEFAULT_ADDRESS, reg::BINNING_MODE_V), 0x00);
+        assert_eq!(
+            bus.value(DEFAULT_ADDRESS, reg::CSI_DATA_FORMAT_A_H, 2),
+            0x0A0A
+        );
+        assert_eq!(bus.register(DEFAULT_ADDRESS, reg::OPPXCK_DIV), 10);
+        assert_eq!(bus.value(DEFAULT_ADDRESS, reg::VTS_H, 2), 1763);
+
+        cam.set_test_pattern_async(TestPattern::GreyColorBars)
+            .await
+            .unwrap();
+        assert_eq!(bus.value(DEFAULT_ADDRESS, reg::TEST_PATTERN_H, 2), 3);
+        cam.set_test_pattern_color_async(0x03FF, 0x03FF, 0x03FF, 0x03FF)
+            .await
+            .unwrap();
+
+        cam.stream_on_async().await.unwrap();
+        assert_eq!(bus.register(DEFAULT_ADDRESS, reg::MODE_SELECT), 0x01);
+        cam.stream_off_async().await.unwrap();
+        assert_eq!(bus.register(DEFAULT_ADDRESS, reg::MODE_SELECT), 0x00);
+
+        assert_eq!(cam.set_frame_rate_hz_x10_async(250).await.unwrap(), 250);
+        assert_eq!(cam.set_exposure_us_async(10_000).await.unwrap(), 529);
+        assert_eq!(cam.set_analog_gain_q8_async(1024).await.unwrap(), 192);
+        cam.set_digital_gain_async(0x0180).await.unwrap();
+        cam.set_hflip_async(true).await.unwrap();
+        cam.set_vflip_async(true).await.unwrap();
+        assert_eq!(bus.register(DEFAULT_ADDRESS, reg::ORIENTATION), 0x03);
+
+        bus.fail_next(ErrorKind::Busy);
+        assert_eq!(cam.stream_on_async().await, Err(Status::BUSY));
+    });
+}
+
+#[test]
+fn async_steady_state_controls_allocate_nothing() {
+    let bus = mock_imx219();
+    let mut cam = Imx219::new(bus.clone(), SensorConfig::default()).unwrap();
+    let mut delay = MockDelay::new();
+    block_on(async {
+        cam.configure_mode_async(Mode::Vga640x480Raw8, &mut delay)
+            .await
+            .unwrap();
+        cam.set_exposure_async(100).await.unwrap();
+        cam.set_analog_gain_async(64).await.unwrap();
+        cam.stream_on_async().await.unwrap();
+        cam.stream_off_async().await.unwrap();
+    });
+    bus.set_logging(false);
+
+    let (_, allocs) = allocations(|| {
+        block_on(async {
+            cam.set_exposure_us_async(5_000).await.unwrap();
+            cam.set_analog_gain_q8_async(512).await.unwrap();
+            cam.set_digital_gain_async(0x0200).await.unwrap();
+            cam.set_frame_rate_hz_x10_async(600).await.unwrap();
+            cam.set_flip_async(false, true).await.unwrap();
+            cam.stream_on_async().await.unwrap();
+            cam.stream_off_async().await.unwrap();
+        });
+    });
+    assert_eq!(allocs, 0);
+}

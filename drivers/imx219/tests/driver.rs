@@ -1,0 +1,356 @@
+use lemnos_driver_imx219::{
+    ANALOG_GAIN_MAX, CHIP_ID, DEFAULT_ADDRESS, DIGITAL_GAIN_MAX, DIGITAL_GAIN_MIN, EXPOSURE_MIN,
+    Imx219, LINE_LENGTH_DEFAULT, Mode, SensorConfig, Status, TEST_PATTERN_COLOR_MAX, TestPattern,
+    reg,
+};
+use lemnos_hal::ErrorKind;
+use lemnos_hal::mock::{MockDelay, MockI2c};
+use lemnos_hal::register::AddressWidth;
+use lemnos_measure::test_alloc::{Counting, allocations};
+
+#[global_allocator]
+static ALLOCATOR: Counting = Counting;
+
+fn mock_imx219() -> MockI2c {
+    MockI2c::new()
+        .with_target(DEFAULT_ADDRESS, AddressWidth::Bits16)
+        .with_registers(DEFAULT_ADDRESS, reg::CHIP_ID_H, &[0x02, 0x19])
+}
+
+#[test]
+fn rejects_invalid_address_and_wrong_chip_id_without_writing() {
+    let bus = mock_imx219();
+    assert_eq!(
+        Imx219::new(bus.clone(), SensorConfig::new(0x00)).unwrap_err(),
+        Status::INVALID_ARGUMENT
+    );
+    assert_eq!(
+        Imx219::new(bus.clone(), SensorConfig::new(0x78)).unwrap_err(),
+        Status::INVALID_ARGUMENT
+    );
+
+    let wrong = MockI2c::new()
+        .with_target(DEFAULT_ADDRESS, AddressWidth::Bits16)
+        .with_registers(DEFAULT_ADDRESS, reg::CHIP_ID_H, &[0x56, 0x47]);
+    let mut cam = Imx219::new(wrong.clone(), SensorConfig::default()).unwrap();
+    let mut delay = MockDelay::new();
+    assert_eq!(cam.chip_id().unwrap(), 0x5647);
+    assert_eq!(cam.probe(), Err(Status::NO_DEVICE));
+    assert_eq!(
+        cam.configure_mode(Mode::Vga640x480Raw10, &mut delay),
+        Err(Status::NO_DEVICE)
+    );
+    assert_eq!(delay.total_ns, 0);
+    assert_eq!(wrong.register(DEFAULT_ADDRESS, reg::CSI_LANE_MODE), 0);
+    assert_eq!(cam.mode(), None);
+}
+
+#[test]
+fn configures_all_modes_with_expected_geometry_binning_and_data_format() {
+    let cases = [
+        (
+            Mode::Vga640x480Raw10,
+            640u16,
+            480u16,
+            1000u16,
+            2279u16,
+            752u16,
+            1711u16,
+            0x01u8,
+            0x0A0Au16,
+            10u8,
+            1763u16,
+        ),
+        (
+            Mode::Vga640x480Raw8,
+            640,
+            480,
+            1000,
+            2279,
+            752,
+            1711,
+            0x03,
+            0x0808,
+            8,
+            1763,
+        ),
+        (
+            Mode::Hd720pRaw10,
+            1280,
+            720,
+            360,
+            2919,
+            512,
+            1951,
+            0x01,
+            0x0A0A,
+            10,
+            1763,
+        ),
+        (
+            Mode::Hd720pRaw8,
+            1280,
+            720,
+            360,
+            2919,
+            512,
+            1951,
+            0x03,
+            0x0808,
+            8,
+            1763,
+        ),
+        (
+            Mode::Binned1640x1232Raw10,
+            1640,
+            1232,
+            0,
+            3279,
+            0,
+            2463,
+            0x01,
+            0x0A0A,
+            10,
+            1763,
+        ),
+        (
+            Mode::Binned1640x1232Raw8,
+            1640,
+            1232,
+            0,
+            3279,
+            0,
+            2463,
+            0x03,
+            0x0808,
+            8,
+            1763,
+        ),
+        (
+            Mode::Hd1080pRaw10,
+            1920,
+            1080,
+            680,
+            2599,
+            692,
+            1771,
+            0x00,
+            0x0A0A,
+            10,
+            1763,
+        ),
+        (
+            Mode::Hd1080pRaw8,
+            1920,
+            1080,
+            680,
+            2599,
+            692,
+            1771,
+            0x00,
+            0x0808,
+            8,
+            1763,
+        ),
+        (
+            Mode::Full3280x2464Raw10,
+            3280,
+            2464,
+            0,
+            3279,
+            0,
+            2463,
+            0x00,
+            0x0A0A,
+            10,
+            3526,
+        ),
+        (
+            Mode::Full3280x2464Raw8,
+            3280,
+            2464,
+            0,
+            3279,
+            0,
+            2463,
+            0x00,
+            0x0808,
+            8,
+            3526,
+        ),
+    ];
+
+    for (mode, w, h, xs, xe, ys, ye, bin, csi_fmt, oppxck, vts) in cases {
+        let bus = mock_imx219();
+        let mut cam = Imx219::new(bus.clone(), SensorConfig::default()).unwrap();
+        let mut delay = MockDelay::new();
+
+        assert_eq!(cam.chip_id().unwrap(), CHIP_ID);
+        cam.configure_mode(mode, &mut delay).unwrap();
+
+        assert_eq!(cam.mode(), Some(mode));
+        assert_eq!(cam.vts(), vts);
+        assert_eq!(bus.register(DEFAULT_ADDRESS, reg::MODE_SELECT), 0x00);
+        assert_eq!(bus.register(DEFAULT_ADDRESS, reg::CSI_LANE_MODE), 0x01);
+        assert_eq!(
+            bus.value(DEFAULT_ADDRESS, reg::LINE_LENGTH_A_H, 2),
+            u32::from(LINE_LENGTH_DEFAULT)
+        );
+        assert_eq!(
+            bus.value(DEFAULT_ADDRESS, reg::X_ADD_STA_A_H, 2),
+            u32::from(xs)
+        );
+        assert_eq!(
+            bus.value(DEFAULT_ADDRESS, reg::X_ADD_END_A_H, 2),
+            u32::from(xe)
+        );
+        assert_eq!(
+            bus.value(DEFAULT_ADDRESS, reg::Y_ADD_STA_A_H, 2),
+            u32::from(ys)
+        );
+        assert_eq!(
+            bus.value(DEFAULT_ADDRESS, reg::Y_ADD_END_A_H, 2),
+            u32::from(ye)
+        );
+        assert_eq!(bus.register(DEFAULT_ADDRESS, reg::BINNING_MODE_H), bin);
+        assert_eq!(bus.register(DEFAULT_ADDRESS, reg::BINNING_MODE_V), bin);
+        assert_eq!(
+            bus.value(DEFAULT_ADDRESS, reg::X_OUTPUT_SIZE_H, 2),
+            u32::from(w)
+        );
+        assert_eq!(
+            bus.value(DEFAULT_ADDRESS, reg::Y_OUTPUT_SIZE_H, 2),
+            u32::from(h)
+        );
+        assert_eq!(
+            bus.value(DEFAULT_ADDRESS, reg::TP_WINDOW_WIDTH_H, 2),
+            u32::from(w)
+        );
+        assert_eq!(
+            bus.value(DEFAULT_ADDRESS, reg::TP_WINDOW_HEIGHT_H, 2),
+            u32::from(h)
+        );
+        assert_eq!(
+            bus.value(DEFAULT_ADDRESS, reg::CSI_DATA_FORMAT_A_H, 2),
+            u32::from(csi_fmt)
+        );
+        assert_eq!(bus.register(DEFAULT_ADDRESS, reg::OPPXCK_DIV), oppxck);
+        assert_eq!(bus.value(DEFAULT_ADDRESS, reg::VTS_H, 2), u32::from(vts));
+        assert_eq!(delay.total_ns, 200 * 1_000);
+    }
+}
+
+#[test]
+fn stream_controls_flips_test_patterns_and_error_validation() {
+    let bus = mock_imx219();
+    let mut cam = Imx219::new(bus.clone(), SensorConfig::default()).unwrap();
+    let mut delay = MockDelay::new();
+
+    // Controls requiring an active mode reject calls before configure_mode.
+    assert_eq!(cam.frame_rate_hz_x10(), None);
+    assert_eq!(cam.set_exposure_us(10_000), Err(Status::INVALID_ARGUMENT));
+    assert_eq!(
+        cam.set_frame_rate_hz_x10(300),
+        Err(Status::INVALID_ARGUMENT)
+    );
+
+    cam.configure_mode(Mode::Hd720pRaw8, &mut delay).unwrap();
+    assert_eq!(cam.frame_rate_hz_x10(), Some(300));
+
+    // Stream on / off.
+    cam.stream_on().unwrap();
+    assert_eq!(bus.register(DEFAULT_ADDRESS, reg::MODE_SELECT), 0x01);
+    cam.stream_off().unwrap();
+    assert_eq!(bus.register(DEFAULT_ADDRESS, reg::MODE_SELECT), 0x00);
+
+    // FPS tuning to 60.0 fps on 720p.
+    assert_eq!(cam.set_frame_rate_hz_x10(600).unwrap(), 600);
+    assert_eq!(cam.vts(), 882);
+    assert_eq!(cam.frame_rate_hz_x10(), Some(600));
+    assert_eq!(cam.set_frame_rate_hz_x10(0), Err(Status::INVALID_ARGUMENT));
+    assert_eq!(cam.set_vts(0), Err(Status::INVALID_ARGUMENT));
+
+    // Exposure clamping and validation.
+    assert_eq!(
+        cam.set_exposure(EXPOSURE_MIN - 1),
+        Err(Status::INVALID_ARGUMENT)
+    );
+    assert_eq!(cam.set_exposure_us(10_000).unwrap(), 529);
+    assert_eq!(bus.value(DEFAULT_ADDRESS, reg::EXPOSURE_H, 2), 529);
+    // Clamped to vts - 4 = 878.
+    assert_eq!(cam.set_exposure_us(500_000).unwrap(), 878);
+
+    // Analogue & digital gain validation.
+    assert_eq!(
+        cam.set_analog_gain(ANALOG_GAIN_MAX + 1),
+        Err(Status::INVALID_ARGUMENT)
+    );
+    assert_eq!(cam.set_analog_gain_q8(512).unwrap(), 128);
+    assert_eq!(bus.register(DEFAULT_ADDRESS, reg::ANALOG_GAIN), 128);
+
+    assert_eq!(
+        cam.set_digital_gain(DIGITAL_GAIN_MIN - 1),
+        Err(Status::INVALID_ARGUMENT)
+    );
+    assert_eq!(
+        cam.set_digital_gain(DIGITAL_GAIN_MAX + 1),
+        Err(Status::INVALID_ARGUMENT)
+    );
+    cam.set_digital_gain(0x0200).unwrap();
+    assert_eq!(bus.value(DEFAULT_ADDRESS, reg::DIGITAL_GAIN_H, 2), 0x0200);
+
+    // Orientation flips (bit 0 = hflip, bit 1 = vflip).
+    cam.set_hflip(true).unwrap();
+    assert_eq!(bus.register(DEFAULT_ADDRESS, reg::ORIENTATION), 0x01);
+    cam.set_vflip(true).unwrap();
+    assert_eq!(bus.register(DEFAULT_ADDRESS, reg::ORIENTATION), 0x03);
+    cam.set_hflip(false).unwrap();
+    assert_eq!(bus.register(DEFAULT_ADDRESS, reg::ORIENTATION), 0x02);
+    cam.set_flip(false, false).unwrap();
+    assert_eq!(bus.register(DEFAULT_ADDRESS, reg::ORIENTATION), 0x00);
+
+    // Test patterns and solid-color RGB components.
+    cam.set_test_pattern(TestPattern::ColorBars).unwrap();
+    assert_eq!(bus.value(DEFAULT_ADDRESS, reg::TEST_PATTERN_H, 2), 2);
+    cam.set_test_pattern_color(0x03FF, 0x0100, 0x0200, 0x0155)
+        .unwrap();
+    assert_eq!(bus.value(DEFAULT_ADDRESS, reg::TESTP_RED_H, 2), 0x03FF);
+    assert_eq!(bus.value(DEFAULT_ADDRESS, reg::TESTP_GREENR_H, 2), 0x0100);
+    assert_eq!(bus.value(DEFAULT_ADDRESS, reg::TESTP_BLUE_H, 2), 0x0200);
+    assert_eq!(bus.value(DEFAULT_ADDRESS, reg::TESTP_GREENB_H, 2), 0x0155);
+    assert_eq!(
+        cam.set_test_pattern_color(TEST_PATTERN_COLOR_MAX + 1, 0, 0, 0),
+        Err(Status::INVALID_ARGUMENT)
+    );
+
+    // Bus error propagation.
+    bus.fail_next(ErrorKind::Busy);
+    assert_eq!(cam.stream_on(), Err(Status::BUSY));
+}
+
+#[test]
+fn steady_state_controls_allocate_nothing() {
+    let bus = mock_imx219();
+    let mut cam = Imx219::new(bus.clone(), SensorConfig::default()).unwrap();
+    let mut delay = MockDelay::new();
+    cam.configure_mode(Mode::Vga640x480Raw8, &mut delay)
+        .unwrap();
+    cam.set_exposure(100).unwrap();
+    cam.set_analog_gain(64).unwrap();
+    cam.set_digital_gain(0x0180).unwrap();
+    cam.stream_on().unwrap();
+    cam.stream_off().unwrap();
+    bus.set_logging(false);
+
+    let (_, allocs) = allocations(|| {
+        cam.set_exposure_us(8_000).unwrap();
+        cam.set_analog_gain_q8(512).unwrap();
+        cam.set_digital_gain(0x0200).unwrap();
+        cam.set_frame_rate_hz_x10(600).unwrap();
+        cam.set_flip(true, false).unwrap();
+        cam.set_test_pattern(TestPattern::Pn9).unwrap();
+        cam.stream_on().unwrap();
+        cam.stream_off().unwrap();
+    });
+    assert_eq!(allocs, 0);
+}
