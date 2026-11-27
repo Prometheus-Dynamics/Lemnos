@@ -104,3 +104,27 @@ fn generic_backlight_control_trait_and_steady_state_allocate_nothing() {
     });
     assert_eq!(allocs, 0);
 }
+
+#[test]
+fn generic_io_expander_trait_drives_ch32v003_without_alloc() {
+    use lemnos_driver_ch32v003_exio::IoExpander;
+
+    fn drive_generic<E: IoExpander>(exp: &mut E) -> u16 {
+        assert_eq!(exp.pin_count(), 8);
+        exp.set_port_direction(0x0F).unwrap();
+        exp.set_pin_direction(4, PinDirection::Output).unwrap();
+        exp.write_port(0x05).unwrap();
+        exp.write_pin(4, true).unwrap();
+        assert_eq!(exp.read_pin(0), Ok(true));
+        exp.read_port().unwrap()
+    }
+
+    let bus = mock_exio();
+    let mut exio = Ch32v003Exio::with_default_address(bus.clone());
+    assert_eq!(drive_generic(&mut exio), 0b1010_0101);
+    bus.set_logging(false);
+
+    let (port, allocs) = allocations(|| drive_generic(&mut exio));
+    assert_eq!(allocs, 0);
+    assert_eq!(port, 0b1010_0101);
+}

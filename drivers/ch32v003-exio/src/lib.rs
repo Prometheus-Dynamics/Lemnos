@@ -23,6 +23,9 @@ use lemnos_hal::i2c::I2c;
 #[cfg(feature = "async")]
 pub use lemnos_contract_backlight::AsyncBacklightControl;
 pub use lemnos_contract_backlight::BacklightControl;
+#[cfg(feature = "async")]
+pub use lemnos_contract_io_expander::AsyncIoExpander;
+pub use lemnos_contract_io_expander::{IoExpander, PinDirection};
 pub use lemnos_core::{Result, Status};
 
 /// Default 7-bit I2C address of the CH32V003 EXIO expander firmware.
@@ -45,15 +48,6 @@ pub mod reg {
     pub const ADC: u8 = 0x06;
     /// Auxiliary RTC interrupt status register.
     pub const RTC_INT: u8 = 0x07;
-}
-
-/// Direction of an individual CH32V003 EXIO pin (`0..=7`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum PinDirection {
-    /// High-impedance digital input (`MODE` bit = `0`).
-    Input,
-    /// Push-pull digital output (`MODE` bit = `1`).
-    Output,
 }
 
 /// Converts a percentage (`0..=100`, clamped at `100`) into an 8-bit PWM duty cycle (`0..=255`)
@@ -287,6 +281,36 @@ impl<I: I2c> BacklightControl for Ch32v003Exio<I> {
     }
 }
 
+impl<I: I2c> IoExpander for Ch32v003Exio<I> {
+    fn pin_count(&self) -> u8 {
+        NUM_PINS
+    }
+
+    fn set_pin_direction(&mut self, pin: u8, dir: PinDirection) -> Result<()> {
+        Ch32v003Exio::set_pin_direction(self, pin, dir)
+    }
+
+    fn set_port_direction(&mut self, output_mask: u16) -> Result<()> {
+        Ch32v003Exio::set_direction_mask(self, output_mask as u8)
+    }
+
+    fn write_pin(&mut self, pin: u8, high: bool) -> Result<()> {
+        Ch32v003Exio::set_pin(self, pin, high)
+    }
+
+    fn read_pin(&mut self, pin: u8) -> Result<bool> {
+        Ch32v003Exio::read_pin(self, pin)
+    }
+
+    fn write_port(&mut self, mask: u16) -> Result<()> {
+        Ch32v003Exio::write_output_mask(self, mask as u8)
+    }
+
+    fn read_port(&mut self) -> Result<u16> {
+        Ch32v003Exio::read_input_mask(self).map(u16::from)
+    }
+}
+
 #[cfg(feature = "async")]
 impl<I: lemnos_hal::asynch::i2c::I2c> Ch32v003Exio<I> {
     /// Async twin of [`init`](Self::init).
@@ -407,6 +431,39 @@ impl<I: lemnos_hal::asynch::i2c::I2c> Ch32v003Exio<I> {
 impl<I: lemnos_hal::asynch::i2c::I2c> AsyncBacklightControl for Ch32v003Exio<I> {
     async fn set_brightness_async(&mut self, level: u8) -> Result<()> {
         Ch32v003Exio::set_brightness_async(self, level).await
+    }
+}
+
+#[cfg(feature = "async")]
+impl<I: lemnos_hal::asynch::i2c::I2c> AsyncIoExpander for Ch32v003Exio<I> {
+    fn pin_count(&self) -> u8 {
+        NUM_PINS
+    }
+
+    async fn set_pin_direction_async(&mut self, pin: u8, dir: PinDirection) -> Result<()> {
+        Ch32v003Exio::set_pin_direction_async(self, pin, dir).await
+    }
+
+    async fn set_port_direction_async(&mut self, output_mask: u16) -> Result<()> {
+        Ch32v003Exio::set_direction_mask_async(self, output_mask as u8).await
+    }
+
+    async fn write_pin_async(&mut self, pin: u8, high: bool) -> Result<()> {
+        Ch32v003Exio::set_pin_async(self, pin, high).await
+    }
+
+    async fn read_pin_async(&mut self, pin: u8) -> Result<bool> {
+        Ch32v003Exio::read_pin_async(self, pin).await
+    }
+
+    async fn write_port_async(&mut self, mask: u16) -> Result<()> {
+        Ch32v003Exio::write_output_mask_async(self, mask as u8).await
+    }
+
+    async fn read_port_async(&mut self) -> Result<u16> {
+        Ch32v003Exio::read_input_mask_async(self)
+            .await
+            .map(u16::from)
     }
 }
 

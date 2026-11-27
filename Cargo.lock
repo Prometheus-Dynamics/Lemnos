@@ -1257,6 +1257,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "lemnos-contract-io-expander"
+version = "2.0.1-dev"
+dependencies = [
+ "lemnos-core",
+]
+
+[[package]]
 name = "lemnos-contract-isp-isp600"
 version = "2.0.1-dev"
 dependencies = [
@@ -1630,6 +1637,7 @@ name = "lemnos-driver-ch32v003-exio"
 version = "2.0.1-dev"
 dependencies = [
  "lemnos-contract-backlight",
+ "lemnos-contract-io-expander",
  "lemnos-core",
  "lemnos-hal",
  "lemnos-measure",
@@ -2573,6 +2581,16 @@ dependencies = [
 name = "lemnos-driver-tca9548a"
 version = "2.0.1-dev"
 dependencies = [
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-tca9554"
+version = "2.0.1-dev"
+dependencies = [
+ "lemnos-contract-io-expander",
  "lemnos-core",
  "lemnos-hal",
  "lemnos-measure",

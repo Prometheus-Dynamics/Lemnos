@@ -70,3 +70,29 @@ fn generic_async_backlight_control_trait_allocates_nothing() {
     });
     assert_eq!(allocs, 0);
 }
+
+#[test]
+fn generic_async_io_expander_trait_drives_ch32v003_without_alloc() {
+    use lemnos_driver_ch32v003_exio::AsyncIoExpander;
+
+    async fn drive_generic_async<E: AsyncIoExpander>(exp: &mut E) -> u16 {
+        assert_eq!(exp.pin_count(), 8);
+        exp.set_port_direction_async(0x0F).await.unwrap();
+        exp.set_pin_direction_async(4, PinDirection::Output)
+            .await
+            .unwrap();
+        exp.write_port_async(0x05).await.unwrap();
+        exp.write_pin_async(4, true).await.unwrap();
+        assert_eq!(exp.read_pin_async(1).await, Ok(true));
+        exp.read_port_async().await.unwrap()
+    }
+
+    let bus = mock_exio();
+    let mut exio = Ch32v003Exio::with_default_address(bus.clone());
+    assert_eq!(block_on(drive_generic_async(&mut exio)), 0b0101_1010);
+    bus.set_logging(false);
+
+    let (port, allocs) = allocations(|| block_on(drive_generic_async(&mut exio)));
+    assert_eq!(allocs, 0);
+    assert_eq!(port, 0b0101_1010);
+}

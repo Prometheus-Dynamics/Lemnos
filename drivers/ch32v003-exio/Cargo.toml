@@ -12,10 +12,11 @@ workspace = true
 [features]
 default = []
 # Async methods over `embedded-hal-async` (`lemnos_hal::asynch::i2c::I2c`).
-async = ["lemnos-contract-backlight/async"]
+async = ["lemnos-contract-backlight/async", "lemnos-contract-io-expander/async"]
 
 [dependencies]
 lemnos-contract-backlight = { path = "../../contracts/backlight", default-features = false }
+lemnos-contract-io-expander = { path = "../../contracts/io-expander", default-features = false }
 lemnos-core = { path = "../../engine/core", default-features = false }
 lemnos-hal = { path = "../../engine/hal", default-features = false }
 
