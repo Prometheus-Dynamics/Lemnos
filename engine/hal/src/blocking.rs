@@ -117,3 +117,20 @@ impl<T: DelayNs> embedded_hal_async::delay::DelayNs for Blocking<T> {
         self.0.delay_ms(ms);
     }
 }
+
+#[cfg(feature = "async")]
+impl<B: crate::CommandBus> crate::AsyncCommandBus for Blocking<B> {
+    type Error = B::Error;
+
+    async fn write_command(
+        &mut self,
+        command: u8,
+        data: &[u8],
+    ) -> core::result::Result<(), B::Error> {
+        self.0.write_command(command, data)
+    }
+
+    async fn write_data(&mut self, data: &[u8]) -> core::result::Result<(), B::Error> {
+        self.0.write_data(data)
+    }
+}

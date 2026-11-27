@@ -45,6 +45,8 @@ pub use blocks::{
     Clocks, DmaBuffers, Interrupt, Lend, LendSource, LentBuffer, Parity, Registers, Reset,
     StopBits, StreamEndpoint, TookUp, Uart, UartFormat, UsbDevice, UsbFunction, UsbHost,
 };
+#[cfg(feature = "async")]
+pub use command_bus::{AsyncCommandBus, AsyncSpiCommandBus};
 pub use command_bus::{CommandBus, SpiCommandBus, SpiCommandError};
 pub use embedded_hal;
 pub use embedded_hal::{delay, digital, i2c, pwm, spi};
@@ -59,6 +61,8 @@ pub use register::{
 /// to use a blocking implementation through them.
 pub mod asynch {
     pub use crate::blocking::Blocking;
+    #[cfg(feature = "async")]
+    pub use crate::command_bus::{AsyncCommandBus as CommandBus, AsyncSpiCommandBus};
     pub use crate::register::asynch::RegisterBus;
     pub use embedded_hal_async::{delay, digital, i2c, spi};
 }

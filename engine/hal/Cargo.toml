@@ -20,6 +20,8 @@ default = []
 std = []
 # In-memory I2C/SPI/pin/delay/regulator/clock doubles for tests (needs `alloc`).
 mock = []
+# Async command/data bus trait and 4-wire SPI + D/C adapter over `embedded-hal-async`.
+async = []
 
 [dependencies]
 embedded-hal.workspace = true

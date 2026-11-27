@@ -161,6 +161,109 @@ impl<SPI: SpiDevice, DC: OutputPin> CommandBus for SpiCommandBus<SPI, DC> {
     }
 }
 
+/// A 4-wire SPI command/data bus over an async [`embedded_hal_async::spi::SpiDevice`] and a
+/// blocking [`OutputPin`] (`DC`).
+///
+/// Using [`embedded_hal_async::spi::SpiDevice`] guarantees that the DMA/SPI transfer finishes and
+/// chip select is deasserted before `DC` changes level between the command byte and any data
+/// bytes. Kept distinct from [`SpiCommandBus`] so callers enabling `feature = "async"` never hit
+/// method-name ambiguity when an underlying SPI type implements both blocking and async traits.
+#[cfg(feature = "async")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AsyncSpiCommandBus<SPI, DC> {
+    spi: SPI,
+    dc: DC,
+}
+
+#[cfg(feature = "async")]
+impl<SPI, DC> AsyncSpiCommandBus<SPI, DC> {
+    /// Wraps an async SPI device and its data/command output pin (low = command, high = data).
+    pub const fn new(spi: SPI, dc: DC) -> Self {
+        Self { spi, dc }
+    }
+
+    /// The underlying async SPI device.
+    pub fn spi(&self) -> &SPI {
+        &self.spi
+    }
+
+    /// The underlying async SPI device, mutably.
+    pub fn spi_mut(&mut self) -> &mut SPI {
+        &mut self.spi
+    }
+
+    /// The data/command pin.
+    pub fn dc(&self) -> &DC {
+        &self.dc
+    }
+
+    /// The data/command pin, mutably.
+    pub fn dc_mut(&mut self) -> &mut DC {
+        &mut self.dc
+    }
+
+    /// Gives the SPI device and data/command pin back.
+    pub fn release(self) -> (SPI, DC) {
+        (self.spi, self.dc)
+    }
+}
+
+/// The async twin of [`CommandBus`], for `embedded-hal-async` DMA / interrupt-driven buses.
+#[cfg(feature = "async")]
+#[allow(async_fn_in_trait)]
+pub trait AsyncCommandBus {
+    /// Bus or control-line error.
+    type Error: HalError;
+
+    /// Sends one `command` byte followed by its parameter bytes (`data`, which may be empty).
+    async fn write_command(&mut self, command: u8, data: &[u8]) -> Result<(), Self::Error>;
+
+    /// Sends raw `data` bytes in data mode, continuing a bulk payload stream after a command.
+    async fn write_data(&mut self, data: &[u8]) -> Result<(), Self::Error>;
+}
+
+#[cfg(feature = "async")]
+impl<B: AsyncCommandBus + ?Sized> AsyncCommandBus for &mut B {
+    type Error = B::Error;
+
+    async fn write_command(&mut self, command: u8, data: &[u8]) -> Result<(), Self::Error> {
+        (**self).write_command(command, data).await
+    }
+
+    async fn write_data(&mut self, data: &[u8]) -> Result<(), Self::Error> {
+        (**self).write_data(data).await
+    }
+}
+
+#[cfg(feature = "async")]
+impl<SPI: embedded_hal_async::spi::SpiDevice, DC: OutputPin> AsyncCommandBus
+    for AsyncSpiCommandBus<SPI, DC>
+{
+    type Error = SpiCommandError<SPI::Error, DC::Error>;
+
+    async fn write_command(&mut self, command: u8, data: &[u8]) -> Result<(), Self::Error> {
+        self.dc.set_low().map_err(SpiCommandError::pin)?;
+        self.spi
+            .write(&[command])
+            .await
+            .map_err(SpiCommandError::spi)?;
+        if !data.is_empty() {
+            self.dc.set_high().map_err(SpiCommandError::pin)?;
+            self.spi.write(data).await.map_err(SpiCommandError::spi)?;
+        }
+        Ok(())
+    }
+
+    async fn write_data(&mut self, data: &[u8]) -> Result<(), Self::Error> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        self.dc.set_high().map_err(SpiCommandError::pin)?;
+        self.spi.write(data).await.map_err(SpiCommandError::spi)?;
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     extern crate alloc;
@@ -309,6 +412,67 @@ mod tests {
             ]
         );
         mock.fail_next(ErrorKind::Timeout);
-        assert_eq!(mock.write_command(0x11, &[]), Err(ErrorKind::Timeout));
+        assert_eq!(
+            CommandBus::write_command(&mut mock, 0x11, &[]),
+            Err(ErrorKind::Timeout)
+        );
+    }
+
+    #[cfg(feature = "async")]
+    impl embedded_hal_async::spi::SpiDevice for RecordingSpi {
+        async fn transaction(
+            &mut self,
+            operations: &mut [SpiOperation<'_, u8>],
+        ) -> Result<(), ErrorKind> {
+            SpiDevice::transaction(self, operations)
+        }
+    }
+
+    #[cfg(feature = "async")]
+    #[test]
+    fn async_spi_command_bus_drives_dc_and_data_in_order() {
+        use crate::asynch::Blocking;
+        use crate::mock::block_on;
+        use core::future::Future;
+
+        let log = Rc::new(RefCell::new(SharedLog::default()));
+        let mut bus = AsyncSpiCommandBus::new(RecordingSpi(log.clone()), RecordingDc(log.clone()));
+        block_on(async {
+            bus.write_command(0x36, &[0x60]).await.unwrap();
+            bus.write_command(0x2c, &[]).await.unwrap();
+            bus.write_data(&[]).await.unwrap();
+            bus.write_data(&[0xf8, 0x00]).await.unwrap();
+        });
+        assert_eq!(
+            log.borrow().events,
+            vec![
+                Event::Dc(false),
+                Event::Write(vec![0x36]),
+                Event::Dc(true),
+                Event::Write(vec![0x60]),
+                Event::Dc(false),
+                Event::Write(vec![0x2c]),
+                Event::Dc(true),
+                Event::Write(vec![0xf8, 0x00]),
+            ]
+        );
+
+        let mut mock = MockCommandBus::new().with_pending_polls(2);
+        let mut polls = 0u32;
+        {
+            let mut fut = core::pin::pin!(AsyncCommandBus::write_data(&mut mock, &[1, 2, 3, 4]));
+            let mut cx = core::task::Context::from_waker(core::task::Waker::noop());
+            while fut.as_mut().poll(&mut cx).is_pending() {
+                polls += 1;
+            }
+        }
+        assert_eq!(polls, 2);
+
+        let mut wrapped = Blocking::new(MockCommandBus::new());
+        block_on(AsyncCommandBus::write_command(&mut wrapped, 0x11, &[])).unwrap();
+        assert_eq!(
+            wrapped.into_inner().records(),
+            vec![CommandRecord::Command(0x11, vec![])]
+        );
     }
 }

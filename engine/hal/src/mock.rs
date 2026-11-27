@@ -635,6 +635,8 @@ struct CommandBusState {
     log: Vec<CommandRecord>,
     quiet: bool,
     fail: VecDeque<ErrorKind>,
+    #[cfg(feature = "async")]
+    pending_polls: u32,
 }
 
 /// An in-memory [`CommandBus`](crate::CommandBus) double for tests.
@@ -671,6 +673,38 @@ impl MockCommandBus {
     /// Makes the next command or data write fail with `kind` (queued; one per call).
     pub fn fail_next(&self, kind: ErrorKind) {
         with(&self.state, |s| s.fail.push_back(kind));
+    }
+
+    /// Async writes return `Pending` this many times (waking themselves) before completing, so
+    /// callers are tested across await points.
+    #[cfg(feature = "async")]
+    pub fn with_pending_polls(self, polls: u32) -> Self {
+        self.set_pending_polls(polls);
+        self
+    }
+
+    /// Sets how many times async writes return `Pending` first.
+    #[cfg(feature = "async")]
+    pub fn set_pending_polls(&self, polls: u32) {
+        with(&self.state, |s| s.pending_polls = polls);
+    }
+}
+
+#[cfg(feature = "async")]
+impl crate::AsyncCommandBus for MockCommandBus {
+    type Error = ErrorKind;
+
+    async fn write_command(&mut self, command: u8, data: &[u8]) -> Result<(), ErrorKind> {
+        yield_times(with(&self.state, |s| s.pending_polls)).await;
+        crate::CommandBus::write_command(self, command, data)
+    }
+
+    async fn write_data(&mut self, data: &[u8]) -> Result<(), ErrorKind> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        yield_times(with(&self.state, |s| s.pending_polls)).await;
+        crate::CommandBus::write_data(self, data)
     }
 }
 
