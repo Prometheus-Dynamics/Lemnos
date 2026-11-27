@@ -361,6 +361,115 @@ impl<I: I2c> Gt911<I> {
     }
 }
 
+#[cfg(feature = "async")]
+impl<I: lemnos_hal::asynch::i2c::I2c> Gt911<I> {
+    /// Async twin of [`probe`](Self::probe).
+    pub async fn probe_async(mut bus: I) -> Result<Self> {
+        for addr in [ADDR_PRIMARY, ADDR_SECONDARY] {
+            let mut candidate = Self {
+                bus,
+                address: addr,
+                max_points: MAX_POINTS as u8,
+                controller: None,
+            };
+            if let Ok(info) = candidate.read_info_async().await
+                && let Some(controller) = info.controller()
+            {
+                candidate.controller = Some(controller);
+                candidate.max_points = controller.max_points() as u8;
+                return Ok(candidate);
+            }
+            bus = candidate.bus;
+        }
+        Err(Status::NO_DEVICE)
+    }
+
+    /// Async twin of [`read_info`](Self::read_info).
+    pub async fn read_info_async(&mut self) -> Result<ProductInfo> {
+        let mut buf = [0u8; 11];
+        self.read_burst_async(reg::PRODUCT_ID, &mut buf).await?;
+        Ok(ProductInfo {
+            product_id: [buf[0], buf[1], buf[2], buf[3]],
+            firmware_version: u16::from_le_bytes([buf[4], buf[5]]),
+            x_max: u16::from_le_bytes([buf[6], buf[7]]),
+            y_max: u16::from_le_bytes([buf[8], buf[9]]),
+            vendor_id: buf[10],
+        })
+    }
+
+    /// Async twin of [`read_resolution`](Self::read_resolution).
+    pub async fn read_resolution_async(&mut self) -> Result<(u16, u16)> {
+        let mut buf = [0u8; 4];
+        self.read_burst_async(reg::X_RESOLUTION, &mut buf).await?;
+        Ok((
+            u16::from_le_bytes([buf[0], buf[1]]),
+            u16::from_le_bytes([buf[2], buf[3]]),
+        ))
+    }
+
+    /// Async twin of [`poll`](Self::poll).
+    pub async fn poll_async(&mut self) -> Result<Option<TouchReport>> {
+        let mut status_buf = [0u8; 1];
+        self.read_burst_async(reg::STATUS, &mut status_buf).await?;
+        let status = status_buf[0];
+
+        if status & STATUS_BUFFER_READY == 0 {
+            return Ok(None);
+        }
+
+        let count = status & STATUS_TOUCH_MASK;
+        let count_usize = usize::from(count);
+        if count_usize > self.max_points() || count_usize > MAX_POINTS {
+            let _ = self.clear_status_async().await;
+            return Err(Status::IO);
+        }
+
+        let mut points = [TouchPoint::default(); MAX_POINTS];
+        if count_usize > 0 {
+            let mut raw = [0u8; MAX_POINTS * POINT_BYTES];
+            let used = count_usize * POINT_BYTES;
+            self.read_burst_async(reg::POINT_1, &mut raw[..used])
+                .await?;
+            for (dst, chunk) in points[..count_usize]
+                .iter_mut()
+                .zip(raw[..used].as_chunks::<POINT_BYTES>().0)
+            {
+                *dst = TouchPoint {
+                    id: chunk[0] & 0x0F,
+                    x: u16::from_le_bytes([chunk[1], chunk[2]]),
+                    y: u16::from_le_bytes([chunk[3], chunk[4]]),
+                    size: u16::from_le_bytes([chunk[5], chunk[6]]),
+                };
+            }
+        }
+
+        self.clear_status_async().await?;
+        Ok(Some(TouchReport {
+            count,
+            large_detect: status & STATUS_LARGE_DETECT != 0,
+            have_key: status & STATUS_HAVE_KEY != 0,
+            points,
+        }))
+    }
+
+    /// Async twin of [`clear_status`](Self::clear_status).
+    pub async fn clear_status_async(&mut self) -> Result<()> {
+        let [hi, lo] = reg::STATUS.to_be_bytes();
+        self.bus
+            .write(self.address, &[hi, lo, 0x00])
+            .await
+            .map_err(i2c_status)
+    }
+
+    async fn read_burst_async(&mut self, start: u16, buf: &mut [u8]) -> Result<()> {
+        let addr = start.to_be_bytes();
+        self.bus
+            .write_read(self.address, &addr, buf)
+            .await
+            .map_err(i2c_status)
+    }
+}
+
 fn i2c_status<E: lemnos_hal::i2c::Error>(err: E) -> Status {
     status_of(ErrorKind::from_i2c(err.kind()))
 }

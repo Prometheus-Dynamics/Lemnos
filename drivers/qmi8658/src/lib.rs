@@ -464,6 +464,124 @@ impl<I: I2c> Qmi8658<I> {
     }
 }
 
+#[cfg(feature = "async")]
+impl<I: lemnos_hal::asynch::i2c::I2c> Qmi8658<I> {
+    /// Async twin of [`who_am_i`](Self::who_am_i).
+    pub async fn who_am_i_async(&mut self) -> Result<u8> {
+        self.read_reg_async(reg::WHO_AM_I).await
+    }
+
+    /// Async twin of [`revision_id`](Self::revision_id).
+    pub async fn revision_id_async(&mut self) -> Result<u8> {
+        self.read_reg_async(reg::REVISION_ID).await
+    }
+
+    /// Async twin of [`reset`](Self::reset).
+    pub async fn reset_async<D: lemnos_hal::asynch::delay::DelayNs>(
+        &mut self,
+        delay: &mut D,
+    ) -> Result<()> {
+        self.write_reg_async(reg::RESET, SOFT_RESET_CMD).await?;
+        delay.delay_ms(SOFT_RESET_WAIT_MS).await;
+        Ok(())
+    }
+
+    /// Async twin of [`init`](Self::init).
+    pub async fn init_async<D: lemnos_hal::asynch::delay::DelayNs>(
+        &mut self,
+        delay: &mut D,
+    ) -> Result<()> {
+        if self.who_am_i_async().await? != WHO_AM_I_ID {
+            return Err(Status::NO_DEVICE);
+        }
+        self.reset_async(delay).await?;
+        self.write_reg_async(reg::CTRL1, CTRL1_ADDR_AI).await?;
+        self.write_reg_async(reg::CTRL2, self.config.ctrl2())
+            .await?;
+        self.write_reg_async(reg::CTRL3, self.config.ctrl3())
+            .await?;
+        self.write_reg_async(reg::CTRL5, self.config.ctrl5).await?;
+        self.write_reg_async(reg::CTRL7, self.config.ctrl7())
+            .await?;
+        Ok(())
+    }
+
+    /// Async twin of [`data_ready`](Self::data_ready).
+    pub async fn data_ready_async(&mut self) -> Result<DataReady> {
+        let status = self.read_reg_async(reg::STATUS0).await?;
+        Ok(DataReady {
+            accel: status & STATUS0_ADA != 0,
+            gyro: status & STATUS0_GDA != 0,
+        })
+    }
+
+    /// Async twin of [`read_accel`](Self::read_accel).
+    pub async fn read_accel_async(&mut self) -> Result<Vector3> {
+        let mut buf = [0u8; 6];
+        self.read_burst_async(reg::AX_L, &mut buf).await?;
+        Ok(scale_axes(
+            decode_axes(&buf),
+            self.config.accel_range.mps2_per_lsb(),
+        ))
+    }
+
+    /// Async twin of [`read_gyro`](Self::read_gyro).
+    pub async fn read_gyro_async(&mut self) -> Result<Vector3> {
+        let mut buf = [0u8; 6];
+        self.read_burst_async(reg::GX_L, &mut buf).await?;
+        Ok(scale_axes(
+            decode_axes(&buf),
+            self.config.gyro_range.rads_per_lsb(),
+        ))
+    }
+
+    /// Async twin of [`read_raw_sample`](Self::read_raw_sample).
+    pub async fn read_raw_sample_async(&mut self) -> Result<RawSample> {
+        let mut buf = [0u8; 12];
+        self.read_burst_async(reg::AX_L, &mut buf).await?;
+        let accel = decode_axes(&[buf[0], buf[1], buf[2], buf[3], buf[4], buf[5]]);
+        let gyro = decode_axes(&[buf[6], buf[7], buf[8], buf[9], buf[10], buf[11]]);
+        Ok(RawSample { accel, gyro })
+    }
+
+    /// Async twin of [`read_sample`](Self::read_sample).
+    pub async fn read_sample_async(&mut self) -> Result<ImuSample> {
+        let raw = self.read_raw_sample_async().await?;
+        Ok(ImuSample {
+            accel: scale_axes(raw.accel, self.config.accel_range.mps2_per_lsb()),
+            gyro: scale_axes(raw.gyro, self.config.gyro_range.rads_per_lsb()),
+        })
+    }
+
+    /// Async twin of [`read_temperature_c`](Self::read_temperature_c).
+    pub async fn read_temperature_c_async(&mut self) -> Result<f32> {
+        let mut buf = [0u8; 2];
+        self.read_burst_async(reg::TEMP_L, &mut buf).await?;
+        let raw = i16::from_le_bytes(buf);
+        Ok(f32::from(raw) / 256.0)
+    }
+
+    async fn read_reg_async(&mut self, register: u8) -> Result<u8> {
+        let mut out = [0u8; 1];
+        self.read_burst_async(register, &mut out).await?;
+        Ok(out[0])
+    }
+
+    async fn read_burst_async(&mut self, start: u8, buf: &mut [u8]) -> Result<()> {
+        self.bus
+            .write_read(self.config.address, &[start], buf)
+            .await
+            .map_err(i2c_status)
+    }
+
+    async fn write_reg_async(&mut self, register: u8, value: u8) -> Result<()> {
+        self.bus
+            .write(self.config.address, &[register, value])
+            .await
+            .map_err(i2c_status)
+    }
+}
+
 impl<I: I2c> Accelerometer for Qmi8658<I> {
     fn read(&mut self) -> Result<Vector3> {
         self.read_accel()
