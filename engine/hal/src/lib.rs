@@ -49,7 +49,9 @@ pub use blocks::{
 };
 #[cfg(feature = "async")]
 pub use command_bus::{AsyncCommandBus, AsyncSpiCommandBus};
-pub use command_bus::{CommandBus, SpiCommandBus, SpiCommandError};
+pub use command_bus::{
+    CommandBus, Spi3WireCommandBus, Spi3WireError, SpiCommandBus, SpiCommandError,
+};
 pub use dsi::DsiCommandBus;
 pub use embedded_hal;
 pub use embedded_hal::{delay, digital, i2c, pwm, spi};

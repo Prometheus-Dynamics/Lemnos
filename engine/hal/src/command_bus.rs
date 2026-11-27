@@ -1,9 +1,11 @@
 //! Command/data bus: a serial interface that separates 8-bit commands from data payloads.
 //!
 //! Many controllers take an 8-bit command byte followed by zero or more parameter or bulk data
-//! bytes, distinguished by a separate data/command line (4-wire SPI) or an in-band prefix bit.
-//! [`CommandBus`] models that split without allocation or knowledge of what the controller is.
-//! [`SpiCommandBus`] implements it over any embedded-hal 1.0 [`SpiDevice`] and [`OutputPin`].
+//! bytes, distinguished by a separate data/command line (4-wire SPI) or an in-band prefix bit
+//! (9-bit 3-wire SPI). [`CommandBus`] models that split without allocation or knowledge of what
+//! the controller is. [`SpiCommandBus`] implements it over any embedded-hal 1.0 [`SpiDevice`] and
+//! [`OutputPin`]; [`Spi3WireCommandBus`] bit-bangs 9-bit 3-wire SPI over three [`OutputPin`]s
+//! (`CLK`, `MOSI`, `CS`).
 
 use crate::{ErrorKind, HalError};
 use core::fmt;
@@ -198,6 +200,206 @@ impl<SPI: SpiDevice, DC: OutputPin> CommandBus for SpiCommandBus<SPI, DC> {
             return Err(SpiCommandError::spi(err));
         }
         Ok(())
+    }
+}
+
+/// The error of a 9-bit 3-wire SPI bit-banged transfer.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Spi3WireError<CLK, MOSI, CS> {
+    /// Driving the serial clock (`CLK`) pin failed.
+    Clock {
+        /// Portable classification of the pin error.
+        kind: ErrorKind,
+        /// The clock pin's own error.
+        error: CLK,
+    },
+    /// Driving the serial data (`MOSI` / `SDA`) pin failed.
+    Data {
+        /// Portable classification of the pin error.
+        kind: ErrorKind,
+        /// The data pin's own error.
+        error: MOSI,
+    },
+    /// Driving the chip-select (`CS`) pin failed.
+    ChipSelect {
+        /// Portable classification of the pin error.
+        kind: ErrorKind,
+        /// The chip-select pin's own error.
+        error: CS,
+    },
+}
+
+impl<CLK, MOSI, CS> Spi3WireError<CLK, MOSI, CS> {
+    fn clk(error: CLK) -> Self
+    where
+        CLK: embedded_hal::digital::Error,
+    {
+        Self::Clock {
+            kind: ErrorKind::from_digital(error.kind()),
+            error,
+        }
+    }
+
+    fn mosi(error: MOSI) -> Self
+    where
+        MOSI: embedded_hal::digital::Error,
+    {
+        Self::Data {
+            kind: ErrorKind::from_digital(error.kind()),
+            error,
+        }
+    }
+
+    fn cs(error: CS) -> Self
+    where
+        CS: embedded_hal::digital::Error,
+    {
+        Self::ChipSelect {
+            kind: ErrorKind::from_digital(error.kind()),
+            error,
+        }
+    }
+}
+
+impl<CLK: fmt::Debug, MOSI: fmt::Debug, CS: fmt::Debug> HalError for Spi3WireError<CLK, MOSI, CS> {
+    fn kind(&self) -> ErrorKind {
+        match self {
+            Self::Clock { kind, .. } | Self::Data { kind, .. } | Self::ChipSelect { kind, .. } => {
+                *kind
+            }
+        }
+    }
+}
+
+impl<CLK: fmt::Debug, MOSI: fmt::Debug, CS: fmt::Debug> fmt::Display
+    for Spi3WireError<CLK, MOSI, CS>
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Clock { kind, error } => write!(f, "3-wire SPI CLK pin {kind}: {error:?}"),
+            Self::Data { kind, error } => write!(f, "3-wire SPI MOSI pin {kind}: {error:?}"),
+            Self::ChipSelect { kind, error } => write!(f, "3-wire SPI CS pin {kind}: {error:?}"),
+        }
+    }
+}
+
+impl<CLK: fmt::Debug, MOSI: fmt::Debug, CS: fmt::Debug> core::error::Error
+    for Spi3WireError<CLK, MOSI, CS>
+{
+}
+
+/// A 9-bit 3-wire SPI command/data bus bit-banged over three [`OutputPin`]s (`CLK`, `MOSI`, `CS`).
+///
+/// Each byte is shifted MSB-first in SPI Mode 0 (clock idles low, data sampled on rising edge),
+/// preceded by a 9th D/C prefix bit (`0` = command byte, `1` = parameter/data byte) while `CS` is
+/// held low.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Spi3WireCommandBus<CLK, MOSI, CS> {
+    clk: CLK,
+    mosi: MOSI,
+    cs: CS,
+}
+
+impl<CLK, MOSI, CS> Spi3WireCommandBus<CLK, MOSI, CS> {
+    /// Wraps the serial clock (`clk`), serial data (`mosi`), and active-low chip-select (`cs`)
+    /// output pins.
+    pub const fn new(clk: CLK, mosi: MOSI, cs: CS) -> Self {
+        Self { clk, mosi, cs }
+    }
+
+    /// The clock output pin.
+    pub fn clk(&self) -> &CLK {
+        &self.clk
+    }
+
+    /// The clock output pin, mutably.
+    pub fn clk_mut(&mut self) -> &mut CLK {
+        &mut self.clk
+    }
+
+    /// The serial data output pin.
+    pub fn mosi(&self) -> &MOSI {
+        &self.mosi
+    }
+
+    /// The serial data output pin, mutably.
+    pub fn mosi_mut(&mut self) -> &mut MOSI {
+        &mut self.mosi
+    }
+
+    /// The chip-select output pin.
+    pub fn cs(&self) -> &CS {
+        &self.cs
+    }
+
+    /// The chip-select output pin, mutably.
+    pub fn cs_mut(&mut self) -> &mut CS {
+        &mut self.cs
+    }
+
+    /// Gives all three pins back.
+    pub fn release(self) -> (CLK, MOSI, CS) {
+        (self.clk, self.mosi, self.cs)
+    }
+}
+
+impl<CLK: OutputPin, MOSI: OutputPin, CS: OutputPin> Spi3WireCommandBus<CLK, MOSI, CS> {
+    #[inline]
+    fn clock_bit(&mut self, high: bool) -> Result<(), <Self as CommandBus>::Error> {
+        if high {
+            self.mosi.set_high().map_err(Spi3WireError::mosi)?;
+        } else {
+            self.mosi.set_low().map_err(Spi3WireError::mosi)?;
+        }
+        self.clk.set_high().map_err(Spi3WireError::clk)?;
+        self.clk.set_low().map_err(Spi3WireError::clk)
+    }
+
+    #[inline]
+    fn write_9bit(&mut self, is_data: bool, byte: u8) -> Result<(), <Self as CommandBus>::Error> {
+        self.clock_bit(is_data)?;
+        for shift in (0..8).rev() {
+            self.clock_bit(((byte >> shift) & 1) != 0)?;
+        }
+        Ok(())
+    }
+}
+
+impl<CLK: OutputPin, MOSI: OutputPin, CS: OutputPin> CommandBus
+    for Spi3WireCommandBus<CLK, MOSI, CS>
+{
+    type Error = Spi3WireError<CLK::Error, MOSI::Error, CS::Error>;
+
+    fn write_command(&mut self, command: u8, data: &[u8]) -> Result<(), Self::Error> {
+        self.clk.set_low().map_err(Spi3WireError::clk)?;
+        self.cs.set_low().map_err(Spi3WireError::cs)?;
+        if let Err(err) = self.write_9bit(false, command) {
+            let _ = self.cs.set_high();
+            return Err(err);
+        }
+        for &byte in data {
+            if let Err(err) = self.write_9bit(true, byte) {
+                let _ = self.cs.set_high();
+                return Err(err);
+            }
+        }
+        self.cs.set_high().map_err(Spi3WireError::cs)
+    }
+
+    fn write_data(&mut self, data: &[u8]) -> Result<(), Self::Error> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        self.clk.set_low().map_err(Spi3WireError::clk)?;
+        self.cs.set_low().map_err(Spi3WireError::cs)?;
+        for &byte in data {
+            if let Err(err) = self.write_9bit(true, byte) {
+                let _ = self.cs.set_high();
+                return Err(err);
+            }
+        }
+        self.cs.set_high().map_err(Spi3WireError::cs)
     }
 }
 
@@ -495,6 +697,166 @@ mod tests {
             CommandBus::write_command(&mut mock, 0x11, &[]),
             Err(ErrorKind::Timeout)
         );
+    }
+
+    #[derive(Default)]
+    struct Spi3WireCapture {
+        cs_high: bool,
+        clk_high: bool,
+        mosi_high: bool,
+        bit_count: u8,
+        shift_reg: u16,
+        words: Vec<u16>,
+        transactions: usize,
+        clk_fail: Option<ErrorKind>,
+        mosi_fail: Option<ErrorKind>,
+        cs_fail: Option<ErrorKind>,
+    }
+
+    #[derive(Clone)]
+    struct CapClk(Rc<RefCell<Spi3WireCapture>>);
+    #[derive(Clone)]
+    struct CapMosi(Rc<RefCell<Spi3WireCapture>>);
+    #[derive(Clone)]
+    struct CapCs(Rc<RefCell<Spi3WireCapture>>);
+
+    impl PinErrorType for CapClk {
+        type Error = ErrorKind;
+    }
+    impl PinErrorType for CapMosi {
+        type Error = ErrorKind;
+    }
+    impl PinErrorType for CapCs {
+        type Error = ErrorKind;
+    }
+
+    impl OutputPin for CapClk {
+        fn set_low(&mut self) -> Result<(), ErrorKind> {
+            let mut s = self.0.borrow_mut();
+            if let Some(kind) = s.clk_fail.take() {
+                return Err(kind);
+            }
+            s.clk_high = false;
+            Ok(())
+        }
+        fn set_high(&mut self) -> Result<(), ErrorKind> {
+            let mut s = self.0.borrow_mut();
+            if let Some(kind) = s.clk_fail.take() {
+                return Err(kind);
+            }
+            if !s.clk_high && !s.cs_high {
+                s.shift_reg = (s.shift_reg << 1) | u16::from(s.mosi_high);
+                s.bit_count += 1;
+                if s.bit_count == 9 {
+                    let word = s.shift_reg;
+                    s.words.push(word);
+                    s.shift_reg = 0;
+                    s.bit_count = 0;
+                }
+            }
+            s.clk_high = true;
+            Ok(())
+        }
+    }
+
+    impl OutputPin for CapMosi {
+        fn set_low(&mut self) -> Result<(), ErrorKind> {
+            let mut s = self.0.borrow_mut();
+            if let Some(kind) = s.mosi_fail.take() {
+                return Err(kind);
+            }
+            s.mosi_high = false;
+            Ok(())
+        }
+        fn set_high(&mut self) -> Result<(), ErrorKind> {
+            let mut s = self.0.borrow_mut();
+            if let Some(kind) = s.mosi_fail.take() {
+                return Err(kind);
+            }
+            s.mosi_high = true;
+            Ok(())
+        }
+    }
+
+    impl OutputPin for CapCs {
+        fn set_low(&mut self) -> Result<(), ErrorKind> {
+            let mut s = self.0.borrow_mut();
+            if let Some(kind) = s.cs_fail.take() {
+                return Err(kind);
+            }
+            s.cs_high = false;
+            s.transactions += 1;
+            Ok(())
+        }
+        fn set_high(&mut self) -> Result<(), ErrorKind> {
+            let mut s = self.0.borrow_mut();
+            if let Some(kind) = s.cs_fail.take() {
+                return Err(kind);
+            }
+            s.cs_high = true;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn spi_3wire_clocks_9bit_words_msb_first_with_dc_prefix() {
+        let cap = Rc::new(RefCell::new(Spi3WireCapture {
+            cs_high: true,
+            ..Spi3WireCapture::default()
+        }));
+        let mut bus = Spi3WireCommandBus::new(
+            CapClk(cap.clone()),
+            CapMosi(cap.clone()),
+            CapCs(cap.clone()),
+        );
+
+        bus.write_data(&[]).unwrap();
+        assert_eq!(cap.borrow().transactions, 0);
+
+        bus.write_command(0xFF, &[0x77, 0x01, 0x00, 0x00, 0x10])
+            .unwrap();
+        bus.write_command(0x11, &[]).unwrap();
+        bus.write_data(&[0xAA, 0x55]).unwrap();
+
+        let s = cap.borrow();
+        assert!(s.cs_high);
+        assert!(!s.clk_high);
+        assert_eq!(s.bit_count, 0);
+        assert_eq!(s.transactions, 3);
+        assert_eq!(
+            s.words,
+            vec![
+                0x0FF, 0x177, 0x101, 0x100, 0x100, 0x110, 0x011, 0x1AA, 0x155
+            ]
+        );
+    }
+
+    #[test]
+    fn spi_3wire_classifies_pin_errors_and_releases_cs_on_fault() {
+        let cap = Rc::new(RefCell::new(Spi3WireCapture {
+            cs_high: true,
+            ..Spi3WireCapture::default()
+        }));
+        let mut bus = Spi3WireCommandBus::new(
+            CapClk(cap.clone()),
+            CapMosi(cap.clone()),
+            CapCs(cap.clone()),
+        );
+
+        cap.borrow_mut().mosi_fail = Some(ErrorKind::Failed);
+        let err = bus.write_command(0x29, &[]).unwrap_err();
+        assert!(matches!(err, Spi3WireError::Data { .. }));
+        assert_eq!(err.kind(), ErrorKind::Failed);
+        assert!(cap.borrow().cs_high);
+
+        cap.borrow_mut().clk_fail = Some(ErrorKind::Failed);
+        let err = bus.write_data(&[0x01]).unwrap_err();
+        assert!(matches!(err, Spi3WireError::Clock { .. }));
+        assert!(cap.borrow().cs_high);
+
+        cap.borrow_mut().cs_fail = Some(ErrorKind::Failed);
+        let err = bus.write_command(0x01, &[]).unwrap_err();
+        assert!(matches!(err, Spi3WireError::ChipSelect { .. }));
     }
 
     #[cfg(feature = "async")]
