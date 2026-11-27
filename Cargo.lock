@@ -1610,6 +1610,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "lemnos-driver-es8311"
+version = "2.0.1-dev"
+dependencies = [
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
 name = "lemnos-driver-fan-control"
 version = "2.0.1-dev"
 dependencies = [
@@ -1982,6 +1991,15 @@ dependencies = [
  "lemnos-core",
  "lemnos-hal",
  "lemnos-wire",
+]
+
+[[package]]
+name = "lemnos-driver-pcf85063"
+version = "2.0.1-dev"
+dependencies = [
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
 ]
 
 [[package]]
