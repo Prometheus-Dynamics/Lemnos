@@ -9,9 +9,9 @@ publish = false
 workspace = true
 
 [dependencies]
-lemnos-core = { path = "../../engine/core" }
-lemnos-hal = { path = "../../engine/hal" }
-lemnos-contract-pixels = { path = "../../contracts/pixels" }
+lemnos-core = { path = "../../engine/core", optional = true }
+lemnos-hal = { path = "../../engine/hal", optional = true }
+lemnos-contract-pixels = { path = "../../contracts/pixels", optional = true }
 
 [dev-dependencies]
 lemnos-measure = { path = "../../engine/measure", features = ["alloc-count"] }
@@ -19,7 +19,10 @@ lemnos-sim = { path = "../../backends/sim" }
 lemnos-host = { path = "../../engine/host" }
 
 [features]
-default = []
+default = ["alloc"]
+# The Lemnos `Ws2812` host/daemon driver (allocates frame and wire buffers once in `start`).
+# Turn off for pure zero-alloc `no_std` strip encoding on targets without a heap.
+alloc = ["dep:lemnos-core", "dep:lemnos-hal", "dep:lemnos-contract-pixels"]
 # `encode_spi_byte` reads a 256-entry table (768 bytes of flash) instead of expanding the eight
 # bits. Off by default.
 spi-lut = []

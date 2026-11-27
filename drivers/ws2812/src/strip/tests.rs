@@ -1,3 +1,5 @@
+extern crate alloc;
+
 use alloc::vec::Vec;
 
 use super::*;
@@ -92,4 +94,36 @@ fn spi_byte_encoding_matches_the_bit_expansion_for_every_byte() {
             "byte {byte:#04x}"
         );
     }
+}
+
+#[test]
+fn slice_wire_and_pulse_encoders_match_grb_order_without_alloc() {
+    let config = StripConfig::new(2, Wire::Rgb).with_brightness(128);
+    let pixels = [Rgbw::new(0xff, 0x00, 0x80, 0)];
+
+    // Wire bytes: scaled(255, 128) = 128, scaled(0, 128) = 0, scaled(128, 128) = 64 -> G=0, R=128, B=64.
+    assert_eq!(config.wire_len(), 6);
+    let mut wire = [0xeeu8; 6];
+    assert_eq!(encode_wire(&config, &pixels, &mut wire), 6);
+    assert_eq!(wire, [0x00, 0x80, 0x40, 0x00, 0x00, 0x00]);
+
+    // SPI slice wrapper matches encode_spi.
+    let mut spi_a = [0u8; 18];
+    let mut spi_b = [0u8; 18];
+    assert_eq!(encode_spi_slice(&config, &pixels, &mut spi_a), 18);
+    assert_eq!(encode_spi(&config, pixels.into_iter(), &mut spi_b), 18);
+    assert_eq!(spi_a, spi_b);
+
+    // Pulse symbols: 48 symbols (24 per RGB LED), MSB-first of [0x00, 0x80, 0x40] then zeros.
+    assert_eq!(config.pulse_len(), 48);
+    let mut pulses = [9u8; 48];
+    assert_eq!(encode_pulses(&config, &pixels, 0u8, 1u8, &mut pulses), 48);
+    // Byte 0 (G=0x00): bits 0..8 all 0.
+    assert_eq!(&pulses[0..8], &[0; 8]);
+    // Byte 1 (R=0x80): bit 0 is 1, rest 0.
+    assert_eq!(&pulses[8..16], &[1, 0, 0, 0, 0, 0, 0, 0]);
+    // Byte 2 (B=0x40): bit 1 is 1, rest 0.
+    assert_eq!(&pulses[16..24], &[0, 1, 0, 0, 0, 0, 0, 0]);
+    // Second LED (off): all 0.
+    assert_eq!(&pulses[24..48], &[0; 24]);
 }

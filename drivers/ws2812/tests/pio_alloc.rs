@@ -1,6 +1,8 @@
 //! A PIO strip allocates nothing in steady state: 1000 shows of a 16-LED RGBW frame, counted by the
 //! measure crate's test allocator.
 
+#![cfg(feature = "alloc")]
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 

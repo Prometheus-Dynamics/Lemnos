@@ -19,34 +19,45 @@
 
 #![no_std]
 
+#[cfg(feature = "alloc")]
 extern crate alloc;
 
+#[cfg(feature = "alloc")]
 use alloc::vec::Vec;
 
+#[cfg(feature = "alloc")]
 use lemnos_contract_pixels::Pixels as PixelsContract;
+#[cfg(feature = "alloc")]
 use lemnos_core::{
     BusKind, Config, ConfigError, Description, Health, Item, Key, Kind, Lifecycle, MethodId,
     NeedKind, Pio, RefusalKind, Resource, Resources, Result, Spi, Status, Unit, driver, status_of,
 };
+#[cfg(feature = "alloc")]
 use lemnos_hal::pio::{PioJob, PioOperation};
+#[cfg(feature = "alloc")]
 use lemnos_hal::spi::{Operation, SpiDevice};
 
 mod strip;
 
 pub use strip::{
-    Direction, Rgbw, StripConfig, Wire, encode_pio, encode_spi, encode_spi_byte, pio_words,
+    Direction, Rgbw, StripConfig, Wire, encode_pio, encode_pulses, encode_spi, encode_spi_byte,
+    encode_spi_slice, encode_wire, pio_words,
 };
 
 /// The reset a strip needs after a frame, in nanoseconds.
+#[cfg(feature = "alloc")]
 const RESET_NS: u32 = 80_000;
 
 /// The PIO machine's clock: one bit is ten of its cycles, so 8 MHz gives 800 kHz.
+#[cfg(feature = "alloc")]
 const PIO_CLOCK_HZ: u32 = 8_000_000;
 /// One bit on the wire, in nanoseconds (10 cycles at 8 MHz).
+#[cfg(feature = "alloc")]
 const BIT_NS: u32 = 1_250;
 /// Words a PIO machine holds after the driver's last one has been handed over: four in its
 /// transmit FIFO and one in its shift register. The reset gap is counted from the end of the
 /// frame's padding word, which can be that many words later.
+#[cfg(feature = "alloc")]
 const PIO_WORDS_AHEAD: u32 = 5;
 
 /// The strip's program, one word per instruction, relative to its first instruction. It uses
@@ -74,11 +85,13 @@ pub const PROGRAM: [u16; 4] = [
 
 /// The transport a strip hangs on: an SPI device or a PIO output, by the name the board file's
 /// `bus` gives. A PIO output's name is `pio-out:gpio=N`; any other name is an SPI device.
+#[cfg(feature = "alloc")]
 pub enum Link {
     Spi(Spi),
     Pio(Pio),
 }
 
+#[cfg(feature = "alloc")]
 impl Resource for Link {
     /// The board file's `bus` fills this need; the kind says only "bus", since either is one.
     const KIND: NeedKind = NeedKind::Bus(BusKind::Spi);
@@ -93,6 +106,7 @@ impl Resource for Link {
 }
 
 /// The settings this driver reads from the board file's `config`.
+#[cfg(feature = "alloc")]
 const KEYS: &[Key] = &[
     Key::required("count", Kind::Int),
     Key::optional("wire", Kind::Str),
@@ -102,6 +116,7 @@ const KEYS: &[Key] = &[
 ];
 
 /// `pixel_count`: method 1 of the first contract this driver provides.
+#[cfg(feature = "alloc")]
 const PIXEL_COUNT: MethodId = MethodId {
     contract: 0,
     method: 1,
@@ -110,6 +125,7 @@ const PIXEL_COUNT: MethodId = MethodId {
 /// A strip on an SPI device or a PIO output. Board-file config: `count` (required, at least 1),
 /// `wire` (`"rgb"` or `"rgbw"`, default `"rgb"`), `offset` (default 0), `direction` (`"cw"` or
 /// `"ccw"`, default `"cw"`), and `brightness` (0-255, default 255).
+#[cfg(feature = "alloc")]
 #[driver("ws2812", provides = [PixelsContract])]
 pub struct Ws2812 {
     #[needs]
@@ -124,6 +140,7 @@ pub struct Ws2812 {
     failed: bool,
 }
 
+#[cfg(feature = "alloc")]
 impl Ws2812 {
     /// The strip's settings. Each value is read here after `check_config` has accepted it, so
     /// the only refusal left is a `count` that is not given.
@@ -181,10 +198,12 @@ impl Ws2812 {
 
 /// The delay a PIO frame asks for after its last word: the reset, plus the words that can still
 /// be queued behind the padding word.
+#[cfg(feature = "alloc")]
 fn pio_gap_ns(wire: Wire) -> u32 {
     RESET_NS + PIO_WORDS_AHEAD * u32::from(wire.bits()) * BIT_NS
 }
 
+#[cfg(feature = "alloc")]
 impl Lifecycle for Ws2812 {
     type Needs = Ws2812Needs;
     // Everything this driver does to hardware goes through its needs.
@@ -284,6 +303,7 @@ impl Lifecycle for Ws2812 {
     }
 }
 
+#[cfg(feature = "alloc")]
 impl Ws2812 {
     /// Encodes an all-off frame into whichever buffer this transport sends.
     fn encode_off(&mut self) {
@@ -298,6 +318,7 @@ impl Ws2812 {
     }
 }
 
+#[cfg(feature = "alloc")]
 impl PixelsContract for Ws2812 {
     fn pixel_count(&mut self) -> Result<u16> {
         Ok(self.config.count)

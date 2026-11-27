@@ -4,6 +4,8 @@
 //! on each instruction's first cycle, delay cycles after it, autopull from the FIFO), so the bits
 //! are checked against the wire rather than against the encoder.
 
+#![cfg(feature = "alloc")]
+
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 

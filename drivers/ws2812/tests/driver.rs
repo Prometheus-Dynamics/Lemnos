@@ -1,5 +1,7 @@
 //! The driver bound to a simulated SPI bus, reached the way a host reaches it.
 
+#![cfg(feature = "alloc")]
+
 use std::sync::{Arc, Mutex};
 
 use lemnos_contract_pixels::{MAX_LOCAL_LEDS, Pixels};

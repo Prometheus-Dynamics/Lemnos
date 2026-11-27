@@ -3,6 +3,8 @@
 //! a backend, which skips the host; a host that does not pass the machine on refuses every
 //! `pio-out:` strip with "no SPI bus" while the backend has the machine.
 
+#![cfg(feature = "alloc")]
+
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 

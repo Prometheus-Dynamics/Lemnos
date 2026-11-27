@@ -164,6 +164,16 @@ impl StripConfig {
         self.count as usize * self.wire.bytes() * 3
     }
 
+    /// Bytes [`encode_wire`] writes: 3 (GRB) or 4 (GRBW) wire bytes per LED.
+    pub const fn wire_len(&self) -> usize {
+        self.count as usize * self.wire.bytes()
+    }
+
+    /// Pulse symbols [`encode_pulses`] writes: 24 (RGB) or 32 (RGBW) symbols per LED.
+    pub const fn pulse_len(&self) -> usize {
+        self.count as usize * self.wire.bits() as usize
+    }
+
     /// The colour a logical LED gets: brightness applied, and on an RGB strip the white component
     /// folded into red, green and blue.
     pub const fn output(&self, pixel: Rgbw) -> Rgbw {
@@ -201,6 +211,61 @@ pub fn encode_spi(
         for (i, byte) in data[..config.wire.bytes()].iter().enumerate() {
             if let Some(slot) = out.get_mut(at + i * 3..at + i * 3 + 3) {
                 slot.copy_from_slice(&encode_spi_byte(*byte));
+            }
+        }
+    }
+    len
+}
+
+/// Slice convenience wrapper around [`encode_spi`] for zero-alloc callers.
+pub fn encode_spi_slice(config: &StripConfig, pixels: &[Rgbw], out: &mut [u8]) -> usize {
+    encode_spi(config, pixels.iter().copied(), out)
+}
+
+/// Encodes `pixels` (logical order; LEDs past the end are off, extras are ignored) as raw wire
+/// bytes (green, red, blue, and white on RGBW) into `out`, which should hold
+/// [`StripConfig::wire_len`] bytes. Returns the bytes written.
+pub fn encode_wire(config: &StripConfig, pixels: &[Rgbw], out: &mut [u8]) -> usize {
+    let per_led = config.wire.bytes();
+    let len = config.wire_len().min(out.len() / per_led * per_led);
+    out[..len].fill(0);
+    for (index, &pixel) in pixels.iter().take(config.count as usize).enumerate() {
+        let p = config.output(pixel);
+        let at = config.physical(index as u16) as usize * per_led;
+        let data = [p.g, p.r, p.b, p.w];
+        if let Some(slot) = out.get_mut(at..at + per_led) {
+            slot.copy_from_slice(&data[..per_led]);
+        }
+    }
+    len
+}
+
+/// Encodes `pixels` (logical order; LEDs past the end are off, extras are ignored) as MSB-first
+/// bit pulse symbols into `out`, using `zero` for a 0 bit and `one` for a 1 bit (for example
+/// hardware timer/RMT pulse descriptors). `out` should hold [`StripConfig::pulse_len`] symbols.
+/// Returns the symbols written.
+pub fn encode_pulses<T: Copy>(
+    config: &StripConfig,
+    pixels: &[Rgbw],
+    zero: T,
+    one: T,
+    out: &mut [T],
+) -> usize {
+    let per_led = config.wire.bits() as usize;
+    let len = config.pulse_len().min(out.len() / per_led * per_led);
+    out[..len].fill(zero);
+    for (index, &pixel) in pixels.iter().take(config.count as usize).enumerate() {
+        let p = config.output(pixel);
+        let at = config.physical(index as u16) as usize * per_led;
+        let Some(slot) = out.get_mut(at..at + per_led) else {
+            continue;
+        };
+        let data = [p.g, p.r, p.b, p.w];
+        for (byte_idx, &byte) in data[..config.wire.bytes()].iter().enumerate() {
+            for bit in 0..8 {
+                if byte & (0x80 >> bit) != 0 {
+                    slot[byte_idx * 8 + bit] = one;
+                }
             }
         }
     }
