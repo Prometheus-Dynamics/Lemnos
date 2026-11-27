@@ -2998,6 +2998,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "lemnos-driver-tcs3472"
+version = "2.0.1-dev"
+dependencies = [
+ "lemnos-contract-ambient-light",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
 name = "lemnos-driver-thermal-zone"
 version = "2.0.1-dev"
 dependencies = [
