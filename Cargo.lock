@@ -2211,6 +2211,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "lemnos-driver-pca9685"
+version = "2.0.1-dev"
+dependencies = [
+ "lemnos-contract-backlight",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
 name = "lemnos-driver-pcf85063"
 version = "2.0.1-dev"
 dependencies = [
