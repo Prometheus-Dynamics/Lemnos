@@ -9,6 +9,7 @@
 //! - [`power`] adds regulators and clock outputs.
 //! - [`command_bus`] adds a command/data serial bus trait and its 4-wire SPI + D/C adapter.
 //! - [`dsi`] adds a MIPI-DSI DCS command write and BTA read trait.
+//! - [`mdio`] adds an IEEE 802.3 Clause 22 MDIO / SMI register bus trait.
 //! - [`blocks`] adds what a driver asks of a hardware block (registers,
 //!   interrupts, DMA, clocks, resets), a frame stream, and USB in both roles.
 //! - [`usb_descriptors`] defines and checks the descriptor set a USB function presents.
@@ -34,6 +35,7 @@ pub mod command_bus;
 pub mod dsi;
 pub mod erased;
 mod error;
+pub mod mdio;
 #[cfg(any(test, feature = "mock"))]
 pub mod mock;
 pub mod pio;
@@ -57,6 +59,7 @@ pub use embedded_hal;
 pub use embedded_hal::{delay, digital, i2c, pwm, spi};
 pub use embedded_hal_async;
 pub use error::{ErrorKind, HalError};
+pub use mdio::MdioBus;
 pub use power::{ClockOutput, FixedClock, GpioRegulator, Regulator};
 pub use register::{
     AddressWidth, Endian, I2cRegisters, RegWrite, RegisterBus, RegisterError, SpiRegisters,

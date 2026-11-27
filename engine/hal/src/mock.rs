@@ -840,6 +840,159 @@ impl crate::DsiCommandBus for MockDsiCommandBus {
     }
 }
 
+/// One recorded operation on a [`MockMdioBus`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MdioRecord {
+    /// A Clause 22 read of `reg` on `phy`.
+    Read {
+        /// 5-bit station address (`0..=31`).
+        phy: u8,
+        /// 5-bit register address (`0..=31`).
+        reg: u8,
+    },
+    /// A Clause 22 write of `value` to `reg` on `phy`.
+    Write {
+        /// 5-bit station address (`0..=31`).
+        phy: u8,
+        /// 5-bit register address (`0..=31`).
+        reg: u8,
+        /// 16-bit value written.
+        value: u16,
+    },
+}
+
+#[derive(Debug, Default)]
+struct MdioBusState {
+    phys: BTreeMap<u8, BTreeMap<u8, u16>>,
+    read_queues: BTreeMap<(u8, u8), VecDeque<u16>>,
+    log: Vec<MdioRecord>,
+    quiet: bool,
+    fail: VecDeque<ErrorKind>,
+}
+
+/// An in-memory IEEE 802.3 Clause 22 [`MdioBus`](crate::MdioBus) double for tests.
+///
+/// Unpopulated station addresses read as `0xFFFF` (idle MDIO pull-up); unset registers on a
+/// populated station read as `0x0000`. Clones share state.
+#[derive(Debug, Clone, Default)]
+pub struct MockMdioBus {
+    state: Shared<MdioBusState>,
+}
+
+impl MockMdioBus {
+    /// An empty MDIO bus.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Registers a station at `phy` (`0..=31`) with all registers defaulting to `0x0000`.
+    pub fn with_phy(self, phy: u8) -> Self {
+        with(&self.state, |s| {
+            s.phys.entry(phy).or_default();
+        });
+        self
+    }
+
+    /// Presets 16-bit register `reg` on `phy` to `value` (also populates `phy`).
+    pub fn with_register(self, phy: u8, reg: u8, value: u16) -> Self {
+        self.set_register(phy, reg, value);
+        self
+    }
+
+    /// Updates 16-bit register `reg` on `phy` to `value` (also populates `phy`).
+    pub fn set_register(&self, phy: u8, reg: u8, value: u16) {
+        with(&self.state, |s| {
+            s.phys.entry(phy).or_default().insert(reg, value);
+        });
+    }
+
+    /// Queues sequential read values returned by subsequent reads of `(phy, reg)` before falling
+    /// back to the stored register value (useful for testing self-clearing bits or latched status).
+    pub fn queue_reads(&self, phy: u8, reg: u8, values: &[u16]) {
+        with(&self.state, |s| {
+            s.phys.entry(phy).or_default();
+            s.read_queues
+                .entry((phy, reg))
+                .or_default()
+                .extend(values.iter().copied());
+        });
+    }
+
+    /// Reads the stored value of `reg` on `phy` (`0xFFFF` if `phy` is absent, `0x0000` if unset).
+    pub fn register(&self, phy: u8, reg: u8) -> u16 {
+        with(&self.state, |s| match s.phys.get(&phy) {
+            Some(regs) => regs.get(&reg).copied().unwrap_or(0),
+            None => 0xFFFF,
+        })
+    }
+
+    /// Records operations (`true`, the default) or discards them (`false`, zero-alloc for
+    /// allocation counting tests).
+    pub fn set_logging(&self, on: bool) {
+        with(&self.state, |s| s.quiet = !on);
+    }
+
+    /// Every MDIO read and write recorded so far.
+    pub fn records(&self) -> Vec<MdioRecord> {
+        with(&self.state, |s| s.log.clone())
+    }
+
+    /// Clears the recorded log (register contents stay).
+    pub fn clear_log(&self) {
+        with(&self.state, |s| s.log.clear());
+    }
+
+    /// Makes the next MDIO read or write fail with `kind` (queued; one per call).
+    pub fn fail_next(&self, kind: ErrorKind) {
+        with(&self.state, |s| s.fail.push_back(kind));
+    }
+}
+
+impl crate::MdioBus for MockMdioBus {
+    type Error = ErrorKind;
+
+    fn read(&mut self, phy: u8, reg: u8) -> Result<u16, ErrorKind> {
+        if !crate::mdio::is_valid_clause22(phy, reg) {
+            return Err(ErrorKind::InvalidInput);
+        }
+        with(&self.state, |s| {
+            if let Some(kind) = s.fail.pop_front() {
+                return Err(kind);
+            }
+            if !s.quiet {
+                s.log.push(MdioRecord::Read { phy, reg });
+            }
+            if let Some(queue) = s.read_queues.get_mut(&(phy, reg))
+                && let Some(val) = queue.pop_front()
+            {
+                return Ok(val);
+            }
+            Ok(match s.phys.get(&phy) {
+                Some(regs) => regs.get(&reg).copied().unwrap_or(0),
+                None => 0xFFFF,
+            })
+        })
+    }
+
+    fn write(&mut self, phy: u8, reg: u8, value: u16) -> Result<(), ErrorKind> {
+        if !crate::mdio::is_valid_clause22(phy, reg) {
+            return Err(ErrorKind::InvalidInput);
+        }
+        with(&self.state, |s| {
+            if let Some(kind) = s.fail.pop_front() {
+                return Err(kind);
+            }
+            if !s.quiet {
+                s.log.push(MdioRecord::Write { phy, reg, value });
+            }
+            if let Some(regs) = s.phys.get_mut(&phy) {
+                regs.insert(reg, value);
+            }
+            Ok(())
+        })
+    }
+}
+
 /// A delay that only adds up the time asked for.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct MockDelay {
