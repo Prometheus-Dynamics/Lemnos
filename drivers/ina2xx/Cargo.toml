@@ -11,10 +11,11 @@ workspace = true
 [features]
 default = []
 # Async methods on `chip::Ina` / `chip::InaI2c` over `embedded-hal-async::i2c::I2c`.
-async = ["lemnos-contract-power/async"]
+async = ["lemnos-contract-power/async", "lemnos-contract-temp-sensor/async"]
 
 [dependencies]
 lemnos-contract-power = { path = "../../contracts/power", default-features = false }
+lemnos-contract-temp-sensor = { path = "../../contracts/temp-sensor", default-features = false }
 lemnos-core = { path = "../../engine/core" }
 lemnos-hal = { path = "../../engine/hal" }
 lemnos-contract-power-monitor = { path = "../../contracts/power-monitor" }

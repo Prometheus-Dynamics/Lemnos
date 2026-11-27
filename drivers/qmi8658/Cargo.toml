@@ -12,12 +12,13 @@ workspace = true
 [features]
 default = []
 # Async methods over `embedded-hal-async` (`lemnos_hal::asynch::i2c::I2c`).
-async = ["lemnos-contract-imu/async"]
+async = ["lemnos-contract-imu/async", "lemnos-contract-temp-sensor/async"]
 
 [dependencies]
 lemnos-contract-accelerometer = { path = "../../contracts/accelerometer" }
 lemnos-contract-gyroscope = { path = "../../contracts/gyroscope" }
 lemnos-contract-imu = { path = "../../contracts/imu", default-features = false }
+lemnos-contract-temp-sensor = { path = "../../contracts/temp-sensor", default-features = false }
 lemnos-core = { path = "../../engine/core", default-features = false }
 lemnos-hal = { path = "../../engine/hal", default-features = false }
 

@@ -189,3 +189,54 @@ fn generic_async_imu6dof_trait_reads_bmi088_without_alloc() {
     assert_eq!(allocs, 0);
     assert_eq!(sample, expected);
 }
+
+#[test]
+fn generic_temp_sensor_trait_reads_bmi088_without_alloc() {
+    use lemnos_driver_bmi088::chip::TempSensor;
+
+    fn read_generic<T: TempSensor>(sensor: &mut T) -> (i16, i16) {
+        (
+            sensor.read_temp_c_x100().unwrap(),
+            sensor.read_temp_c_x10().unwrap(),
+        )
+    }
+
+    let bus = mock_bmi088();
+    let mut imu = Bmi088I2c::new(bus.clone(), ImuConfig::default()).unwrap();
+    let mut delay = MockDelay::new();
+    imu.init(&mut delay).unwrap();
+    assert_eq!(read_generic(&mut imu), (2500, 250));
+    bus.set_logging(false);
+
+    let (got, allocs) = allocations(|| {
+        let dyn_sensor: &mut dyn TempSensor = &mut imu;
+        read_generic(&mut { dyn_sensor })
+    });
+    assert_eq!(allocs, 0);
+    assert_eq!(got, (2500, 250));
+}
+
+#[cfg(feature = "async")]
+#[test]
+fn generic_async_temp_sensor_reads_bmi088_without_alloc() {
+    use lemnos_driver_bmi088::chip::AsyncTempSensor;
+    use lemnos_hal::mock::block_on;
+
+    async fn read_generic_async<T: AsyncTempSensor>(sensor: &mut T) -> (i16, i16) {
+        (
+            sensor.read_temp_c_x100_async().await.unwrap(),
+            sensor.read_temp_c_x10_async().await.unwrap(),
+        )
+    }
+
+    let bus = mock_bmi088().with_pending_polls(1);
+    let mut imu = Bmi088I2c::new(bus.clone(), ImuConfig::default()).unwrap();
+    let mut delay = MockDelay::new();
+    block_on(imu.init_async(&mut delay)).unwrap();
+    assert_eq!(block_on(read_generic_async(&mut imu)), (2500, 250));
+    bus.set_logging(false);
+
+    let (got, allocs) = allocations(|| block_on(read_generic_async(&mut imu)));
+    assert_eq!(allocs, 0);
+    assert_eq!(got, (2500, 250));
+}

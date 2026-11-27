@@ -26,6 +26,9 @@ pub use lemnos_contract_gyroscope::Gyroscope;
 #[cfg(feature = "async")]
 pub use lemnos_contract_imu::AsyncImu6Dof;
 pub use lemnos_contract_imu::{Imu6Dof, ImuFixedSample};
+#[cfg(feature = "async")]
+pub use lemnos_contract_temp_sensor::AsyncTempSensor;
+pub use lemnos_contract_temp_sensor::TempSensor;
 pub use lemnos_core::{Result, Status, Vector3};
 
 /// Standard gravity in m/s², for converting `g` to m/s².
@@ -748,6 +751,39 @@ impl<I: I2c> Imu6Dof for Qmi8658<I> {
     }
 }
 
+impl<I: I2c> Qmi8658<I> {
+    /// Reads the internal die temperature in hundredths of a degree Celsius (`°C * 100`,
+    /// pure integer math, zero floats).
+    pub fn read_temp_c_x100(&mut self) -> Result<i16> {
+        let mut buf = [0u8; 2];
+        self.read_burst(reg::TEMP_L, &mut buf)?;
+        Ok(decode_temp_c_x100(buf))
+    }
+}
+
+impl<I: I2c> TempSensor for Qmi8658<I> {
+    fn read_temp_c_x100(&mut self) -> Result<i16> {
+        Qmi8658::read_temp_c_x100(self)
+    }
+}
+
+#[cfg(feature = "async")]
+impl<I: lemnos_hal::asynch::i2c::I2c> Qmi8658<I> {
+    /// Async twin of [`read_temp_c_x100`](Self::read_temp_c_x100).
+    pub async fn read_temp_c_x100_async(&mut self) -> Result<i16> {
+        let mut buf = [0u8; 2];
+        self.read_burst_async(reg::TEMP_L, &mut buf).await?;
+        Ok(decode_temp_c_x100(buf))
+    }
+}
+
+#[cfg(feature = "async")]
+impl<I: lemnos_hal::asynch::i2c::I2c> AsyncTempSensor for Qmi8658<I> {
+    async fn read_temp_c_x100_async(&mut self) -> Result<i16> {
+        Qmi8658::read_temp_c_x100_async(self).await
+    }
+}
+
 #[cfg(feature = "async")]
 impl<I: lemnos_hal::asynch::i2c::I2c> AsyncImu6Dof for Qmi8658<I> {
     async fn read_imu_fixed_async(&mut self) -> Result<ImuFixedSample> {
@@ -759,6 +795,16 @@ impl<I: lemnos_hal::asynch::i2c::I2c> AsyncImu6Dof for Qmi8658<I> {
             self.config.gyro_range,
         ))
     }
+}
+
+const fn decode_temp_c_x100(buf: [u8; 2]) -> i16 {
+    let raw = (i16::from_le_bytes(buf) as i32) * 100;
+    let rounded = if raw >= 0 {
+        (raw + 128) / 256
+    } else {
+        (raw - 128) / 256
+    };
+    rounded as i16
 }
 
 fn i2c_status<E: lemnos_hal::i2c::Error>(err: E) -> Status {

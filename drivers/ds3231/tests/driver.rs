@@ -166,3 +166,50 @@ fn generic_rtc_clock_trait_and_steady_state_allocate_nothing() {
     assert_eq!(allocs, 0);
     assert_eq!(got, dt);
 }
+
+#[test]
+fn generic_temp_sensor_trait_reads_ds3231_without_alloc() {
+    use lemnos_driver_ds3231::TempSensor;
+
+    fn read_generic<T: TempSensor>(sensor: &mut T) -> (i16, i16) {
+        (
+            sensor.read_temp_c_x100().unwrap(),
+            sensor.read_temp_c_x10().unwrap(),
+        )
+    }
+
+    let bus = mock_ds3231();
+    let mut rtc = Ds3231::with_default_address(bus.clone());
+    assert_eq!(read_generic(&mut rtc), (2525, 253));
+    bus.set_logging(false);
+
+    let (got, allocs) = allocations(|| {
+        let dyn_sensor: &mut dyn TempSensor = &mut rtc;
+        read_generic(&mut { dyn_sensor })
+    });
+    assert_eq!(allocs, 0);
+    assert_eq!(got, (2525, 253));
+}
+
+#[cfg(feature = "async")]
+#[test]
+fn generic_async_temp_sensor_reads_ds3231_without_alloc() {
+    use lemnos_driver_ds3231::AsyncTempSensor;
+    use lemnos_hal::mock::block_on;
+
+    async fn read_generic_async<T: AsyncTempSensor>(sensor: &mut T) -> (i16, i16) {
+        (
+            sensor.read_temp_c_x100_async().await.unwrap(),
+            sensor.read_temp_c_x10_async().await.unwrap(),
+        )
+    }
+
+    let bus = mock_ds3231().with_pending_polls(1);
+    let mut rtc = Ds3231::with_default_address(bus.clone());
+    assert_eq!(block_on(read_generic_async(&mut rtc)), (2525, 253));
+    bus.set_logging(false);
+
+    let (got, allocs) = allocations(|| block_on(read_generic_async(&mut rtc)));
+    assert_eq!(allocs, 0);
+    assert_eq!(got, (2525, 253));
+}

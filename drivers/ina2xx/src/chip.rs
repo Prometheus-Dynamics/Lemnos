@@ -15,7 +15,10 @@ use core::fmt;
 #[cfg(feature = "async")]
 pub use lemnos_contract_power::AsyncPowerMonitor;
 pub use lemnos_contract_power::{PowerMonitor, PowerSample};
-use lemnos_core::status_of;
+#[cfg(feature = "async")]
+pub use lemnos_contract_temp_sensor::AsyncTempSensor;
+pub use lemnos_contract_temp_sensor::TempSensor;
+use lemnos_core::{Status, status_of};
 use lemnos_hal::i2c::{Error as I2cError, I2c, Operation};
 use lemnos_hal::register::{
     AddressWidth, Endian, I2cRegisters, RegWrite, RegisterBus, RegisterError, decode_value,
@@ -190,6 +193,14 @@ impl ReadingFixed {
     pub const fn die_temp_c_x10(self) -> Option<i16> {
         match self.die_temperature_mc {
             Some(mc) => Some(round_div_i32(mc, 100) as i16),
+            None => None,
+        }
+    }
+
+    /// Die temperature rounded to hundredths of a degree Celsius (`°C * 100`, INA238 only).
+    pub const fn die_temp_c_x100(self) -> Option<i16> {
+        match self.die_temperature_mc {
+            Some(mc) => Some(round_div_i32(mc, 10) as i16),
             None => None,
         }
     }
@@ -877,6 +888,19 @@ impl<B: I2c> InaI2c<B> {
     pub fn read_milli(&mut self) -> Result<ReadingMilli, Error<B::Error>> {
         self.chip.read_milli(&mut self.bus)
     }
+
+    /// Reads the INA238 die temperature register (`0x06`) in hundredths of a degree Celsius
+    /// (`°C * 100`). Returns `Err(Status::NOT_SUPPORTED)` for INA226 / INA260.
+    pub fn read_die_temp_c_x100(&mut self) -> lemnos_core::Result<i16> {
+        if self.chip.model() != Model::Ina238 {
+            return Err(Status::NOT_SUPPORTED);
+        }
+        let raw = I2cRegisters::new(&mut self.bus, self.chip.address(), AddressWidth::Bits8)
+            .read(0x06, 2)
+            .map_err(|err| status_of(HalError::kind(&err)))?;
+        let mc = i32::from((raw as u16 as i16) >> 4) * 125;
+        Ok(round_div_i32(mc, 10) as i16)
+    }
 }
 
 impl<B: I2c> PowerMonitor for InaI2c<B> {
@@ -884,6 +908,12 @@ impl<B: I2c> PowerMonitor for InaI2c<B> {
         self.read_milli()
             .map(ReadingMilli::to_power_sample)
             .map_err(|err| status_of(err.kind()))
+    }
+}
+
+impl<B: I2c> TempSensor for InaI2c<B> {
+    fn read_temp_c_x100(&mut self) -> lemnos_core::Result<i16> {
+        self.read_die_temp_c_x100()
     }
 }
 
@@ -908,6 +938,20 @@ impl<B: lemnos_hal::asynch::i2c::I2c> InaI2c<B> {
     pub async fn read_milli_async(&mut self) -> Result<ReadingMilli, Error<B::Error>> {
         self.chip.read_milli_async(&mut self.bus).await
     }
+
+    /// Async twin of [`read_die_temp_c_x100`](Self::read_die_temp_c_x100).
+    pub async fn read_die_temp_c_x100_async(&mut self) -> lemnos_core::Result<i16> {
+        use lemnos_hal::asynch::RegisterBus as _;
+        if self.chip.model() != Model::Ina238 {
+            return Err(Status::NOT_SUPPORTED);
+        }
+        let raw = I2cRegisters::new(&mut self.bus, self.chip.address(), AddressWidth::Bits8)
+            .read(0x06, 2)
+            .await
+            .map_err(|err| status_of(HalError::kind(&err)))?;
+        let mc = i32::from((raw as u16 as i16) >> 4) * 125;
+        Ok(round_div_i32(mc, 10) as i16)
+    }
 }
 
 #[cfg(feature = "async")]
@@ -917,6 +961,13 @@ impl<B: lemnos_hal::asynch::i2c::I2c> AsyncPowerMonitor for InaI2c<B> {
             .await
             .map(ReadingMilli::to_power_sample)
             .map_err(|err| status_of(err.kind()))
+    }
+}
+
+#[cfg(feature = "async")]
+impl<B: lemnos_hal::asynch::i2c::I2c> AsyncTempSensor for InaI2c<B> {
+    async fn read_temp_c_x100_async(&mut self) -> lemnos_core::Result<i16> {
+        self.read_die_temp_c_x100_async().await
     }
 }
 

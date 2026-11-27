@@ -22,6 +22,9 @@ use lemnos_hal::i2c::I2c;
 #[cfg(feature = "async")]
 pub use lemnos_contract_rtc::AsyncRtcClock;
 pub use lemnos_contract_rtc::{DateTime, RtcClock};
+#[cfg(feature = "async")]
+pub use lemnos_contract_temp_sensor::AsyncTempSensor;
+pub use lemnos_contract_temp_sensor::TempSensor;
 pub use lemnos_core::{Result, Status};
 
 /// Fixed 7-bit I2C address of the DS3231.
@@ -472,6 +475,19 @@ const fn decode_hours(raw: u8) -> Option<u8> {
 
 fn i2c_status<E: lemnos_hal::i2c::Error>(err: E) -> Status {
     status_of(ErrorKind::from_i2c(err.kind()))
+}
+
+impl<I: I2c> TempSensor for Ds3231<I> {
+    fn read_temp_c_x100(&mut self) -> Result<i16> {
+        Ds3231::read_temp_c_x100(self)
+    }
+}
+
+#[cfg(feature = "async")]
+impl<I: lemnos_hal::asynch::i2c::I2c> AsyncTempSensor for Ds3231<I> {
+    async fn read_temp_c_x100_async(&mut self) -> Result<i16> {
+        Ds3231::read_temp_c_x100_async(self).await
+    }
 }
 
 #[cfg(test)]

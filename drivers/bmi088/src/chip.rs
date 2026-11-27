@@ -9,6 +9,9 @@ use lemnos_contract_gyroscope::Gyroscope;
 #[cfg(feature = "async")]
 pub use lemnos_contract_imu::AsyncImu6Dof;
 pub use lemnos_contract_imu::{Imu6Dof, ImuFixedSample};
+#[cfg(feature = "async")]
+pub use lemnos_contract_temp_sensor::AsyncTempSensor;
+pub use lemnos_contract_temp_sensor::TempSensor;
 use lemnos_core::{Status, Vector3, status_of};
 use lemnos_hal::delay::DelayNs;
 use lemnos_hal::i2c::I2c;
@@ -1024,7 +1027,9 @@ impl<B: lemnos_hal::asynch::i2c::I2c> Bmi088I2c<B> {
         ))
     }
 
-    async fn read_temp_c_x100_async(&mut self) -> Step<i16> {
+    /// Reads the internal die temperature in hundredths of a degree Celsius (`°C * 100`,
+    /// pure integer math, zero floats).
+    pub async fn read_temp_c_x100_async(&mut self) -> Step<i16> {
         use lemnos_hal::asynch::RegisterBus as _;
         let mut raw = [0u8; 2];
         I2cRegisters::new(
@@ -1038,18 +1043,40 @@ impl<B: lemnos_hal::asynch::i2c::I2c> Bmi088I2c<B> {
     }
 }
 
+impl<B: I2c> Bmi088I2c<B> {
+    /// Reads the internal die temperature in hundredths of a degree Celsius (`°C * 100`,
+    /// pure integer math, zero floats).
+    pub fn read_temp_c_x100(&mut self) -> Step<i16> {
+        let mut raw = [0u8; 2];
+        bus_regs(&mut self.bus, self.config.accel_address).read_burst(ACC_TEMP_MSB, &mut raw)?;
+        Ok(decode_temp_c_x100(raw[0], raw[1]))
+    }
+}
+
+impl<B: I2c> TempSensor for Bmi088I2c<B> {
+    fn read_temp_c_x100(&mut self) -> lemnos_core::Result<i16> {
+        Bmi088I2c::read_temp_c_x100(self).map_err(|e| e.status())
+    }
+}
+
+#[cfg(feature = "async")]
+impl<B: lemnos_hal::asynch::i2c::I2c> AsyncTempSensor for Bmi088I2c<B> {
+    async fn read_temp_c_x100_async(&mut self) -> lemnos_core::Result<i16> {
+        Bmi088I2c::read_temp_c_x100_async(self)
+            .await
+            .map_err(|e| e.status())
+    }
+}
+
 impl<B: I2c> Imu6Dof for Bmi088I2c<B> {
     fn read_imu_fixed(&mut self) -> lemnos_core::Result<ImuFixedSample> {
         let accel = self.read_accel_raw().map_err(|e| e.status())?;
         let gyro = self.read_gyro_raw().map_err(|e| e.status())?;
-        let mut raw = [0u8; 2];
-        bus_regs(&mut self.bus, self.config.accel_address)
-            .read_burst(ACC_TEMP_MSB, &mut raw)
-            .map_err(|e| status_of(e.kind()))?;
+        let temp_c_x100 = self.read_temp_c_x100().map_err(|e| e.status())?;
         Ok(ImuFixedSample {
             accel_mg: scale_accel_mg(accel, self.config.accel_range),
             gyro_mdps: scale_gyro_mdps(gyro, self.config.gyro_range),
-            temp_c_x100: decode_temp_c_x100(raw[0], raw[1]),
+            temp_c_x100,
         })
     }
 }

@@ -1420,6 +1420,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "lemnos-contract-temp-sensor"
+version = "2.0.1-dev"
+dependencies = [
+ "lemnos-core",
+]
+
+[[package]]
 name = "lemnos-contract-temperature"
 version = "2.0.1-dev"
 dependencies = [
@@ -1608,6 +1615,7 @@ dependencies = [
  "lemnos-contract-accelerometer",
  "lemnos-contract-gyroscope",
  "lemnos-contract-imu",
+ "lemnos-contract-temp-sensor",
  "lemnos-core",
  "lemnos-hal",
  "lemnos-measure",
@@ -1677,6 +1685,7 @@ name = "lemnos-driver-ds3231"
 version = "2.0.1-dev"
 dependencies = [
  "lemnos-contract-rtc",
+ "lemnos-contract-temp-sensor",
  "lemnos-core",
  "lemnos-hal",
  "lemnos-measure",
@@ -1864,6 +1873,7 @@ dependencies = [
  "lemnos-contract-power",
  "lemnos-contract-power-monitor",
  "lemnos-contract-self-test",
+ "lemnos-contract-temp-sensor",
  "lemnos-core",
  "lemnos-hal",
  "lemnos-measure",
@@ -2193,6 +2203,7 @@ dependencies = [
  "lemnos-contract-accelerometer",
  "lemnos-contract-gyroscope",
  "lemnos-contract-imu",
+ "lemnos-contract-temp-sensor",
  "lemnos-core",
  "lemnos-hal",
  "lemnos-measure",
