@@ -2479,6 +2479,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "lemnos-driver-tca9548a"
+version = "2.0.1-dev"
+dependencies = [
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
 name = "lemnos-driver-thermal-zone"
 version = "2.0.1-dev"
 dependencies = [
