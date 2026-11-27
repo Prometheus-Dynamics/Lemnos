@@ -19,6 +19,9 @@ use lemnos_hal::ErrorKind;
 use lemnos_hal::delay::DelayNs;
 use lemnos_hal::i2c::I2c;
 
+#[cfg(feature = "async")]
+pub use lemnos_contract_audio_codec::AsyncAudioCodec;
+pub use lemnos_contract_audio_codec::{AudioCodec, PowerState};
 pub use lemnos_core::{Result, Status};
 
 /// 7-bit I2C address with `CE` low (most common default).
@@ -34,6 +37,29 @@ pub const CHIP_ID: u16 = 0x8311;
 /// Digital volume register value corresponding to 0 dB unity gain (0.5 dB/step, range
 /// `-95.5 dB` at `0x00` to `+32.0 dB` at `0xFF`).
 pub const VOLUME_0DB: u8 = 0xBF;
+/// Minimum representable digital volume in tenths of a decibel (`-95.5 dB` at `0x00`).
+pub const VOLUME_MIN_DB_X10: i16 = -955;
+/// Maximum representable digital volume in tenths of a decibel (`+32.0 dB` at `0xFF`).
+pub const VOLUME_MAX_DB_X10: i16 = 320;
+
+/// Converts a volume in tenths of a decibel (`-955..=320`) to the nearest ES8311 8-bit digital
+/// volume register value (`0x00` = `-95.5 dB`, `0xBF` = `0.0 dB`, `0xFF` = `+32.0 dB`).
+pub const fn db_x10_to_volume_raw(db_x10: i16) -> u8 {
+    let clamped = if db_x10 < VOLUME_MIN_DB_X10 {
+        VOLUME_MIN_DB_X10
+    } else if db_x10 > VOLUME_MAX_DB_X10 {
+        VOLUME_MAX_DB_X10
+    } else {
+        db_x10
+    };
+    let offset = (clamped - VOLUME_MIN_DB_X10) as u16;
+    ((offset + 2) / 5) as u8
+}
+
+/// Converts an ES8311 8-bit digital volume register value to tenths of a decibel (`-955..=320`).
+pub const fn volume_raw_to_db_x10(raw: u8) -> i16 {
+    (raw as i16 - VOLUME_0DB as i16) * 5
+}
 
 /// Soft-reset settle delay in milliseconds.
 const SOFT_RESET_WAIT_MS: u32 = 20;
@@ -365,6 +391,11 @@ impl CodecConfig {
 pub struct Es8311<I> {
     bus: I,
     address: u8,
+    mclk_hz: Option<u32>,
+    mclk_from_mclk_pin: bool,
+    invert_mclk: bool,
+    invert_sclk: bool,
+    dac_bits: WordLength,
 }
 
 impl<I> Es8311<I> {
@@ -375,7 +406,15 @@ impl<I> Es8311<I> {
         if !(0x08..=0x77).contains(&address) {
             return Err(Status::INVALID_ARGUMENT);
         }
-        Ok(Self { bus, address })
+        Ok(Self {
+            bus,
+            address,
+            mclk_hz: None,
+            mclk_from_mclk_pin: true,
+            invert_mclk: false,
+            invert_sclk: false,
+            dac_bits: WordLength::Bits16,
+        })
     }
 
     /// Creates a driver at the default ES8311 address ([`DEFAULT_ADDRESS`] = `0x18`).
@@ -383,7 +422,31 @@ impl<I> Es8311<I> {
         Self {
             bus,
             address: DEFAULT_ADDRESS,
+            mclk_hz: None,
+            mclk_from_mclk_pin: true,
+            invert_mclk: false,
+            invert_sclk: false,
+            dac_bits: WordLength::Bits16,
         }
+    }
+
+    /// Configures a fixed external `MCLK` pin frequency in Hz for [`AudioCodec::set_sample_rate_hz`].
+    ///
+    /// Pass `0` to clear a fixed MCLK and fall back to `256 * Fs` (or SCLK-derived clocks when
+    /// configured via [`ClockConfig::from_sclk`]).
+    pub const fn with_mclk_hz(mut self, mclk_hz: u32) -> Self {
+        self.mclk_hz = if mclk_hz == 0 { None } else { Some(mclk_hz) };
+        self
+    }
+
+    /// Updates the fixed external `MCLK` pin frequency used by [`AudioCodec::set_sample_rate_hz`].
+    pub fn set_mclk_hz(&mut self, mclk_hz: Option<u32>) {
+        self.mclk_hz = mclk_hz.filter(|&hz| hz != 0);
+    }
+
+    /// Returns the configured fixed external `MCLK` pin frequency, if any.
+    pub const fn mclk_hz(&self) -> Option<u32> {
+        self.mclk_hz
     }
 
     /// The configured 7-bit I2C address.
@@ -404,6 +467,25 @@ impl<I> Es8311<I> {
     /// Gives the I2C bus back.
     pub fn release(self) -> I {
         self.bus
+    }
+
+    fn resolve_clock_for_rate(&self, rate_hz: u32) -> Result<ClockConfig> {
+        if rate_hz == 0 {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+        let mut clock = if let Some(mclk_hz) = self.mclk_hz {
+            ClockConfig::from_mclk(mclk_hz, rate_hz)
+        } else if !self.mclk_from_mclk_pin {
+            ClockConfig::from_sclk(rate_hz, self.dac_bits)
+        } else {
+            rate_hz
+                .checked_mul(256)
+                .and_then(|mclk_hz| ClockConfig::from_mclk(mclk_hz, rate_hz))
+        }
+        .ok_or(Status::NOT_SUPPORTED)?;
+        clock.invert_mclk = self.invert_mclk;
+        clock.invert_sclk = self.invert_sclk;
+        Ok(clock)
     }
 }
 
@@ -511,7 +593,11 @@ impl<I: I2c> Es8311<I> {
 
         let reg07 = (self.read_reg(reg::CLK_MANAGER_07)? & 0xC0) | (d.lrck_h & 0x3F);
         self.write_reg(reg::CLK_MANAGER_07, reg07)?;
-        self.write_reg(reg::CLK_MANAGER_08, d.lrck_l)
+        self.write_reg(reg::CLK_MANAGER_08, d.lrck_l)?;
+        self.mclk_from_mclk_pin = clock.mclk_from_mclk_pin;
+        self.invert_mclk = clock.invert_mclk;
+        self.invert_sclk = clock.invert_sclk;
+        Ok(())
     }
 
     /// Programs serial digital port format, word lengths, and master/slave mode (`0x00`, `0x09`, `0x0A`).
@@ -533,7 +619,9 @@ impl<I: I2c> Es8311<I> {
         let reg09 = (dac_bits.code() << 2) | (format as u8);
         let reg0a = (adc_bits.code() << 2) | (format as u8);
         self.write_reg(reg::SDP_IN, reg09)?;
-        self.write_reg(reg::SDP_OUT, reg0a)
+        self.write_reg(reg::SDP_OUT, reg0a)?;
+        self.dac_bits = dac_bits;
+        Ok(())
     }
 
     /// Configures analog vs PDM digital microphone input and PGA gain (`SYSTEM_14`, `0x14`).
@@ -590,6 +678,42 @@ impl<I: I2c> Es8311<I> {
             cur & !SDP_MUTE_BIT
         };
         self.write_reg(reg::SDP_OUT, next)
+    }
+
+    /// Reprograms the clock dividers for `rate_hz` using the configured fixed MCLK (if set via
+    /// [`with_mclk_hz`](Self::with_mclk_hz) / [`set_mclk_hz`](Self::set_mclk_hz)), SCLK-derived
+    /// clocks (if previously configured with [`ClockConfig::from_sclk`]), or `256 * rate_hz`.
+    pub fn set_sample_rate_hz(&mut self, rate_hz: u32) -> Result<u32> {
+        let clock = self.resolve_clock_for_rate(rate_hz)?;
+        self.configure_clocks(clock)?;
+        Ok(rate_hz)
+    }
+
+    /// Transitions the codec between [`PowerState::On`] and [`PowerState::Standby`] while
+    /// preserving clock dividers, SDP format, and volume/mute registers.
+    pub fn set_power_state(&mut self, state: PowerState) -> Result<()> {
+        match state {
+            PowerState::On => {
+                let cur00 = self.read_reg(reg::RESET)?;
+                self.write_reg(reg::RESET, cur00 | RESET_CSM_ON)?;
+                let cur01 = self.read_reg(reg::CLK_MANAGER_01)?;
+                self.write_reg(reg::CLK_MANAGER_01, cur01 | CLK01_ENABLE_ALL)?;
+                self.write_reg(reg::SYSTEM_0D, 0x01)?;
+                self.write_reg(reg::SYSTEM_0E, 0x02)?;
+                self.write_reg(reg::SYSTEM_12, 0x00)?;
+                self.write_reg(reg::SYSTEM_13, 0x10)
+            }
+            PowerState::Standby => {
+                self.write_reg(reg::SYSTEM_12, 0x02)?;
+                self.write_reg(reg::SYSTEM_13, 0x00)?;
+                self.write_reg(reg::SYSTEM_0E, 0xFF)?;
+                self.write_reg(reg::SYSTEM_0D, 0xFC)?;
+                let cur01 = self.read_reg(reg::CLK_MANAGER_01)?;
+                self.write_reg(reg::CLK_MANAGER_01, cur01 & !CLK01_ENABLE_ALL)?;
+                let cur00 = self.read_reg(reg::RESET)?;
+                self.write_reg(reg::RESET, cur00 & !RESET_CSM_ON)
+            }
+        }
     }
 
     /// Reads one 8-bit register.
@@ -723,7 +847,11 @@ impl<I: lemnos_hal::asynch::i2c::I2c> Es8311<I> {
 
         let reg07 = (self.read_reg_async(reg::CLK_MANAGER_07).await? & 0xC0) | (d.lrck_h & 0x3F);
         self.write_reg_async(reg::CLK_MANAGER_07, reg07).await?;
-        self.write_reg_async(reg::CLK_MANAGER_08, d.lrck_l).await
+        self.write_reg_async(reg::CLK_MANAGER_08, d.lrck_l).await?;
+        self.mclk_from_mclk_pin = clock.mclk_from_mclk_pin;
+        self.invert_mclk = clock.invert_mclk;
+        self.invert_sclk = clock.invert_sclk;
+        Ok(())
     }
 
     /// Async twin of [`configure_i2s`](Self::configure_i2s).
@@ -745,7 +873,9 @@ impl<I: lemnos_hal::asynch::i2c::I2c> Es8311<I> {
         let reg09 = (dac_bits.code() << 2) | (format as u8);
         let reg0a = (adc_bits.code() << 2) | (format as u8);
         self.write_reg_async(reg::SDP_IN, reg09).await?;
-        self.write_reg_async(reg::SDP_OUT, reg0a).await
+        self.write_reg_async(reg::SDP_OUT, reg0a).await?;
+        self.dac_bits = dac_bits;
+        Ok(())
     }
 
     /// Async twin of [`configure_mic`](Self::configure_mic).
@@ -802,6 +932,43 @@ impl<I: lemnos_hal::asynch::i2c::I2c> Es8311<I> {
         self.write_reg_async(reg::SDP_OUT, next).await
     }
 
+    /// Async twin of [`set_sample_rate_hz`](Self::set_sample_rate_hz).
+    pub async fn set_sample_rate_hz_async(&mut self, rate_hz: u32) -> Result<u32> {
+        let clock = self.resolve_clock_for_rate(rate_hz)?;
+        self.configure_clocks_async(clock).await?;
+        Ok(rate_hz)
+    }
+
+    /// Async twin of [`set_power_state`](Self::set_power_state).
+    pub async fn set_power_state_async(&mut self, state: PowerState) -> Result<()> {
+        match state {
+            PowerState::On => {
+                let cur00 = self.read_reg_async(reg::RESET).await?;
+                self.write_reg_async(reg::RESET, cur00 | RESET_CSM_ON)
+                    .await?;
+                let cur01 = self.read_reg_async(reg::CLK_MANAGER_01).await?;
+                self.write_reg_async(reg::CLK_MANAGER_01, cur01 | CLK01_ENABLE_ALL)
+                    .await?;
+                self.write_reg_async(reg::SYSTEM_0D, 0x01).await?;
+                self.write_reg_async(reg::SYSTEM_0E, 0x02).await?;
+                self.write_reg_async(reg::SYSTEM_12, 0x00).await?;
+                self.write_reg_async(reg::SYSTEM_13, 0x10).await
+            }
+            PowerState::Standby => {
+                self.write_reg_async(reg::SYSTEM_12, 0x02).await?;
+                self.write_reg_async(reg::SYSTEM_13, 0x00).await?;
+                self.write_reg_async(reg::SYSTEM_0E, 0xFF).await?;
+                self.write_reg_async(reg::SYSTEM_0D, 0xFC).await?;
+                let cur01 = self.read_reg_async(reg::CLK_MANAGER_01).await?;
+                self.write_reg_async(reg::CLK_MANAGER_01, cur01 & !CLK01_ENABLE_ALL)
+                    .await?;
+                let cur00 = self.read_reg_async(reg::RESET).await?;
+                self.write_reg_async(reg::RESET, cur00 & !RESET_CSM_ON)
+                    .await
+            }
+        }
+    }
+
     /// Async twin of [`read_reg`](Self::read_reg).
     pub async fn read_reg_async(&mut self, register: u8) -> Result<u8> {
         let mut out = [0u8; 1];
@@ -822,6 +989,83 @@ impl<I: lemnos_hal::asynch::i2c::I2c> Es8311<I> {
             .write_read(self.address, &[start], buf)
             .await
             .map_err(i2c_status)
+    }
+}
+
+impl<I: I2c> AudioCodec for Es8311<I> {
+    fn set_playback_volume_db_x10(&mut self, db_x10: i16) -> Result<i16> {
+        let raw = db_x10_to_volume_raw(db_x10);
+        self.set_dac_volume_raw(raw)?;
+        Ok(volume_raw_to_db_x10(raw))
+    }
+
+    fn playback_volume_db_x10(&mut self) -> Result<i16> {
+        Ok(volume_raw_to_db_x10(self.dac_volume_raw()?))
+    }
+
+    fn set_playback_mute(&mut self, muted: bool) -> Result<()> {
+        self.set_dac_mute(muted)
+    }
+
+    fn set_capture_volume_db_x10(&mut self, db_x10: i16) -> Result<i16> {
+        let raw = db_x10_to_volume_raw(db_x10);
+        self.set_adc_volume_raw(raw)?;
+        Ok(volume_raw_to_db_x10(raw))
+    }
+
+    fn capture_volume_db_x10(&mut self) -> Result<i16> {
+        Ok(volume_raw_to_db_x10(self.adc_volume_raw()?))
+    }
+
+    fn set_capture_mute(&mut self, muted: bool) -> Result<()> {
+        self.set_adc_mute(muted)
+    }
+
+    fn set_sample_rate_hz(&mut self, rate_hz: u32) -> Result<u32> {
+        Es8311::set_sample_rate_hz(self, rate_hz)
+    }
+
+    fn set_power_state(&mut self, state: PowerState) -> Result<()> {
+        Es8311::set_power_state(self, state)
+    }
+}
+
+#[cfg(feature = "async")]
+impl<I: lemnos_hal::asynch::i2c::I2c> AsyncAudioCodec for Es8311<I> {
+    async fn set_playback_volume_db_x10_async(&mut self, db_x10: i16) -> Result<i16> {
+        let raw = db_x10_to_volume_raw(db_x10);
+        self.set_dac_volume_raw_async(raw).await?;
+        Ok(volume_raw_to_db_x10(raw))
+    }
+
+    async fn playback_volume_db_x10_async(&mut self) -> Result<i16> {
+        Ok(volume_raw_to_db_x10(self.dac_volume_raw_async().await?))
+    }
+
+    async fn set_playback_mute_async(&mut self, muted: bool) -> Result<()> {
+        self.set_dac_mute_async(muted).await
+    }
+
+    async fn set_capture_volume_db_x10_async(&mut self, db_x10: i16) -> Result<i16> {
+        let raw = db_x10_to_volume_raw(db_x10);
+        self.set_adc_volume_raw_async(raw).await?;
+        Ok(volume_raw_to_db_x10(raw))
+    }
+
+    async fn capture_volume_db_x10_async(&mut self) -> Result<i16> {
+        Ok(volume_raw_to_db_x10(self.adc_volume_raw_async().await?))
+    }
+
+    async fn set_capture_mute_async(&mut self, muted: bool) -> Result<()> {
+        self.set_adc_mute_async(muted).await
+    }
+
+    async fn set_sample_rate_hz_async(&mut self, rate_hz: u32) -> Result<u32> {
+        Es8311::set_sample_rate_hz_async(self, rate_hz).await
+    }
+
+    async fn set_power_state_async(&mut self, state: PowerState) -> Result<()> {
+        Es8311::set_power_state_async(self, state).await
     }
 }
 

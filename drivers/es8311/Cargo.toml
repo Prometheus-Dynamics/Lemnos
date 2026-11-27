@@ -12,9 +12,10 @@ workspace = true
 [features]
 default = []
 # Async methods over `embedded-hal-async` (`lemnos_hal::asynch::i2c::I2c` + `DelayNs`).
-async = []
+async = ["lemnos-contract-audio-codec/async"]
 
 [dependencies]
+lemnos-contract-audio-codec = { path = "../../contracts/audio-codec", default-features = false }
 lemnos-core = { path = "../../engine/core", default-features = false }
 lemnos-hal = { path = "../../engine/hal", default-features = false }
 

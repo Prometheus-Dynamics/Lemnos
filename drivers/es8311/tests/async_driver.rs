@@ -1,7 +1,8 @@
 #![cfg(feature = "async")]
 
 use lemnos_driver_es8311::{
-    CHIP_ID, ClockConfig, CodecConfig, DEFAULT_ADDRESS, Es8311, Status, VOLUME_0DB, reg,
+    AsyncAudioCodec, CHIP_ID, ClockConfig, CodecConfig, DEFAULT_ADDRESS, Es8311, PowerState,
+    Status, VOLUME_0DB, reg,
 };
 use lemnos_hal::ErrorKind;
 use lemnos_hal::mock::{MockDelay, MockI2c, block_on};
@@ -69,4 +70,46 @@ fn async_steady_state_volume_and_mute_allocate_nothing() {
         });
     });
     assert_eq!(allocs, 0);
+}
+
+#[test]
+fn async_audio_codec_contract_polymorphic_and_zero_alloc() {
+    async fn drive_async<C: AsyncAudioCodec>(codec: &mut C) {
+        assert_eq!(
+            codec.set_playback_volume_db_x10_async(-100).await.unwrap(),
+            -100
+        );
+        assert_eq!(codec.playback_volume_db_x10_async().await.unwrap(), -100);
+        codec.set_playback_mute_async(true).await.unwrap();
+        codec.set_playback_mute_async(false).await.unwrap();
+        assert_eq!(
+            codec.set_capture_volume_db_x10_async(-30).await.unwrap(),
+            -30
+        );
+        assert_eq!(codec.capture_volume_db_x10_async().await.unwrap(), -30);
+        codec.set_capture_mute_async(true).await.unwrap();
+        codec.set_capture_mute_async(false).await.unwrap();
+        assert_eq!(
+            codec.set_sample_rate_hz_async(16_000).await.unwrap(),
+            16_000
+        );
+        codec
+            .set_power_state_async(PowerState::Standby)
+            .await
+            .unwrap();
+        codec.set_power_state_async(PowerState::On).await.unwrap();
+    }
+
+    let bus = mock_codec();
+    let mut codec = Es8311::with_default_address(bus.clone()).with_mclk_hz(12_288_000);
+    let mut delay = MockDelay::new();
+    let cfg = CodecConfig::i2s_16bit(ClockConfig::from_mclk(12_288_000, 48_000).unwrap());
+    block_on(codec.init_async(cfg, &mut delay)).unwrap();
+    block_on(drive_async(&mut codec));
+    bus.set_logging(false);
+
+    let (_, allocs) = allocations(|| {
+        block_on(drive_async(&mut codec));
+    });
+    assert_eq!(allocs, 0, "polymorphic AsyncAudioCodec path allocated");
 }
