@@ -2532,6 +2532,7 @@ dependencies = [
  "lemnos-contract-lens",
  "lemnos-core",
  "lemnos-hal",
+ "lemnos-measure",
  "lemnos-sim",
 ]
 

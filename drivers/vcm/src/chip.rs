@@ -6,7 +6,11 @@
 //! behind the chip's register when it has one. The formats are those of the
 //! DW9714, DW9807, DW9817 and AK7375 datasheets.
 
-use lemnos_hal::i2c::I2c;
+use lemnos_contract_lens::{FocusDirection, Lens, Range};
+use lemnos_core::{Status, status_of};
+use lemnos_hal::ErrorKind;
+use lemnos_hal::delay::DelayNs;
+use lemnos_hal::i2c::{Error as I2cError, I2c};
 
 /// The usual 7-bit address of these chips.
 pub const DEFAULT_ADDRESS: u8 = 0x0c;
@@ -156,4 +160,194 @@ pub fn move_to<B: I2c>(
     let (message, written) = format.encode(position);
     bus.write(address, message.as_slice())?;
     Ok(written)
+}
+
+/// Async twin of [`power_up`].
+#[cfg(feature = "async")]
+pub async fn power_up_async<B: lemnos_hal::asynch::i2c::I2c>(
+    bus: &mut B,
+    address: u8,
+    format: &Format,
+) -> Result<(), B::Error> {
+    for message in format.power_up {
+        bus.write(address, message).await?;
+    }
+    Ok(())
+}
+
+/// Async twin of [`power_down`].
+#[cfg(feature = "async")]
+pub async fn power_down_async<B: lemnos_hal::asynch::i2c::I2c>(
+    bus: &mut B,
+    address: u8,
+    format: &Format,
+) -> Result<(), B::Error> {
+    for message in format.power_down {
+        bus.write(address, message).await?;
+    }
+    Ok(())
+}
+
+/// Async twin of [`move_to`].
+#[cfg(feature = "async")]
+pub async fn move_to_async<B: lemnos_hal::asynch::i2c::I2c>(
+    bus: &mut B,
+    address: u8,
+    format: &Format,
+    position: u16,
+) -> Result<u16, B::Error> {
+    let (message, written) = format.encode(position);
+    bus.write(address, message.as_slice()).await?;
+    Ok(written)
+}
+
+/// Standalone `#![no_std]` voice-coil focus actuator driver owning an `embedded-hal` I2C bus
+/// (blocking or async).
+///
+/// Supports DW9714, DW9807, DW9817, and AK7375 using the exact command formats shared with the
+/// `lemnosd` daemon driver.
+#[derive(Debug)]
+pub struct VcmI2c<B> {
+    bus: B,
+    address: u8,
+    format: Format,
+    position: u16,
+}
+
+impl<B> VcmI2c<B> {
+    /// Creates a driver for `chip` at 7-bit `address` (`0x08..=0x77`, default [`DEFAULT_ADDRESS`]
+    /// = `0x0C`) without touching the bus yet.
+    pub fn new(bus: B, address: u8, chip: Chip) -> lemnos_core::Result<Self> {
+        Self::with_format(bus, address, chip.format())
+    }
+
+    /// Creates a driver with a custom [`Format`] at 7-bit `address` (`0x08..=0x77`).
+    pub fn with_format(bus: B, address: u8, format: Format) -> lemnos_core::Result<Self> {
+        if !(0x08..=0x77).contains(&address) {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+        Ok(Self {
+            bus,
+            address,
+            format,
+            position: 0,
+        })
+    }
+
+    /// Configured 7-bit I2C address.
+    pub const fn address(&self) -> u8 {
+        self.address
+    }
+
+    /// Highest focus code supported by this actuator.
+    pub const fn max_position(&self) -> u16 {
+        self.format.max_position()
+    }
+
+    /// Last position commanded (defaults to `0`).
+    pub const fn current_position(&self) -> u16 {
+        self.position
+    }
+
+    /// Borrows the underlying I2C bus.
+    pub fn bus(&self) -> &B {
+        &self.bus
+    }
+
+    /// Mutably borrows the underlying I2C bus.
+    pub fn bus_mut(&mut self) -> &mut B {
+        &mut self.bus
+    }
+
+    /// Consumes the driver and returns the underlying I2C bus.
+    pub fn release(self) -> B {
+        self.bus
+    }
+}
+
+impl<B: I2c> VcmI2c<B> {
+    /// Powers the actuator up and waits `format.power_up_us` microseconds.
+    pub fn init<D: DelayNs>(&mut self, delay: &mut D) -> lemnos_core::Result<()> {
+        power_up(&mut self.bus, self.address, &self.format).map_err(i2c_status)?;
+        if self.format.power_up_us > 0 {
+            delay.delay_us(self.format.power_up_us);
+        }
+        Ok(())
+    }
+
+    /// Moves the lens to `position` (clamped to `0..=max_position()`), returning the written code.
+    pub fn move_to(&mut self, position: u16) -> lemnos_core::Result<u16> {
+        let written =
+            move_to(&mut self.bus, self.address, &self.format, position).map_err(i2c_status)?;
+        self.position = written;
+        Ok(written)
+    }
+
+    /// Puts the actuator into standby/power-down mode.
+    pub fn power_down(&mut self) -> lemnos_core::Result<()> {
+        power_down(&mut self.bus, self.address, &self.format).map_err(i2c_status)
+    }
+}
+
+impl<B: I2c> Lens for VcmI2c<B> {
+    fn range(&mut self) -> lemnos_core::Result<Range> {
+        Ok(Range {
+            min: 0,
+            max: self.format.max_position(),
+        })
+    }
+
+    fn set_position(&mut self, position: u16) -> lemnos_core::Result<()> {
+        let _ = self.move_to(position)?;
+        Ok(())
+    }
+
+    fn position(&mut self) -> lemnos_core::Result<u16> {
+        Ok(self.position)
+    }
+
+    fn direction(&mut self) -> lemnos_core::Result<FocusDirection> {
+        Ok(FocusDirection::Unknown)
+    }
+
+    fn settle_us(&mut self, _distance: u16) -> lemnos_core::Result<Option<u32>> {
+        Ok(None)
+    }
+}
+
+#[cfg(feature = "async")]
+impl<B: lemnos_hal::asynch::i2c::I2c> VcmI2c<B> {
+    /// Async twin of [`init`](Self::init).
+    pub async fn init_async<D: lemnos_hal::asynch::delay::DelayNs>(
+        &mut self,
+        delay: &mut D,
+    ) -> lemnos_core::Result<()> {
+        power_up_async(&mut self.bus, self.address, &self.format)
+            .await
+            .map_err(i2c_status)?;
+        if self.format.power_up_us > 0 {
+            delay.delay_us(self.format.power_up_us).await;
+        }
+        Ok(())
+    }
+
+    /// Async twin of [`move_to`](Self::move_to).
+    pub async fn move_to_async(&mut self, position: u16) -> lemnos_core::Result<u16> {
+        let written = move_to_async(&mut self.bus, self.address, &self.format, position)
+            .await
+            .map_err(i2c_status)?;
+        self.position = written;
+        Ok(written)
+    }
+
+    /// Async twin of [`power_down`](Self::power_down).
+    pub async fn power_down_async(&mut self) -> lemnos_core::Result<()> {
+        power_down_async(&mut self.bus, self.address, &self.format)
+            .await
+            .map_err(i2c_status)
+    }
+}
+
+fn i2c_status<E: I2cError>(err: E) -> Status {
+    status_of(ErrorKind::from_i2c(err.kind()))
 }
