@@ -1787,6 +1787,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "lemnos-driver-jd9365"
+version = "2.0.1-dev"
+dependencies = [
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
 name = "lemnos-driver-k230-ai2d"
 version = "2.0.1-dev"
 dependencies = [
