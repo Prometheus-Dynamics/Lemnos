@@ -754,6 +754,8 @@ struct DsiBusState {
     log: Vec<DsiRecord>,
     quiet: bool,
     fail: VecDeque<ErrorKind>,
+    #[cfg(feature = "async")]
+    pending_polls: u32,
 }
 
 /// An in-memory [`DsiCommandBus`](crate::DsiCommandBus) double for tests.
@@ -804,6 +806,34 @@ impl MockDsiCommandBus {
     /// Makes the next DCS write or read fail with `kind` (queued; one per call).
     pub fn fail_next(&self, kind: ErrorKind) {
         with(&self.state, |s| s.fail.push_back(kind));
+    }
+
+    /// Async DCS operations return `Pending` this many times before completing.
+    #[cfg(feature = "async")]
+    pub fn with_pending_polls(self, polls: u32) -> Self {
+        self.set_pending_polls(polls);
+        self
+    }
+
+    /// Sets how many times async DCS operations return `Pending` first.
+    #[cfg(feature = "async")]
+    pub fn set_pending_polls(&self, polls: u32) {
+        with(&self.state, |s| s.pending_polls = polls);
+    }
+}
+
+#[cfg(feature = "async")]
+impl crate::AsyncDsiCommandBus for MockDsiCommandBus {
+    type Error = ErrorKind;
+
+    async fn dcs_write(&mut self, command: u8, params: &[u8]) -> Result<(), ErrorKind> {
+        yield_times(with(&self.state, |s| s.pending_polls)).await;
+        crate::DsiCommandBus::dcs_write(self, command, params)
+    }
+
+    async fn dcs_read(&mut self, command: u8, out: &mut [u8]) -> Result<(), ErrorKind> {
+        yield_times(with(&self.state, |s| s.pending_polls)).await;
+        crate::DsiCommandBus::dcs_read(self, command, out)
     }
 }
 
@@ -868,6 +898,8 @@ struct MdioBusState {
     log: Vec<MdioRecord>,
     quiet: bool,
     fail: VecDeque<ErrorKind>,
+    #[cfg(feature = "async")]
+    pending_polls: u32,
 }
 
 /// An in-memory IEEE 802.3 Clause 22 [`MdioBus`](crate::MdioBus) double for tests.
@@ -945,6 +977,34 @@ impl MockMdioBus {
     /// Makes the next MDIO read or write fail with `kind` (queued; one per call).
     pub fn fail_next(&self, kind: ErrorKind) {
         with(&self.state, |s| s.fail.push_back(kind));
+    }
+
+    /// Async MDIO reads and writes return `Pending` this many times before completing.
+    #[cfg(feature = "async")]
+    pub fn with_pending_polls(self, polls: u32) -> Self {
+        self.set_pending_polls(polls);
+        self
+    }
+
+    /// Sets how many times async MDIO reads and writes return `Pending` first.
+    #[cfg(feature = "async")]
+    pub fn set_pending_polls(&self, polls: u32) {
+        with(&self.state, |s| s.pending_polls = polls);
+    }
+}
+
+#[cfg(feature = "async")]
+impl crate::AsyncMdioBus for MockMdioBus {
+    type Error = ErrorKind;
+
+    async fn read(&mut self, phy: u8, reg: u8) -> Result<u16, ErrorKind> {
+        yield_times(with(&self.state, |s| s.pending_polls)).await;
+        crate::MdioBus::read(self, phy, reg)
+    }
+
+    async fn write(&mut self, phy: u8, reg: u8, value: u16) -> Result<(), ErrorKind> {
+        yield_times(with(&self.state, |s| s.pending_polls)).await;
+        crate::MdioBus::write(self, phy, reg, value)
     }
 }
 

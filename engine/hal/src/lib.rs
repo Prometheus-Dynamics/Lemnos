@@ -54,11 +54,15 @@ pub use command_bus::{AsyncCommandBus, AsyncSpiCommandBus};
 pub use command_bus::{
     CommandBus, Spi3WireCommandBus, Spi3WireError, SpiCommandBus, SpiCommandError,
 };
+#[cfg(feature = "async")]
+pub use dsi::AsyncDsiCommandBus;
 pub use dsi::DsiCommandBus;
 pub use embedded_hal;
 pub use embedded_hal::{delay, digital, i2c, pwm, spi};
 pub use embedded_hal_async;
 pub use error::{ErrorKind, HalError};
+#[cfg(feature = "async")]
+pub use mdio::AsyncMdioBus;
 pub use mdio::MdioBus;
 pub use power::{ClockOutput, FixedClock, GpioRegulator, Regulator};
 pub use register::{
@@ -71,6 +75,10 @@ pub mod asynch {
     pub use crate::blocking::Blocking;
     #[cfg(feature = "async")]
     pub use crate::command_bus::{AsyncCommandBus as CommandBus, AsyncSpiCommandBus};
+    #[cfg(feature = "async")]
+    pub use crate::dsi::AsyncDsiCommandBus as DsiCommandBus;
+    #[cfg(feature = "async")]
+    pub use crate::mdio::AsyncMdioBus as MdioBus;
     pub use crate::register::asynch::RegisterBus;
     pub use embedded_hal_async::{delay, digital, i2c, spi};
 }

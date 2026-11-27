@@ -71,6 +71,44 @@ impl<B: DsiCommandBus + ?Sized> DsiCommandBus for &mut B {
     }
 }
 
+/// The async twin of [`DsiCommandBus`], for interrupt- or DMA-driven MIPI-DSI hosts.
+#[cfg(feature = "async")]
+#[allow(async_fn_in_trait)]
+pub trait AsyncDsiCommandBus {
+    /// Host or link error.
+    type Error: HalError;
+
+    /// Sends a DCS `command` byte with `params` asynchronously.
+    async fn dcs_write(&mut self, command: u8, params: &[u8]) -> Result<(), Self::Error>;
+
+    /// Issues a DCS BTA read for `command` and fills `out` asynchronously.
+    async fn dcs_read(&mut self, command: u8, out: &mut [u8]) -> Result<(), Self::Error>;
+
+    /// Convenience helper that reads a single byte for `command` asynchronously.
+    async fn dcs_read_u8(&mut self, command: u8) -> Result<u8, Self::Error> {
+        let mut byte = [0u8; 1];
+        self.dcs_read(command, &mut byte).await?;
+        Ok(byte[0])
+    }
+}
+
+#[cfg(feature = "async")]
+impl<B: AsyncDsiCommandBus + ?Sized> AsyncDsiCommandBus for &mut B {
+    type Error = B::Error;
+
+    async fn dcs_write(&mut self, command: u8, params: &[u8]) -> Result<(), Self::Error> {
+        (**self).dcs_write(command, params).await
+    }
+
+    async fn dcs_read(&mut self, command: u8, out: &mut [u8]) -> Result<(), Self::Error> {
+        (**self).dcs_read(command, out).await
+    }
+
+    async fn dcs_read_u8(&mut self, command: u8) -> Result<u8, Self::Error> {
+        (**self).dcs_read_u8(command).await
+    }
+}
+
 #[cfg(test)]
 mod tests {
     extern crate alloc;
@@ -126,7 +164,33 @@ mod tests {
     fn mock_dsi_short_response_zero_pads_tail() {
         let mut mock = MockDsiCommandBus::new().with_read_response(0x04, &[0x93]);
         let mut buf = [0xffu8; 3];
-        mock.dcs_read(0x04, &mut buf).unwrap();
+        DsiCommandBus::dcs_read(&mut mock, 0x04, &mut buf).unwrap();
         assert_eq!(buf, [0x93, 0x00, 0x00]);
+    }
+
+    #[cfg(feature = "async")]
+    #[test]
+    fn async_dsi_mock_and_blocking_wrapper_work() {
+        use crate::asynch::Blocking;
+        use crate::mock::block_on;
+
+        let mut mock = MockDsiCommandBus::new()
+            .with_read_response(0x04, &[0x93, 0x65, 0x04])
+            .with_pending_polls(1);
+        let id = block_on(async {
+            AsyncDsiCommandBus::dcs_write(&mut mock, 0x11, &[])
+                .await
+                .unwrap();
+            let mut buf = [0u8; 3];
+            AsyncDsiCommandBus::dcs_read(&mut mock, 0x04, &mut buf)
+                .await
+                .unwrap();
+            buf
+        });
+        assert_eq!(id, [0x93, 0x65, 0x04]);
+
+        let mut wrapped = Blocking::new(MockDsiCommandBus::new().with_read_response(0x0a, &[0x9c]));
+        let pm = block_on(AsyncDsiCommandBus::dcs_read_u8(&mut wrapped, 0x0a)).unwrap();
+        assert_eq!(pm, 0x9c);
     }
 }

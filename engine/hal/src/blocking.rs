@@ -134,3 +134,37 @@ impl<B: crate::CommandBus> crate::AsyncCommandBus for Blocking<B> {
         self.0.write_data(data)
     }
 }
+
+#[cfg(feature = "async")]
+impl<B: crate::DsiCommandBus> crate::AsyncDsiCommandBus for Blocking<B> {
+    type Error = B::Error;
+
+    async fn dcs_write(
+        &mut self,
+        command: u8,
+        params: &[u8],
+    ) -> core::result::Result<(), B::Error> {
+        self.0.dcs_write(command, params)
+    }
+
+    async fn dcs_read(
+        &mut self,
+        command: u8,
+        out: &mut [u8],
+    ) -> core::result::Result<(), B::Error> {
+        self.0.dcs_read(command, out)
+    }
+}
+
+#[cfg(feature = "async")]
+impl<B: crate::MdioBus> crate::AsyncMdioBus for Blocking<B> {
+    type Error = B::Error;
+
+    async fn read(&mut self, phy: u8, reg: u8) -> core::result::Result<u16, B::Error> {
+        self.0.read(phy, reg)
+    }
+
+    async fn write(&mut self, phy: u8, reg: u8, value: u16) -> core::result::Result<(), B::Error> {
+        self.0.write(phy, reg, value)
+    }
+}
