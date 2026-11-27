@@ -100,9 +100,41 @@ fn async_steady_state_frame_writes_allocate_nothing() {
                 .fill_color_with_buf_async(Window::new(0, 0, 172, 8), [0xf8, 0x00], &mut scratch)
                 .await
                 .unwrap();
+            let fb = [0x34u8; 172 * 2 * 8];
+            panel
+                .blit_window_strided_async(Window::new(8, 1, 32, 4), &fb, 172 * 2)
+                .await
+                .unwrap();
         });
     });
     assert_eq!(count, 0, "async steady-state ST7789 frame writes allocated");
+}
+
+#[test]
+fn async_blit_window_strided_streams_dirty_rows() {
+    let bus = MockCommandBus::new().with_pending_polls(1);
+    let mut panel = St7789::new(bus.clone(), PanelConfig::new(6, 4)).unwrap();
+    let stride = 6 * 2;
+    let mut fb = vec![0u8; stride * 4];
+    for y in 0..4u8 {
+        for x in 0..6u8 {
+            let off = usize::from(y) * stride + usize::from(x) * 2;
+            fb[off] = y;
+            fb[off + 1] = x;
+        }
+    }
+
+    block_on(panel.blit_window_strided_async(Window::new(1, 1, 2, 2), &fb, stride)).unwrap();
+    assert_eq!(
+        bus.records(),
+        vec![
+            CommandRecord::Command(cmd::CASET, vec![0x00, 0x01, 0x00, 0x02]),
+            CommandRecord::Command(cmd::RASET, vec![0x00, 0x01, 0x00, 0x02]),
+            CommandRecord::Command(cmd::RAMWR, vec![]),
+            CommandRecord::Data(vec![1, 1, 1, 2]),
+            CommandRecord::Data(vec![2, 1, 2, 2]),
+        ]
+    );
 }
 
 #[test]

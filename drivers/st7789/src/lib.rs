@@ -365,6 +365,67 @@ impl<B> St7789<B> {
         }
         Ok(())
     }
+
+    /// Validates a strided sub-rectangle blit against the active display bounds, stride
+    /// alignment/width, and caller's `framebuffer` length before any bus command is sent.
+    fn validate_strided_blit(
+        &self,
+        window: Window,
+        framebuffer_len: usize,
+        src_stride_bytes: usize,
+    ) -> Result<StridedLayout> {
+        let (w, h) = self.config.active_size();
+        if !window.fits_in(w, h) {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+        let bpp = PixelFormat::Rgb565Be.bytes_per_pixel();
+        if !src_stride_bytes.is_multiple_of(bpp) {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+        let row_bytes = usize::from(window.width)
+            .checked_mul(bpp)
+            .ok_or(Status::INVALID_ARGUMENT)?;
+        let x_byte_off = usize::from(window.x)
+            .checked_mul(bpp)
+            .ok_or(Status::INVALID_ARGUMENT)?;
+        let row_end = x_byte_off
+            .checked_add(row_bytes)
+            .ok_or(Status::INVALID_ARGUMENT)?;
+        if src_stride_bytes < row_end {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+        let first_row = usize::from(window.y);
+        let rows = usize::from(window.height);
+        let last_row = first_row
+            .checked_add(rows - 1)
+            .ok_or(Status::INVALID_ARGUMENT)?;
+        let last_row_start = last_row
+            .checked_mul(src_stride_bytes)
+            .ok_or(Status::INVALID_ARGUMENT)?;
+        let required_len = last_row_start
+            .checked_add(row_end)
+            .ok_or(Status::INVALID_ARGUMENT)?;
+        if required_len > framebuffer_len {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+        Ok(StridedLayout {
+            first_row,
+            rows,
+            x_byte_off,
+            row_bytes,
+            stride: src_stride_bytes,
+            contiguous: x_byte_off == 0 && row_bytes == src_stride_bytes,
+        })
+    }
+}
+
+struct StridedLayout {
+    first_row: usize,
+    rows: usize,
+    x_byte_off: usize,
+    row_bytes: usize,
+    stride: usize,
+    contiguous: bool,
 }
 
 impl<B: CommandBus> St7789<B> {
@@ -527,6 +588,33 @@ impl<B: CommandBus> St7789<B> {
         while self.remaining_bytes > 0 {
             let n = self.remaining_bytes.min(usable);
             self.write_pixels(&buf[..n])?;
+        }
+        Ok(())
+    }
+
+    /// Streams only the dirty sub-rectangle `window` directly from a strided `Rgb565Be`
+    /// `framebuffer` (`src_stride_bytes` bytes per source row), with zero bounce buffer and zero
+    /// allocation.
+    ///
+    /// Full-width dirty bands (`window.x == 0` and `window.width * 2 == src_stride_bytes`) are
+    /// streamed in a single contiguous `write_pixels` call; narrower sub-rectangles stream one
+    /// slice per dirty row. All bounds and stride checks run before touching the bus.
+    pub fn blit_window_strided(
+        &mut self,
+        window: Window,
+        framebuffer: &[u8],
+        src_stride_bytes: usize,
+    ) -> Result<()> {
+        let layout = self.validate_strided_blit(window, framebuffer.len(), src_stride_bytes)?;
+        self.set_window(window)?;
+        if layout.contiguous {
+            let start = layout.first_row * layout.stride;
+            let total = layout.rows * layout.row_bytes;
+            return self.write_pixels(&framebuffer[start..start + total]);
+        }
+        for r in 0..layout.rows {
+            let start = (layout.first_row + r) * layout.stride + layout.x_byte_off;
+            self.write_pixels(&framebuffer[start..start + layout.row_bytes])?;
         }
         Ok(())
     }
@@ -792,6 +880,32 @@ impl<B: lemnos_hal::AsyncCommandBus> St7789<B> {
         while self.remaining_bytes > 0 {
             let n = self.remaining_bytes.min(usable);
             self.write_pixels_async(&buf[..n]).await?;
+        }
+        Ok(())
+    }
+
+    /// Async twin of [`blit_window_strided`](Self::blit_window_strided): streams only the dirty
+    /// sub-rectangle `window` directly from a strided `Rgb565Be` `framebuffer` with zero bounce
+    /// buffer and zero allocation.
+    pub async fn blit_window_strided_async(
+        &mut self,
+        window: Window,
+        framebuffer: &[u8],
+        src_stride_bytes: usize,
+    ) -> Result<()> {
+        let layout = self.validate_strided_blit(window, framebuffer.len(), src_stride_bytes)?;
+        self.set_window_async(window).await?;
+        if layout.contiguous {
+            let start = layout.first_row * layout.stride;
+            let total = layout.rows * layout.row_bytes;
+            return self
+                .write_pixels_async(&framebuffer[start..start + total])
+                .await;
+        }
+        for r in 0..layout.rows {
+            let start = (layout.first_row + r) * layout.stride + layout.x_byte_off;
+            self.write_pixels_async(&framebuffer[start..start + layout.row_bytes])
+                .await?;
         }
         Ok(())
     }

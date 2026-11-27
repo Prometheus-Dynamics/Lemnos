@@ -336,6 +336,75 @@ fn steady_state_window_and_pixel_writes_allocate_nothing() {
         panel
             .fill_color(Window::new(0, 0, 172, 16), [0xf8, 0x00])
             .unwrap();
+        let fb = [0x34u8; 172 * 2 * 16];
+        panel
+            .blit_window_strided(Window::new(10, 2, 40, 8), &fb, 172 * 2)
+            .unwrap();
     });
     assert_eq!(count, 0, "steady-state ST7789 frame writes allocated");
+}
+
+#[test]
+fn blit_window_strided_streams_only_dirty_rows_and_validates_bounds() {
+    let bus = MockCommandBus::new();
+    let cfg = PanelConfig::new(8, 6);
+    let mut panel = St7789::new(bus.clone(), cfg).unwrap();
+
+    // 8x6 RGB565BE framebuffer where pixel (x, y) = [y, x].
+    let stride = 8 * 2;
+    let mut fb = vec![0u8; stride * 6];
+    for y in 0..6u8 {
+        for x in 0..8u8 {
+            let off = usize::from(y) * stride + usize::from(x) * 2;
+            fb[off] = y;
+            fb[off + 1] = x;
+        }
+    }
+
+    // Sub-rect (x=2, y=1, w=3, h=2) streams 2 exact 6-byte row slices.
+    panel
+        .blit_window_strided(Window::new(2, 1, 3, 2), &fb, stride)
+        .unwrap();
+    assert_eq!(
+        bus.records(),
+        vec![
+            CommandRecord::Command(cmd::CASET, vec![0x00, 0x02, 0x00, 0x04]),
+            CommandRecord::Command(cmd::RASET, vec![0x00, 0x01, 0x00, 0x02]),
+            CommandRecord::Command(cmd::RAMWR, vec![]),
+            CommandRecord::Data(vec![1, 2, 1, 3, 1, 4]),
+            CommandRecord::Data(vec![2, 2, 2, 3, 2, 4]),
+        ]
+    );
+    bus.clear_log();
+
+    // Full-width contiguous band (x=0, y=2, w=8, h=2) streams in a single Data transfer.
+    panel
+        .blit_window_strided(Window::new(0, 2, 8, 2), &fb, stride)
+        .unwrap();
+    let records = bus.records();
+    assert_eq!(records.len(), 4);
+    assert_eq!(
+        records[3],
+        CommandRecord::Data(fb[2 * stride..4 * stride].to_vec())
+    );
+    bus.clear_log();
+
+    // Invalid stride (odd, too small) or short framebuffer rejected BEFORE touching the bus.
+    assert_eq!(
+        panel.blit_window_strided(Window::new(2, 1, 3, 2), &fb, stride - 1),
+        Err(Status::INVALID_ARGUMENT)
+    );
+    assert_eq!(
+        panel.blit_window_strided(Window::new(2, 1, 3, 2), &fb, 8),
+        Err(Status::INVALID_ARGUMENT)
+    );
+    assert_eq!(
+        panel.blit_window_strided(Window::new(2, 1, 3, 2), &fb[..stride * 2], stride),
+        Err(Status::INVALID_ARGUMENT)
+    );
+    assert_eq!(
+        panel.blit_window_strided(Window::new(2, 1, 3, 2), &fb, usize::MAX),
+        Err(Status::INVALID_ARGUMENT)
+    );
+    assert!(bus.records().is_empty());
 }
