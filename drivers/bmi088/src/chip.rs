@@ -6,6 +6,9 @@
 use core::f32::consts::PI;
 use lemnos_contract_accelerometer::Accelerometer;
 use lemnos_contract_gyroscope::Gyroscope;
+#[cfg(feature = "async")]
+pub use lemnos_contract_imu::AsyncImu6Dof;
+pub use lemnos_contract_imu::{Imu6Dof, ImuFixedSample};
 use lemnos_core::{Status, Vector3, status_of};
 use lemnos_hal::delay::DelayNs;
 use lemnos_hal::i2c::I2c;
@@ -669,6 +672,19 @@ const fn round_div_i64(num: i64, den: i64) -> i64 {
     }
 }
 
+/// Decodes BMI088 `TEMP_MSB` (`0x22`) and `TEMP_LSB` (`0x23`) into hundredths of a degree
+/// Celsius (`°C * 100`, pure integer math per Bosch BMI088 datasheet section 5.3.7:
+/// `T = raw_i11 * 0.125 + 23.0`).
+pub const fn decode_temp_c_x100(msb: u8, lsb: u8) -> i16 {
+    let raw_u11 = ((msb as u16) << 3) | ((lsb as u16) >> 5);
+    let raw_i11: i32 = if raw_u11 > 1023 {
+        raw_u11 as i32 - 2048
+    } else {
+        raw_u11 as i32
+    };
+    (2300 + round_div_i64(raw_i11 as i64 * 100, 8)) as i16
+}
+
 /// Decodes BMI088 `TEMP_MSB` (`0x22`) and `TEMP_LSB` (`0x23`) into tenths of a degree Celsius
 /// (`°C * 10`, pure integer math per Bosch BMI088 datasheet section 5.3.7:
 /// `T = raw_i11 * 0.125 + 23.0`).
@@ -1006,5 +1022,51 @@ impl<B: lemnos_hal::asynch::i2c::I2c> Bmi088I2c<B> {
             self.read_gyro_raw_async().await?,
             self.config.gyro_range.scale_rads(),
         ))
+    }
+
+    async fn read_temp_c_x100_async(&mut self) -> Step<i16> {
+        use lemnos_hal::asynch::RegisterBus as _;
+        let mut raw = [0u8; 2];
+        I2cRegisters::new(
+            &mut self.bus,
+            self.config.accel_address,
+            AddressWidth::Bits8,
+        )
+        .read_burst(ACC_TEMP_MSB, &mut raw)
+        .await?;
+        Ok(decode_temp_c_x100(raw[0], raw[1]))
+    }
+}
+
+impl<B: I2c> Imu6Dof for Bmi088I2c<B> {
+    fn read_imu_fixed(&mut self) -> lemnos_core::Result<ImuFixedSample> {
+        let accel = self.read_accel_raw().map_err(|e| e.status())?;
+        let gyro = self.read_gyro_raw().map_err(|e| e.status())?;
+        let mut raw = [0u8; 2];
+        bus_regs(&mut self.bus, self.config.accel_address)
+            .read_burst(ACC_TEMP_MSB, &mut raw)
+            .map_err(|e| status_of(e.kind()))?;
+        Ok(ImuFixedSample {
+            accel_mg: scale_accel_mg(accel, self.config.accel_range),
+            gyro_mdps: scale_gyro_mdps(gyro, self.config.gyro_range),
+            temp_c_x100: decode_temp_c_x100(raw[0], raw[1]),
+        })
+    }
+}
+
+#[cfg(feature = "async")]
+impl<B: lemnos_hal::asynch::i2c::I2c> AsyncImu6Dof for Bmi088I2c<B> {
+    async fn read_imu_fixed_async(&mut self) -> lemnos_core::Result<ImuFixedSample> {
+        let accel = self.read_accel_raw_async().await.map_err(|e| e.status())?;
+        let gyro = self.read_gyro_raw_async().await.map_err(|e| e.status())?;
+        let temp_c_x100 = self
+            .read_temp_c_x100_async()
+            .await
+            .map_err(|e| e.status())?;
+        Ok(ImuFixedSample {
+            accel_mg: scale_accel_mg(accel, self.config.accel_range),
+            gyro_mdps: scale_gyro_mdps(gyro, self.config.gyro_range),
+            temp_c_x100,
+        })
     }
 }

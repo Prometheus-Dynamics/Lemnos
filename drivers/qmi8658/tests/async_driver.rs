@@ -92,3 +92,26 @@ fn async_steady_state_reads_allocate_nothing() {
     });
     assert_eq!(allocs, 0);
 }
+
+#[test]
+fn generic_async_imu6dof_trait_reads_qmi8658_without_alloc() {
+    use lemnos_driver_qmi8658::{AsyncImu6Dof, ImuFixedSample};
+
+    async fn poll_generic_async<M: AsyncImu6Dof>(imu: &mut M) -> ImuFixedSample {
+        imu.read_imu_fixed_async().await.unwrap()
+    }
+
+    let bus = mock_qmi8658(DEFAULT_ADDRESS);
+    let mut imu = Qmi8658::new(bus.clone(), ImuConfig::default()).unwrap();
+    let mut delay = MockDelay::new();
+    block_on(async {
+        imu.init_async(&mut delay).await.unwrap();
+        let sample = poll_generic_async(&mut imu).await;
+        assert_eq!(sample.temp_c_x100, 2550);
+    });
+    bus.set_logging(false);
+
+    let (sample, allocs) = allocations(|| block_on(poll_generic_async(&mut imu)));
+    assert_eq!(allocs, 0);
+    assert_eq!(sample.temp_c_x100, 2550);
+}

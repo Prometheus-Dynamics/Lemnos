@@ -11,13 +11,14 @@ workspace = true
 [features]
 default = []
 # Async methods on `chip::Bmi088I2c` over `embedded-hal-async`.
-async = []
+async = ["lemnos-contract-imu/async"]
 
 [dependencies]
 lemnos-core = { path = "../../engine/core" }
 lemnos-hal = { path = "../../engine/hal" }
 lemnos-contract-accelerometer = { path = "../../contracts/accelerometer" }
 lemnos-contract-gyroscope = { path = "../../contracts/gyroscope" }
+lemnos-contract-imu = { path = "../../contracts/imu", default-features = false }
 
 [dev-dependencies]
 lemnos-hal = { path = "../../engine/hal", features = ["mock"] }

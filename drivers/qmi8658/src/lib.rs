@@ -23,6 +23,9 @@ use lemnos_hal::i2c::I2c;
 
 pub use lemnos_contract_accelerometer::Accelerometer;
 pub use lemnos_contract_gyroscope::Gyroscope;
+#[cfg(feature = "async")]
+pub use lemnos_contract_imu::AsyncImu6Dof;
+pub use lemnos_contract_imu::{Imu6Dof, ImuFixedSample};
 pub use lemnos_core::{Result, Status, Vector3};
 
 /// Standard gravity in m/s², for converting `g` to m/s².
@@ -693,18 +696,18 @@ const fn round_div_i64(num: i64, den: i64) -> i64 {
     }
 }
 
-fn decode_fixed_sample(
+fn decode_imu_fixed_sample(
     buf: &[u8; 14],
     accel_range: AccelRange,
     gyro_range: GyroRange,
-) -> FixedSample {
+) -> ImuFixedSample {
     let temp_raw = i16::from_le_bytes([buf[0], buf[1]]);
     let accel_raw = decode_axes(&[buf[2], buf[3], buf[4], buf[5], buf[6], buf[7]]);
     let gyro_raw = decode_axes(&[buf[8], buf[9], buf[10], buf[11], buf[12], buf[13]]);
 
     let accel_div = i64::from(accel_range.lsb_per_g_int());
     let gyro_div = i64::from(gyro_range.lsb_per_dps_int());
-    FixedSample {
+    ImuFixedSample {
         accel_mg: [
             round_div_i64(i64::from(accel_raw[0]) * 1_000, accel_div) as i32,
             round_div_i64(i64::from(accel_raw[1]) * 1_000, accel_div) as i32,
@@ -715,7 +718,46 @@ fn decode_fixed_sample(
             round_div_i64(i64::from(gyro_raw[1]) * 1_000, gyro_div) as i32,
             round_div_i64(i64::from(gyro_raw[2]) * 1_000, gyro_div) as i32,
         ],
+        temp_c_x100: round_div_i64(i64::from(temp_raw) * 100, 256) as i16,
+    }
+}
+
+fn decode_fixed_sample(
+    buf: &[u8; 14],
+    accel_range: AccelRange,
+    gyro_range: GyroRange,
+) -> FixedSample {
+    let temp_raw = i16::from_le_bytes([buf[0], buf[1]]);
+    let sample = decode_imu_fixed_sample(buf, accel_range, gyro_range);
+    FixedSample {
+        accel_mg: sample.accel_mg,
+        gyro_mdps: sample.gyro_mdps,
         temp_c_x10: round_div_i64(i64::from(temp_raw) * 10, 256) as i16,
+    }
+}
+
+impl<I: I2c> Imu6Dof for Qmi8658<I> {
+    fn read_imu_fixed(&mut self) -> Result<ImuFixedSample> {
+        let mut buf = [0u8; 14];
+        self.read_burst(reg::TEMP_L, &mut buf)?;
+        Ok(decode_imu_fixed_sample(
+            &buf,
+            self.config.accel_range,
+            self.config.gyro_range,
+        ))
+    }
+}
+
+#[cfg(feature = "async")]
+impl<I: lemnos_hal::asynch::i2c::I2c> AsyncImu6Dof for Qmi8658<I> {
+    async fn read_imu_fixed_async(&mut self) -> Result<ImuFixedSample> {
+        let mut buf = [0u8; 14];
+        self.read_burst_async(reg::TEMP_L, &mut buf).await?;
+        Ok(decode_imu_fixed_sample(
+            &buf,
+            self.config.accel_range,
+            self.config.gyro_range,
+        ))
     }
 }
 

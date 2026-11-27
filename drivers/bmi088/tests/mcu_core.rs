@@ -135,3 +135,57 @@ fn standalone_mcu_async_core_works_and_allocates_nothing() {
     });
     assert_eq!(allocs, 0);
 }
+
+#[test]
+fn generic_imu6dof_trait_reads_bmi088_without_alloc() {
+    use lemnos_driver_bmi088::chip::{Imu6Dof, ImuFixedSample};
+
+    fn poll_generic<M: Imu6Dof>(imu: &mut M) -> ImuFixedSample {
+        imu.read_imu_fixed().unwrap()
+    }
+
+    let bus = mock_bmi088();
+    let mut imu = Bmi088I2c::new(bus.clone(), ImuConfig::default()).unwrap();
+    let mut delay = MockDelay::new();
+    imu.init(&mut delay).unwrap();
+    let expected = ImuFixedSample {
+        accel_mg: [0, 0, 1_000],
+        gyro_mdps: [1_000_000, -500_000, 0],
+        temp_c_x100: 2500,
+    };
+    assert_eq!(poll_generic(&mut imu), expected);
+    bus.set_logging(false);
+
+    let (sample, allocs) = allocations(|| poll_generic(&mut imu));
+    assert_eq!(allocs, 0);
+    assert_eq!(sample, expected);
+}
+
+#[cfg(feature = "async")]
+#[test]
+fn generic_async_imu6dof_trait_reads_bmi088_without_alloc() {
+    use lemnos_driver_bmi088::chip::{AsyncImu6Dof, ImuFixedSample};
+    use lemnos_hal::mock::block_on;
+
+    async fn poll_generic_async<M: AsyncImu6Dof>(imu: &mut M) -> ImuFixedSample {
+        imu.read_imu_fixed_async().await.unwrap()
+    }
+
+    let bus = mock_bmi088().with_pending_polls(1);
+    let mut imu = Bmi088I2c::new(bus.clone(), ImuConfig::default()).unwrap();
+    let mut delay = MockDelay::new();
+    let expected = ImuFixedSample {
+        accel_mg: [0, 0, 1_000],
+        gyro_mdps: [1_000_000, -500_000, 0],
+        temp_c_x100: 2500,
+    };
+    block_on(async {
+        imu.init_async(&mut delay).await.unwrap();
+        assert_eq!(poll_generic_async(&mut imu).await, expected);
+    });
+    bus.set_logging(false);
+
+    let (sample, allocs) = allocations(|| block_on(poll_generic_async(&mut imu)));
+    assert_eq!(allocs, 0);
+    assert_eq!(sample, expected);
+}

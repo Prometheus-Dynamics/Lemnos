@@ -273,3 +273,31 @@ fn read_fixed_scales_all_axes_and_temperature_without_floats() {
     assert_eq!(fixed.gyro_mdps[0], -2_048_000);
     assert_eq!(fixed.temp_c_x10, -1_280);
 }
+
+#[test]
+fn generic_imu6dof_trait_reads_qmi8658_without_alloc() {
+    use lemnos_driver_qmi8658::{Imu6Dof, ImuFixedSample};
+
+    fn poll_generic<M: Imu6Dof>(imu: &mut M) -> ImuFixedSample {
+        imu.read_imu_fixed().unwrap()
+    }
+
+    let mut payload = [0u8; 14];
+    // +25.25 C = 25.25 * 256 = 6464 (0x1940)
+    payload[0..2].copy_from_slice(&(6464_i16).to_le_bytes());
+    payload[6..8].copy_from_slice(&(4096_i16).to_le_bytes()); // +1.000 g on Z at ±8g
+    payload[8..10].copy_from_slice(&(64_i16).to_le_bytes()); // +1.000 dps on X at ±512dps
+    let bus = mock_chip(ADDR_HIGH).with_registers(ADDR_HIGH, u16::from(reg::TEMP_L), &payload);
+    let mut imu = Qmi8658::new(bus.clone(), ImuConfig::new(ADDR_HIGH)).unwrap();
+    let expected = ImuFixedSample {
+        accel_mg: [0, 0, 1_000],
+        gyro_mdps: [1_000, 0, 0],
+        temp_c_x100: 2525,
+    };
+    assert_eq!(poll_generic(&mut imu), expected);
+    bus.set_logging(false);
+
+    let (sample, allocs) = allocations(|| poll_generic(&mut imu));
+    assert_eq!(allocs, 0);
+    assert_eq!(sample, expected);
+}
