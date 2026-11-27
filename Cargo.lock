@@ -1237,6 +1237,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "lemnos-contract-encoder"
+version = "2.0.1-dev"
+dependencies = [
+ "lemnos-core",
+]
+
+[[package]]
 name = "lemnos-contract-fan"
 version = "2.0.1-dev"
 dependencies = [
@@ -1693,6 +1700,16 @@ name = "lemnos-driver-ar0144"
 version = "2.0.1-dev"
 dependencies = [
  "lemnos-contract-camera-sensor",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-as5600"
+version = "2.0.1-dev"
+dependencies = [
+ "lemnos-contract-encoder",
  "lemnos-core",
  "lemnos-hal",
  "lemnos-measure",
