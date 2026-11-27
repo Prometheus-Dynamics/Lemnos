@@ -1752,6 +1752,7 @@ dependencies = [
  "lemnos-contract-self-test",
  "lemnos-core",
  "lemnos-hal",
+ "lemnos-measure",
  "lemnos-sim",
 ]
 

@@ -116,6 +116,76 @@ pub struct ReadingFixed {
     pub die_temperature_mc: Option<i32>,
 }
 
+/// One measurement in compact integer dashboard units (millivolts, microvolts, milliamps,
+/// milliwatts, and tenths of a degree Celsius), derived purely with integer rounding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ReadingMilli {
+    /// Bus voltage in millivolts (`mV`).
+    pub bus_mv: u32,
+    /// Shunt voltage in microvolts (`uV`, signed).
+    pub shunt_uv: i32,
+    /// Current in milliamperes (`mA`, signed).
+    pub current_ma: i32,
+    /// Power in milliwatts (`mW`).
+    pub power_mw: u32,
+    /// Die temperature in tenths of a degree Celsius (`°C * 10`, INA238 only).
+    pub die_temp_c_x10: Option<i16>,
+}
+
+impl ReadingFixed {
+    /// Bus voltage rounded to the nearest millivolt (`mV`).
+    pub const fn bus_mv(self) -> u32 {
+        (self.bus_voltage_uv.saturating_add(500)) / 1_000
+    }
+
+    /// Shunt voltage rounded to the nearest microvolt (`uV`, signed).
+    pub const fn shunt_uv(self) -> i32 {
+        round_div_i64(self.shunt_voltage_nv as i64, 1_000) as i32
+    }
+
+    /// Current rounded to the nearest milliampere (`mA`, signed).
+    pub const fn current_ma(self) -> i32 {
+        round_div_i64(self.current_na, 1_000_000) as i32
+    }
+
+    /// Power rounded to the nearest milliwatt (`mW`).
+    pub const fn power_mw(self) -> u32 {
+        let mw = self.power_nw.saturating_add(500_000) / 1_000_000;
+        if mw > u32::MAX as u64 {
+            u32::MAX
+        } else {
+            mw as u32
+        }
+    }
+
+    /// Die temperature rounded to tenths of a degree Celsius (`°C * 10`, INA238 only).
+    pub const fn die_temp_c_x10(self) -> Option<i16> {
+        match self.die_temperature_mc {
+            Some(mc) => Some(round_div_i64(mc as i64, 100) as i16),
+            None => None,
+        }
+    }
+
+    /// Converts all fields into compact integer [`ReadingMilli`] units with zero floats.
+    pub const fn to_milli(self) -> ReadingMilli {
+        ReadingMilli {
+            bus_mv: self.bus_mv(),
+            shunt_uv: self.shunt_uv(),
+            current_ma: self.current_ma(),
+            power_mw: self.power_mw(),
+            die_temp_c_x10: self.die_temp_c_x10(),
+        }
+    }
+}
+
+const fn round_div_i64(num: i64, den: i64) -> i64 {
+    if num >= 0 {
+        (num + den / 2) / den
+    } else {
+        (num - den / 2) / den
+    }
+}
+
 /// The error of an INA2xx operation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error<E> {
@@ -575,6 +645,114 @@ impl Ina {
             Some(config) => self.setup.reading_of_owned(&raw, config),
             None => self.setup.reading_fixed(&raw),
         })
+    }
+
+    /// Reads the latest conversion in compact integer [`ReadingMilli`] units (`mV`, `uV`, `mA`,
+    /// `mW`, optional `°C * 10`) with zero float codegen.
+    pub fn read_milli<B: I2c>(&self, bus: &mut B) -> Result<ReadingMilli, Error<B::Error>> {
+        Ok(self.read_fixed(bus)?.to_milli())
+    }
+
+    /// Async twin of [`manufacturer`](Self::manufacturer).
+    #[cfg(feature = "async")]
+    pub async fn manufacturer_async<B: lemnos_hal::asynch::i2c::I2c>(
+        &self,
+        bus: &mut B,
+    ) -> Result<u16, Error<B::Error>> {
+        use lemnos_hal::asynch::RegisterBus as _;
+        let mut regs = I2cRegisters::new(bus, self.address, AddressWidth::Bits8);
+        Ok(regs
+            .read(u16::from(self.model.manufacturer_register()), 2)
+            .await? as u16)
+    }
+
+    /// Async twin of [`ids`](Self::ids).
+    #[cfg(feature = "async")]
+    pub async fn ids_async<B: lemnos_hal::asynch::i2c::I2c>(
+        &self,
+        bus: &mut B,
+    ) -> Result<(u16, u16), Error<B::Error>> {
+        use lemnos_hal::asynch::RegisterBus as _;
+        let mut regs = I2cRegisters::new(bus, self.address, AddressWidth::Bits8);
+        let manufacturer = regs
+            .read(u16::from(self.model.manufacturer_register()), 2)
+            .await?;
+        let device = regs
+            .read(u16::from(self.model.device_register()), 2)
+            .await?;
+        Ok((manufacturer as u16, device as u16))
+    }
+
+    /// Async twin of [`init`](Self::init).
+    #[cfg(feature = "async")]
+    pub async fn init_async<B: lemnos_hal::asynch::i2c::I2c>(
+        &self,
+        bus: &mut B,
+    ) -> Result<(), Error<B::Error>> {
+        use lemnos_hal::asynch::RegisterBus as _;
+        let (manufacturer, device) = self.ids_async(bus).await?;
+        self.setup.check_ids(manufacturer, device)?;
+        let mut regs = I2cRegisters::new(bus, self.address, AddressWidth::Bits8);
+        regs.write_sequence(self.setup.writes()).await?;
+        Ok(())
+    }
+
+    /// Async twin of [`attach`](Self::attach).
+    #[cfg(feature = "async")]
+    pub async fn attach_async<B: lemnos_hal::asynch::i2c::I2c>(
+        &mut self,
+        bus: &mut B,
+    ) -> Result<(), Error<B::Error>> {
+        use lemnos_hal::asynch::RegisterBus as _;
+        let (manufacturer, device) = self.ids_async(bus).await?;
+        self.setup.check_ids(manufacturer, device)?;
+        let config = match self.model {
+            Model::Ina238 => {
+                I2cRegisters::new(bus, self.address, AddressWidth::Bits8)
+                    .read(0x00, 2)
+                    .await? as u16
+            }
+            Model::Ina226 | Model::Ina260 => 0,
+        };
+        self.owned = Some(config);
+        Ok(())
+    }
+
+    /// Async twin of [`read_fixed`](Self::read_fixed).
+    #[cfg(feature = "async")]
+    pub async fn read_fixed_async<B: lemnos_hal::asynch::i2c::I2c>(
+        &self,
+        bus: &mut B,
+    ) -> Result<ReadingFixed, Error<B::Error>> {
+        let registers = self.setup.registers();
+        let mut pointers = [0u8; MAX_POLL_REGISTERS];
+        poll_pointers(registers, &mut pointers);
+        let mut data = [0u8; POLL_BYTES];
+        let mut ops: [Operation<'_>; 2 * MAX_POLL_REGISTERS] =
+            core::array::from_fn(|_| Operation::Write(&[]));
+        let len = poll_operations(registers, &pointers, &mut data, &mut ops);
+        bus.transaction(self.address, &mut ops[..len])
+            .await
+            .map_err(|error| {
+                Error::Register(RegisterError::bus(
+                    ErrorKind::from_i2c(I2cError::kind(&error)),
+                    error,
+                ))
+            })?;
+        let raw = poll_decode(registers, &data);
+        Ok(match self.owned {
+            Some(config) => self.setup.reading_of_owned(&raw, config),
+            None => self.setup.reading_fixed(&raw),
+        })
+    }
+
+    /// Async twin of [`read_milli`](Self::read_milli).
+    #[cfg(feature = "async")]
+    pub async fn read_milli_async<B: lemnos_hal::asynch::i2c::I2c>(
+        &self,
+        bus: &mut B,
+    ) -> Result<ReadingMilli, Error<B::Error>> {
+        Ok(self.read_fixed_async(bus).await?.to_milli())
     }
 }
 
