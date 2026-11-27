@@ -115,3 +115,57 @@ fn standalone_mcu_async_core_works_and_allocates_nothing() {
     });
     assert_eq!(allocs, 0);
 }
+
+#[test]
+fn generic_camera_control_trait_drives_ov9782_without_alloc() {
+    use lemnos_driver_ov9782::CameraControl;
+
+    fn run_generic_ae<C: CameraControl>(cam: &mut C) {
+        cam.stream_on().unwrap();
+        let fps = cam.set_frame_rate_hz_x10(1000).unwrap();
+        assert!((fps as i32 - 1000).abs() <= 5);
+        assert!(cam.set_exposure_us(2_000).unwrap() > 0);
+        assert_eq!(cam.set_gain_q8(512).unwrap(), 0x20);
+        cam.set_hflip(true).unwrap();
+        cam.set_vflip(true).unwrap();
+        cam.stream_off().unwrap();
+    }
+
+    let bus = mock_ov9782();
+    let mut cam = Ov9782I2c::new(bus.clone(), DEFAULT_ADDRESS, true).unwrap();
+    cam.configure_mode(1).unwrap();
+    run_generic_ae(&mut cam);
+    bus.set_logging(false);
+
+    let (_, allocs) = allocations(|| run_generic_ae(&mut cam));
+    assert_eq!(allocs, 0);
+}
+
+#[cfg(feature = "async")]
+#[test]
+fn generic_async_camera_control_trait_drives_ov9782() {
+    use lemnos_driver_ov9782::AsyncCameraControl;
+    use lemnos_hal::mock::block_on;
+
+    async fn run_generic_async_ae<C: AsyncCameraControl>(cam: &mut C) {
+        cam.stream_on_async().await.unwrap();
+        let fps = cam.set_frame_rate_hz_x10_async(1000).await.unwrap();
+        assert!((fps as i32 - 1000).abs() <= 5);
+        assert!(cam.set_exposure_us_async(2_000).await.unwrap() > 0);
+        assert_eq!(cam.set_gain_q8_async(512).await.unwrap(), 0x20);
+        cam.set_hflip_async(true).await.unwrap();
+        cam.set_vflip_async(false).await.unwrap();
+        cam.stream_off_async().await.unwrap();
+    }
+
+    let bus = mock_ov9782().with_pending_polls(1);
+    let mut cam = Ov9782I2c::new(bus.clone(), DEFAULT_ADDRESS, true).unwrap();
+    block_on(async {
+        cam.configure_mode_async(1).await.unwrap();
+        run_generic_async_ae(&mut cam).await;
+    });
+    bus.set_logging(false);
+
+    let (_, allocs) = allocations(|| block_on(run_generic_async_ae(&mut cam)));
+    assert_eq!(allocs, 0);
+}

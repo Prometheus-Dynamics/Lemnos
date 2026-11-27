@@ -354,3 +354,28 @@ fn steady_state_controls_allocate_nothing() {
     });
     assert_eq!(allocs, 0);
 }
+
+#[test]
+fn generic_camera_control_trait_drives_imx219_without_alloc() {
+    use lemnos_driver_imx219::CameraControl;
+
+    fn run_generic_ae<C: CameraControl>(cam: &mut C) {
+        cam.stream_on().unwrap();
+        assert_eq!(cam.set_frame_rate_hz_x10(600).unwrap(), 600);
+        assert_eq!(cam.set_exposure_us(10_000).unwrap(), 529);
+        assert_eq!(cam.set_gain_q8(512).unwrap(), 128);
+        cam.set_hflip(true).unwrap();
+        cam.set_vflip(true).unwrap();
+        cam.stream_off().unwrap();
+    }
+
+    let bus = mock_imx219();
+    let mut cam = Imx219::new(bus.clone(), SensorConfig::default()).unwrap();
+    let mut delay = MockDelay::new();
+    cam.configure_mode(Mode::Hd720pRaw8, &mut delay).unwrap();
+    run_generic_ae(&mut cam);
+    bus.set_logging(false);
+
+    let (_, allocs) = allocations(|| run_generic_ae(&mut cam));
+    assert_eq!(allocs, 0);
+}

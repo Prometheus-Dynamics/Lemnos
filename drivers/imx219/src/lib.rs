@@ -23,6 +23,9 @@ use lemnos_hal::ErrorKind;
 use lemnos_hal::delay::DelayNs;
 use lemnos_hal::i2c::I2c;
 
+#[cfg(feature = "async")]
+pub use lemnos_contract_camera_sensor::AsyncCameraControl;
+pub use lemnos_contract_camera_sensor::CameraControl;
 pub use lemnos_core::{Result, Status};
 
 /// Default 7-bit I2C address of the Sony IMX219.
@@ -1040,6 +1043,71 @@ impl<I: lemnos_hal::asynch::i2c::I2c> Imx219<I> {
 
 fn map_i2c_error<E: lemnos_hal::i2c::Error>(err: E) -> Status {
     status_of(ErrorKind::from_i2c(err.kind()))
+}
+
+impl<I: I2c> CameraControl for Imx219<I> {
+    fn stream_on(&mut self) -> Result<()> {
+        Imx219::stream_on(self)
+    }
+
+    fn stream_off(&mut self) -> Result<()> {
+        Imx219::stream_off(self)
+    }
+
+    fn set_exposure_us(&mut self, exposure_us: u32) -> Result<u32> {
+        Imx219::set_exposure_us(self, exposure_us).map(u32::from)
+    }
+
+    fn set_gain_q8(&mut self, gain_q8: u16) -> Result<u16> {
+        Imx219::set_analog_gain_q8(self, gain_q8).map(u16::from)
+    }
+
+    fn set_frame_rate_hz_x10(&mut self, fps_x10: u32) -> Result<u32> {
+        Imx219::set_frame_rate_hz_x10(self, fps_x10)
+    }
+
+    fn set_hflip(&mut self, flip: bool) -> Result<()> {
+        Imx219::set_hflip(self, flip)
+    }
+
+    fn set_vflip(&mut self, flip: bool) -> Result<()> {
+        Imx219::set_vflip(self, flip)
+    }
+}
+
+#[cfg(feature = "async")]
+impl<I: lemnos_hal::asynch::i2c::I2c> AsyncCameraControl for Imx219<I> {
+    async fn stream_on_async(&mut self) -> Result<()> {
+        Imx219::stream_on_async(self).await
+    }
+
+    async fn stream_off_async(&mut self) -> Result<()> {
+        Imx219::stream_off_async(self).await
+    }
+
+    async fn set_exposure_us_async(&mut self, exposure_us: u32) -> Result<u32> {
+        Imx219::set_exposure_us_async(self, exposure_us)
+            .await
+            .map(u32::from)
+    }
+
+    async fn set_gain_q8_async(&mut self, gain_q8: u16) -> Result<u16> {
+        Imx219::set_analog_gain_q8_async(self, gain_q8)
+            .await
+            .map(u16::from)
+    }
+
+    async fn set_frame_rate_hz_x10_async(&mut self, fps_x10: u32) -> Result<u32> {
+        Imx219::set_frame_rate_hz_x10_async(self, fps_x10).await
+    }
+
+    async fn set_hflip_async(&mut self, flip: bool) -> Result<()> {
+        Imx219::set_hflip_async(self, flip).await
+    }
+
+    async fn set_vflip_async(&mut self, flip: bool) -> Result<()> {
+        Imx219::set_vflip_async(self, flip).await
+    }
 }
 
 #[cfg(test)]

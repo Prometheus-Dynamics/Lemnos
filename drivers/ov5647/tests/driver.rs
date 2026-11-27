@@ -274,3 +274,32 @@ fn programs_1080p30_raw8_and_raw10_modes_and_integer_ae_helpers() {
         .unwrap();
     assert_eq!(bus.register(DEFAULT_ADDRESS, reg::PLL_CTRL0), 0x1A);
 }
+
+#[test]
+fn generic_camera_control_trait_drives_ov5647_without_alloc() {
+    use lemnos_driver_ov5647::CameraControl;
+
+    fn run_generic_ae<C: CameraControl>(cam: &mut C) {
+        cam.stream_on().unwrap();
+        let fps = cam.set_frame_rate_hz_x10(300).unwrap();
+        assert_eq!(fps, 300);
+        let exp = cam.set_exposure_us(10_000).unwrap();
+        assert!(exp > 0);
+        let gain = cam.set_gain_q8(512).unwrap();
+        assert_eq!(gain, 32);
+        cam.set_hflip(true).unwrap();
+        cam.set_vflip(true).unwrap();
+        cam.stream_off().unwrap();
+    }
+
+    let bus = mock_sensor(DEFAULT_ADDRESS);
+    let mut cam = Ov5647::new(bus.clone(), SensorConfig::default()).unwrap();
+    let mut delay = MockDelay::new();
+    cam.configure_mode(Mode::Vga640x480Raw8, &mut delay)
+        .unwrap();
+    run_generic_ae(&mut cam);
+    bus.set_logging(false);
+
+    let (_, allocs) = allocations(|| run_generic_ae(&mut cam));
+    assert_eq!(allocs, 0);
+}

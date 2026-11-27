@@ -11,7 +11,7 @@ workspace = true
 [features]
 default = []
 # Async chip functions and `Ov9782I2c` methods over `embedded-hal-async`.
-async = []
+async = ["lemnos-contract-camera-sensor/async"]
 
 [dependencies]
 lemnos-core = { path = "../../engine/core" }

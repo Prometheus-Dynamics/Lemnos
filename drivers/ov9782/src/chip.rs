@@ -6,8 +6,11 @@
 //! map. The code is this crate's own. Where this file differs from the `dev` tables on purpose it
 //! says so at the row concerned.
 
+#[cfg(feature = "async")]
+use lemnos_contract_camera_sensor::AsyncCameraControl;
 use lemnos_contract_camera_sensor::{
-    BayerOrder, EmbeddedData, GainLaw, GainRange, LinkConfig, Mode, Rect, SensorInfo, fps_milli_of,
+    BayerOrder, CameraControl, EmbeddedData, GainLaw, GainRange, LinkConfig, Mode, Rect,
+    SensorInfo, fps_milli_of,
 };
 use lemnos_core::{Result, Status, status_of};
 use lemnos_hal::ErrorKind;
@@ -921,6 +924,16 @@ impl<B: I2c> Ov9782I2c<B> {
         self.write_reg(FORMAT2, f2)
     }
 
+    /// Enables or disables horizontal mirror in `FORMAT2`, preserving vertical flip.
+    pub fn set_hflip(&mut self, flip: bool) -> Result<()> {
+        self.set_flips(flip, self.flip_vertical)
+    }
+
+    /// Enables or disables vertical flip in `FORMAT1`, preserving horizontal mirror.
+    pub fn set_vflip(&mut self, flip: bool) -> Result<()> {
+        self.set_flips(self.flip_horizontal, flip)
+    }
+
     /// Selects test pattern `0` (disabled) or `1..=7` ([`TEST_PATTERNS`]).
     pub fn set_test_pattern(&mut self, pattern: u8) -> Result<()> {
         let reg_val = Self::pattern_reg(pattern)?;
@@ -1156,6 +1169,16 @@ impl<B: lemnos_hal::asynch::i2c::I2c> Ov9782I2c<B> {
         self.write_reg_async(FORMAT2, f2).await
     }
 
+    /// Async twin of [`set_hflip`](Self::set_hflip).
+    pub async fn set_hflip_async(&mut self, flip: bool) -> Result<()> {
+        self.set_flips_async(flip, self.flip_vertical).await
+    }
+
+    /// Async twin of [`set_vflip`](Self::set_vflip).
+    pub async fn set_vflip_async(&mut self, flip: bool) -> Result<()> {
+        self.set_flips_async(self.flip_horizontal, flip).await
+    }
+
     /// Async twin of [`set_test_pattern`](Self::set_test_pattern).
     pub async fn set_test_pattern_async(&mut self, pattern: u8) -> Result<()> {
         let reg_val = Self::pattern_reg(pattern)?;
@@ -1176,5 +1199,68 @@ impl<B: lemnos_hal::asynch::i2c::I2c> Ov9782I2c<B> {
                 .await?;
         }
         Ok(())
+    }
+}
+
+impl<B: I2c> CameraControl for Ov9782I2c<B> {
+    fn stream_on(&mut self) -> Result<()> {
+        Ov9782I2c::stream_on(self)
+    }
+
+    fn stream_off(&mut self) -> Result<()> {
+        Ov9782I2c::stream_off(self)
+    }
+
+    fn set_exposure_us(&mut self, exposure_us: u32) -> Result<u32> {
+        Ov9782I2c::set_exposure_us(self, exposure_us)
+    }
+
+    fn set_gain_q8(&mut self, gain_q8: u16) -> Result<u16> {
+        Ov9782I2c::set_gain_q8(self, gain_q8).map(u16::from)
+    }
+
+    fn set_frame_rate_hz_x10(&mut self, fps_x10: u32) -> Result<u32> {
+        Ov9782I2c::set_frame_rate_hz_x10(self, fps_x10)
+    }
+
+    fn set_hflip(&mut self, flip: bool) -> Result<()> {
+        Ov9782I2c::set_hflip(self, flip)
+    }
+
+    fn set_vflip(&mut self, flip: bool) -> Result<()> {
+        Ov9782I2c::set_vflip(self, flip)
+    }
+}
+
+#[cfg(feature = "async")]
+impl<B: lemnos_hal::asynch::i2c::I2c> AsyncCameraControl for Ov9782I2c<B> {
+    async fn stream_on_async(&mut self) -> Result<()> {
+        Ov9782I2c::stream_on_async(self).await
+    }
+
+    async fn stream_off_async(&mut self) -> Result<()> {
+        Ov9782I2c::stream_off_async(self).await
+    }
+
+    async fn set_exposure_us_async(&mut self, exposure_us: u32) -> Result<u32> {
+        Ov9782I2c::set_exposure_us_async(self, exposure_us).await
+    }
+
+    async fn set_gain_q8_async(&mut self, gain_q8: u16) -> Result<u16> {
+        Ov9782I2c::set_gain_q8_async(self, gain_q8)
+            .await
+            .map(u16::from)
+    }
+
+    async fn set_frame_rate_hz_x10_async(&mut self, fps_x10: u32) -> Result<u32> {
+        Ov9782I2c::set_frame_rate_hz_x10_async(self, fps_x10).await
+    }
+
+    async fn set_hflip_async(&mut self, flip: bool) -> Result<()> {
+        Ov9782I2c::set_hflip_async(self, flip).await
+    }
+
+    async fn set_vflip_async(&mut self, flip: bool) -> Result<()> {
+        Ov9782I2c::set_vflip_async(self, flip).await
     }
 }

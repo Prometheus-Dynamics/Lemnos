@@ -71,6 +71,12 @@
 
 #![no_std]
 
+pub mod control;
+
+#[cfg(feature = "async")]
+pub use control::AsyncCameraControl;
+pub use control::CameraControl;
+
 use lemnos_core::{Decode, Encode, Field, Reader, Result, Shape, Status, Writer, contract};
 
 pub use lemnos_contract_camera_receiver::{BayerOrder, FrameStarts, LinkConfig};

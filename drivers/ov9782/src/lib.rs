@@ -104,6 +104,9 @@
 #![no_std]
 
 pub mod chip;
+#[cfg(feature = "async")]
+pub use lemnos_contract_camera_sensor::AsyncCameraControl;
+pub use lemnos_contract_camera_sensor::CameraControl;
 
 #[cfg(test)]
 mod tests;

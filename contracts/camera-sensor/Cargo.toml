@@ -8,6 +8,11 @@ publish = false
 [lints]
 workspace = true
 
+[features]
+default = []
+# Async camera control trait (`AsyncCameraControl`).
+async = []
+
 [dependencies]
 lemnos-core = { path = "../../engine/core" }
 lemnos-contract-camera-receiver = { path = "../camera-receiver" }

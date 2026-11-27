@@ -96,3 +96,32 @@ fn async_steady_state_controls_allocate_nothing() {
     });
     assert_eq!(allocs, 0);
 }
+
+#[test]
+fn generic_async_camera_control_trait_drives_imx219() {
+    use lemnos_driver_imx219::AsyncCameraControl;
+
+    async fn run_generic_async_ae<C: AsyncCameraControl>(cam: &mut C) {
+        cam.stream_on_async().await.unwrap();
+        assert_eq!(cam.set_frame_rate_hz_x10_async(600).await.unwrap(), 600);
+        assert_eq!(cam.set_exposure_us_async(10_000).await.unwrap(), 529);
+        assert_eq!(cam.set_gain_q8_async(512).await.unwrap(), 128);
+        cam.set_hflip_async(true).await.unwrap();
+        cam.set_vflip_async(false).await.unwrap();
+        cam.stream_off_async().await.unwrap();
+    }
+
+    let bus = mock_imx219();
+    let mut cam = Imx219::new(bus.clone(), SensorConfig::default()).unwrap();
+    let mut delay = MockDelay::new();
+    block_on(async {
+        cam.configure_mode_async(Mode::Hd720pRaw8, &mut delay)
+            .await
+            .unwrap();
+        run_generic_async_ae(&mut cam).await;
+    });
+    bus.set_logging(false);
+
+    let (_, allocs) = allocations(|| block_on(run_generic_async_ae(&mut cam)));
+    assert_eq!(allocs, 0);
+}
