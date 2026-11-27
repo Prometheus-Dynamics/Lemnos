@@ -245,6 +245,19 @@ impl<B> Ip101<B> {
         delay.delay_ms(HARD_RESET_POST_MS);
         Ok(())
     }
+
+    /// Async twin of [`hard_reset`](Self::hard_reset).
+    #[cfg(feature = "async")]
+    pub async fn hard_reset_async<RST: OutputPin, D: lemnos_hal::asynch::delay::DelayNs>(
+        rst: &mut RST,
+        delay: &mut D,
+    ) -> Result<()> {
+        rst.set_low().map_err(pin_status)?;
+        delay.delay_ms(HARD_RESET_LOW_MS).await;
+        rst.set_high().map_err(pin_status)?;
+        delay.delay_ms(HARD_RESET_POST_MS).await;
+        Ok(())
+    }
 }
 
 impl<B: MdioBus> Ip101<B> {
@@ -426,6 +439,191 @@ impl<B: MdioBus> Ip101<B> {
         }
         self.bus
             .write(self.address, register, value)
+            .map_err(mdio_status)
+    }
+}
+
+#[cfg(feature = "async")]
+impl<B: lemnos_hal::AsyncMdioBus> Ip101<B> {
+    /// Async twin of [`scan`](Self::scan).
+    pub async fn scan_async(mut bus: B) -> Result<Self> {
+        for address in 0..=MAX_PHY_ADDR {
+            let mut candidate = Self { bus, address };
+            if let Ok(id) = candidate.read_id_async().await
+                && id.is_ip101g()
+            {
+                return Ok(candidate);
+            }
+            bus = candidate.bus;
+        }
+        Err(Status::NO_DEVICE)
+    }
+
+    /// Async twin of [`read_id`](Self::read_id).
+    pub async fn read_id_async(&mut self) -> Result<PhyId> {
+        let id1 = self.read_reg_async(reg::PHYSID1).await?;
+        let id2 = self.read_reg_async(reg::PHYSID2).await?;
+        Ok(PhyId { id1, id2 })
+    }
+
+    /// Async twin of [`probe`](Self::probe).
+    pub async fn probe_async(&mut self) -> Result<PhyId> {
+        let id = self.read_id_async().await?;
+        if !id.is_ip101g() {
+            return Err(Status::NO_DEVICE);
+        }
+        Ok(id)
+    }
+
+    /// Async twin of [`select_page`](Self::select_page).
+    pub async fn select_page_async(&mut self, page: u16) -> Result<()> {
+        self.write_reg_async(reg::PAGE_CTRL, page).await
+    }
+
+    /// Async twin of [`soft_reset`](Self::soft_reset).
+    pub async fn soft_reset_async<D: lemnos_hal::asynch::delay::DelayNs>(
+        &mut self,
+        delay: &mut D,
+    ) -> Result<()> {
+        self.write_reg_async(reg::BMCR, bmcr::RESET).await?;
+        for _ in 0..SOFT_RESET_MAX_POLLS {
+            delay.delay_ms(SOFT_RESET_POLL_MS).await;
+            if self.read_reg_async(reg::BMCR).await? & bmcr::RESET == 0 {
+                return Ok(());
+            }
+        }
+        Err(Status::TIMED_OUT)
+    }
+
+    /// Async twin of [`init`](Self::init).
+    pub async fn init_async<D: lemnos_hal::asynch::delay::DelayNs>(
+        &mut self,
+        delay: &mut D,
+    ) -> Result<PhyId> {
+        let id = self.probe_async().await?;
+        self.soft_reset_async(delay).await?;
+        self.select_page_async(DEFAULT_PAGE).await?;
+        self.start_autoneg_async().await?;
+        Ok(id)
+    }
+
+    /// Async twin of [`start_autoneg`](Self::start_autoneg).
+    pub async fn start_autoneg_async(&mut self) -> Result<()> {
+        self.write_reg_async(reg::ADVERTISE, advertise::CSMA | advertise::ALL_10_100)
+            .await?;
+        let cur = self.read_reg_async(reg::BMCR).await?;
+        let next = (cur & !(bmcr::PDOWN | bmcr::ISOLATE | bmcr::LOOPBACK))
+            | bmcr::ANENABLE
+            | bmcr::ANRESTART;
+        self.write_reg_async(reg::BMCR, next).await
+    }
+
+    /// Async twin of [`force_mode`](Self::force_mode).
+    pub async fn force_mode_async(&mut self, speed: LinkSpeed, duplex: Duplex) -> Result<()> {
+        let cur = self.read_reg_async(reg::BMCR).await?;
+        let mut next = cur
+            & !(bmcr::ANENABLE
+                | bmcr::ANRESTART
+                | bmcr::SPEED100
+                | bmcr::FULLDPLX
+                | bmcr::PDOWN
+                | bmcr::ISOLATE);
+        if speed == LinkSpeed::Mbps100 {
+            next |= bmcr::SPEED100;
+        }
+        if duplex == Duplex::Full {
+            next |= bmcr::FULLDPLX;
+        }
+        self.write_reg_async(reg::BMCR, next).await
+    }
+
+    /// Async twin of [`set_power_down`](Self::set_power_down).
+    pub async fn set_power_down_async(&mut self, down: bool) -> Result<()> {
+        let cur = self.read_reg_async(reg::BMCR).await?;
+        let next = if down {
+            cur | bmcr::PDOWN
+        } else {
+            cur & !bmcr::PDOWN
+        };
+        self.write_reg_async(reg::BMCR, next).await
+    }
+
+    /// Async twin of [`set_loopback`](Self::set_loopback).
+    pub async fn set_loopback_async(&mut self, enable: bool) -> Result<()> {
+        let cur = self.read_reg_async(reg::BMCR).await?;
+        let next = if enable {
+            cur | bmcr::LOOPBACK
+        } else {
+            cur & !bmcr::LOOPBACK
+        };
+        self.write_reg_async(reg::BMCR, next).await
+    }
+
+    /// Async twin of [`link_status`](Self::link_status).
+    pub async fn link_status_async(&mut self) -> Result<LinkStatus> {
+        let _latched = self.read_reg_async(reg::BMSR).await?;
+        let bmsr = self.read_reg_async(reg::BMSR).await?;
+        let up = (bmsr & bmsr::LSTATUS) != 0;
+        let autoneg_complete = (bmsr & bmsr::ANEGCOMPLETE) != 0;
+
+        if !up {
+            return Ok(LinkStatus {
+                up: false,
+                autoneg_complete,
+                mode: None,
+            });
+        }
+
+        let bmcr = self.read_reg_async(reg::BMCR).await?;
+        let mode = if bmcr & bmcr::ANENABLE != 0 {
+            if autoneg_complete {
+                let adv = self.read_reg_async(reg::ADVERTISE).await?;
+                let lpa = self.read_reg_async(reg::LPA).await?;
+                resolve_autoneg(adv & lpa)
+            } else {
+                None
+            }
+        } else {
+            Some(LinkMode {
+                speed: if bmcr & bmcr::SPEED100 != 0 {
+                    LinkSpeed::Mbps100
+                } else {
+                    LinkSpeed::Mbps10
+                },
+                duplex: if bmcr & bmcr::FULLDPLX != 0 {
+                    Duplex::Full
+                } else {
+                    Duplex::Half
+                },
+            })
+        };
+
+        Ok(LinkStatus {
+            up: true,
+            autoneg_complete,
+            mode,
+        })
+    }
+
+    /// Async twin of [`read_reg`](Self::read_reg).
+    pub async fn read_reg_async(&mut self, register: u8) -> Result<u16> {
+        if register > MAX_REG_ADDR {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+        self.bus
+            .read(self.address, register)
+            .await
+            .map_err(mdio_status)
+    }
+
+    /// Async twin of [`write_reg`](Self::write_reg).
+    pub async fn write_reg_async(&mut self, register: u8, value: u16) -> Result<()> {
+        if register > MAX_REG_ADDR {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+        self.bus
+            .write(self.address, register, value)
+            .await
             .map_err(mdio_status)
     }
 }

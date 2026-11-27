@@ -190,6 +190,21 @@ impl<B> St7701<B> {
         delay.delay_ms(RESET_POST_HIGH_MS);
         Ok(())
     }
+
+    /// Async twin of [`hard_reset`](Self::hard_reset).
+    #[cfg(feature = "async")]
+    pub async fn hard_reset_async<RST: OutputPin, D: lemnos_hal::asynch::delay::DelayNs>(
+        rst: &mut RST,
+        delay: &mut D,
+    ) -> Result<()> {
+        rst.set_high().map_err(pin_status)?;
+        delay.delay_ms(RESET_PRE_HIGH_MS).await;
+        rst.set_low().map_err(pin_status)?;
+        delay.delay_ms(RESET_LOW_MS).await;
+        rst.set_high().map_err(pin_status)?;
+        delay.delay_ms(RESET_POST_HIGH_MS).await;
+        Ok(())
+    }
 }
 
 impl<B: CommandBus> St7701<B> {
@@ -268,6 +283,95 @@ impl<B: CommandBus> St7701<B> {
     /// Sends one raw command and its parameter bytes over the underlying [`CommandBus`].
     pub fn write_command(&mut self, command: u8, params: &[u8]) -> Result<()> {
         self.bus.write_command(command, params).map_err(bus_status)
+    }
+}
+
+#[cfg(feature = "async")]
+impl<B: lemnos_hal::AsyncCommandBus> St7701<B> {
+    /// Async twin of [`select_bank`](Self::select_bank).
+    pub async fn select_bank_async(&mut self, bank: CommandBank) -> Result<()> {
+        let params = bank.cmd2bkx_params();
+        self.write_command_async(cmd::CMD2BKX_SEL, &params).await
+    }
+
+    /// Async twin of [`soft_reset`](Self::soft_reset).
+    pub async fn soft_reset_async<D: lemnos_hal::asynch::delay::DelayNs>(
+        &mut self,
+        delay: &mut D,
+    ) -> Result<()> {
+        self.write_command_async(cmd::SWRESET, &[]).await?;
+        delay.delay_ms(SWRESET_DELAY_MS).await;
+        Ok(())
+    }
+
+    /// Async twin of [`init`](Self::init).
+    pub async fn init_async<D: lemnos_hal::asynch::delay::DelayNs>(
+        &mut self,
+        table: &[InitCmd<'_>],
+        delay: &mut D,
+    ) -> Result<()> {
+        if !self.config.skip_swreset {
+            self.soft_reset_async(delay).await?;
+        }
+
+        for entry in table {
+            self.write_command_async(entry.cmd, entry.params).await?;
+            if entry.delay_ms > 0 {
+                delay.delay_ms(u32::from(entry.delay_ms)).await;
+            }
+        }
+
+        self.select_bank_async(CommandBank::Command1).await?;
+        self.write_command_async(cmd::COLMOD, &[self.config.format.colmod()])
+            .await?;
+        if let Some(madctl) = self.config.madctl {
+            self.write_command_async(cmd::MADCTL, &[madctl]).await?;
+        }
+        self.set_inversion_async(self.config.invert).await?;
+
+        self.write_command_async(cmd::SLPOUT, &[]).await?;
+        delay.delay_ms(SLEEP_DELAY_MS).await;
+        self.write_command_async(cmd::DISPON, &[]).await?;
+        delay.delay_ms(DISPON_DELAY_MS).await;
+        Ok(())
+    }
+
+    /// Async twin of [`set_display_on`](Self::set_display_on).
+    pub async fn set_display_on_async(&mut self, on: bool) -> Result<()> {
+        let opcode = if on { cmd::DISPON } else { cmd::DISPOFF };
+        self.write_command_async(opcode, &[]).await
+    }
+
+    /// Async twin of [`set_sleep`](Self::set_sleep).
+    pub async fn set_sleep_async<D: lemnos_hal::asynch::delay::DelayNs>(
+        &mut self,
+        sleep: bool,
+        delay: &mut D,
+    ) -> Result<()> {
+        let opcode = if sleep { cmd::SLPIN } else { cmd::SLPOUT };
+        self.write_command_async(opcode, &[]).await?;
+        delay.delay_ms(SLEEP_DELAY_MS).await;
+        Ok(())
+    }
+
+    /// Async twin of [`set_inversion`](Self::set_inversion).
+    pub async fn set_inversion_async(&mut self, invert: bool) -> Result<()> {
+        let opcode = if invert { cmd::INVON } else { cmd::INVOFF };
+        self.write_command_async(opcode, &[]).await
+    }
+
+    /// Async twin of [`set_all_pixels`](Self::set_all_pixels).
+    pub async fn set_all_pixels_async(&mut self, on: bool) -> Result<()> {
+        let opcode = if on { cmd::ALLPON } else { cmd::ALLPOFF };
+        self.write_command_async(opcode, &[]).await
+    }
+
+    /// Async twin of [`write_command`](Self::write_command).
+    pub async fn write_command_async(&mut self, command: u8, params: &[u8]) -> Result<()> {
+        self.bus
+            .write_command(command, params)
+            .await
+            .map_err(bus_status)
     }
 }
 

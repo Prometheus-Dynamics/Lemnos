@@ -262,6 +262,21 @@ impl<B> Jd9365<B> {
         delay.delay_ms(RESET_POST_HIGH_MS);
         Ok(())
     }
+
+    /// Async twin of [`hard_reset`](Self::hard_reset).
+    #[cfg(feature = "async")]
+    pub async fn hard_reset_async<RST: OutputPin, D: lemnos_hal::asynch::delay::DelayNs>(
+        rst: &mut RST,
+        delay: &mut D,
+    ) -> Result<()> {
+        rst.set_high().map_err(pin_status)?;
+        delay.delay_ms(RESET_PRE_HIGH_MS).await;
+        rst.set_low().map_err(pin_status)?;
+        delay.delay_ms(RESET_LOW_MS).await;
+        rst.set_high().map_err(pin_status)?;
+        delay.delay_ms(RESET_POST_HIGH_MS).await;
+        Ok(())
+    }
 }
 
 impl<B: DsiCommandBus> Jd9365<B> {
@@ -369,6 +384,122 @@ impl<B: DsiCommandBus> Jd9365<B> {
     /// Performs one raw BTA DCS read packet.
     pub fn dcs_read(&mut self, command: u8, out: &mut [u8]) -> Result<()> {
         self.bus.dcs_read(command, out).map_err(dsi_status)
+    }
+}
+
+#[cfg(feature = "async")]
+impl<B: lemnos_hal::AsyncDsiCommandBus> Jd9365<B> {
+    /// Async twin of [`read_id`](Self::read_id).
+    pub async fn read_id_async(&mut self) -> Result<[u8; 3]> {
+        let mut id = [0u8; 3];
+        self.dcs_read_async(cmd::RDDID, &mut id).await?;
+        Ok(id)
+    }
+
+    /// Async twin of [`probe`](Self::probe).
+    pub async fn probe_async(&mut self) -> Result<()> {
+        if self.read_id_async().await? != EXPECTED_ID {
+            return Err(Status::NO_DEVICE);
+        }
+        Ok(())
+    }
+
+    /// Async twin of [`read_power_mode`](Self::read_power_mode).
+    pub async fn read_power_mode_async(&mut self) -> Result<PowerMode> {
+        let raw = self.bus.dcs_read_u8(cmd::RDDPM).await.map_err(dsi_status)?;
+        Ok(PowerMode(raw))
+    }
+
+    /// Async twin of [`select_page`](Self::select_page).
+    pub async fn select_page_async(&mut self, page: u8) -> Result<()> {
+        self.dcs_write_async(cmd::SWITCH_PAGE, &[page]).await
+    }
+
+    /// Async twin of [`unlock_page0`](Self::unlock_page0).
+    pub async fn unlock_page0_async(&mut self) -> Result<()> {
+        self.select_page_async(0x00).await?;
+        self.dcs_write_async(cmd::PASSWD1, &[PASSWD_BYTES[0]])
+            .await?;
+        self.dcs_write_async(cmd::PASSWD2, &[PASSWD_BYTES[1]])
+            .await?;
+        self.dcs_write_async(cmd::PASSWD3, &[PASSWD_BYTES[2]]).await
+    }
+
+    /// Async twin of [`set_lanes`](Self::set_lanes).
+    pub async fn set_lanes_async(&mut self, lanes: DsiLanes) -> Result<()> {
+        self.unlock_page0_async().await?;
+        self.dcs_write_async(cmd::LANE_CFG, &[lanes.reg_value()])
+            .await
+    }
+
+    /// Async twin of [`init`](Self::init).
+    pub async fn init_async<D: lemnos_hal::asynch::delay::DelayNs>(
+        &mut self,
+        table: &[InitCmd<'_>],
+        delay: &mut D,
+    ) -> Result<()> {
+        if self.config.verify_id {
+            self.probe_async().await?;
+        }
+
+        for entry in table {
+            self.dcs_write_async(entry.cmd, entry.params).await?;
+            if entry.delay_ms > 0 {
+                delay.delay_ms(u32::from(entry.delay_ms)).await;
+            }
+        }
+
+        self.set_lanes_async(self.config.lanes).await?;
+        self.dcs_write_async(cmd::COLMOD, &[self.config.format.colmod()])
+            .await?;
+        if let Some(madctl) = self.config.madctl {
+            self.dcs_write_async(cmd::MADCTL, &[madctl]).await?;
+        }
+
+        self.dcs_write_async(cmd::SLPOUT, &[]).await?;
+        delay.delay_ms(SLEEP_DELAY_MS).await;
+        self.dcs_write_async(cmd::DISPON, &[]).await?;
+        delay.delay_ms(DISPON_DELAY_MS).await;
+        Ok(())
+    }
+
+    /// Async twin of [`set_display_on`](Self::set_display_on).
+    pub async fn set_display_on_async(&mut self, on: bool) -> Result<()> {
+        let opcode = if on { cmd::DISPON } else { cmd::DISPOFF };
+        self.dcs_write_async(opcode, &[]).await
+    }
+
+    /// Async twin of [`set_sleep`](Self::set_sleep).
+    pub async fn set_sleep_async<D: lemnos_hal::asynch::delay::DelayNs>(
+        &mut self,
+        sleep: bool,
+        delay: &mut D,
+    ) -> Result<()> {
+        let opcode = if sleep { cmd::SLPIN } else { cmd::SLPOUT };
+        self.dcs_write_async(opcode, &[]).await?;
+        delay.delay_ms(SLEEP_DELAY_MS).await;
+        Ok(())
+    }
+
+    /// Async twin of [`set_tearing_effect`](Self::set_tearing_effect).
+    pub async fn set_tearing_effect_async(&mut self, mode: Option<u8>) -> Result<()> {
+        match mode {
+            Some(m) => self.dcs_write_async(cmd::TEON, &[m]).await,
+            None => self.dcs_write_async(cmd::TEOFF, &[]).await,
+        }
+    }
+
+    /// Async twin of [`dcs_write`](Self::dcs_write).
+    pub async fn dcs_write_async(&mut self, command: u8, params: &[u8]) -> Result<()> {
+        self.bus
+            .dcs_write(command, params)
+            .await
+            .map_err(dsi_status)
+    }
+
+    /// Async twin of [`dcs_read`](Self::dcs_read).
+    pub async fn dcs_read_async(&mut self, command: u8, out: &mut [u8]) -> Result<()> {
+        self.bus.dcs_read(command, out).await.map_err(dsi_status)
     }
 }
 
