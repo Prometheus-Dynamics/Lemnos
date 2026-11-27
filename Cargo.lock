@@ -1136,6 +1136,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "lemnos-contract-backlight"
+version = "2.0.1-dev"
+dependencies = [
+ "lemnos-core",
+]
+
+[[package]]
 name = "lemnos-contract-camera-frames"
 version = "2.0.1-dev"
 dependencies = [
@@ -1637,6 +1644,16 @@ name = "lemnos-driver-ds3231"
 version = "2.0.1-dev"
 dependencies = [
  "lemnos-contract-rtc",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-dsi-panel-mcu"
+version = "2.0.1-dev"
+dependencies = [
+ "lemnos-contract-backlight",
  "lemnos-core",
  "lemnos-hal",
  "lemnos-measure",
