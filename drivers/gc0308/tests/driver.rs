@@ -1,0 +1,219 @@
+use lemnos_core::Status;
+use lemnos_driver_gc0308::{
+    CHIP_ID, CameraControl, DEFAULT_ADDR, GAIN_CODE_MAX, GAIN_CODE_UNITY, Gc0308, Mode, Page,
+    PixelFormat, SensorConfig, bits, code_to_gain_q8, gain_q8_to_code, reg,
+};
+use lemnos_hal::ErrorKind;
+use lemnos_hal::delay::DelayNs;
+use lemnos_hal::i2c::{ErrorType, I2c, Operation};
+use lemnos_measure::test_alloc::{Counting, allocations};
+
+#[global_allocator]
+static ALLOC: Counting = Counting;
+
+struct NoopDelay;
+impl DelayNs for NoopDelay {
+    fn delay_ns(&mut self, _ns: u32) {}
+}
+
+struct MockGc0308I2c {
+    pages: [[u8; 256]; 2],
+    active_page: usize,
+    reset_count: usize,
+    fail_next: Option<ErrorKind>,
+}
+
+impl MockGc0308I2c {
+    fn new() -> Self {
+        let mut s = Self {
+            pages: [[0u8; 256]; 2],
+            active_page: 0,
+            reset_count: 0,
+            fail_next: None,
+        };
+        s.pages[0][reg::CHIP_ID as usize] = CHIP_ID;
+        s
+    }
+
+    fn write_reg(&mut self, addr: u8, val: u8) {
+        if addr == reg::PAGE_SELECT {
+            if (val & bits::SOFT_RESET) != 0 {
+                self.reset_count += 1;
+                self.active_page = 0;
+            } else {
+                self.active_page = (val & 0x01) as usize;
+            }
+            return;
+        }
+        self.pages[self.active_page][addr as usize] = val;
+    }
+
+    fn read_reg(&self, addr: u8) -> u8 {
+        if addr == reg::PAGE_SELECT {
+            return self.active_page as u8;
+        }
+        self.pages[self.active_page][addr as usize]
+    }
+}
+
+impl ErrorType for MockGc0308I2c {
+    type Error = ErrorKind;
+}
+
+impl I2c for MockGc0308I2c {
+    fn transaction(
+        &mut self,
+        address: u8,
+        operations: &mut [Operation<'_>],
+    ) -> Result<(), Self::Error> {
+        if let Some(err) = self.fail_next.take() {
+            return Err(err);
+        }
+        if address != DEFAULT_ADDR {
+            return Err(ErrorKind::Nack);
+        }
+        let mut reg_ptr: Option<u8> = None;
+        for op in operations {
+            match op {
+                Operation::Write(bytes) => {
+                    if bytes.len() == 1 {
+                        reg_ptr = Some(bytes[0]);
+                    } else if bytes.len() >= 2 {
+                        self.write_reg(bytes[0], bytes[1]);
+                        reg_ptr = Some(bytes[0]);
+                    }
+                }
+                Operation::Read(buf) => {
+                    let addr = reg_ptr.unwrap_or(0);
+                    for slot in buf.iter_mut() {
+                        *slot = self.read_reg(addr);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn probes_chip_id_switches_pages_and_configures_presets() {
+    let mut mock = MockGc0308I2c::new();
+    mock.pages[0][reg::CHIP_ID as usize] = 0x00;
+    let mut bad = Gc0308::with_default_address(mock);
+    assert_eq!(bad.probe(), Err(Status::NOT_FOUND));
+
+    let mut mock = bad.free();
+    mock.pages[0][reg::CHIP_ID as usize] = CHIP_ID;
+    let mut cam = Gc0308::with_default_address(mock);
+    let mut delay = NoopDelay;
+
+    let cfg = SensorConfig {
+        mode: Mode::Qvga320x240,
+        format: PixelFormat::Uyvy,
+        hflip: true,
+        vflip: false,
+        colorbar: true,
+    };
+    assert_eq!(cam.init(&cfg, &mut delay).unwrap(), CHIP_ID);
+    assert_eq!(cam.mode(), Mode::Qvga320x240);
+    assert_eq!(cam.format(), PixelFormat::Uyvy);
+    assert!(!cam.is_streaming());
+
+    for (mode, fmt) in [
+        (Mode::Qqvga160x120, PixelFormat::Rgb565),
+        (Mode::Qvga320x240, PixelFormat::Yuyv),
+        (Mode::Vga640x480, PixelFormat::Uyvy),
+    ] {
+        cam.configure_mode(mode, fmt).unwrap();
+        assert_eq!(
+            cam.read_page_reg(Page::P0, reg::SUBSAMPLE_MODE).unwrap(),
+            mode.info().subsample
+        );
+        assert_eq!(
+            cam.read_page_reg(Page::P0, reg::OUTPUT_FORMAT).unwrap(),
+            fmt.reg_value()
+        );
+    }
+
+    cam.write_page_reg(Page::P1, 0x10, 0xA5).unwrap();
+    assert_eq!(cam.read_page_reg(Page::P1, 0x10).unwrap(), 0xA5);
+    assert_eq!(cam.read_chip_id().unwrap(), CHIP_ID);
+}
+
+#[test]
+fn camera_control_exposure_gain_fps_flips_colorbar_and_errors() {
+    let mut cam = Gc0308::with_default_address(MockGc0308I2c::new());
+    let mut delay = NoopDelay;
+    cam.init(&SensorConfig::new(), &mut delay).unwrap();
+
+    CameraControl::stream_on(&mut cam).unwrap();
+    assert_eq!(
+        cam.read_page_reg(Page::P0, reg::OUTPUT_EN).unwrap(),
+        bits::DVP_OUT_ON
+    );
+    CameraControl::stream_off(&mut cam).unwrap();
+    assert_eq!(
+        cam.read_page_reg(Page::P0, reg::OUTPUT_EN).unwrap(),
+        bits::DVP_OUT_OFF
+    );
+
+    let lines = CameraControl::set_exposure_us(&mut cam, 10_000).unwrap();
+    assert_eq!(cam.read_exposure_lines().unwrap() as u32, lines);
+    let read_us = cam.read_exposure_us().unwrap();
+    assert!((9_900..=10_100).contains(&read_us));
+
+    assert_eq!(gain_q8_to_code(0), GAIN_CODE_UNITY);
+    assert_eq!(gain_q8_to_code(256), GAIN_CODE_UNITY);
+    assert_eq!(gain_q8_to_code(512), 0x20);
+    assert_eq!(gain_q8_to_code(u16::MAX), GAIN_CODE_MAX);
+    assert_eq!(code_to_gain_q8(0x20), 512);
+
+    let code = CameraControl::set_gain_q8(&mut cam, 512).unwrap();
+    assert_eq!(code, 0x20);
+    assert_eq!(cam.read_gain_q8().unwrap(), 512);
+
+    assert_eq!(
+        CameraControl::set_frame_rate_hz_x10(&mut cam, 0),
+        Err(Status::INVALID_ARGUMENT)
+    );
+    let achieved = CameraControl::set_frame_rate_hz_x10(&mut cam, 150).unwrap();
+    assert!((145..=155).contains(&achieved));
+
+    CameraControl::set_hflip(&mut cam, true).unwrap();
+    CameraControl::set_vflip(&mut cam, true).unwrap();
+    assert_eq!(cam.read_flips().unwrap(), (true, true));
+    cam.set_colorbar(true).unwrap();
+    assert_eq!(
+        cam.read_page_reg(Page::P0, reg::DEBUG_MODE).unwrap(),
+        bits::DEBUG_COLORBAR
+    );
+    cam.set_colorbar(false).unwrap();
+    assert_eq!(cam.read_page_reg(Page::P0, reg::DEBUG_MODE).unwrap(), 0);
+
+    let mut mock = cam.free();
+    assert_eq!(mock.reset_count, 1);
+    mock.fail_next = Some(ErrorKind::Nack);
+    let mut cam = Gc0308::with_default_address(mock);
+    assert_eq!(cam.read_chip_id(), Err(Status::NO_DEVICE));
+}
+
+#[test]
+fn steady_state_controls_allocate_nothing() {
+    let mut cam = Gc0308::with_default_address(MockGc0308I2c::new());
+    let mut delay = NoopDelay;
+    cam.init(&SensorConfig::new(), &mut delay).unwrap();
+
+    let ((), allocs) = allocations(|| {
+        CameraControl::stream_on(&mut cam).unwrap();
+        let _ = CameraControl::set_exposure_us(&mut cam, 8_000).unwrap();
+        let _ = CameraControl::set_gain_q8(&mut cam, 384).unwrap();
+        let _ = CameraControl::set_frame_rate_hz_x10(&mut cam, 200).unwrap();
+        CameraControl::set_hflip(&mut cam, true).unwrap();
+        CameraControl::set_vflip(&mut cam, false).unwrap();
+        cam.set_colorbar(true).unwrap();
+        let _ = cam.read_exposure_us().unwrap();
+        let _ = cam.read_gain_q8().unwrap();
+        CameraControl::stream_off(&mut cam).unwrap();
+    });
+    assert_eq!(allocs, 0);
+}
