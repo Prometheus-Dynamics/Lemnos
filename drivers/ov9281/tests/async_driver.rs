@@ -5,7 +5,8 @@ use std::pin::pin;
 use std::task::{Context, Poll, Waker};
 
 use lemnos_driver_ov9281::{
-    AsyncCameraControl, DEFAULT_ADDRESS, Mode, Ov9281, Status, TestPattern, reg,
+    AsyncCameraControl, DEFAULT_ADDRESS, Mode, Ov9281, RawFormat, Status, StrobeConfig,
+    TestPattern, TriggerMode, reg,
 };
 use lemnos_hal::ErrorKind;
 use lemnos_hal::mock::{MockDelay, MockI2c};
@@ -68,6 +69,36 @@ fn async_lifecycle_and_camera_control_work() {
             .unwrap();
         assert_eq!(grouped, (300, 0x30));
 
+        // Async RAW8 switch, strobe, FSIN trigger, and readbacks
+        cam.set_raw_format_async(RawFormat::Raw8).await.unwrap();
+        assert_eq!(bus.register(DEFAULT_ADDRESS, reg::PLL_CTRL_0D), 0x60);
+        assert_eq!(bus.register(DEFAULT_ADDRESS, reg::ANA_CORE_62), 0x07);
+
+        cam.set_strobe_async(StrobeConfig::enabled(0x0000_0200))
+            .await
+            .unwrap();
+        assert_eq!(cam.read_strobe_frame_span_async().await, Ok(0x0000_0200));
+
+        cam.set_trigger_mode_async(TriggerMode::ExternalFsin {
+            frames_per_trigger: 1,
+            ext_vsync_sync: true,
+        })
+        .await
+        .unwrap();
+        assert_eq!(bus.register(DEFAULT_ADDRESS, reg::PSV_CTRL), 0x01);
+        assert_eq!(bus.register(DEFAULT_ADDRESS, reg::SC_CTRL_06), 0x08);
+        cam.disable_strobe_async().await.unwrap();
+        cam.set_trigger_mode_async(TriggerMode::FreeRunning)
+            .await
+            .unwrap();
+
+        assert_eq!(cam.read_exposure_lines_async().await, Ok(300));
+        assert_eq!(cam.read_exposure_us_async().await, Ok(2_730));
+        assert_eq!(cam.read_gain_code_async().await, Ok(0x30));
+        assert_eq!(cam.read_gain_q8_async().await, Ok(0x300));
+        assert_eq!(cam.read_flips_async().await, Ok((true, true)));
+        assert_eq!(cam.read_vts_async().await, Ok(916));
+
         bus.fail_next(ErrorKind::Busy);
         assert_eq!(cam.stream_on_async().await, Err(Status::BUSY));
     });
@@ -79,7 +110,23 @@ fn async_steady_state_allocates_nothing() {
     let bus = mock_ov9281(DEFAULT_ADDRESS);
     let mut cam = Ov9281::with_default_address(bus.clone());
     let mut delay = MockDelay::new();
-    block_on(cam.configure_mode_async(Mode::Full1280x800, &mut delay)).unwrap();
+    block_on(async {
+        cam.configure_mode_with_format_async(Mode::Full1280x800, RawFormat::Raw8, &mut delay)
+            .await
+            .unwrap();
+        cam.set_strobe_async(StrobeConfig::enabled(0x20))
+            .await
+            .unwrap();
+        cam.set_trigger_mode_async(TriggerMode::ExternalFsin {
+            frames_per_trigger: 1,
+            ext_vsync_sync: false,
+        })
+        .await
+        .unwrap();
+        cam.set_trigger_mode_async(TriggerMode::FreeRunning)
+            .await
+            .unwrap();
+    });
     bus.set_logging(false);
 
     let ((), allocs) = allocations(|| {
@@ -97,6 +144,29 @@ fn async_steady_state_allocates_nothing() {
             );
             assert!(
                 AsyncCameraControl::set_frame_rate_hz_x10_async(&mut cam, 1_000)
+                    .await
+                    .is_ok()
+            );
+            assert!(cam.set_raw_format_async(RawFormat::Raw10).await.is_ok());
+            assert!(
+                cam.set_strobe_async(StrobeConfig::enabled(0x40))
+                    .await
+                    .is_ok()
+            );
+            assert!(cam.read_exposure_us_async().await.is_ok());
+            assert!(cam.read_gain_q8_async().await.is_ok());
+            assert!(cam.read_flips_async().await.is_ok());
+            assert!(cam.read_strobe_frame_span_async().await.is_ok());
+            assert!(
+                cam.set_trigger_mode_async(TriggerMode::ExternalFsin {
+                    frames_per_trigger: 1,
+                    ext_vsync_sync: true,
+                })
+                .await
+                .is_ok()
+            );
+            assert!(
+                cam.set_trigger_mode_async(TriggerMode::FreeRunning)
                     .await
                     .is_ok()
             );

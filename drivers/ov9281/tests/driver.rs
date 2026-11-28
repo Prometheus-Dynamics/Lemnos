@@ -1,6 +1,7 @@
 use lemnos_driver_ov9281::{
-    AGAIN_MAX, AGAIN_MIN, ALT_ADDRESS, CHIP_ID, CameraControl, DEFAULT_ADDRESS, EXPOSURE_MARGIN,
-    Mode, Ov9281, RegVal, SensorConfig, Status, TestPattern, reg, unpack_exposure_lines,
+    AGAIN_MAX, AGAIN_MIN, ALT_ADDRESS, CHIP_ID, CameraControl, DEFAULT_ADDRESS,
+    DEFAULT_STROBE_FRAME_SPAN, EXPOSURE_MARGIN, Mode, Ov9281, RawFormat, RegVal, SensorConfig,
+    Status, StrobeConfig, TestPattern, TriggerMode, reg, unpack_exposure_lines,
 };
 use lemnos_hal::ErrorKind;
 use lemnos_hal::mock::{MockDelay, MockI2c};
@@ -141,11 +142,104 @@ fn polymorphic_camera_control_and_error_recovery() {
 }
 
 #[test]
+fn raw_format_strobe_fsin_trigger_and_readbacks() {
+    let bus = mock_ov9281(DEFAULT_ADDRESS);
+    let mut cam = Ov9281::with_default_address(bus.clone());
+    let mut delay = MockDelay::new();
+
+    // Configure 1280x800 RAW8 directly
+    cam.configure_mode_with_format(Mode::Full1280x800, RawFormat::Raw8, &mut delay)
+        .unwrap();
+    assert_eq!(cam.raw_format(), RawFormat::Raw8);
+    assert_eq!(bus.register(DEFAULT_ADDRESS, reg::PLL_CTRL_0D), 0x60);
+    assert_eq!(bus.register(DEFAULT_ADDRESS, reg::ANA_CORE_62), 0x07);
+
+    // Switch dynamically to RAW10
+    cam.set_raw_format(RawFormat::Raw10).unwrap();
+    assert_eq!(cam.raw_format(), RawFormat::Raw10);
+    assert_eq!(bus.register(DEFAULT_ADDRESS, reg::PLL_CTRL_0D), 0x50);
+    assert_eq!(bus.register(DEFAULT_ADDRESS, reg::ANA_CORE_62), 0x05);
+
+    // Enable hardware strobe while free-running -> SC_CTRL_06 keeps bit 2 (0x04) + sets bit 3 (0x08) = 0x0C
+    let strobe = StrobeConfig::enabled(0x0001_2345);
+    cam.set_strobe(strobe).unwrap();
+    assert_eq!(cam.strobe_config(), strobe);
+    assert_eq!(bus.register(DEFAULT_ADDRESS, reg::PWM_CTRL_20), 0xFF);
+    assert_eq!(bus.register(DEFAULT_ADDRESS, reg::SC_CTRL_06), 0x0C);
+    assert_eq!(cam.read_strobe_frame_span(), Ok(0x0001_2345));
+
+    // Reject zero frames_per_trigger
+    assert_eq!(
+        cam.set_trigger_mode(TriggerMode::ExternalFsin {
+            frames_per_trigger: 0,
+            ext_vsync_sync: true,
+        }),
+        Err(Status::INVALID_ARGUMENT)
+    );
+
+    // Enter external FSIN trigger mode while strobe remains enabled -> SC_CTRL_06 = 0x08
+    cam.stream_on().unwrap();
+    assert!(cam.is_streaming());
+    let trig = TriggerMode::ExternalFsin {
+        frames_per_trigger: 2,
+        ext_vsync_sync: true,
+    };
+    cam.set_trigger_mode(trig).unwrap();
+    assert_eq!(cam.trigger_mode(), trig);
+    assert!(!cam.is_streaming());
+    assert_eq!(bus.register(DEFAULT_ADDRESS, reg::PSV_CTRL), 0x01);
+    assert_eq!(bus.register(DEFAULT_ADDRESS, reg::LP_CTRL), 0x04);
+    assert_eq!(bus.register(DEFAULT_ADDRESS, reg::FRAME_ON_NUM), 2);
+    assert_eq!(bus.register(DEFAULT_ADDRESS, reg::LP_SLEEP_HI), 0x00);
+    assert_eq!(bus.register(DEFAULT_ADDRESS, reg::LP_SLEEP_LO), 0x7F);
+    assert_eq!(bus.register(DEFAULT_ADDRESS, reg::TIMING_EXT_VSYNC), 0x30);
+    assert_eq!(bus.register(DEFAULT_ADDRESS, reg::SC_CTRL_06), 0x08);
+    assert_eq!(bus.register(DEFAULT_ADDRESS, reg::MODE_SELECT), 0x00);
+
+    // Disable strobe while in external trigger mode -> SC_CTRL_06 = 0x00
+    cam.disable_strobe().unwrap();
+    assert_eq!(bus.register(DEFAULT_ADDRESS, reg::PWM_CTRL_20), 0x00);
+    assert_eq!(bus.register(DEFAULT_ADDRESS, reg::SC_CTRL_06), 0x00);
+    assert_eq!(cam.read_strobe_frame_span(), Ok(DEFAULT_STROBE_FRAME_SPAN));
+
+    // Return to free-running -> SC_CTRL_06 restored to 0x04
+    cam.set_trigger_mode(TriggerMode::FreeRunning).unwrap();
+    assert_eq!(cam.trigger_mode(), TriggerMode::FreeRunning);
+    assert_eq!(bus.register(DEFAULT_ADDRESS, reg::PSV_CTRL), 0x00);
+    assert_eq!(bus.register(DEFAULT_ADDRESS, reg::LP_CTRL), 0x10);
+    assert_eq!(bus.register(DEFAULT_ADDRESS, reg::TIMING_EXT_VSYNC), 0x00);
+    assert_eq!(bus.register(DEFAULT_ADDRESS, reg::SC_CTRL_06), 0x04);
+
+    // Live register readbacks for VTS, exposure, gain, flips
+    cam.set_vts(1_200).unwrap();
+    cam.set_exposure_lines(100).unwrap();
+    cam.set_gain_code(0x28).unwrap();
+    cam.set_hflip(true).unwrap();
+    cam.set_vflip(false).unwrap();
+
+    assert_eq!(cam.read_vts(), Ok(1_200));
+    assert_eq!(cam.read_exposure_lines(), Ok(100));
+    assert_eq!(cam.read_exposure_us(), Ok(910));
+    assert_eq!(cam.read_gain_code(), Ok(0x28));
+    assert_eq!(cam.read_gain_q8(), Ok(0x280));
+    assert_eq!(cam.read_flips(), Ok((true, false)));
+}
+
+#[test]
 fn steady_state_operations_allocate_nothing() {
     let bus = mock_ov9281(DEFAULT_ADDRESS);
     let mut cam = Ov9281::with_default_address(bus.clone());
     let mut delay = MockDelay::new();
     cam.configure_mode(Mode::Binned640x400, &mut delay).unwrap();
+    // Warm up touched register keys in MockI2c before zero-alloc measurement.
+    cam.set_strobe(StrobeConfig::enabled(0x20)).unwrap();
+    cam.set_trigger_mode(TriggerMode::ExternalFsin {
+        frames_per_trigger: 1,
+        ext_vsync_sync: false,
+    })
+    .unwrap();
+    cam.set_trigger_mode(TriggerMode::FreeRunning).unwrap();
+    cam.set_exposure_and_gain_grouped(200, 0x24).unwrap();
     bus.set_logging(false);
 
     let ((), allocs) = allocations(|| {
@@ -154,6 +248,20 @@ fn steady_state_operations_allocate_nothing() {
         assert!(CameraControl::set_gain_q8(&mut cam, 384).is_ok());
         assert!(CameraControl::set_frame_rate_hz_x10(&mut cam, 2_000).is_ok());
         assert!(cam.set_exposure_and_gain_grouped(200, 0x24).is_ok());
+        assert!(cam.set_raw_format(RawFormat::Raw8).is_ok());
+        assert!(cam.set_strobe(StrobeConfig::enabled(0x40)).is_ok());
+        assert!(cam.read_exposure_us().is_ok());
+        assert!(cam.read_gain_q8().is_ok());
+        assert!(cam.read_flips().is_ok());
+        assert!(cam.read_strobe_frame_span().is_ok());
+        assert!(
+            cam.set_trigger_mode(TriggerMode::ExternalFsin {
+                frames_per_trigger: 1,
+                ext_vsync_sync: true,
+            })
+            .is_ok()
+        );
+        assert!(cam.set_trigger_mode(TriggerMode::FreeRunning).is_ok());
         assert!(CameraControl::stream_off(&mut cam).is_ok());
     });
     assert_eq!(allocs, 0);

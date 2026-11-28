@@ -5,20 +5,25 @@
 //! Status: `untested on board`.
 //!
 //! Supports three high-FPS global-shutter modes (`1280x800` @ 120 FPS, `1280x720` @ 120 FPS, and
-//! 2x2-binned `640x400` @ 218 FPS), plus caller-supplied board-specific initialization tables via
+//! 2x2-binned `640x400` @ 218 FPS) in both `RAW10` and `RAW8` MIPI CSI-2 formats, hardware strobe
+//! output control (`0x3006`, `0x3920`, `0x3925..=0x3928`), `FSIN` external hardware trigger mode
+//! (`0x3006`, `0x302C`, `0x302F`, `0x3030`, `0x303F`, `0x3823`, `0x4F00`), live register
+//! readbacks, and caller-supplied board-specific initialization tables via
 //! [`Ov9281::init_with_table`]. All exposure, VTS, frame-rate, and Q8.8 analog-gain conversions
 //! use pure 32-bit chunked integer arithmetic with zero floating-point codegen, zero 64-bit
 //! division runtime helpers (`__udivdi3`), and zero steady-state heap allocations. Implements
 //! [`CameraControl`] and [`AsyncCameraControl`].
 //!
 //! Register addresses, chip ID (`0x300A`/`0x300B` = `0x9281`), 24 MHz XCLK / 2-lane 800 Mbps
-//! MIPI mode tables (`1280x800`, `1280x720`, `640x400`), 20-bit exposure packing (`0x3500..=0x3502`
-//! with 4 fractional sub-line bits), linear `1/16x` analog gain (`0x3509`, `0x10..=0xFF`),
-//! horizontal/vertical flips (`0x3820`/`0x3821`), group hold (`0x3208`), and test-pattern control
-//! (`0x5E00`) are transcribed from Linux v6.12 `drivers/media/i2c/ov9282.c` and the OmniVision
-//! OV9281 / OV9282 datasheet.
+//! MIPI mode tables (`1280x800`, `1280x720`, `640x400`), `RAW10`/`RAW8` format registers
+//! (`0x030D`/`0x3662`), 20-bit exposure packing (`0x3500..=0x3502` with 4 fractional sub-line
+//! bits), linear `1/16x` analog gain (`0x3509`, `0x10..=0xFF`), horizontal/vertical flips
+//! (`0x3820`/`0x3821`), group hold (`0x3208`), strobe and `FSIN` trigger controls, and
+//! test-pattern control (`0x5E00`) are transcribed from Linux v6.12 `drivers/media/i2c/ov9282.c`
+//! and the OmniVision OV9281 / OV9282 datasheet.
 
 #![no_std]
+#![forbid(unsafe_code)]
 
 use lemnos_core::status_of;
 use lemnos_hal::ErrorKind;
@@ -76,16 +81,45 @@ const GROUP_HOLD_START: u8 = 0x00;
 const GROUP_HOLD_END: u8 = 0x10;
 const GROUP_HOLD_LAUNCH: u8 = 0xA0;
 
-/// OmniVision OV9281 / OV9282 16-bit register map (Linux v6.12 `drivers/media/i2c/ov9282.c`).
+/// `SC_CTRL_06` (`0x3006`) default free-running value (`VSYNC` output active).
+const SC_CTRL_06_FREE_RUN: u8 = 0x04;
+/// `SC_CTRL_06` (`0x3006`) hardware `STROBE` pad output-enable bit (`bit 3`).
+const SC_CTRL_06_STROBE_EN: u8 = 0x08;
+
+/// `LP_CTRL` (`0x3030`) default free-running value.
+const LP_CTRL_FREE_RUN: u8 = 0x10;
+/// `LP_CTRL` (`0x3030`) external `FSIN` wake-up enable (`r_fsin_wake_up_en`).
+const LP_CTRL_FSIN_WAKEUP: u8 = 0x04;
+
+/// `TIMING_EXT_VSYNC` (`0x3823`) external VSYNC synchronization enable (`ext_vs_en`).
+const TIMING_EXT_VSYNC_EN: u8 = 0x30;
+
+/// Default 32-bit hardware strobe frame span (`0x3925..=0x3928` = `0x0000_001A`).
+pub const DEFAULT_STROBE_FRAME_SPAN: u32 = 0x0000_001A;
+
+/// OmniVision OV9281 / OV9282 16-bit register map (Linux v6.12 `drivers/media/i2c/ov9282.c` and
+/// OV9281 datasheet).
 pub mod reg {
     /// Mode select (`0x00` = standby, `0x01` = streaming).
     pub const MODE_SELECT: u16 = 0x0100;
     /// Software reset (`0x01` = trigger reset).
     pub const SOFTWARE_RESET: u16 = 0x0103;
+    /// PLL2 bit-depth / clock control (`0x50` = RAW10, `0x60` = RAW8).
+    pub const PLL_CTRL_0D: u16 = 0x030D;
+    /// Pad direction and strobe / `FSIN` output control (`bit 3` = strobe pad enable).
+    pub const SC_CTRL_06: u16 = 0x3006;
     /// Chip ID high byte (`0x92`).
     pub const CHIP_ID_HI: u16 = 0x300A;
     /// Chip ID low byte (`0x81`).
     pub const CHIP_ID_LO: u16 = 0x300B;
+    /// Low-power external-trigger sleep period high byte.
+    pub const LP_SLEEP_HI: u16 = 0x302C;
+    /// Low-power external-trigger sleep period low byte.
+    pub const LP_SLEEP_LO: u16 = 0x302F;
+    /// Low-power control (`0x10` = free-run, `0x04` = `FSIN` wake-up enable).
+    pub const LP_CTRL: u16 = 0x3030;
+    /// Number of frames output per external `FSIN` trigger pulse (`r_frame_on_num`).
+    pub const FRAME_ON_NUM: u16 = 0x303F;
     /// Group parameter hold (`0x00` start, `0x10` end, `0xA0` quick launch).
     pub const GROUP_HOLD: u16 = 0x3208;
     /// Exposure high byte (bits `[3:0]` = `raw_exp[19:16]`).
@@ -96,6 +130,8 @@ pub mod reg {
     pub const EXPOSURE_LO: u16 = 0x3502;
     /// Linear analog gain (`0x10` = `1.0x` .. `0xFF` = `15.9375x`).
     pub const AGAIN: u16 = 0x3509;
+    /// Analog core format timing register (`0x05` = RAW10, `0x07` = RAW8).
+    pub const ANA_CORE_62: u16 = 0x3662;
     /// Array X start address high byte.
     pub const TIMING_X_START_HI: u16 = 0x3800;
     /// Array Y start address high byte.
@@ -124,6 +160,20 @@ pub mod reg {
     pub const TIMING_FORMAT1: u16 = 0x3820;
     /// Horizontal mirror (`bit 2`) & horizontal binning (`bit 0`).
     pub const TIMING_FORMAT2: u16 = 0x3821;
+    /// External VSYNC / `FSIN` timing synchronization control (`0x00` = internal, `0x30` = ext).
+    pub const TIMING_EXT_VSYNC: u16 = 0x3823;
+    /// PWM / strobe general enable (`0xFF` = enabled, `0x00` = disabled).
+    pub const PWM_CTRL_20: u16 = 0x3920;
+    /// Hardware strobe pulse duration byte 3 (`strobe_frame_span[31:24]`).
+    pub const STROBE_FRAME_SPAN_3: u16 = 0x3925;
+    /// Hardware strobe pulse duration byte 2 (`strobe_frame_span[23:16]`).
+    pub const STROBE_FRAME_SPAN_2: u16 = 0x3926;
+    /// Hardware strobe pulse duration byte 1 (`strobe_frame_span[15:8]`).
+    pub const STROBE_FRAME_SPAN_1: u16 = 0x3927;
+    /// Hardware strobe pulse duration byte 0 (`strobe_frame_span[7:0]`).
+    pub const STROBE_FRAME_SPAN_0: u16 = 0x3928;
+    /// Power-saving blanking clock control (`0x00` = normal, `0x01` = external trigger `psv_mode`).
+    pub const PSV_CTRL: u16 = 0x4F00;
     /// Built-in test pattern control (`0x00` off, `0x80` bars, `0x81` random, `0x82` squares).
     pub const TEST_PATTERN: u16 = 0x5E00;
 }
@@ -481,6 +531,104 @@ impl ModeInfo {
     }
 }
 
+/// MIPI CSI-2 `RAW10` (`Y10_1X10`, CSI-2 data type `0x2B`) register delta transcribed from
+/// Linux v6.12 `drivers/media/i2c/ov9282.c`.
+pub const RAW10_FORMAT_REGS: &[RegVal] = &[
+    RegVal::new(reg::PLL_CTRL_0D, 0x50),
+    RegVal::new(reg::ANA_CORE_62, 0x05),
+];
+
+/// MIPI CSI-2 `RAW8` (`Y8_1X8`, CSI-2 data type `0x2A`) register delta transcribed from
+/// Linux v6.12 `drivers/media/i2c/ov9282.c`.
+pub const RAW8_FORMAT_REGS: &[RegVal] = &[
+    RegVal::new(reg::PLL_CTRL_0D, 0x60),
+    RegVal::new(reg::ANA_CORE_62, 0x07),
+];
+
+/// Monochrome pixel bit depth on the 2-lane MIPI CSI-2 bus.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum RawFormat {
+    /// 10-bit monochrome `Y10` packed (MIPI CSI-2 data type `0x2B`, `0x030D = 0x50`).
+    #[default]
+    Raw10,
+    /// 8-bit monochrome `Y8` (MIPI CSI-2 data type `0x2A`, `0x030D = 0x60`).
+    Raw8,
+}
+
+impl RawFormat {
+    /// Bits per pixel (`10` for `Raw10`, `8` for `Raw8`).
+    pub const fn bits_per_pixel(self) -> u8 {
+        match self {
+            Self::Raw10 => 10,
+            Self::Raw8 => 8,
+        }
+    }
+
+    /// MIPI CSI-2 long-packet data type identifier (`0x2B` for `RAW10`, `0x2A` for `RAW8`).
+    pub const fn csi2_data_type(self) -> u8 {
+        match self {
+            Self::Raw10 => 0x2B,
+            Self::Raw8 => 0x2A,
+        }
+    }
+
+    /// Returns the `PLL_CTRL_0D` / `ANA_CORE_62` register pair selecting this pixel format.
+    pub const fn regs(self) -> &'static [RegVal] {
+        match self {
+            Self::Raw10 => RAW10_FORMAT_REGS,
+            Self::Raw8 => RAW8_FORMAT_REGS,
+        }
+    }
+}
+
+/// Hardware strobe output configuration (`SC_CTRL_06`, `PWM_CTRL_20`, `STROBE_FRAME_SPAN`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct StrobeConfig {
+    /// Enables the `STROBE` output pin (`0x3006` bit 3 and `0x3920 = 0xFF`).
+    pub enabled: bool,
+    /// 32-bit `strobe_frame_span` pulse duration (`0x3925..=0x3928`).
+    pub frame_span: u32,
+}
+
+impl Default for StrobeConfig {
+    fn default() -> Self {
+        Self::disabled()
+    }
+}
+
+impl StrobeConfig {
+    /// Strobe output disabled with default frame span (`0x0000_001A`).
+    pub const fn disabled() -> Self {
+        Self {
+            enabled: false,
+            frame_span: DEFAULT_STROBE_FRAME_SPAN,
+        }
+    }
+
+    /// Strobe output enabled with caller-specified 32-bit `frame_span`.
+    pub const fn enabled(frame_span: u32) -> Self {
+        Self {
+            enabled: true,
+            frame_span,
+        }
+    }
+}
+
+/// Frame acquisition trigger mode (free-running vs external `FSIN` hardware trigger).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum TriggerMode {
+    /// Internal free-running frame timing.
+    #[default]
+    FreeRunning,
+    /// External hardware trigger on the `FSIN` input pin.
+    ExternalFsin {
+        /// Number of frames captured per `FSIN` pulse (`1..=255`).
+        frames_per_trigger: u8,
+        /// Enables external VSYNC timing lock (`0x3823 = 0x30`) when `true`.
+        ext_vsync_sync: bool,
+    },
+}
+
 /// Built-in test pattern modes (`reg::TEST_PATTERN`, `0x5E00`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 #[repr(u8)]
@@ -578,6 +726,7 @@ pub struct Ov9281<I> {
     bus: I,
     config: SensorConfig,
     mode: ModeInfo,
+    raw_format: RawFormat,
     vts: u16,
     exposure_lines: u16,
     gain_code: u8,
@@ -585,6 +734,8 @@ pub struct Ov9281<I> {
     vflip: bool,
     streaming: bool,
     test_pattern: TestPattern,
+    strobe: StrobeConfig,
+    trigger: TriggerMode,
 }
 
 impl<I> Ov9281<I> {
@@ -600,6 +751,7 @@ impl<I> Ov9281<I> {
             bus,
             config,
             mode,
+            raw_format: RawFormat::Raw10,
             vts: mode.default_vts,
             exposure_lines: mode.default_vts.saturating_sub(EXPOSURE_MARGIN),
             gain_code: AGAIN_MIN,
@@ -607,6 +759,8 @@ impl<I> Ov9281<I> {
             vflip: config.vflip,
             streaming: false,
             test_pattern: TestPattern::Disabled,
+            strobe: StrobeConfig::disabled(),
+            trigger: TriggerMode::FreeRunning,
         })
     }
 
@@ -621,6 +775,7 @@ impl<I> Ov9281<I> {
                 vflip: false,
             },
             mode,
+            raw_format: RawFormat::Raw10,
             vts: mode.default_vts,
             exposure_lines: mode.default_vts - EXPOSURE_MARGIN,
             gain_code: AGAIN_MIN,
@@ -628,6 +783,8 @@ impl<I> Ov9281<I> {
             vflip: false,
             streaming: false,
             test_pattern: TestPattern::Disabled,
+            strobe: StrobeConfig::disabled(),
+            trigger: TriggerMode::FreeRunning,
         }
     }
 
@@ -639,6 +796,21 @@ impl<I> Ov9281<I> {
     /// Returns the active [`ModeInfo`].
     pub const fn mode_info(&self) -> ModeInfo {
         self.mode
+    }
+
+    /// Returns the active MIPI CSI-2 [`RawFormat`].
+    pub const fn raw_format(&self) -> RawFormat {
+        self.raw_format
+    }
+
+    /// Returns the active hardware [`StrobeConfig`].
+    pub const fn strobe_config(&self) -> StrobeConfig {
+        self.strobe
+    }
+
+    /// Returns the active [`TriggerMode`].
+    pub const fn trigger_mode(&self) -> TriggerMode {
+        self.trigger
     }
 
     /// Returns the current vertical total size (`VTS`).
@@ -701,6 +873,18 @@ impl<I> Ov9281<I> {
             self.mode.format2_base & !HFLIP_BIT
         }
     }
+
+    const fn sc_ctrl_06_value(&self) -> u8 {
+        let base = match self.trigger {
+            TriggerMode::FreeRunning => SC_CTRL_06_FREE_RUN,
+            TriggerMode::ExternalFsin { .. } => 0x00,
+        };
+        if self.strobe.enabled {
+            base | SC_CTRL_06_STROBE_EN
+        } else {
+            base
+        }
+    }
 }
 
 impl<I: I2c> Ov9281<I> {
@@ -729,19 +913,42 @@ impl<I: I2c> Ov9281<I> {
     }
 
     /// Probes the sensor, soft-resets, writes [`COMMON_INIT_REGS`] + the built-in `mode` register
-    /// table, applies flips/default VTS, and leaves the sensor in standby ready for [`stream_on`](Self::stream_on).
+    /// table + [`RawFormat::Raw10`], applies flips/default VTS, and leaves the sensor in standby
+    /// ready for [`stream_on`](Self::stream_on).
     pub fn configure_mode<D: DelayNs>(&mut self, mode: Mode, delay: &mut D) -> Result<()> {
+        self.configure_mode_with_format(mode, RawFormat::Raw10, delay)
+    }
+
+    /// Probes the sensor, soft-resets, writes [`COMMON_INIT_REGS`] + `mode.regs()` +
+    /// `format.regs()`, applies flips/default VTS, and leaves the sensor in standby.
+    pub fn configure_mode_with_format<D: DelayNs>(
+        &mut self,
+        mode: Mode,
+        format: RawFormat,
+        delay: &mut D,
+    ) -> Result<()> {
         self.probe()?;
         self.soft_reset(delay)?;
         self.write_table(COMMON_INIT_REGS)?;
         self.write_table(mode.regs())?;
+        self.write_table(format.regs())?;
         self.mode = mode.info();
+        self.raw_format = format;
         self.vts = self.mode.default_vts;
         self.exposure_lines = self.clamped_exposure(self.vts.saturating_sub(EXPOSURE_MARGIN));
         self.gain_code = AGAIN_MIN;
+        self.strobe = StrobeConfig::disabled();
+        self.trigger = TriggerMode::FreeRunning;
         self.apply_flips()?;
         self.write_reg(reg::MODE_SELECT, 0x00)?;
         self.streaming = false;
+        Ok(())
+    }
+
+    /// Switches between [`RawFormat::Raw10`] and [`RawFormat::Raw8`] (`0x030D`/`0x3662`).
+    pub fn set_raw_format(&mut self, format: RawFormat) -> Result<()> {
+        self.write_table(format.regs())?;
+        self.raw_format = format;
         Ok(())
     }
 
@@ -760,6 +967,8 @@ impl<I: I2c> Ov9281<I> {
         self.vts = mode.default_vts;
         self.exposure_lines = self.clamped_exposure(self.vts.saturating_sub(EXPOSURE_MARGIN));
         self.gain_code = AGAIN_MIN;
+        self.strobe = StrobeConfig::disabled();
+        self.trigger = TriggerMode::FreeRunning;
         self.apply_flips()?;
         self.write_reg(reg::MODE_SELECT, 0x00)?;
         self.streaming = false;
@@ -867,6 +1076,129 @@ impl<I: I2c> Ov9281<I> {
         self.write_reg(reg::TEST_PATTERN, pattern as u8)?;
         self.test_pattern = pattern;
         Ok(())
+    }
+
+    /// Configures the hardware strobe output (`STROBE_FRAME_SPAN`, `PWM_CTRL_20`, and `SC_CTRL_06`).
+    pub fn set_strobe(&mut self, config: StrobeConfig) -> Result<()> {
+        let [b3, b2, b1, b0] = config.frame_span.to_be_bytes();
+        self.write_reg(reg::STROBE_FRAME_SPAN_3, b3)?;
+        self.write_reg(reg::STROBE_FRAME_SPAN_2, b2)?;
+        self.write_reg(reg::STROBE_FRAME_SPAN_1, b1)?;
+        self.write_reg(reg::STROBE_FRAME_SPAN_0, b0)?;
+        self.write_reg(reg::PWM_CTRL_20, if config.enabled { 0xFF } else { 0x00 })?;
+        let prev = self.strobe;
+        self.strobe = config;
+        if let Err(err) = self.write_reg(reg::SC_CTRL_06, self.sc_ctrl_06_value()) {
+            self.strobe = prev;
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    /// Disables the hardware strobe output pin (`SC_CTRL_06` bit 3 and `PWM_CTRL_20 = 0x00`).
+    pub fn disable_strobe(&mut self) -> Result<()> {
+        self.set_strobe(StrobeConfig::disabled())
+    }
+
+    /// Switches between [`TriggerMode::FreeRunning`] and [`TriggerMode::ExternalFsin`].
+    ///
+    /// Returns `INVALID_ARGUMENT` if `ExternalFsin { frames_per_trigger: 0, .. }` is requested.
+    /// Entering external trigger mode places the sensor in software standby (`MODE_SELECT = 0x00`)
+    /// so it arms cleanly on incoming `FSIN` pulses.
+    pub fn set_trigger_mode(&mut self, mode: TriggerMode) -> Result<()> {
+        match mode {
+            TriggerMode::FreeRunning => {
+                self.write_reg(reg::PSV_CTRL, 0x00)?;
+                self.write_reg(reg::LP_CTRL, LP_CTRL_FREE_RUN)?;
+                self.write_reg(reg::TIMING_EXT_VSYNC, 0x00)?;
+                let prev = self.trigger;
+                self.trigger = mode;
+                if let Err(err) = self.write_reg(reg::SC_CTRL_06, self.sc_ctrl_06_value()) {
+                    self.trigger = prev;
+                    return Err(err);
+                }
+                Ok(())
+            }
+            TriggerMode::ExternalFsin {
+                frames_per_trigger,
+                ext_vsync_sync,
+            } => {
+                if frames_per_trigger == 0 {
+                    return Err(Status::INVALID_ARGUMENT);
+                }
+                self.write_reg(reg::PSV_CTRL, 0x01)?;
+                self.write_reg(reg::LP_CTRL, LP_CTRL_FSIN_WAKEUP)?;
+                self.write_reg(reg::FRAME_ON_NUM, frames_per_trigger)?;
+                self.write_reg(reg::LP_SLEEP_HI, 0x00)?;
+                self.write_reg(reg::LP_SLEEP_LO, 0x7F)?;
+                self.write_reg(
+                    reg::TIMING_EXT_VSYNC,
+                    if ext_vsync_sync {
+                        TIMING_EXT_VSYNC_EN
+                    } else {
+                        0x00
+                    },
+                )?;
+                let prev = self.trigger;
+                self.trigger = mode;
+                if let Err(err) = self.write_reg(reg::SC_CTRL_06, self.sc_ctrl_06_value()) {
+                    self.trigger = prev;
+                    return Err(err);
+                }
+                self.write_reg(reg::MODE_SELECT, 0x00)?;
+                self.streaming = false;
+                Ok(())
+            }
+        }
+    }
+
+    /// Reads the live 15-bit vertical total size (`VTS`, `0x380E`/`0x380F`) from sensor registers.
+    pub fn read_vts(&mut self) -> Result<u16> {
+        let hi = self.read_reg(reg::TIMING_VTS_HI)?;
+        let lo = self.read_reg(reg::TIMING_VTS_HI + 1)?;
+        Ok(u16::from_be_bytes([hi, lo]) & VTS_MAX)
+    }
+
+    /// Reads the live whole-line exposure from `0x3500..=0x3502`.
+    pub fn read_exposure_lines(&mut self) -> Result<u16> {
+        let b0 = self.read_reg(reg::EXPOSURE_HI)?;
+        let b1 = self.read_reg(reg::EXPOSURE_MID)?;
+        let b2 = self.read_reg(reg::EXPOSURE_LO)?;
+        Ok(unpack_exposure_lines([b0, b1, b2]))
+    }
+
+    /// Reads the live exposure from `0x3500..=0x3502` and converts it to microseconds for the
+    /// active [`ModeInfo`].
+    pub fn read_exposure_us(&mut self) -> Result<u32> {
+        let lines = self.read_exposure_lines()?;
+        Ok(self.mode.lines_to_exposure_us(lines))
+    }
+
+    /// Reads the live linear analog gain code from `AGAIN` (`0x3509`).
+    pub fn read_gain_code(&mut self) -> Result<u8> {
+        self.read_reg(reg::AGAIN)
+    }
+
+    /// Reads the live analog gain from `AGAIN` (`0x3509`) as a Q8.8 multiplier (`256` = `1.0x`).
+    pub fn read_gain_q8(&mut self) -> Result<u16> {
+        Ok(gain_code_to_q8(self.read_gain_code()?))
+    }
+
+    /// Reads the live `(hflip, vflip)` flags from `TIMING_FORMAT2` (`0x3821`) and `TIMING_FORMAT1`
+    /// (`0x3820`).
+    pub fn read_flips(&mut self) -> Result<(bool, bool)> {
+        let fmt1 = self.read_reg(reg::TIMING_FORMAT1)?;
+        let fmt2 = self.read_reg(reg::TIMING_FORMAT2)?;
+        Ok(((fmt2 & HFLIP_BIT) != 0, (fmt1 & VFLIP_BIT) != 0))
+    }
+
+    /// Reads the live 32-bit `strobe_frame_span` from `0x3925..=0x3928`.
+    pub fn read_strobe_frame_span(&mut self) -> Result<u32> {
+        let b3 = self.read_reg(reg::STROBE_FRAME_SPAN_3)?;
+        let b2 = self.read_reg(reg::STROBE_FRAME_SPAN_2)?;
+        let b1 = self.read_reg(reg::STROBE_FRAME_SPAN_1)?;
+        let b0 = self.read_reg(reg::STROBE_FRAME_SPAN_0)?;
+        Ok(u32::from_be_bytes([b3, b2, b1, b0]))
     }
 
     /// Reads one 8-bit register at 16-bit big-endian `register`.
@@ -977,17 +1309,39 @@ impl<I: lemnos_hal::asynch::i2c::I2c> Ov9281<I> {
         mode: Mode,
         delay: &mut D,
     ) -> Result<()> {
+        self.configure_mode_with_format_async(mode, RawFormat::Raw10, delay)
+            .await
+    }
+
+    /// Async twin of [`configure_mode_with_format`](Self::configure_mode_with_format).
+    pub async fn configure_mode_with_format_async<D: lemnos_hal::asynch::delay::DelayNs>(
+        &mut self,
+        mode: Mode,
+        format: RawFormat,
+        delay: &mut D,
+    ) -> Result<()> {
         self.probe_async().await?;
         self.soft_reset_async(delay).await?;
         self.write_table_async(COMMON_INIT_REGS).await?;
         self.write_table_async(mode.regs()).await?;
+        self.write_table_async(format.regs()).await?;
         self.mode = mode.info();
+        self.raw_format = format;
         self.vts = self.mode.default_vts;
         self.exposure_lines = self.clamped_exposure(self.vts.saturating_sub(EXPOSURE_MARGIN));
         self.gain_code = AGAIN_MIN;
+        self.strobe = StrobeConfig::disabled();
+        self.trigger = TriggerMode::FreeRunning;
         self.apply_flips_async().await?;
         self.write_reg_async(reg::MODE_SELECT, 0x00).await?;
         self.streaming = false;
+        Ok(())
+    }
+
+    /// Async twin of [`set_raw_format`](Self::set_raw_format).
+    pub async fn set_raw_format_async(&mut self, format: RawFormat) -> Result<()> {
+        self.write_table_async(format.regs()).await?;
+        self.raw_format = format;
         Ok(())
     }
 
@@ -1005,6 +1359,8 @@ impl<I: lemnos_hal::asynch::i2c::I2c> Ov9281<I> {
         self.vts = mode.default_vts;
         self.exposure_lines = self.clamped_exposure(self.vts.saturating_sub(EXPOSURE_MARGIN));
         self.gain_code = AGAIN_MIN;
+        self.strobe = StrobeConfig::disabled();
+        self.trigger = TriggerMode::FreeRunning;
         self.apply_flips_async().await?;
         self.write_reg_async(reg::MODE_SELECT, 0x00).await?;
         self.streaming = false;
@@ -1117,6 +1473,136 @@ impl<I: lemnos_hal::asynch::i2c::I2c> Ov9281<I> {
             .await?;
         self.test_pattern = pattern;
         Ok(())
+    }
+
+    /// Async twin of [`set_strobe`](Self::set_strobe).
+    pub async fn set_strobe_async(&mut self, config: StrobeConfig) -> Result<()> {
+        let [b3, b2, b1, b0] = config.frame_span.to_be_bytes();
+        self.write_reg_async(reg::STROBE_FRAME_SPAN_3, b3).await?;
+        self.write_reg_async(reg::STROBE_FRAME_SPAN_2, b2).await?;
+        self.write_reg_async(reg::STROBE_FRAME_SPAN_1, b1).await?;
+        self.write_reg_async(reg::STROBE_FRAME_SPAN_0, b0).await?;
+        self.write_reg_async(reg::PWM_CTRL_20, if config.enabled { 0xFF } else { 0x00 })
+            .await?;
+        let prev = self.strobe;
+        self.strobe = config;
+        if let Err(err) = self
+            .write_reg_async(reg::SC_CTRL_06, self.sc_ctrl_06_value())
+            .await
+        {
+            self.strobe = prev;
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    /// Async twin of [`disable_strobe`](Self::disable_strobe).
+    pub async fn disable_strobe_async(&mut self) -> Result<()> {
+        self.set_strobe_async(StrobeConfig::disabled()).await
+    }
+
+    /// Async twin of [`set_trigger_mode`](Self::set_trigger_mode).
+    pub async fn set_trigger_mode_async(&mut self, mode: TriggerMode) -> Result<()> {
+        match mode {
+            TriggerMode::FreeRunning => {
+                self.write_reg_async(reg::PSV_CTRL, 0x00).await?;
+                self.write_reg_async(reg::LP_CTRL, LP_CTRL_FREE_RUN).await?;
+                self.write_reg_async(reg::TIMING_EXT_VSYNC, 0x00).await?;
+                let prev = self.trigger;
+                self.trigger = mode;
+                if let Err(err) = self
+                    .write_reg_async(reg::SC_CTRL_06, self.sc_ctrl_06_value())
+                    .await
+                {
+                    self.trigger = prev;
+                    return Err(err);
+                }
+                Ok(())
+            }
+            TriggerMode::ExternalFsin {
+                frames_per_trigger,
+                ext_vsync_sync,
+            } => {
+                if frames_per_trigger == 0 {
+                    return Err(Status::INVALID_ARGUMENT);
+                }
+                self.write_reg_async(reg::PSV_CTRL, 0x01).await?;
+                self.write_reg_async(reg::LP_CTRL, LP_CTRL_FSIN_WAKEUP)
+                    .await?;
+                self.write_reg_async(reg::FRAME_ON_NUM, frames_per_trigger)
+                    .await?;
+                self.write_reg_async(reg::LP_SLEEP_HI, 0x00).await?;
+                self.write_reg_async(reg::LP_SLEEP_LO, 0x7F).await?;
+                self.write_reg_async(
+                    reg::TIMING_EXT_VSYNC,
+                    if ext_vsync_sync {
+                        TIMING_EXT_VSYNC_EN
+                    } else {
+                        0x00
+                    },
+                )
+                .await?;
+                let prev = self.trigger;
+                self.trigger = mode;
+                if let Err(err) = self
+                    .write_reg_async(reg::SC_CTRL_06, self.sc_ctrl_06_value())
+                    .await
+                {
+                    self.trigger = prev;
+                    return Err(err);
+                }
+                self.write_reg_async(reg::MODE_SELECT, 0x00).await?;
+                self.streaming = false;
+                Ok(())
+            }
+        }
+    }
+
+    /// Async twin of [`read_vts`](Self::read_vts).
+    pub async fn read_vts_async(&mut self) -> Result<u16> {
+        let hi = self.read_reg_async(reg::TIMING_VTS_HI).await?;
+        let lo = self.read_reg_async(reg::TIMING_VTS_HI + 1).await?;
+        Ok(u16::from_be_bytes([hi, lo]) & VTS_MAX)
+    }
+
+    /// Async twin of [`read_exposure_lines`](Self::read_exposure_lines).
+    pub async fn read_exposure_lines_async(&mut self) -> Result<u16> {
+        let b0 = self.read_reg_async(reg::EXPOSURE_HI).await?;
+        let b1 = self.read_reg_async(reg::EXPOSURE_MID).await?;
+        let b2 = self.read_reg_async(reg::EXPOSURE_LO).await?;
+        Ok(unpack_exposure_lines([b0, b1, b2]))
+    }
+
+    /// Async twin of [`read_exposure_us`](Self::read_exposure_us).
+    pub async fn read_exposure_us_async(&mut self) -> Result<u32> {
+        let lines = self.read_exposure_lines_async().await?;
+        Ok(self.mode.lines_to_exposure_us(lines))
+    }
+
+    /// Async twin of [`read_gain_code`](Self::read_gain_code).
+    pub async fn read_gain_code_async(&mut self) -> Result<u8> {
+        self.read_reg_async(reg::AGAIN).await
+    }
+
+    /// Async twin of [`read_gain_q8`](Self::read_gain_q8).
+    pub async fn read_gain_q8_async(&mut self) -> Result<u16> {
+        Ok(gain_code_to_q8(self.read_gain_code_async().await?))
+    }
+
+    /// Async twin of [`read_flips`](Self::read_flips).
+    pub async fn read_flips_async(&mut self) -> Result<(bool, bool)> {
+        let fmt1 = self.read_reg_async(reg::TIMING_FORMAT1).await?;
+        let fmt2 = self.read_reg_async(reg::TIMING_FORMAT2).await?;
+        Ok(((fmt2 & HFLIP_BIT) != 0, (fmt1 & VFLIP_BIT) != 0))
+    }
+
+    /// Async twin of [`read_strobe_frame_span`](Self::read_strobe_frame_span).
+    pub async fn read_strobe_frame_span_async(&mut self) -> Result<u32> {
+        let b3 = self.read_reg_async(reg::STROBE_FRAME_SPAN_3).await?;
+        let b2 = self.read_reg_async(reg::STROBE_FRAME_SPAN_2).await?;
+        let b1 = self.read_reg_async(reg::STROBE_FRAME_SPAN_1).await?;
+        let b0 = self.read_reg_async(reg::STROBE_FRAME_SPAN_0).await?;
+        Ok(u32::from_be_bytes([b3, b2, b1, b0]))
     }
 
     /// Async twin of [`read_reg`](Self::read_reg).
@@ -1274,5 +1760,21 @@ mod tests {
         assert_eq!(gain_q8_to_code(0), AGAIN_MIN);
         assert_eq!(gain_q8_to_code(u16::MAX), AGAIN_MAX);
         assert_eq!(gain_code_to_q8(0x20), 512);
+
+        // RAW10 / RAW8 format descriptors
+        assert_eq!(RawFormat::default(), RawFormat::Raw10);
+        assert_eq!(RawFormat::Raw10.bits_per_pixel(), 10);
+        assert_eq!(RawFormat::Raw10.csi2_data_type(), 0x2B);
+        assert_eq!(RawFormat::Raw10.regs(), RAW10_FORMAT_REGS);
+        assert_eq!(RawFormat::Raw8.bits_per_pixel(), 8);
+        assert_eq!(RawFormat::Raw8.csi2_data_type(), 0x2A);
+        assert_eq!(RawFormat::Raw8.regs(), RAW8_FORMAT_REGS);
+
+        // Strobe and trigger defaults
+        let disabled = StrobeConfig::disabled();
+        assert!(!disabled.enabled);
+        assert_eq!(disabled.frame_span, DEFAULT_STROBE_FRAME_SPAN);
+        assert_eq!(StrobeConfig::default(), disabled);
+        assert_eq!(TriggerMode::default(), TriggerMode::FreeRunning);
     }
 }
