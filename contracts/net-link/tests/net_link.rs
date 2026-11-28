@@ -2,11 +2,12 @@ use lemnos_contract_mcu_registry::{
     DeviceClass, DeviceDescriptor, DeviceHealth, McuDeviceRegistry, MetricKey,
 };
 use lemnos_contract_net_link::{
-    DEFAULT_HOSTNAME_PREFIX, DHCPV4_HEADER_LEN, DHCPV4_MAGIC_COOKIE, DHCPV4_MIN_REPLY_LEN,
-    DNS_CLASS_IN, DNS_TYPE_A, DNS_TYPE_PTR, Dhcpv4MessageType, Dhcpv4OfferConfig, Dhcpv4ReplyInfo,
-    Ipv4Addr, Ipv4Config, LinkState, LinkTransport, MacAddr, MdnsServiceConfig, NetLink,
-    NetLinkSnapshot, Result, Status, UsbNcmIdentity, build_mdns_announcement,
-    handle_dhcpv4_request, handle_mdns_query,
+    ARP_PACKET_LEN, ArpAction, ArpOpcode, ArpPacket, DEFAULT_HOSTNAME_PREFIX, DHCPV4_HEADER_LEN,
+    DHCPV4_MAGIC_COOKIE, DHCPV4_MIN_REPLY_LEN, DNS_CLASS_IN, DNS_TYPE_A, DNS_TYPE_PTR,
+    Dhcpv4MessageType, Dhcpv4OfferConfig, Dhcpv4ReplyInfo, Ipv4Addr, Ipv4Config, LinkLocalFallback,
+    LinkState, LinkTransport, MacAddr, MdnsServiceConfig, NetLink, NetLinkSnapshot, Result, Status,
+    UsbNcmIdentity, build_mdns_announcement, handle_arp_for_ipv4, handle_dhcpv4_request,
+    handle_mdns_query, is_ipv4_link_local,
 };
 use lemnos_measure::test_alloc::{Counting, allocations};
 
@@ -270,4 +271,77 @@ fn steady_state_mdns_responder_allocates_nothing() {
     assert_eq!(u16::from_be_bytes([resp_ptr[6], resp_ptr[7]]), 1);
     assert_eq!(u16::from_be_bytes([resp_ptr[10], resp_ptr[11]]), 3);
     assert_eq!(u16::from_be_bytes([announce[6], announce[7]]), 4);
+}
+
+#[test]
+fn steady_state_link_local_and_arp_allocate_nothing() {
+    let local_mac = MacAddr::new([0x02, 0x11, 0x22, 0x33, 0x44, 0x55]);
+    let peer_mac = MacAddr::new([0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE]);
+
+    let mut probe_buf = [0u8; ARP_PACKET_LEN];
+    let mut announce_buf = [0u8; ARP_PACKET_LEN];
+    let mut peer_req_buf = [0u8; ARP_PACKET_LEN];
+    let mut reply_buf = [0u8; ARP_PACKET_LEN];
+
+    let (res, allocs) = allocations(
+        || -> Result<(Ipv4Addr, Ipv4Addr, Ipv4Addr, ArpPacket, ArpPacket, ArpAction)> {
+            let mut fb = LinkLocalFallback::from_mac(local_mac);
+            let first_ip = fb.current_ip();
+
+            let probe = fb.build_arp_probe(&mut probe_buf);
+            let parsed_probe = ArpPacket::parse(&probe_buf)?;
+            if parsed_probe != probe {
+                return Err(Status::INVALID_ARGUMENT);
+            }
+
+            let next_ip = fb.next_candidate_on_conflict();
+            let announce = fb.build_arp_announce(&mut announce_buf);
+            let parsed_announce = ArpPacket::parse(&announce_buf)?;
+            if parsed_announce != announce {
+                return Err(Status::INVALID_ARGUMENT);
+            }
+
+            let peer_ip = if next_ip == Ipv4Addr::new(169, 254, 1, 2) {
+                Ipv4Addr::new(169, 254, 1, 3)
+            } else {
+                Ipv4Addr::new(169, 254, 1, 2)
+            };
+
+            let peer_req = ArpPacket {
+                opcode: ArpOpcode::Request,
+                sender_mac: peer_mac,
+                sender_ip: peer_ip,
+                target_mac: MacAddr::ZERO,
+                target_ip: next_ip,
+            };
+            peer_req.encode(&mut peer_req_buf);
+
+            let action = handle_arp_for_ipv4(local_mac, next_ip, &peer_req_buf, &mut reply_buf)?;
+            Ok((
+                first_ip,
+                next_ip,
+                peer_ip,
+                parsed_probe,
+                parsed_announce,
+                action,
+            ))
+        },
+    );
+
+    let (first_ip, next_ip, peer_ip, parsed_probe, parsed_announce, action) = res.unwrap();
+    assert_eq!(
+        allocs, 0,
+        "link-local and ARP steady-state paths must allocate nothing"
+    );
+    assert!(is_ipv4_link_local(first_ip));
+    assert!(is_ipv4_link_local(next_ip));
+    assert_ne!(first_ip, next_ip);
+    assert!(parsed_probe.is_probe());
+    assert_eq!(parsed_probe.target_ip, first_ip);
+    assert!(parsed_announce.is_announcement());
+    assert_eq!(parsed_announce.sender_ip, next_ip);
+
+    let expected_reply = ArpPacket::reply(local_mac, next_ip, peer_mac, peer_ip);
+    assert_eq!(action, ArpAction::Reply(expected_reply));
+    assert_eq!(ArpPacket::parse(&reply_buf), Ok(expected_reply));
 }

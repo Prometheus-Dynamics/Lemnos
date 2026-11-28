@@ -8,8 +8,15 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod link_local;
 pub mod mdns;
 
+pub use link_local::{
+    ARP_HLEN_ETHERNET, ARP_HTYPE_ETHERNET, ARP_PACKET_LEN, ARP_PLEN_IPV4, ARP_PTYPE_IPV4,
+    ArpAction, ArpOpcode, ArpPacket, ETHERTYPE_ARP, LINK_LOCAL_OCTET_0, LINK_LOCAL_OCTET_1,
+    LINK_LOCAL_POOL_SIZE, LINK_LOCAL_PREFIX_LEN, LINK_LOCAL_SUBNET_MASK, LinkLocalFallback,
+    detect_link_local_conflict, handle_arp_for_ipv4, is_ipv4_link_local,
+};
 pub use mdns::{
     DNS_CLASS_IN, DNS_TYPE_A, DNS_TYPE_ANY, DNS_TYPE_PTR, DNS_TYPE_SRV, DNS_TYPE_TXT,
     MDNS_CLASS_CACHE_FLUSH, MDNS_CLASS_IN_FLUSH, MDNS_DEFAULT_TTL_SECS, MDNS_HEADER_LEN,
