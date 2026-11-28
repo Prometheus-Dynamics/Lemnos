@@ -2630,6 +2630,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "lemnos-driver-mt9v034"
+version = "2.0.1-dev"
+dependencies = [
+ "lemnos-contract-camera-sensor",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
 name = "lemnos-driver-named-files"
 version = "2.0.1-dev"
 dependencies = [

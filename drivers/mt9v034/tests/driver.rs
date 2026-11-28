@@ -1,0 +1,241 @@
+use std::collections::{BTreeMap, VecDeque};
+
+use lemnos_driver_mt9v034::{
+    AGAIN_MAX, AGAIN_MIN, ALT_ADDRESS_1, CHIP_ID, CameraControl, DEFAULT_ADDRESS, Mode, Mt9v034,
+    PIXEL_RATE_24MHZ_HZ, RegVal16, SensorConfig, Status, TestPattern, TriggerMode, reg,
+};
+use lemnos_hal::i2c::{Error, ErrorKind, ErrorType, I2c, Operation};
+use lemnos_hal::mock::MockDelay;
+use lemnos_measure::test_alloc::{Counting, allocations};
+
+#[global_allocator]
+static ALLOC: Counting = Counting;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MockErr(ErrorKind);
+
+impl Error for MockErr {
+    fn kind(&self) -> ErrorKind {
+        self.0
+    }
+}
+
+#[derive(Debug)]
+struct MockMt9v034Bus {
+    expected_addr: u8,
+    regs: BTreeMap<u8, u16>,
+    writes: Vec<(u8, u16)>,
+    record: bool,
+    fail_queue: VecDeque<ErrorKind>,
+}
+
+impl MockMt9v034Bus {
+    fn new(addr: u8) -> Self {
+        let mut regs = BTreeMap::new();
+        regs.insert(reg::CHIP_VERSION, CHIP_ID);
+        Self {
+            expected_addr: addr,
+            regs,
+            writes: Vec::new(),
+            record: true,
+            fail_queue: VecDeque::new(),
+        }
+    }
+
+    fn reg(&self, addr: u8) -> u16 {
+        self.regs.get(&addr).copied().unwrap_or(0)
+    }
+}
+
+impl ErrorType for MockMt9v034Bus {
+    type Error = MockErr;
+}
+
+impl I2c for MockMt9v034Bus {
+    fn transaction(
+        &mut self,
+        address: u8,
+        operations: &mut [Operation<'_>],
+    ) -> Result<(), MockErr> {
+        if let Some(kind) = self.fail_queue.pop_front() {
+            return Err(MockErr(kind));
+        }
+        if address != self.expected_addr {
+            return Err(MockErr(ErrorKind::Other));
+        }
+        let mut active_reg: Option<u8> = None;
+        for op in operations {
+            match op {
+                Operation::Write(bytes) => match bytes.len() {
+                    1 => active_reg = Some(bytes[0]),
+                    3 => {
+                        let r = bytes[0];
+                        let v = u16::from_be_bytes([bytes[1], bytes[2]]);
+                        self.regs.insert(r, v);
+                        if self.record {
+                            self.writes.push((r, v));
+                        }
+                    }
+                    other => panic!("unexpected MT9V034 I2C write length: {other}"),
+                },
+                Operation::Read(buf) => {
+                    assert_eq!(buf.len(), 2);
+                    let r = active_reg.expect("8-bit register address must precede read");
+                    let v = self.reg(r);
+                    buf.copy_from_slice(&v.to_be_bytes());
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn validates_config_and_probes_non_destructively() {
+    assert_eq!(
+        Mt9v034::new(MockMt9v034Bus::new(0x00), SensorConfig::new(0x00)).unwrap_err(),
+        Status::INVALID_ARGUMENT
+    );
+    assert_eq!(
+        Mt9v034::new(MockMt9v034Bus::new(0x78), SensorConfig::new(0x78)).unwrap_err(),
+        Status::INVALID_ARGUMENT
+    );
+    assert_eq!(
+        Mt9v034::new(
+            MockMt9v034Bus::new(DEFAULT_ADDRESS),
+            SensorConfig::new(DEFAULT_ADDRESS).with_pixel_rate_hz(0),
+        )
+        .unwrap_err(),
+        Status::INVALID_ARGUMENT
+    );
+
+    let mut wrong = MockMt9v034Bus::new(DEFAULT_ADDRESS);
+    wrong.regs.insert(reg::CHIP_VERSION, 0x1313);
+    let mut cam = Mt9v034::with_default_address(wrong);
+    let mut delay = MockDelay::new();
+    assert_eq!(cam.chip_id(), Ok(0x1313));
+    assert_eq!(cam.probe(), Err(Status::NO_DEVICE));
+    assert_eq!(
+        cam.configure_mode(Mode::Wvga752x480, &mut delay),
+        Err(Status::NO_DEVICE)
+    );
+    assert_eq!(delay.total_ns, 0);
+    assert!(cam.bus().writes.is_empty());
+}
+
+#[test]
+fn configure_modes_trigger_hdr_strobe_flips_and_patterns() {
+    let mut cam = Mt9v034::new(
+        MockMt9v034Bus::new(ALT_ADDRESS_1),
+        SensorConfig::new(ALT_ADDRESS_1)
+            .with_pixel_rate_hz(PIXEL_RATE_24MHZ_HZ)
+            .with_hdr(true)
+            .with_flips(true, true),
+    )
+    .unwrap();
+    let mut delay = MockDelay::new();
+
+    cam.configure_mode(Mode::Binned376x240, &mut delay).unwrap();
+    assert_eq!(delay.total_ns, 10_000_000);
+    assert_eq!(cam.bus().reg(reg::WINDOW_WIDTH_A), 752);
+    assert_eq!(cam.bus().reg(reg::WINDOW_HEIGHT_A), 480);
+    assert_eq!(cam.bus().reg(reg::SENSOR_TYPE_HDR), reg::HDR_ENABLE_A);
+    assert_eq!(
+        cam.bus().reg(reg::READ_MODE_A),
+        reg::READ_MODE_BIN2X2 | reg::READ_MODE_HFLIP | reg::READ_MODE_VFLIP
+    );
+    assert!(!cam.is_streaming());
+    assert_eq!(cam.trigger_mode(), TriggerMode::Master);
+
+    cam.set_trigger_mode(TriggerMode::Snapshot).unwrap();
+    assert_eq!(cam.trigger_mode(), TriggerMode::Snapshot);
+    assert_eq!(
+        cam.bus().reg(reg::CHIP_CONTROL),
+        reg::CHIP_CTRL_SIMULTANEOUS | reg::CHIP_CTRL_SNAPSHOT
+    );
+    cam.stream_on().unwrap();
+    assert!(cam.is_streaming());
+    assert_eq!(
+        cam.bus().reg(reg::CHIP_CONTROL),
+        reg::CHIP_CTRL_SIMULTANEOUS | reg::CHIP_CTRL_PARALLEL_OUT | reg::CHIP_CTRL_SNAPSHOT
+    );
+
+    cam.set_auto_exposure_gain(true, false).unwrap();
+    assert_eq!(cam.auto_exposure_gain(), (true, false));
+    assert_eq!(cam.bus().reg(reg::AEC_AGC_ENABLE), reg::AEC_ENABLE_A);
+
+    cam.set_hdr(false).unwrap();
+    assert!(!cam.is_hdr_enabled());
+    assert_eq!(cam.bus().reg(reg::SENSOR_TYPE_HDR), 0);
+
+    cam.set_led_strobe(true, true).unwrap();
+    assert_eq!(cam.bus().reg(reg::LED_OUT_CONTROL), reg::LED_OUT_INVERT);
+    cam.set_led_strobe(false, false).unwrap();
+    assert_eq!(cam.bus().reg(reg::LED_OUT_CONTROL), reg::LED_OUT_DISABLE);
+
+    cam.set_test_pattern(TestPattern::DiagonalShade).unwrap();
+    assert_eq!(cam.test_pattern(), TestPattern::DiagonalShade);
+    assert_eq!(cam.bus().reg(reg::TEST_PATTERN), 0x3800);
+
+    let custom = [RegVal16::new(reg::ROW_NOISE_CORR_CONTROL, 0x0001)];
+    cam.init_with_table(&custom, Mode::Vga640x480.info(), &mut delay)
+        .unwrap();
+    assert_eq!(cam.bus().reg(reg::ROW_NOISE_CORR_CONTROL), 0x0001);
+}
+
+#[test]
+fn polymorphic_camera_control_and_error_recovery() {
+    let mut cam = Mt9v034::with_default_address(MockMt9v034Bus::new(DEFAULT_ADDRESS));
+    let mut delay = MockDelay::new();
+    cam.configure_mode(Mode::Wvga752x480, &mut delay).unwrap();
+
+    {
+        let ctrl: &mut dyn CameraControl = &mut cam;
+        ctrl.stream_on().unwrap();
+        assert_eq!(ctrl.set_frame_rate_hz_x10(300), Ok(300));
+        assert_eq!(ctrl.set_frame_rate_hz_x10(0), Err(Status::INVALID_ARGUMENT));
+        // 100 lines @ 846 / 26.6 MHz = 3180 us
+        assert_eq!(ctrl.set_exposure_us(3_180), Ok(100));
+        assert_eq!(ctrl.set_gain_q8(512), Ok(32));
+        assert_eq!(ctrl.set_gain_q8(0), Ok(AGAIN_MIN));
+        assert_eq!(ctrl.set_gain_q8(u16::MAX), Ok(AGAIN_MAX));
+        ctrl.set_hflip(true).unwrap();
+        ctrl.set_vflip(false).unwrap();
+        ctrl.stream_off().unwrap();
+    }
+    assert!(!cam.is_streaming());
+    assert_eq!(
+        cam.bus().reg(reg::CHIP_CONTROL),
+        reg::CHIP_CTRL_SIMULTANEOUS | reg::CHIP_CTRL_MASTER
+    );
+
+    cam.bus_mut()
+        .fail_queue
+        .push_back(ErrorKind::ArbitrationLoss);
+    assert_eq!(cam.stream_on(), Err(Status::BUSY));
+    assert!(!cam.is_streaming());
+    assert!(cam.stream_on().is_ok());
+    assert!(cam.is_streaming());
+}
+
+#[test]
+fn steady_state_operations_allocate_nothing() {
+    let mut cam = Mt9v034::with_default_address(MockMt9v034Bus::new(DEFAULT_ADDRESS));
+    let mut delay = MockDelay::new();
+    cam.configure_mode(Mode::Wvga752x480, &mut delay).unwrap();
+    // Warm up BTreeMap keys in the test mock before counting allocations.
+    cam.set_led_strobe(true, false).unwrap();
+    cam.set_test_pattern(TestPattern::Disabled).unwrap();
+    cam.bus_mut().record = false;
+
+    let ((), allocs) = allocations(|| {
+        assert!(CameraControl::stream_on(&mut cam).is_ok());
+        assert!(CameraControl::set_exposure_us(&mut cam, 3_180).is_ok());
+        assert!(CameraControl::set_gain_q8(&mut cam, 512).is_ok());
+        assert!(CameraControl::set_frame_rate_hz_x10(&mut cam, 300).is_ok());
+        assert!(cam.set_trigger_mode(TriggerMode::Snapshot).is_ok());
+        assert!(cam.set_trigger_mode(TriggerMode::Master).is_ok());
+        assert!(CameraControl::stream_off(&mut cam).is_ok());
+    });
+    assert_eq!(allocs, 0);
+}
