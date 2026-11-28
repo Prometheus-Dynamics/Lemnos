@@ -1,17 +1,19 @@
 //! Zero-allocation `#![no_std]` unified LAN service stack for MCU Ethernet or USB-NCM nodes.
 //!
 //! [`LanServiceStack`] combines [`AutoIpManager`], [`LanDiscoveryService`],
-//! [`ArpNeighborCache`], an optional fail-closed [`NetAclFilter`], and optional
-//! [`UdpBroadcastBeacon`] / [`UdpBroadcastBeaconRx`] endpoints behind a single Ethernet II frame
-//! interface. It synchronizes IPv4 address changes automatically, learns ARP neighbors passively,
-//! avoids duplicate mDNS traffic, and exports [`NetStackDiagnostics`] snapshots without heap
-//! allocation, floating-point math, 64-bit division, or `unsafe` code.
+//! [`ArpNeighborCache`], an optional fail-closed [`NetAclFilter`], an optional RFC 2236
+//! [`IgmpV2Client`], and optional [`UdpBroadcastBeacon`] / [`UdpBroadcastBeaconRx`] endpoints
+//! behind a single Ethernet II frame interface. It synchronizes IPv4 address changes
+//! automatically, learns ARP neighbors passively, avoids duplicate mDNS traffic, and exports
+//! [`NetStackDiagnostics`] snapshots without heap allocation, floating-point math, 64-bit
+//! division, or `unsafe` code.
 
 use crate::acl::{AclStats, NetAclFilter};
 use crate::arp_cache::{ArpNeighborCache, ArpNeighborEntry, DEFAULT_ARP_CACHE_MAX_ENTRIES};
 use crate::auto_ip::{AutoIpManager, AutoIpMode};
 use crate::diagnostics::NetStackDiagnostics;
 use crate::frame::EthernetHeader;
+use crate::igmp::{IgmpRxEvent, IgmpStats, IgmpV2Client};
 use crate::lan_discovery::{DiscoveryRxEvent, LanDiscoveryService};
 use crate::link_local::{ArpPacket, ETHERTYPE_ARP};
 use crate::mdns::{MDNS_PORT, MdnsAnnouncePhase, MdnsServiceConfig};
@@ -68,15 +70,15 @@ pub enum LanStackAction {
 }
 
 /// Zero-allocation `#![no_std]` LAN service stack uniting automatic IPv4 configuration, mDNS
-/// service discovery, ARP neighbor caching, optional fail-closed ACL filtering, and optional UDP
-/// broadcast/multicast beacon TX/RX.
+/// service discovery, ARP neighbor caching, optional fail-closed ACL filtering, optional RFC 2236
+/// IGMPv2 group management, and optional UDP broadcast/multicast beacon TX/RX.
 ///
 /// [`AutoIpManager`] handles DHCPv4, RFC 3927 link-local fallback, ARP replies, ICMPv4 Echo,
 /// optional SNTPv4, and application UDP forwarding. [`LanDiscoveryService`] is the sole owner of
 /// mDNS announcements, goodbyes, browse queries, query replies, and peer caching so no duplicate
 /// mDNS packets are emitted. [`ArpNeighborCache`] passively learns peer IPv4-to-MAC mappings from
 /// incoming ARP traffic. When installed, [`NetAclFilter`] inspects every incoming Ethernet II
-/// frame fail-closed before beacon RX, ARP caching, discovery, or protocol dispatch.
+/// frame fail-closed before IGMPv2, beacon RX, ARP caching, discovery, or protocol dispatch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LanServiceStack<
     'a,
@@ -87,6 +89,7 @@ pub struct LanServiceStack<
     discovery: LanDiscoveryService<'a, MAX_PEERS>,
     arp_cache: ArpNeighborCache<MAX_ARP>,
     acl: Option<NetAclFilter>,
+    igmp: Option<IgmpV2Client>,
     beacon_tx: Option<UdpBroadcastBeacon>,
     beacon_rx: Option<UdpBroadcastBeaconRx>,
 }
@@ -101,6 +104,7 @@ impl<'a, const MAX_PEERS: usize, const MAX_ARP: usize> LanServiceStack<'a, MAX_P
             discovery: LanDiscoveryService::new(mac, service),
             arp_cache: ArpNeighborCache::new(),
             acl: None,
+            igmp: None,
             beacon_tx: None,
             beacon_rx: None,
         }
@@ -167,6 +171,45 @@ impl<'a, const MAX_PEERS: usize, const MAX_ARP: usize> LanServiceStack<'a, MAX_P
     /// Removes any active [`NetAclFilter`], restoring unfiltered frame pass-through.
     pub fn clear_acl(&mut self) {
         self.acl = None;
+    }
+
+    /// Installs an RFC 2236 [`IgmpV2Client`] evaluated on incoming Ethernet II frames after any
+    /// active [`NetAclFilter`] and polled during [`Self::poll_tx`] before multicast beacons.
+    pub const fn with_igmp(mut self, igmp: IgmpV2Client) -> Self {
+        self.igmp = Some(igmp);
+        self
+    }
+
+    /// Replaces or clears the active [`IgmpV2Client`].
+    pub fn set_igmp(&mut self, igmp: Option<IgmpV2Client>) {
+        self.igmp = igmp;
+    }
+
+    /// Removes any active [`IgmpV2Client`].
+    pub fn clear_igmp(&mut self) {
+        self.igmp = None;
+    }
+
+    /// Joins `group_ip` in the active [`IgmpV2Client`] at monotonic timestamp `now_ms`.
+    ///
+    /// Returns `Err(Status::NOT_SUPPORTED)` when no [`IgmpV2Client`] is installed,
+    /// `Err(Status::INVALID_ARGUMENT)` when `group_ip` is not a joinable multicast group, or
+    /// `Err(Status::NO_MEMORY)` when the group table is full.
+    pub fn join_multicast_group(&mut self, group_ip: Ipv4Addr, now_ms: u64) -> Result<bool> {
+        let Some(igmp) = self.igmp.as_mut() else {
+            return Err(Status::NOT_SUPPORTED);
+        };
+        igmp.join_group(group_ip, now_ms as u32)
+    }
+
+    /// Leaves `group_ip` in the active [`IgmpV2Client`], queueing an IGMPv2 Leave Group message.
+    ///
+    /// Returns `false` when no [`IgmpV2Client`] is installed or `group_ip` was not joined.
+    pub fn leave_multicast_group(&mut self, group_ip: Ipv4Addr) -> bool {
+        match self.igmp.as_mut() {
+            Some(igmp) => igmp.leave_group(group_ip),
+            None => false,
+        }
     }
 
     /// Installs a periodic [`UdpBroadcastBeacon`] emitter polled during [`Self::poll_tx`] once
@@ -327,6 +370,16 @@ impl<'a, const MAX_PEERS: usize, const MAX_ARP: usize> LanServiceStack<'a, MAX_P
             return LanStackAction::None;
         }
 
+        if let Some(igmp) = self.igmp.as_mut() {
+            let active_ip = self.auto_ip.active_ip();
+            if !matches!(
+                igmp.handle_ethernet_frame(frame, active_ip, now_ms as u32),
+                IgmpRxEvent::Ignored
+            ) {
+                return LanStackAction::None;
+            }
+        }
+
         if let Some(rx) = self.beacon_rx.as_mut() {
             let prev_rejected_magic = rx.stats().rejected_magic;
             if let Some(beacon) = rx.ingest_ethernet_frame(frame, now_ms as u32) {
@@ -404,7 +457,9 @@ impl<'a, const MAX_PEERS: usize, const MAX_ARP: usize> LanServiceStack<'a, MAX_P
     /// 2. [`AutoIpManager`] DHCPv4 and RFC 3927 link-local ARP frames (when link is up).
     /// 3. [`LanDiscoveryService`] mDNS startup announcements, steady refreshes, and `PTR` browse
     ///    queries (when link is up and an active IPv4 address is held).
-    /// 4. Optional [`UdpBroadcastBeacon`] periodic beacon frames (when link is up and an active
+    /// 4. Optional [`IgmpV2Client`] Leave Group and Membership Report frames (when link is up and
+    ///    an active IPv4 address is held), emitted before multicast beacons.
+    /// 5. Optional [`UdpBroadcastBeacon`] periodic beacon frames (when link is up and an active
     ///    IPv4 address is held).
     ///
     /// Returns `Ok(Some(len))` when a frame was written into `out`, `Ok(None)` when idle, or
@@ -449,7 +504,16 @@ impl<'a, const MAX_PEERS: usize, const MAX_ARP: usize> LanServiceStack<'a, MAX_P
             }
         }
 
-        // Priority 4: Optional periodic UDP broadcast/multicast beacon once an IPv4 address is
+        // Priority 4: Optional IGMPv2 Leave Group and Membership Report frames before multicast
+        // UDP beacons so switches learn group memberships first.
+        if let Some(ip) = self.auto_ip.active_ip()
+            && let Some(igmp) = self.igmp.as_mut()
+            && let Some(len) = igmp.poll_tx(self.auto_ip.mac(), ip, now_ms as u32, out)?
+        {
+            return Ok(Some(len));
+        }
+
+        // Priority 5: Optional periodic UDP broadcast/multicast beacon once an IPv4 address is
         // active.
         if self.auto_ip.active_ip().is_some()
             && let Some(beacon) = self.beacon_tx.as_mut()
@@ -475,6 +539,13 @@ impl<'a, const MAX_PEERS: usize, const MAX_ARP: usize> LanServiceStack<'a, MAX_P
                 u64::MAX
             };
         }
+        let igmp_next = match (self.auto_ip.active_ip(), self.igmp.as_ref()) {
+            (Some(_), Some(igmp)) => match igmp.next_action_ms() {
+                Some(due) => due as u64,
+                None => u64::MAX,
+            },
+            _ => u64::MAX,
+        };
         let beacon_next = match (self.auto_ip.active_ip(), self.beacon_tx.as_ref()) {
             (Some(_), Some(beacon)) if beacon.is_enabled() && beacon.has_payload() => {
                 match beacon.next_due_ms() {
@@ -489,7 +560,7 @@ impl<'a, const MAX_PEERS: usize, const MAX_ARP: usize> LanServiceStack<'a, MAX_P
                 self.auto_ip.next_action_ms(),
                 self.discovery.next_action_ms(),
             ),
-            beacon_next,
+            earliest_ms(igmp_next, beacon_next),
         )
     }
 
@@ -605,6 +676,25 @@ impl<'a, const MAX_PEERS: usize, const MAX_ARP: usize> LanServiceStack<'a, MAX_P
         self.acl.is_some()
     }
 
+    /// Returns a shared reference to the active [`IgmpV2Client`], if installed.
+    pub const fn igmp(&self) -> Option<&IgmpV2Client> {
+        self.igmp.as_ref()
+    }
+
+    /// Returns a mutable reference to the active [`IgmpV2Client`], if installed.
+    pub fn igmp_mut(&mut self) -> Option<&mut IgmpV2Client> {
+        self.igmp.as_mut()
+    }
+
+    /// Returns a snapshot of the active IGMPv2 statistics, or [`IgmpStats::zero`] when no
+    /// [`IgmpV2Client`] is installed.
+    pub const fn igmp_stats(&self) -> IgmpStats {
+        match &self.igmp {
+            Some(igmp) => igmp.stats(),
+            None => IgmpStats::zero(),
+        }
+    }
+
     /// Returns a shared reference to the active [`UdpBroadcastBeacon`] emitter, if installed.
     pub const fn beacon_tx(&self) -> Option<&UdpBroadcastBeacon> {
         self.beacon_tx.as_ref()
@@ -672,7 +762,12 @@ impl<'a, const MAX_PEERS: usize, const MAX_ARP: usize> LanServiceStack<'a, MAX_P
             return;
         }
         match active {
-            Some(ip) => self.discovery.on_ipv4_ready(ip, now_ms),
+            Some(ip) => {
+                self.discovery.on_ipv4_ready(ip, now_ms);
+                if let Some(igmp) = self.igmp.as_mut() {
+                    igmp.schedule_rejoin_all(now_ms as u32);
+                }
+            }
             None => self.discovery.on_link_down(now_ms),
         }
     }
@@ -1798,5 +1893,171 @@ mod tests {
         assert_eq!(stack.beacon_rx(), None);
         assert_eq!(stack.beacon_tx_stats(), BeaconTxStats::zero());
         assert_eq!(stack.beacon_rx_stats(), BeaconRxStats::zero());
+    }
+
+    #[test]
+    fn igmpv2_dhcp_rejoin_priority_before_multicast_beacon_query_and_leave() {
+        use crate::igmp::{
+            IGMP_ALL_ROUTERS_GROUP, IGMP_FRAME_LEN, IGMP_MSG_LEAVE, IGMP_MSG_V2_REPORT,
+            build_igmpv2_query_frame, parse_igmpv2_frame,
+        };
+
+        const MCAST_GROUP: Ipv4Addr = Ipv4Addr::new(239, 255, 42, 99);
+        const BEACON_PORT: u16 = 5_851;
+        const SVC: MdnsServiceConfig<'static> =
+            MdnsServiceConfig::new("node-igmp", "_http._tcp", 80, Ipv4Addr::UNSPECIFIED)
+                .with_ttl(60);
+        const CONST_STACK: LanServiceStack<'static> = LanServiceStack::new(DEV_MAC, SVC)
+            .with_igmp(IgmpV2Client::new().with_unsolicited_delay_ms(500))
+            .with_beacon_tx(UdpBroadcastBeacon::multicast(
+                DEV_MAC,
+                Ipv4Addr::UNSPECIFIED,
+                MCAST_GROUP,
+                BEACON_PORT,
+                1_000,
+            ));
+        const HAS_IGMP: bool = CONST_STACK.igmp().is_some();
+        const INIT_IGMP_STATS: IgmpStats = CONST_STACK.igmp_stats();
+
+        let has_igmp = HAS_IGMP;
+        let init_igmp_stats = INIT_IGMP_STATS;
+        assert!(has_igmp);
+        assert_eq!(init_igmp_stats, IgmpStats::zero());
+
+        // Bare stack without IGMP fails closed on join and returns false on leave.
+        let mut bare: LanServiceStack<'_, 4, 8> = LanServiceStack::new(DEV_MAC, SVC);
+        assert_eq!(bare.igmp(), None);
+        assert_eq!(bare.igmp_mut(), None);
+        assert_eq!(bare.igmp_stats(), IgmpStats::zero());
+        assert_eq!(
+            bare.join_multicast_group(MCAST_GROUP, 1_000),
+            Err(Status::NOT_SUPPORTED)
+        );
+        assert!(!bare.leave_multicast_group(MCAST_GROUP));
+
+        let mut acl = NetAclFilter::lan_only();
+        acl.allow_udp_port(DHCPV4_CLIENT_PORT).unwrap();
+        let mut stack = CONST_STACK.with_acl(acl);
+        stack
+            .beacon_tx_mut()
+            .unwrap()
+            .set_payload(b"BCN1-mcast")
+            .unwrap();
+
+        // Join the multicast group before link-up; DHCP acquisition will schedule rejoin_all.
+        assert_eq!(stack.join_multicast_group(MCAST_GROUP, 100), Ok(true));
+        assert_eq!(stack.igmp_stats().active_groups, 1);
+
+        let server_cfg = server_offer_cfg(3_600);
+        let mut tx_buf = [0u8; 512];
+        let mut rx_buf = [0u8; 128];
+
+        // Link up and complete DHCP handshake at t=1_020.
+        let discover_len = stack.on_link_change(true, 1_000, &mut tx_buf).unwrap();
+        assert_eq!(stack.poll_tx(1_010, &mut tx_buf), Ok(None));
+        assert_eq!(stack.igmp_stats().reports_sent, 0);
+
+        complete_dhcp_handshake(&mut stack, &server_cfg, 1_020, &tx_buf[..discover_len]);
+        assert_eq!(stack.active_ip(), Some(OFFERED_IP));
+
+        // Drain Priority 3 mDNS startup announcement and PTR browse query.
+        let ann_len = stack.poll_tx(1_050, &mut tx_buf).unwrap().unwrap();
+        assert_eq!(
+            parse_eth_ipv4_udp(&tx_buf[..ann_len]).unwrap().udp.dst_port,
+            MDNS_PORT
+        );
+        let ptr_len = stack.poll_tx(1_050, &mut tx_buf).unwrap().unwrap();
+        assert_eq!(
+            parse_eth_ipv4_udp(&tx_buf[..ptr_len]).unwrap().udp.dst_port,
+            MDNS_PORT
+        );
+
+        // Priority 4: IGMPv2 Membership Report emits BEFORE Priority 5 multicast UDP beacon!
+        let rpt1_len = stack.poll_tx(1_050, &mut tx_buf).unwrap().unwrap();
+        assert_eq!(rpt1_len, IGMP_FRAME_LEN);
+        let rpt1 = parse_igmpv2_frame(&tx_buf[..rpt1_len]).unwrap();
+        assert_eq!(rpt1.msg_type, IGMP_MSG_V2_REPORT);
+        assert_eq!(rpt1.src_ip, OFFERED_IP);
+        assert_eq!(rpt1.dst_ip, MCAST_GROUP);
+        assert_eq!(rpt1.group_ip, MCAST_GROUP);
+        assert_eq!(stack.igmp_stats().reports_sent, 1);
+        assert_eq!(stack.beacon_tx_stats().frames_sent, 0);
+
+        // Priority 5: Next poll emits the multicast UDP beacon.
+        let bcn_len = stack.poll_tx(1_050, &mut tx_buf).unwrap().unwrap();
+        let parsed_bcn = parse_eth_ipv4_udp(&tx_buf[..bcn_len]).unwrap();
+        assert_eq!(parsed_bcn.ipv4.dst_ip, MCAST_GROUP);
+        assert_eq!(parsed_bcn.udp.dst_port, BEACON_PORT);
+        assert_eq!(parsed_bcn.payload, b"BCN1-mcast");
+        assert_eq!(stack.beacon_tx_stats().frames_sent, 1);
+
+        // Second unsolicited IGMPv2 report fires at 1_050 + 500 = 1_550.
+        assert_eq!(stack.next_action_ms(), 1_550);
+        let rpt2_len = stack.poll_tx(1_550, &mut tx_buf).unwrap().unwrap();
+        let rpt2 = parse_igmpv2_frame(&tx_buf[..rpt2_len]).unwrap();
+        assert_eq!(rpt2.msg_type, IGMP_MSG_V2_REPORT);
+        assert_eq!(rpt2.group_ip, MCAST_GROUP);
+        assert_eq!(stack.igmp_stats().reports_sent, 2);
+
+        // Switch General Query from LAN router is consumed by IGMP and schedules a report reply.
+        let gq_len = build_igmpv2_query_frame(
+            SERVER_MAC,
+            SERVER_IP,
+            Ipv4Addr::UNSPECIFIED,
+            4,
+            0x30,
+            &mut rx_buf,
+        )
+        .unwrap();
+        assert_eq!(
+            stack.handle_ethernet_frame(&rx_buf[..gq_len], 1_600, 0, &mut tx_buf),
+            LanStackAction::None
+        );
+        assert_eq!(stack.igmp_stats().queries_received, 1);
+
+        // Public-IP IGMP query is blocked by ACL before reaching IGMP.
+        let pub_gq_len = build_igmpv2_query_frame(
+            PEER_MAC,
+            Ipv4Addr::new(198, 51, 100, 5),
+            Ipv4Addr::UNSPECIFIED,
+            4,
+            0x31,
+            &mut rx_buf,
+        )
+        .unwrap();
+        assert_eq!(
+            stack.handle_ethernet_frame(&rx_buf[..pub_gq_len], 1_610, 0, &mut tx_buf),
+            LanStackAction::None
+        );
+        assert_eq!(stack.igmp_stats().queries_received, 1);
+        assert_eq!(stack.acl_stats().denied_ip, 1);
+
+        // Advance past Max Response Time (1_600 + 400 = 2_000, before next mDNS/beacon at 2_050):
+        // IGMP emits report response cleanly.
+        let q_rpt_len = stack.poll_tx(1_850, &mut tx_buf).unwrap().unwrap();
+        let q_rpt = parse_igmpv2_frame(&tx_buf[..q_rpt_len]).unwrap();
+        assert_eq!(q_rpt.msg_type, IGMP_MSG_V2_REPORT);
+        assert_eq!(q_rpt.group_ip, MCAST_GROUP);
+        assert_eq!(stack.igmp_stats().reports_sent, 3);
+
+        // leave_multicast_group queues Leave Group (next_action_ms == 0) emitted to 224.0.0.2.
+        assert!(stack.leave_multicast_group(MCAST_GROUP));
+        assert_eq!(stack.igmp_stats().active_groups, 0);
+        assert_eq!(stack.next_action_ms(), 0);
+        let leave_len = stack.poll_tx(1_860, &mut tx_buf).unwrap().unwrap();
+        let leave_msg = parse_igmpv2_frame(&tx_buf[..leave_len]).unwrap();
+        assert_eq!(leave_msg.msg_type, IGMP_MSG_LEAVE);
+        assert_eq!(leave_msg.src_ip, OFFERED_IP);
+        assert_eq!(leave_msg.dst_ip, IGMP_ALL_ROUTERS_GROUP);
+        assert_eq!(leave_msg.group_ip, MCAST_GROUP);
+        assert_eq!(stack.igmp_stats().leaves_sent, 1);
+
+        // set_igmp / clear_igmp runtime management.
+        stack.set_igmp(Some(IgmpV2Client::new()));
+        assert!(stack.igmp().is_some());
+        assert!(stack.igmp_mut().is_some());
+        stack.clear_igmp();
+        assert_eq!(stack.igmp(), None);
+        assert_eq!(stack.igmp_stats(), IgmpStats::zero());
     }
 }

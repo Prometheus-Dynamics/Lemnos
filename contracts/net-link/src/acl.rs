@@ -10,6 +10,7 @@ use crate::frame::{
     ETHERNET_HEADER_LEN, ETHERTYPE_IPV4, IP_PROTO_UDP, IPV4_MIN_HEADER_LEN, UDP_HEADER_LEN,
 };
 use crate::icmp::{ICMPV4_HEADER_LEN, IP_PROTO_ICMPV4, verify_internet_checksum};
+use crate::igmp::{IGMP_PACKET_LEN, IP_PROTO_IGMP};
 use crate::link_local::{ARP_PACKET_LEN, ETHERTYPE_ARP};
 use lemnos_core::{Result, Status};
 
@@ -123,6 +124,8 @@ pub enum AclProto {
     Any,
     /// Match ICMPv4 (`IP_PROTO_ICMPV4`).
     Icmp,
+    /// Match IGMP (`IP_PROTO_IGMP`).
+    Igmp,
     /// Match TCP (`IP_PROTO_TCP`).
     Tcp,
     /// Match UDP (`IP_PROTO_UDP`).
@@ -135,6 +138,7 @@ impl AclProto {
         match self {
             Self::Any => true,
             Self::Icmp => ip_proto == IP_PROTO_ICMPV4,
+            Self::Igmp => ip_proto == IP_PROTO_IGMP,
             Self::Tcp => ip_proto == IP_PROTO_TCP,
             Self::Udp => ip_proto == IP_PROTO_UDP,
         }
@@ -259,7 +263,8 @@ pub struct PortAllowEntry {
 ///    otherwise.
 /// 2. Private-LAN gate: when enabled, any source IPv4 outside RFC 1918, RFC 3927 link-local,
 ///    and RFC 1122 loopback is denied with [`AclDecision::DenyIp`].
-/// 3. ICMPv4 policy: when `allow_icmp` is enabled, ICMPv4 packets are allowed.
+/// 3. ICMPv4/IGMP policy: when `allow_icmp` is enabled, ICMPv4 packets are allowed; when
+///    `allow_igmp` is enabled, IGMP packets are allowed.
 /// 4. TCP/UDP port allowlist: when enabled, TCP and UDP packets must match an entry in the
 ///    allowlist or are denied with [`AclDecision::DenyPort`].
 /// 5. Fallback to `default_action` ([`AclAction::Deny`] yields [`AclDecision::DenyIp`]).
@@ -274,11 +279,12 @@ pub struct NetAclFilter<const MAX_RULES: usize = DEFAULT_ACL_MAX_RULES> {
     require_private_or_link_local: bool,
     allow_arp: bool,
     allow_icmp: bool,
+    allow_igmp: bool,
     stats: AclStats,
 }
 
 impl<const MAX_RULES: usize> NetAclFilter<MAX_RULES> {
-    /// Creates a fail-closed filter with default deny, ARP allowed, and ICMP disabled.
+    /// Creates a fail-closed filter with default deny, ARP allowed, and ICMP/IGMP disabled.
     ///
     /// No explicit rules or port allowlist entries are installed, and the private-LAN gate is
     /// disabled until enabled via [`Self::with_private_lan_only`].
@@ -293,15 +299,16 @@ impl<const MAX_RULES: usize> NetAclFilter<MAX_RULES> {
             require_private_or_link_local: false,
             allow_arp: true,
             allow_icmp: false,
+            allow_igmp: false,
             stats: AclStats::zero(),
         }
     }
 
     /// Creates a fail-closed private-LAN filter.
     ///
-    /// Permits ARP and private-LAN ICMPv4, denies non-private/non-link-local/non-loopback source
-    /// IPv4 addresses with [`AclDecision::DenyIp`], enforces the TCP/UDP port allowlist (denying
-    /// all TCP/UDP ports with [`AclDecision::DenyPort`] until explicitly allowed via
+    /// Permits ARP and private-LAN ICMPv4/IGMP, denies non-private/non-link-local/non-loopback
+    /// source IPv4 addresses with [`AclDecision::DenyIp`], enforces the TCP/UDP port allowlist
+    /// (denying all TCP/UDP ports with [`AclDecision::DenyPort`] until explicitly allowed via
     /// [`Self::allow_udp_port`] or [`Self::allow_tcp_port`]), and denies other IPv4 protocols
     /// with [`AclDecision::DenyIp`].
     pub const fn lan_only() -> Self {
@@ -315,6 +322,7 @@ impl<const MAX_RULES: usize> NetAclFilter<MAX_RULES> {
             require_private_or_link_local: true,
             allow_arp: true,
             allow_icmp: true,
+            allow_igmp: true,
             stats: AclStats::zero(),
         }
     }
@@ -340,6 +348,12 @@ impl<const MAX_RULES: usize> NetAclFilter<MAX_RULES> {
     /// Sets whether ICMPv4 packets passing earlier checks are permitted.
     pub const fn with_allow_icmp(mut self, allow: bool) -> Self {
         self.allow_icmp = allow;
+        self
+    }
+
+    /// Sets whether IGMP packets passing earlier checks are permitted.
+    pub const fn with_allow_igmp(mut self, allow: bool) -> Self {
+        self.allow_igmp = allow;
         self
     }
 
@@ -494,6 +508,10 @@ impl<const MAX_RULES: usize> NetAclFilter<MAX_RULES> {
             return self.record(AclDecision::Allow);
         }
 
+        if ip_proto == IP_PROTO_IGMP && self.allow_igmp {
+            return self.record(AclDecision::Allow);
+        }
+
         if (ip_proto == IP_PROTO_UDP || ip_proto == IP_PROTO_TCP) && self.enforce_port_allowlist {
             let decision = if self.is_port_allowed(ip_proto, dst_port) {
                 AclDecision::Allow
@@ -590,6 +608,12 @@ impl<const MAX_RULES: usize> NetAclFilter<MAX_RULES> {
                     }
                     IP_PROTO_ICMPV4 => {
                         if l4.len() < ICMPV4_HEADER_LEN {
+                            return self.record(AclDecision::DenyMalformed);
+                        }
+                        None
+                    }
+                    IP_PROTO_IGMP => {
+                        if l4.len() < IGMP_PACKET_LEN {
                             return self.record(AclDecision::DenyMalformed);
                         }
                         None
@@ -1320,5 +1344,40 @@ mod tests {
         assert!(!icmp_only.is_allowed(&udp_ok[..udp_ok_len]));
         assert_eq!(icmp_only.stats().allowed, 1);
         assert_eq!(icmp_only.stats().denied_ip, 1);
+
+        // IGMP toggle and explicit AclProto::Igmp rule + truncated IGMP malformed check.
+        assert!(AclProto::Igmp.matches_ip_proto(IP_PROTO_IGMP));
+        assert!(!AclProto::Igmp.matches_ip_proto(IP_PROTO_ICMPV4));
+        let mut igmp_toggle: NetAclFilter = NetAclFilter::lan_only().with_allow_igmp(false);
+        assert_eq!(
+            igmp_toggle.evaluate_ipv4(lan, IP_PROTO_IGMP, None),
+            AclDecision::DenyIp
+        );
+        let mut igmp_lan: NetAclFilter = NetAclFilter::lan_only();
+        assert_eq!(
+            igmp_lan.evaluate_ipv4(lan, IP_PROTO_IGMP, None),
+            AclDecision::Allow
+        );
+        assert_eq!(
+            igmp_lan.evaluate_ipv4(pub_ip, IP_PROTO_IGMP, None),
+            AclDecision::DenyIp
+        );
+        let mut trunc_igmp = [0u8; 64];
+        let trunc_len = build_eth_ipv4_packet(
+            SRC_MAC,
+            DST_MAC,
+            lan,
+            DST_IP,
+            IP_PROTO_IGMP,
+            1,
+            0x0030,
+            &[0x11, 0x00, 0x00, 0x00],
+            &mut trunc_igmp,
+        )
+        .unwrap();
+        assert_eq!(
+            igmp_lan.evaluate_ethernet_frame(&trunc_igmp[..trunc_len]),
+            AclDecision::DenyMalformed
+        );
     }
 }

@@ -17,6 +17,7 @@ pub mod dns_client;
 pub mod frame;
 pub mod icmp;
 pub mod icmp_ping;
+pub mod igmp;
 pub mod lan_discovery;
 pub mod lan_stack;
 pub mod link_local;
@@ -74,6 +75,13 @@ pub use icmp::{
 pub use icmp_ping::{
     DEFAULT_PING_MAX_INFLIGHT, DEFAULT_PING_PAYLOAD_LEN, DEFAULT_PING_TIMEOUT_US, IcmpPingClient,
     PING_ECHO_FRAME_LEN, PingInflightEntry, PingReply, PingStats,
+};
+pub use igmp::{
+    DEFAULT_IGMP_MAX_GROUPS, DEFAULT_IGMP_UNSOLICITED_DELAY_MS, IGMP_ALL_ROUTERS_GROUP,
+    IGMP_ALL_SYSTEMS_GROUP, IGMP_FRAME_LEN, IGMP_IPV4_HEADER_LEN, IGMP_MSG_LEAVE, IGMP_MSG_QUERY,
+    IGMP_MSG_V2_REPORT, IGMP_PACKET_LEN, IP_PROTO_IGMP, IPV4_ROUTER_ALERT_OPTION, IgmpRxEvent,
+    IgmpStats, IgmpV2Client, IgmpV2Message, build_igmpv2_leave_frame, build_igmpv2_query_frame,
+    build_igmpv2_report_frame, is_joinable_multicast_group, parse_igmpv2_frame,
 };
 pub use lan_discovery::{DiscoveryRxEvent, DiscoveryTxKind, LanDiscoveryService};
 pub use lan_stack::{DEFAULT_LAN_STACK_MAX_PEERS, LanServiceStack, LanStackAction};

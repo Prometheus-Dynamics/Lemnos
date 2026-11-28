@@ -8,26 +8,29 @@ use lemnos_contract_net_link::{
     DEFAULT_ACL_MAX_RULES, DEFAULT_ARP_CACHE_MAX_ENTRIES, DEFAULT_ARP_CACHE_TTL_MS,
     DEFAULT_BEACON_INTERVAL_MS, DEFAULT_BEACON_TTL, DEFAULT_DNS_CACHE_MAX_ENTRIES,
     DEFAULT_DNS_CLIENT_PORT, DEFAULT_DNS_TIMEOUT_MS, DEFAULT_HOSTNAME_PREFIX,
-    DEFAULT_LAN_STACK_MAX_PEERS, DEFAULT_PING_MAX_INFLIGHT, DEFAULT_PING_PAYLOAD_LEN,
-    DEFAULT_PING_TIMEOUT_US, DEFAULT_SNTP_CLIENT_PORT, DEFAULT_SNTP_TIMEOUT_US,
-    DEFAULT_SYSLOG_BURST, DEFAULT_SYSLOG_REFILL_INTERVAL_MS, DEFAULT_SYSLOG_SRC_PORT,
-    DEFAULT_TELEMETRY_BURST, DEFAULT_TELEMETRY_REFILL_INTERVAL_MS,
-    DEFAULT_TELEMETRY_RX_MAX_STREAMS, DHCPV4_CLIENT_MAX_DISCOVER_ATTEMPTS, DHCPV4_CLIENT_PORT,
-    DHCPV4_HEADER_LEN, DHCPV4_MAGIC_COOKIE, DHCPV4_MIN_REPLY_LEN, DHCPV4_SERVER_PORT,
-    DNS_CACHE_MAX_HOST_LEN, DNS_CACHE_MAX_TTL_SECS, DNS_CLASS_IN, DNS_HEADER_LEN,
-    DNS_MAX_QUERY_FRAME_LEN, DNS_TYPE_A, DNS_TYPE_PTR, DNS_UDP_PORT, Dhcpv4ClientState,
-    Dhcpv4ClientStateMachine, Dhcpv4Lease, Dhcpv4MessageType, Dhcpv4OfferConfig, Dhcpv4ReplyInfo,
-    DiscoveryRxEvent, DiscoveryTxKind, DnsAQueryClient, DnsARecord, DnsCache, DnsCacheEntry,
-    DnsCacheStats, DnsClientStats, ETH_IPV4_UDP_HEADER_LEN, ETHERNET_HEADER_LEN, ETHERTYPE_ARP,
-    ETHERTYPE_IPV4, EthernetHeader, HostLeaseState, ICMPV4_HEADER_LEN, ICMPV4_TYPE_ECHO_REPLY,
-    ICMPV4_TYPE_ECHO_REQUEST, IP_PROTO_ICMPV4, IP_PROTO_TCP, IP_PROTO_UDP, IPV4_DEFAULT_TTL,
-    IPV4_MIN_HEADER_LEN, IcmpPingClient, Icmpv4EchoInfo, Ipv4Addr, Ipv4Cidr, Ipv4Config,
-    Ipv4Header, LanDiscoveryService, LanServiceStack, LanStackAction, LinkFlapStats,
-    LinkLocalFallback, LinkLocalState, LinkLocalStateMachine, LinkState, LinkTransport,
-    MDNS_ANNOUNCE_BURST_INTERVALS_MS, MDNS_ANNOUNCE_INITIAL_DELAY_MS, MDNS_CLASS_QU_BIT,
-    MDNS_DEFAULT_REFRESH_INTERVAL_MS, MDNS_DEFAULT_TTL_SECS, MDNS_HEADER_LEN,
-    MDNS_MAX_KNOWN_ANSWERS, MDNS_MULTICAST_IPV4, MDNS_PEER_MAX_HOST_LEN,
-    MDNS_PEER_MAX_TXT_SUMMARY_LEN, MDNS_PORT, MDNS_QUERY_BASE_INTERVAL_MS,
+    DEFAULT_IGMP_MAX_GROUPS, DEFAULT_IGMP_UNSOLICITED_DELAY_MS, DEFAULT_LAN_STACK_MAX_PEERS,
+    DEFAULT_PING_MAX_INFLIGHT, DEFAULT_PING_PAYLOAD_LEN, DEFAULT_PING_TIMEOUT_US,
+    DEFAULT_SNTP_CLIENT_PORT, DEFAULT_SNTP_TIMEOUT_US, DEFAULT_SYSLOG_BURST,
+    DEFAULT_SYSLOG_REFILL_INTERVAL_MS, DEFAULT_SYSLOG_SRC_PORT, DEFAULT_TELEMETRY_BURST,
+    DEFAULT_TELEMETRY_REFILL_INTERVAL_MS, DEFAULT_TELEMETRY_RX_MAX_STREAMS,
+    DHCPV4_CLIENT_MAX_DISCOVER_ATTEMPTS, DHCPV4_CLIENT_PORT, DHCPV4_HEADER_LEN,
+    DHCPV4_MAGIC_COOKIE, DHCPV4_MIN_REPLY_LEN, DHCPV4_SERVER_PORT, DNS_CACHE_MAX_HOST_LEN,
+    DNS_CACHE_MAX_TTL_SECS, DNS_CLASS_IN, DNS_HEADER_LEN, DNS_MAX_QUERY_FRAME_LEN, DNS_TYPE_A,
+    DNS_TYPE_PTR, DNS_UDP_PORT, Dhcpv4ClientState, Dhcpv4ClientStateMachine, Dhcpv4Lease,
+    Dhcpv4MessageType, Dhcpv4OfferConfig, Dhcpv4ReplyInfo, DiscoveryRxEvent, DiscoveryTxKind,
+    DnsAQueryClient, DnsARecord, DnsCache, DnsCacheEntry, DnsCacheStats, DnsClientStats,
+    ETH_IPV4_UDP_HEADER_LEN, ETHERNET_HEADER_LEN, ETHERTYPE_ARP, ETHERTYPE_IPV4, EthernetHeader,
+    HostLeaseState, ICMPV4_HEADER_LEN, ICMPV4_TYPE_ECHO_REPLY, ICMPV4_TYPE_ECHO_REQUEST,
+    IGMP_ALL_ROUTERS_GROUP, IGMP_ALL_SYSTEMS_GROUP, IGMP_FRAME_LEN, IGMP_IPV4_HEADER_LEN,
+    IGMP_MSG_LEAVE, IGMP_MSG_QUERY, IGMP_MSG_V2_REPORT, IGMP_PACKET_LEN, IP_PROTO_ICMPV4,
+    IP_PROTO_IGMP, IP_PROTO_TCP, IP_PROTO_UDP, IPV4_DEFAULT_TTL, IPV4_MIN_HEADER_LEN,
+    IPV4_ROUTER_ALERT_OPTION, IcmpPingClient, Icmpv4EchoInfo, IgmpRxEvent, IgmpStats, IgmpV2Client,
+    IgmpV2Message, Ipv4Addr, Ipv4Cidr, Ipv4Config, Ipv4Header, LanDiscoveryService,
+    LanServiceStack, LanStackAction, LinkFlapStats, LinkLocalFallback, LinkLocalState,
+    LinkLocalStateMachine, LinkState, LinkTransport, MDNS_ANNOUNCE_BURST_INTERVALS_MS,
+    MDNS_ANNOUNCE_INITIAL_DELAY_MS, MDNS_CLASS_QU_BIT, MDNS_DEFAULT_REFRESH_INTERVAL_MS,
+    MDNS_DEFAULT_TTL_SECS, MDNS_HEADER_LEN, MDNS_MAX_KNOWN_ANSWERS, MDNS_MULTICAST_IPV4,
+    MDNS_PEER_MAX_HOST_LEN, MDNS_PEER_MAX_TXT_SUMMARY_LEN, MDNS_PORT, MDNS_QUERY_BASE_INTERVAL_MS,
     MDNS_QUERY_MAX_INTERVAL_MS, METRIC_ARP_NEIGHBORS, METRIC_DISCOVERY_PEERS, METRIC_LINK_FLAPS,
     METRIC_LINK_HEALTH_PERMILLE, MacAddr, MdnsAnnouncePhase, MdnsAnnounceScheduler, MdnsPeer,
     MdnsPeerCache, MdnsQueryScheduler, MdnsServiceConfig, MdnsTxKind,
@@ -45,15 +48,17 @@ use lemnos_contract_net_link::{
     UdpSyslogEmitter, UdpTelemetryEmitter, UdpTelemetryHeader, UdpTelemetryReceiver,
     UdpTelemetrySeq, UdpTelemetryStats, UsbNcmAutoLink, UsbNcmIdentity, build_a_query_frame,
     build_arp_request_frame, build_eth_arp_frame, build_eth_ipv4_packet, build_eth_ipv4_udp,
+    build_igmpv2_leave_frame, build_igmpv2_query_frame, build_igmpv2_report_frame,
     build_mdns_announcement, build_mdns_goodbye, build_mdns_ptr_query, build_syslog_frame,
     build_syslog_frame_with_format, build_udp_beacon_frame, build_udp_datagram_frame,
     build_udp_datagram_frame_with_id, crc32c, crc32c_update, encode_syslog_payload,
     handle_arp_for_ipv4, handle_dhcpv4_request, handle_icmpv4_echo_request,
     handle_icmpv4_echo_request_in_place, handle_mdns_query, handle_sntp_client_request,
     internet_checksum, ipv4_multicast_mac, is_ipv4_link_local, is_ipv4_multicast,
-    is_link_local_ipv4, is_loopback_ipv4, is_private_or_link_local, is_rfc1918,
-    multicast_mac_for_ipv4, parse_eth_ipv4_udp, parse_sntp_server_reply, parse_udp_beacon_frame,
-    subnet_broadcast_ipv4, verify_internet_checksum,
+    is_joinable_multicast_group, is_link_local_ipv4, is_loopback_ipv4, is_private_or_link_local,
+    is_rfc1918, multicast_mac_for_ipv4, parse_eth_ipv4_udp, parse_igmpv2_frame,
+    parse_sntp_server_reply, parse_udp_beacon_frame, subnet_broadcast_ipv4,
+    verify_internet_checksum,
 };
 use lemnos_measure::test_alloc::{Counting, allocations};
 
@@ -5075,4 +5080,250 @@ fn steady_state_udp_beacon_rx_and_lan_stack_allocate_nothing() {
     assert_eq!(out.stack_rx_stats.last_rx_ms, 1_060);
     assert_eq!(out.stack_rx_stats.last_src_ip, offered_ip);
     assert_eq!(out.acl_stats.denied_ip, 1);
+}
+
+#[test]
+fn steady_state_igmpv2_and_lan_stack_allocate_nothing() {
+    struct Outcome {
+        direct_report: IgmpV2Message,
+        direct_leave: IgmpV2Message,
+        direct_query: IgmpV2Message,
+        client_stats: IgmpStats,
+        suppressed_event: IgmpRxEvent,
+        stack_igmp_stats: IgmpStats,
+        stack_beacon_stats: BeaconTxStats,
+    }
+
+    let dev_mac = MacAddr::new([0x02, 0x11, 0x22, 0x33, 0x44, 0x55]);
+    let router_mac = MacAddr::new([0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0x01]);
+    let peer_mac = MacAddr::new([0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0x02]);
+    let router_ip = Ipv4Addr::new(192, 168, 50, 1);
+    let offered_ip = Ipv4Addr::new(192, 168, 50, 42);
+    let peer_ip = Ipv4Addr::new(192, 168, 50, 77);
+    let subnet_mask = Ipv4Addr::new(255, 255, 255, 0);
+    let mcast_group = Ipv4Addr::new(239, 255, 42, 99);
+    let server_cfg =
+        Dhcpv4OfferConfig::new(router_ip, offered_ip, subnet_mask, Some(router_ip), 3_600);
+    let server_udp_params = UdpFrameParams::new(
+        router_mac,
+        MacAddr::BROADCAST,
+        router_ip,
+        Ipv4Addr::BROADCAST,
+        DHCPV4_SERVER_PORT,
+        DHCPV4_CLIENT_PORT,
+    );
+
+    let mut report_buf = [0u8; 64];
+    let mut leave_buf = [0u8; 64];
+    let mut query_buf = [0u8; 64];
+    let mut peer_report_buf = [0u8; 64];
+    let mut tx_buf = [0u8; 512];
+    let mut server_buf = [0u8; 512];
+    let mut dhcp_reply = [0u8; DHCPV4_MIN_REPLY_LEN];
+
+    let (res, allocs) = allocations(|| -> Result<Outcome> {
+        if !is_joinable_multicast_group(mcast_group)
+            || is_joinable_multicast_group(IGMP_ALL_SYSTEMS_GROUP)
+        {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+
+        // 1. Standalone wire codecs (Report, Leave, General Query).
+        let rpt_len =
+            build_igmpv2_report_frame(dev_mac, offered_ip, mcast_group, 1, &mut report_buf)?;
+        if rpt_len != IGMP_FRAME_LEN
+            || rpt_len != ETHERNET_HEADER_LEN + IGMP_IPV4_HEADER_LEN + IGMP_PACKET_LEN
+            || report_buf[23] != IP_PROTO_IGMP
+            || report_buf[34..38] != IPV4_ROUTER_ALERT_OPTION
+        {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+        let direct_report = parse_igmpv2_frame(&report_buf[..rpt_len])?;
+
+        let leave_len =
+            build_igmpv2_leave_frame(dev_mac, offered_ip, mcast_group, 2, &mut leave_buf)?;
+        let direct_leave = parse_igmpv2_frame(&leave_buf[..leave_len])?;
+
+        let query_len = build_igmpv2_query_frame(
+            router_mac,
+            router_ip,
+            Ipv4Addr::UNSPECIFIED,
+            4,
+            3,
+            &mut query_buf,
+        )?;
+        let direct_query = parse_igmpv2_frame(&query_buf[..query_len])?;
+
+        let peer_rpt_len =
+            build_igmpv2_report_frame(peer_mac, peer_ip, mcast_group, 4, &mut peer_report_buf)?;
+
+        // 2. Standalone IgmpV2Client join, unsolicited reports, General Query, peer suppression, Leave.
+        let mut client: IgmpV2Client<DEFAULT_IGMP_MAX_GROUPS> =
+            IgmpV2Client::new().with_unsolicited_delay_ms(DEFAULT_IGMP_UNSOLICITED_DELAY_MS);
+        let _ = client.join_group(mcast_group, 1_000)?;
+        let _ = client
+            .poll_tx(dev_mac, offered_ip, 1_000, &mut tx_buf)?
+            .ok_or(Status::FAILED_PRECONDITION)?;
+        let _ = client
+            .poll_tx(dev_mac, offered_ip, 2_000, &mut tx_buf)?
+            .ok_or(Status::FAILED_PRECONDITION)?;
+        let _ = client.handle_ethernet_frame(&query_buf[..query_len], Some(offered_ip), 3_000);
+        let suppressed_event =
+            client.handle_ethernet_frame(&peer_report_buf[..peer_rpt_len], Some(offered_ip), 3_010);
+        if !client.leave_group(mcast_group) {
+            return Err(Status::NOT_FOUND);
+        }
+        let _ = client
+            .poll_tx(dev_mac, offered_ip, 3_020, &mut tx_buf)?
+            .ok_or(Status::FAILED_PRECONDITION)?;
+
+        // 3. LanServiceStack end-to-end: DHCP -> IGMP report before multicast beacon -> query -> Leave.
+        let svc = MdnsServiceConfig::new("node-igmp", "_http._tcp", 80, Ipv4Addr::UNSPECIFIED)
+            .with_ttl(60);
+        let mut acl = NetAclFilter::lan_only();
+        acl.allow_udp_port(DHCPV4_CLIENT_PORT)?;
+
+        let mut stack: LanServiceStack<'_, 4, 8> = LanServiceStack::new(dev_mac, svc)
+            .with_acl(acl)
+            .with_igmp(IgmpV2Client::new().with_unsolicited_delay_ms(500))
+            .with_beacon_tx(UdpBroadcastBeacon::multicast(
+                dev_mac,
+                Ipv4Addr::UNSPECIFIED,
+                mcast_group,
+                5_851,
+                1_000,
+            ));
+        stack
+            .beacon_tx_mut()
+            .ok_or(Status::NOT_FOUND)?
+            .set_payload(b"BCN1-zero")?;
+        let _ = stack.join_multicast_group(mcast_group, 100)?;
+
+        let discover_len = stack.on_link_change(true, 1_000, &mut tx_buf)?;
+        let discover_parsed = parse_eth_ipv4_udp(&tx_buf[..discover_len])?;
+        let offer_info =
+            handle_dhcpv4_request(&server_cfg, discover_parsed.payload, &mut dhcp_reply)?;
+        let offer_len = build_eth_ipv4_udp(
+            &server_udp_params,
+            &dhcp_reply[..offer_info.reply_len],
+            &mut server_buf,
+        )?;
+        let LanStackAction::SendFrame(req_len) =
+            stack.handle_ethernet_frame(&server_buf[..offer_len], 1_020, 0, &mut tx_buf)
+        else {
+            return Err(Status::INVALID_ARGUMENT);
+        };
+        let req_parsed = parse_eth_ipv4_udp(&tx_buf[..req_len])?;
+        let ack_info = handle_dhcpv4_request(&server_cfg, req_parsed.payload, &mut dhcp_reply)?;
+        let ack_len = build_eth_ipv4_udp(
+            &server_udp_params,
+            &dhcp_reply[..ack_info.reply_len],
+            &mut server_buf,
+        )?;
+        if stack.handle_ethernet_frame(&server_buf[..ack_len], 1_030, 0, &mut tx_buf)
+            != LanStackAction::None
+        {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+
+        // Drain mDNS announcement + PTR query.
+        let _ = stack.poll_tx(1_050, &mut tx_buf)?;
+        let _ = stack.poll_tx(1_050, &mut tx_buf)?;
+
+        // IGMPv2 Membership Report emits before the multicast UDP beacon.
+        let igmp1_len = stack
+            .poll_tx(1_050, &mut tx_buf)?
+            .ok_or(Status::FAILED_PRECONDITION)?;
+        if parse_igmpv2_frame(&tx_buf[..igmp1_len])?.msg_type != IGMP_MSG_V2_REPORT {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+        let bcn_len = stack
+            .poll_tx(1_050, &mut tx_buf)?
+            .ok_or(Status::FAILED_PRECONDITION)?;
+        if parse_eth_ipv4_udp(&tx_buf[..bcn_len])?.ipv4.dst_ip != mcast_group {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+
+        // Second unsolicited IGMPv2 report at 1_550.
+        let igmp2_len = stack
+            .poll_tx(1_550, &mut tx_buf)?
+            .ok_or(Status::FAILED_PRECONDITION)?;
+        if parse_igmpv2_frame(&tx_buf[..igmp2_len])?.msg_type != IGMP_MSG_V2_REPORT {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+
+        // Switch General Query -> report response -> Leave Group.
+        if stack.handle_ethernet_frame(&query_buf[..query_len], 1_600, 0, &mut tx_buf)
+            != LanStackAction::None
+        {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+        let igmp3_len = stack
+            .poll_tx(1_850, &mut tx_buf)?
+            .ok_or(Status::FAILED_PRECONDITION)?;
+        if parse_igmpv2_frame(&tx_buf[..igmp3_len])?.msg_type != IGMP_MSG_V2_REPORT {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+        if !stack.leave_multicast_group(mcast_group) {
+            return Err(Status::NOT_FOUND);
+        }
+        let leave_tx_len = stack
+            .poll_tx(1_860, &mut tx_buf)?
+            .ok_or(Status::FAILED_PRECONDITION)?;
+        let leave_tx = parse_igmpv2_frame(&tx_buf[..leave_tx_len])?;
+        if leave_tx.msg_type != IGMP_MSG_LEAVE || leave_tx.dst_ip != IGMP_ALL_ROUTERS_GROUP {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+
+        Ok(Outcome {
+            direct_report,
+            direct_leave,
+            direct_query,
+            client_stats: client.stats(),
+            suppressed_event,
+            stack_igmp_stats: stack.igmp_stats(),
+            stack_beacon_stats: stack.beacon_tx_stats(),
+        })
+    });
+
+    let out = res.unwrap();
+    assert_eq!(
+        allocs, 0,
+        "IGMPv2 and LanServiceStack IGMPv2 paths must allocate nothing"
+    );
+    assert_eq!(out.direct_report.msg_type, IGMP_MSG_V2_REPORT);
+    assert_eq!(out.direct_report.group_ip, mcast_group);
+    assert_eq!(out.direct_leave.msg_type, IGMP_MSG_LEAVE);
+    assert_eq!(out.direct_leave.dst_ip, IGMP_ALL_ROUTERS_GROUP);
+    assert_eq!(out.direct_query.msg_type, IGMP_MSG_QUERY);
+    assert_eq!(out.direct_query.dst_ip, IGMP_ALL_SYSTEMS_GROUP);
+    assert_eq!(
+        out.suppressed_event,
+        IgmpRxEvent::ReportSuppressed {
+            group_ip: mcast_group,
+        }
+    );
+    assert_eq!(
+        out.client_stats,
+        IgmpStats {
+            reports_sent: 2,
+            leaves_sent: 1,
+            queries_received: 1,
+            reports_suppressed: 1,
+            rejected_malformed: 0,
+            active_groups: 0,
+        }
+    );
+    assert_eq!(
+        out.stack_igmp_stats,
+        IgmpStats {
+            reports_sent: 3,
+            leaves_sent: 1,
+            queries_received: 1,
+            reports_suppressed: 0,
+            rejected_malformed: 0,
+            active_groups: 0,
+        }
+    );
+    assert_eq!(out.stack_beacon_stats.frames_sent, 1);
 }
