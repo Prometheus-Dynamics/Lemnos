@@ -18,6 +18,7 @@
 //! `drivers/media/i2c/ov5640.c`.
 
 #![no_std]
+#![forbid(unsafe_code)]
 
 use lemnos_core::status_of;
 use lemnos_hal::ErrorKind;
@@ -175,6 +176,8 @@ pub enum PixelFormat {
     Rgb565,
     /// 16-bit `YUV422` (`YUYV`).
     Yuv422,
+    /// 16-bit `YUV422` (`UYVY`).
+    Uyvy,
     /// 8-bit raw Bayer (`BGGR`).
     Raw8,
     /// Hardware-compressed `JPEG` bitstream.
@@ -187,6 +190,7 @@ impl PixelFormat {
         match self {
             Self::Rgb565 => (0x61, 0x01),
             Self::Yuv422 => (0x30, 0x00),
+            Self::Uyvy => (0x32, 0x00),
             Self::Raw8 => (0xF8, 0x02),
             Self::Jpeg => (0x30, 0x00),
         }
@@ -196,6 +200,8 @@ impl PixelFormat {
 /// Built-in OV5640 output modes (Linux v6.12 `drivers/media/i2c/ov5640.c`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum Mode {
+    /// `320x240` @ 60.0 FPS (2x2 subsampled + ISP scaled).
+    Qvga320x240,
     /// `640x480` @ 60.0 FPS (2x2 subsampled).
     Vga640x480,
     /// `1280x720` @ 60.0 FPS (cropped + 2x2 subsampled).
@@ -204,6 +210,30 @@ pub enum Mode {
     /// `1920x1080` @ 30.0 FPS (1:1 cropped).
     Fhd1080p,
 }
+
+/// Mode register table for `QVGA 320x240 @ 60 FPS` (2x2 subsampled + ISP scaled).
+pub const MODE_QVGA_REGS: &[RegVal] = &[
+    RegVal::new(0x3800, 0x00),
+    RegVal::new(0x3801, 0x00),
+    RegVal::new(0x3802, 0x00),
+    RegVal::new(0x3803, 0x04),
+    RegVal::new(0x3804, 0x0A),
+    RegVal::new(0x3805, 0x3F),
+    RegVal::new(0x3806, 0x07),
+    RegVal::new(0x3807, 0x9B),
+    RegVal::new(0x3808, 0x01),
+    RegVal::new(0x3809, 0x40), // DVPHO = 320
+    RegVal::new(0x380A, 0x00),
+    RegVal::new(0x380B, 0xF0), // DVPVO = 240
+    RegVal::new(0x380C, 0x07),
+    RegVal::new(0x380D, 0x68), // HTS = 1896
+    RegVal::new(0x380E, 0x02),
+    RegVal::new(0x380F, 0x1C), // VTS = 540 -> 60.0 FPS @ 61.44 MHz
+    RegVal::new(0x3814, 0x31),
+    RegVal::new(0x3815, 0x31),
+    RegVal::new(0x3820, 0x41),
+    RegVal::new(0x3821, 0x07),
+];
 
 /// Mode register table for `VGA 640x480 @ 60 FPS` (Linux `ov5640.c`).
 pub const MODE_VGA_REGS: &[RegVal] = &[
@@ -281,6 +311,16 @@ impl Mode {
     /// Returns the mode's pixel-clock timing metadata.
     pub const fn info(self) -> ModeInfo {
         match self {
+            Self::Qvga320x240 => ModeInfo {
+                width: 320,
+                height: 240,
+                hts: 1_896,
+                default_vts: 540,
+                min_vts: 264,
+                pixel_rate_hz: PIXEL_RATE_VGA60_HZ,
+                tc20_base: 0x41,
+                tc21_base: 0x01,
+            },
             Self::Vga640x480 => ModeInfo {
                 width: 640,
                 height: 480,
@@ -317,6 +357,7 @@ impl Mode {
     /// Returns the built-in register table for this mode.
     pub const fn regs(self) -> &'static [RegVal] {
         match self {
+            Self::Qvga320x240 => MODE_QVGA_REGS,
             Self::Vga640x480 => MODE_VGA_REGS,
             Self::Hd720p => MODE_720P_REGS,
             Self::Fhd1080p => MODE_1080P_REGS,
@@ -1262,6 +1303,12 @@ mod tests {
 
     #[test]
     fn mode_fps_exposure_and_gain_math_are_exact_integer() {
+        let qvga = Mode::Qvga320x240.info();
+        assert_eq!((qvga.width, qvga.height), (320, 240));
+        assert_eq!(qvga.frame_rate_hz_x10(qvga.default_vts), 600); // 60.0 fps
+        assert_eq!(Mode::Qvga320x240.regs().len(), MODE_QVGA_REGS.len());
+        assert_eq!(PixelFormat::Uyvy.format_regs(), (0x32, 0x00));
+
         let vga = Mode::Vga640x480.info();
         assert_eq!(vga.frame_rate_hz_x10(vga.default_vts), 600); // 60.0 fps
         assert_eq!(vga.max_fps_x10(), 643); // 64.3 fps at min VTS 504
