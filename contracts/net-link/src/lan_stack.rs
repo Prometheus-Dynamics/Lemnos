@@ -17,10 +17,11 @@ use crate::auto_ip::{AutoIpManager, AutoIpMode};
 use crate::diagnostics::NetStackDiagnostics;
 use crate::frame::{ETHERNET_HEADER_LEN, EthernetHeader};
 use crate::health::{
-    LAN_SUBSYSTEM_ACD, LAN_SUBSYSTEM_ACL, LAN_SUBSYSTEM_ARP, LAN_SUBSYSTEM_AUTO_IP,
-    LAN_SUBSYSTEM_BEACON_RX, LAN_SUBSYSTEM_BEACON_TX, LAN_SUBSYSTEM_ICMP, LAN_SUBSYSTEM_IGMP,
-    LAN_SUBSYSTEM_LLDP_RX, LAN_SUBSYSTEM_LLDP_TX, LAN_SUBSYSTEM_MDNS, LAN_SUBSYSTEM_PTP,
-    LAN_SUBSYSTEM_SNTP, LAN_SUBSYSTEM_WOL, LanHealthSnapshot, LanHealthVerdict,
+    LAN_HEALTH_BEACON_LEN, LAN_SUBSYSTEM_ACD, LAN_SUBSYSTEM_ACL, LAN_SUBSYSTEM_ARP,
+    LAN_SUBSYSTEM_AUTO_IP, LAN_SUBSYSTEM_BEACON_RX, LAN_SUBSYSTEM_BEACON_TX, LAN_SUBSYSTEM_ICMP,
+    LAN_SUBSYSTEM_IGMP, LAN_SUBSYSTEM_LLDP_RX, LAN_SUBSYSTEM_LLDP_TX, LAN_SUBSYSTEM_MDNS,
+    LAN_SUBSYSTEM_PTP, LAN_SUBSYSTEM_SNTP, LAN_SUBSYSTEM_WOL, LanHealthSnapshot, LanHealthVerdict,
+    encode_lan_health_beacon,
 };
 use crate::igmp::{IgmpRxEvent, IgmpStats, IgmpV2Client};
 use crate::lan_discovery::{DiscoveryRxEvent, LanDiscoveryService};
@@ -1018,6 +1019,23 @@ impl<'a, const MAX_PEERS: usize, const MAX_ARP: usize> LanServiceStack<'a, MAX_P
         };
         snap.verdict = snap.classify_verdict();
         snap
+    }
+
+    /// Captures [`Self::health_snapshot`] at `now_ms`, encodes the 64-byte `"NLH1"` health beacon
+    /// frame on the stack, and installs it into the active [`UdpBroadcastBeacon`] emitter.
+    ///
+    /// Returns `Err(Status::NOT_FOUND)` when no [`UdpBroadcastBeacon`] emitter is attached, or
+    /// `Ok(LAN_HEALTH_BEACON_LEN)` on success.
+    pub fn update_health_beacon(&mut self, now_ms: u64) -> Result<usize> {
+        if self.beacon_tx.is_none() {
+            return Err(Status::NOT_FOUND);
+        }
+        let snap = self.health_snapshot(now_ms);
+        let mut buf = [0u8; LAN_HEALTH_BEACON_LEN];
+        let len = encode_lan_health_beacon(&snap, &mut buf)?;
+        let beacon = self.beacon_tx.as_mut().ok_or(Status::NOT_FOUND)?;
+        beacon.set_payload(&buf[..len])?;
+        Ok(len)
     }
 
     /// Captures [`Self::diagnostics`] at `now_ms` and writes health and stack metrics into the

@@ -29,12 +29,16 @@ use lemnos_contract_net_link::{
     IGMP_MSG_V2_REPORT, IGMP_PACKET_LEN, IP_PROTO_ICMPV4, IP_PROTO_IGMP, IP_PROTO_TCP,
     IP_PROTO_UDP, IPV4_DEFAULT_TTL, IPV4_MIN_HEADER_LEN, IPV4_ROUTER_ALERT_OPTION, IcmpPingClient,
     Icmpv4EchoInfo, IgmpRxEvent, IgmpStats, IgmpV2Client, IgmpV2Message, Ipv4Addr, Ipv4Cidr,
-    Ipv4Config, Ipv4Header, LAN_SUBSYSTEM_ACD, LAN_SUBSYSTEM_ACL, LAN_SUBSYSTEM_ARP,
-    LAN_SUBSYSTEM_AUTO_IP, LAN_SUBSYSTEM_BEACON_RX, LAN_SUBSYSTEM_BEACON_TX, LAN_SUBSYSTEM_ICMP,
-    LAN_SUBSYSTEM_IGMP, LAN_SUBSYSTEM_LLDP_RX, LAN_SUBSYSTEM_LLDP_TX, LAN_SUBSYSTEM_MDNS,
-    LAN_SUBSYSTEM_PTP, LAN_SUBSYSTEM_SNTP, LAN_SUBSYSTEM_WOL, LLDP_CHASSIS_SUBTYPE_MAC,
-    LLDP_MAX_STR_LEN, LLDP_MIN_FRAME_LEN, LLDP_NEAREST_BRIDGE_MAC, LLDP_PORT_SUBTYPE_IF_NAME,
-    LanDiscoveryService, LanHealthSnapshot, LanHealthVerdict, LanServiceStack, LanStackAction,
+    Ipv4Config, Ipv4Header, LAN_HEALTH_BEACON_LEN, LAN_HEALTH_BEACON_MAGIC,
+    LAN_HEALTH_BEACON_VERSION, LAN_HEALTH_FLAG_ACD_CONFLICTED, LAN_HEALTH_FLAG_HAS_ACTIVE_IP,
+    LAN_HEALTH_FLAG_HAS_PTP_DELAY, LAN_HEALTH_FLAG_HAS_PTP_OFFSET, LAN_HEALTH_FLAG_LINK_UP,
+    LAN_HEALTH_FLAG_PTP_LOCKED, LAN_HEALTH_FLAG_SHUTTING_DOWN, LAN_HEALTH_JSON_MAX_LEN,
+    LAN_SUBSYSTEM_ACD, LAN_SUBSYSTEM_ACL, LAN_SUBSYSTEM_ARP, LAN_SUBSYSTEM_AUTO_IP,
+    LAN_SUBSYSTEM_BEACON_RX, LAN_SUBSYSTEM_BEACON_TX, LAN_SUBSYSTEM_ICMP, LAN_SUBSYSTEM_IGMP,
+    LAN_SUBSYSTEM_LLDP_RX, LAN_SUBSYSTEM_LLDP_TX, LAN_SUBSYSTEM_MDNS, LAN_SUBSYSTEM_PTP,
+    LAN_SUBSYSTEM_SNTP, LAN_SUBSYSTEM_WOL, LLDP_CHASSIS_SUBTYPE_MAC, LLDP_MAX_STR_LEN,
+    LLDP_MIN_FRAME_LEN, LLDP_NEAREST_BRIDGE_MAC, LLDP_PORT_SUBTYPE_IF_NAME, LanDiscoveryService,
+    LanHealthBeacon, LanHealthSnapshot, LanHealthVerdict, LanServiceStack, LanStackAction,
     LinkFlapStats, LinkLocalFallback, LinkLocalState, LinkLocalStateMachine, LinkState,
     LinkTransport, LldpAdvertiser, LldpNeighbor, LldpNeighborEvent, LldpNeighborStats,
     LldpNeighborTable, LldpStats, MDNS_ANNOUNCE_BURST_INTERVALS_MS, MDNS_ANNOUNCE_INITIAL_DELAY_MS,
@@ -70,15 +74,16 @@ use lemnos_contract_net_link::{
     build_mdns_goodbye, build_mdns_ptr_query, build_ptp_l2_frame, build_ptp_udp_frame,
     build_syslog_frame, build_syslog_frame_with_format, build_udp_beacon_frame,
     build_udp_datagram_frame, build_udp_datagram_frame_with_id, build_wol_l2_frame,
-    build_wol_magic_payload, build_wol_udp_frame, crc32c, crc32c_update, encode_syslog_payload,
-    handle_arp_for_ipv4, handle_dhcpv4_request, handle_icmpv4_echo_request,
-    handle_icmpv4_echo_request_in_place, handle_mdns_query, handle_sntp_client_request,
-    internet_checksum, ipv4_multicast_mac, is_ipv4_link_local, is_ipv4_multicast,
-    is_joinable_multicast_group, is_link_local_ipv4, is_loopback_ipv4, is_private_or_link_local,
-    is_rfc1918, multicast_mac_for_ipv4, parse_eth_ipv4_udp, parse_igmpv2_frame, parse_lldp_frame,
-    parse_ptp_ethernet_frame, parse_sntp_server_reply, parse_udp_beacon_frame,
-    parse_wol_magic_packet, parse_wol_magic_packet_with_port, parse_wol_magic_payload,
-    subnet_broadcast_ipv4, verify_internet_checksum,
+    build_wol_magic_payload, build_wol_udp_frame, crc32c, crc32c_update, decode_lan_health_beacon,
+    encode_lan_health_beacon, encode_syslog_payload, handle_arp_for_ipv4, handle_dhcpv4_request,
+    handle_icmpv4_echo_request, handle_icmpv4_echo_request_in_place, handle_mdns_query,
+    handle_sntp_client_request, internet_checksum, ipv4_multicast_mac, is_ipv4_link_local,
+    is_ipv4_multicast, is_joinable_multicast_group, is_link_local_ipv4, is_loopback_ipv4,
+    is_private_or_link_local, is_rfc1918, multicast_mac_for_ipv4, parse_eth_ipv4_udp,
+    parse_igmpv2_frame, parse_lldp_frame, parse_ptp_ethernet_frame, parse_sntp_server_reply,
+    parse_udp_beacon_frame, parse_wol_magic_packet, parse_wol_magic_packet_with_port,
+    parse_wol_magic_payload, subnet_broadcast_ipv4, verify_internet_checksum,
+    write_lan_health_json,
 };
 use lemnos_measure::test_alloc::{Counting, allocations};
 
@@ -6836,4 +6841,213 @@ fn steady_state_health_snapshot_allocates_nothing() {
             malformed_frames: 0,
         }
     );
+}
+
+#[test]
+fn steady_state_health_beacon_and_json_allocate_nothing() {
+    struct Outcome {
+        snap: LanHealthSnapshot,
+        direct_beacon_len: usize,
+        updated_len: usize,
+        json_len: usize,
+        max_json_len: usize,
+        direct_decoded: LanHealthBeacon,
+        wire_decoded: LanHealthBeacon,
+        rx_stats: BeaconRxStats,
+    }
+
+    let dev_mac = MacAddr::new([0x02, 0x22, 0x33, 0x44, 0x55, 0x66]);
+    let server_mac = MacAddr::new([0x02, 0x00, 0x00, 0x00, 0x00, 0x01]);
+    let server_ip = Ipv4Addr::new(192, 168, 88, 1);
+    let offered_ip = Ipv4Addr::new(192, 168, 88, 25);
+    let mask = Ipv4Addr::new(255, 255, 255, 0);
+    let beacon_port = 5_920u16;
+
+    let master_port = PtpPortIdentity::from_mac(server_mac, 1);
+    let slave_port = PtpPortIdentity::from_mac(dev_mac, 1);
+
+    let svc = MdnsServiceConfig::new("node-health-bcn", "_http._tcp", 80, Ipv4Addr::UNSPECIFIED);
+    let bcn_tx = UdpBroadcastBeacon::broadcast(dev_mac, Ipv4Addr::UNSPECIFIED, beacon_port, 1_000);
+    let mut stack: LanServiceStack<'_, 4, 8> = LanServiceStack::new(dev_mac, svc)
+        .with_sntp(2, *b"LOCL")
+        .with_ptp(PtpV2Client::new(dev_mac).with_filter_shift(0))
+        .with_acd(AcdMonitor::new(dev_mac))
+        .with_beacon_tx(bcn_tx);
+
+    let mut out_buf = [0u8; 512];
+    let mut dhcp_reply = [0u8; DHCPV4_MIN_REPLY_LEN];
+    let mut server_frame = [0u8; 512];
+    let mut req_frame = [0u8; 512];
+    let mut rx_buf = [0u8; 512];
+
+    // Bring link up and bind DHCPv4 before measuring steady-state zero-alloc path.
+    let server_cfg = Dhcpv4OfferConfig::new(server_ip, offered_ip, mask, Some(server_ip), 3_600);
+    let discover_len = stack.on_link_change(true, 1_000, &mut out_buf).unwrap();
+    let parsed_disc = parse_eth_ipv4_udp(&out_buf[..discover_len]).unwrap();
+    let offer_info =
+        handle_dhcpv4_request(&server_cfg, parsed_disc.payload, &mut dhcp_reply).unwrap();
+    let srv_params = UdpFrameParams::new(
+        server_mac,
+        MacAddr::BROADCAST,
+        server_ip,
+        Ipv4Addr::BROADCAST,
+        DHCPV4_SERVER_PORT,
+        DHCPV4_CLIENT_PORT,
+    );
+    let offer_len = build_eth_ipv4_udp(
+        &srv_params,
+        &dhcp_reply[..offer_info.reply_len],
+        &mut server_frame,
+    )
+    .unwrap();
+    let LanStackAction::SendFrame(req_len) =
+        stack.handle_ethernet_frame(&server_frame[..offer_len], 1_020, 0, &mut req_frame)
+    else {
+        panic!("expected DHCPREQUEST frame");
+    };
+    let parsed_req = parse_eth_ipv4_udp(&req_frame[..req_len]).unwrap();
+    let ack_info = handle_dhcpv4_request(&server_cfg, parsed_req.payload, &mut dhcp_reply).unwrap();
+    let ack_len = build_eth_ipv4_udp(
+        &srv_params,
+        &dhcp_reply[..ack_info.reply_len],
+        &mut server_frame,
+    )
+    .unwrap();
+    assert_eq!(
+        stack.handle_ethernet_frame(&server_frame[..ack_len], 1_030, 0, &mut out_buf),
+        LanStackAction::None
+    );
+
+    for _ in 0..8 {
+        if stack.poll_tx(1_050, &mut out_buf).unwrap().is_none() {
+            break;
+        }
+    }
+
+    // Lock PTPv2 slave clock so the stack reaches LanHealthVerdict::Ready.
+    let mut sync_hdr = PtpHeader::new(PtpMessageType::Sync, 0, master_port, 1);
+    sync_hdr.flags = PTP_FLAG_TWO_STEP;
+    let sync_msg = PtpMessage::Sync {
+        header: sync_hdr,
+        origin_timestamp: PtpTimestamp::ZERO,
+    };
+    let fup_msg = PtpMessage::FollowUp {
+        header: PtpHeader::new(PtpMessageType::FollowUp, 0, master_port, 1),
+        precise_origin_timestamp: PtpTimestamp::from_total_ns(2_000_000_000),
+    };
+    let resp_msg = PtpMessage::DelayResp {
+        header: PtpHeader::new(PtpMessageType::DelayResp, 0, master_port, 0),
+        receive_timestamp: PtpTimestamp::from_total_ns(2_000_970_000),
+        requesting_port_identity: slave_port,
+    };
+    let sync_len =
+        build_ptp_l2_frame(server_mac, PTP_L2_MULTICAST_MAC, &sync_msg, &mut rx_buf).unwrap();
+    let _ = stack.handle_ethernet_frame(&rx_buf[..sync_len], 1_200, 2_000_050, &mut out_buf);
+    let fup_len =
+        build_ptp_l2_frame(server_mac, PTP_L2_MULTICAST_MAC, &fup_msg, &mut rx_buf).unwrap();
+    let _ = stack.handle_ethernet_frame(&rx_buf[..fup_len], 1_200, 2_000_055, &mut out_buf);
+    assert_eq!(
+        stack
+            .poll_ptp_tx(1_200, 2_001_000_000, &mut out_buf)
+            .unwrap(),
+        Some(PTP_L2_EVENT_FRAME_LEN)
+    );
+    let resp_len =
+        build_ptp_l2_frame(server_mac, PTP_L2_MULTICAST_MAC, &resp_msg, &mut rx_buf).unwrap();
+    let _ = stack.handle_ethernet_frame(&rx_buf[..resp_len], 1_205, 2_001_050, &mut out_buf);
+
+    let mut direct_beacon_buf = [0u8; LAN_HEALTH_BEACON_LEN];
+    let mut json_buf = [0u8; LAN_HEALTH_JSON_MAX_LEN];
+    let mut max_json_buf = [0u8; LAN_HEALTH_JSON_MAX_LEN];
+    let mut tx_frame = [0u8; 512];
+    let mut beacon_rx =
+        UdpBroadcastBeaconRx::new(beacon_port).with_magic_prefix(LAN_HEALTH_BEACON_MAGIC);
+
+    let mut max_snap = LanHealthSnapshot::zero();
+    max_snap.captured_ms = u64::MAX;
+    max_snap.active_ip = Some(Ipv4Addr::new(255, 255, 255, 255));
+    max_snap.ptp_offset_ns = Some(i64::MIN);
+    max_snap.ptp_mean_path_delay_ns = Some(i64::MIN);
+    max_snap.ptp_smoothed_offset_ns = Some(i64::MIN);
+
+    let (res, allocs) = allocations(|| -> Result<Outcome> {
+        let snap = stack.health_snapshot(1_210);
+        let direct_beacon_len = encode_lan_health_beacon(&snap, &mut direct_beacon_buf)?;
+        let direct_decoded = decode_lan_health_beacon(&direct_beacon_buf[..direct_beacon_len])?;
+        let json_len = write_lan_health_json(&snap, &mut json_buf)?;
+        let max_json_len = write_lan_health_json(&max_snap, &mut max_json_buf)?;
+
+        let updated_len = stack.update_health_beacon(1_210)?;
+        let mut wire_decoded = None;
+        for _ in 0..8 {
+            let Some(frame_len) = stack.poll_tx(1_210, &mut tx_frame)? else {
+                break;
+            };
+            if let Some(received) = beacon_rx.ingest_ethernet_frame(&tx_frame[..frame_len], 1_211) {
+                wire_decoded = Some(decode_lan_health_beacon(received.payload)?);
+                break;
+            }
+        }
+        let wire_decoded = wire_decoded.ok_or(Status::NOT_FOUND)?;
+
+        Ok(Outcome {
+            snap,
+            direct_beacon_len,
+            updated_len,
+            json_len,
+            max_json_len,
+            direct_decoded,
+            wire_decoded,
+            rx_stats: beacon_rx.stats(),
+        })
+    });
+
+    let out = res.unwrap();
+    assert_eq!(
+        allocs, 0,
+        "health beacon codec, JSON writer, and update_health_beacon steady-state paths must allocate nothing"
+    );
+
+    assert_eq!(out.direct_beacon_len, LAN_HEALTH_BEACON_LEN);
+    assert_eq!(out.updated_len, LAN_HEALTH_BEACON_LEN);
+    assert_eq!(&direct_beacon_buf[0..4], &LAN_HEALTH_BEACON_MAGIC);
+    assert_eq!(direct_beacon_buf[4], LAN_HEALTH_BEACON_VERSION);
+    let expected_flags = LAN_HEALTH_FLAG_LINK_UP
+        | LAN_HEALTH_FLAG_PTP_LOCKED
+        | LAN_HEALTH_FLAG_HAS_ACTIVE_IP
+        | LAN_HEALTH_FLAG_HAS_PTP_OFFSET
+        | LAN_HEALTH_FLAG_HAS_PTP_DELAY;
+    assert_eq!(direct_beacon_buf[6], expected_flags);
+    assert_eq!(
+        direct_beacon_buf[6] & (LAN_HEALTH_FLAG_SHUTTING_DOWN | LAN_HEALTH_FLAG_ACD_CONFLICTED),
+        0
+    );
+
+    assert_eq!(
+        out.direct_decoded,
+        LanHealthBeacon::from_snapshot(&out.snap)
+    );
+    assert_eq!(out.wire_decoded, out.direct_decoded);
+    assert_eq!(out.wire_decoded.verdict, LanHealthVerdict::Ready);
+    assert_eq!(out.wire_decoded.active_ip, Some(offered_ip));
+    assert!(out.wire_decoded.ptp_locked);
+    assert_eq!(out.wire_decoded.ptp_offset_ns, Some(40_000));
+    assert_eq!(out.wire_decoded.ptp_mean_path_delay_ns, Some(10_000));
+    assert_eq!(out.rx_stats.frames_accepted, 1);
+
+    assert!(out.json_len <= LAN_HEALTH_JSON_MAX_LEN);
+    assert!(out.max_json_len <= LAN_HEALTH_JSON_MAX_LEN);
+    let json = core::str::from_utf8(&json_buf[..out.json_len]).unwrap();
+    assert!(json.contains("\"verdict\":\"ready\""));
+    assert!(json.contains("\"captured_ms\":1210"));
+    assert!(json.contains("\"active_ip\":\"192.168.88.25\""));
+    assert!(json.contains("\"ptp_locked\":true"));
+    assert!(json.contains("\"ptp_offset_ns\":40000"));
+    assert!(json.contains("\"ptp_mean_path_delay_ns\":10000"));
+    assert!(!json.contains("\"min\""));
+    assert!(!json.contains("\"min_"));
+
+    let max_json = core::str::from_utf8(&max_json_buf[..out.max_json_len]).unwrap();
+    assert!(max_json.contains("\"captured_ms\":18446744073709551615"));
+    assert!(max_json.contains("\"ptp_offset_ns\":-9223372036854775808"));
 }
