@@ -22,6 +22,7 @@ pub mod mdns_query;
 pub mod responder;
 pub mod sntp;
 pub mod sntp_client;
+pub mod syslog;
 pub mod usb_ncm_link;
 
 pub use arp_cache::{
@@ -85,6 +86,13 @@ pub use sntp::{
 pub use sntp_client::{
     DEFAULT_SNTP_CLIENT_PORT, DEFAULT_SNTP_TIMEOUT_US, SNTP_FRAME_LEN, SNTP_MAX_STRATUM,
     SNTP_MIN_STRATUM, SntpClientStats, SntpClockClient, SntpClockSample, SntpPendingRequest,
+};
+pub use syslog::{
+    DEFAULT_SYSLOG_BURST, DEFAULT_SYSLOG_REFILL_INTERVAL_MS, DEFAULT_SYSLOG_SRC_PORT,
+    SYSLOG_MAX_APP_NAME_LEN, SYSLOG_MAX_FRAME_LEN, SYSLOG_MAX_HOSTNAME_LEN, SYSLOG_MAX_PAYLOAD_LEN,
+    SYSLOG_UDP_PORT, SyslogEmitterStats, SyslogFacility, SyslogFormat, SyslogRateLimiter,
+    SyslogSeverity, UdpSyslogEmitter, build_syslog_frame, build_syslog_frame_with_format,
+    encode_syslog_payload,
 };
 pub use usb_ncm_link::{HostLeaseState, UsbNcmAutoLink};
 

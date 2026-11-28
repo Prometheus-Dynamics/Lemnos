@@ -6,7 +6,8 @@ use lemnos_contract_net_link::{
     ArpOpcode, ArpPacket, AutoIpManager, AutoIpMode, DEFAULT_ARP_CACHE_MAX_ENTRIES,
     DEFAULT_ARP_CACHE_TTL_MS, DEFAULT_HOSTNAME_PREFIX, DEFAULT_PING_MAX_INFLIGHT,
     DEFAULT_PING_PAYLOAD_LEN, DEFAULT_PING_TIMEOUT_US, DEFAULT_SNTP_CLIENT_PORT,
-    DEFAULT_SNTP_TIMEOUT_US, DHCPV4_CLIENT_MAX_DISCOVER_ATTEMPTS, DHCPV4_CLIENT_PORT,
+    DEFAULT_SNTP_TIMEOUT_US, DEFAULT_SYSLOG_BURST, DEFAULT_SYSLOG_REFILL_INTERVAL_MS,
+    DEFAULT_SYSLOG_SRC_PORT, DHCPV4_CLIENT_MAX_DISCOVER_ATTEMPTS, DHCPV4_CLIENT_PORT,
     DHCPV4_HEADER_LEN, DHCPV4_MAGIC_COOKIE, DHCPV4_MIN_REPLY_LEN, DHCPV4_SERVER_PORT, DNS_CLASS_IN,
     DNS_TYPE_A, DNS_TYPE_PTR, Dhcpv4ClientState, Dhcpv4ClientStateMachine, Dhcpv4Lease,
     Dhcpv4MessageType, Dhcpv4OfferConfig, Dhcpv4ReplyInfo, DiscoveryRxEvent, DiscoveryTxKind,
@@ -23,10 +24,13 @@ use lemnos_contract_net_link::{
     MdnsPeerCache, MdnsQueryScheduler, MdnsServiceConfig, MdnsTxKind, NetLink, NetLinkSnapshot,
     NtpTimestamp, PING_ECHO_FRAME_LEN, PeerCacheEvent, PingInflightEntry, PingReply, PingStats,
     ResponderAction, Result, SNTP_FRAME_LEN, SNTP_MAX_STRATUM, SNTP_MIN_STRATUM, SNTP_PACKET_LEN,
-    SNTP_PORT, SntpClientStats, SntpClockClient, SntpClockSample, SntpPacket, SntpPendingRequest,
-    SntpSample, StaticLinkResponder, Status, UdpFrameParams, UsbNcmAutoLink, UsbNcmIdentity,
-    build_arp_request_frame, build_eth_arp_frame, build_eth_ipv4_packet, build_eth_ipv4_udp,
-    build_mdns_announcement, build_mdns_goodbye, build_mdns_ptr_query, handle_arp_for_ipv4,
+    SNTP_PORT, SYSLOG_MAX_FRAME_LEN, SYSLOG_MAX_PAYLOAD_LEN, SYSLOG_UDP_PORT, SntpClientStats,
+    SntpClockClient, SntpClockSample, SntpPacket, SntpPendingRequest, SntpSample,
+    StaticLinkResponder, Status, SyslogEmitterStats, SyslogFacility, SyslogFormat,
+    SyslogRateLimiter, SyslogSeverity, UdpFrameParams, UdpSyslogEmitter, UsbNcmAutoLink,
+    UsbNcmIdentity, build_arp_request_frame, build_eth_arp_frame, build_eth_ipv4_packet,
+    build_eth_ipv4_udp, build_mdns_announcement, build_mdns_goodbye, build_mdns_ptr_query,
+    build_syslog_frame, build_syslog_frame_with_format, encode_syslog_payload, handle_arp_for_ipv4,
     handle_dhcpv4_request, handle_icmpv4_echo_request, handle_icmpv4_echo_request_in_place,
     handle_mdns_query, handle_sntp_client_request, internet_checksum, is_ipv4_link_local,
     multicast_mac_for_ipv4, parse_eth_ipv4_udp, parse_sntp_server_reply, verify_internet_checksum,
@@ -2853,6 +2857,211 @@ fn steady_state_sntp_clock_client_allocates_nothing() {
             max_rtt_us: 600,
             last_offset_us: -3_750,
             max_abs_offset_us: 3_750,
+        }
+    );
+}
+
+#[test]
+fn steady_state_udp_syslog_emitter_allocates_nothing() {
+    struct Outcome {
+        default_burst: u32,
+        default_refill_ms: u32,
+        one_shot_len: usize,
+        rfc3164_len: usize,
+        payload_len: usize,
+        emit1_len: usize,
+        emit2_len: usize,
+        dropped_by_rate_limit: bool,
+        emit3_len: usize,
+        encode_failed_on_tiny: bool,
+        emitter_stats: SyslogEmitterStats,
+        limiter_emitted: u32,
+        limiter_dropped: u32,
+    }
+
+    let src_mac = MacAddr::new([0x02, 0x11, 0x22, 0x33, 0x44, 0x01]);
+    let dst_mac = MacAddr::new([0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0x01]);
+    let src_ip = Ipv4Addr::new(10, 42, 7, 1);
+    let dst_ip = Ipv4Addr::new(10, 42, 7, 2);
+
+    let mut one_shot_buf = [0u8; SYSLOG_MAX_FRAME_LEN];
+    let mut rfc3164_buf = [0u8; SYSLOG_MAX_FRAME_LEN];
+    let mut payload_buf = [0u8; SYSLOG_MAX_PAYLOAD_LEN];
+    let mut emit1_buf = [0u8; SYSLOG_MAX_FRAME_LEN];
+    let mut emit2_buf = [0u8; SYSLOG_MAX_FRAME_LEN];
+    let mut emit3_buf = [0u8; SYSLOG_MAX_FRAME_LEN];
+    let mut tiny_buf = [0u8; 32];
+
+    let (res, allocs) = allocations(|| -> Result<Outcome> {
+        let default_lim = SyslogRateLimiter::default_limiter();
+        let default_burst = default_lim.burst();
+        let default_refill_ms = default_lim.refill_interval_ms();
+
+        let one_shot_len = build_syslog_frame(
+            src_mac,
+            dst_mac,
+            src_ip,
+            dst_ip,
+            SyslogSeverity::Error,
+            SyslogFacility::Local0,
+            "node-0abcde",
+            "lemnosd",
+            "link down",
+            &mut one_shot_buf,
+        )
+        .ok_or(Status::INVALID_ARGUMENT)?;
+
+        let rfc3164_len = build_syslog_frame_with_format(
+            src_mac,
+            dst_mac,
+            src_ip,
+            dst_ip,
+            DEFAULT_SYSLOG_SRC_PORT,
+            SYSLOG_UDP_PORT,
+            9,
+            SyslogFormat::Rfc3164,
+            SyslogSeverity::Warning,
+            SyslogFacility::Daemon,
+            "node-0abcde",
+            "netd",
+            "tx retry",
+            &mut rfc3164_buf,
+        )
+        .ok_or(Status::INVALID_ARGUMENT)?;
+
+        let payload_len = encode_syslog_payload(
+            SyslogFormat::Rfc5424,
+            SyslogFacility::Local0,
+            SyslogSeverity::Notice,
+            "node 1",
+            "app\n1",
+            "ok\r\nnext",
+            &mut payload_buf,
+        )
+        .ok_or(Status::INVALID_ARGUMENT)?;
+
+        let mut emitter =
+            UdpSyslogEmitter::new(src_mac, dst_mac, src_ip, dst_ip, "node-0abcde", "lemnosd")
+                .with_facility(SyslogFacility::Local0)
+                .with_format(SyslogFormat::Rfc5424)
+                .with_src_port(DEFAULT_SYSLOG_SRC_PORT)
+                .with_dst_port(SYSLOG_UDP_PORT)
+                .with_rate_limiter(SyslogRateLimiter::new(2, 250));
+
+        let t0 = u32::MAX - 99;
+        let emit1_len = emitter
+            .emit(
+                SyslogSeverity::Informational,
+                "boot complete",
+                t0,
+                &mut emit1_buf,
+            )
+            .ok_or(Status::INVALID_ARGUMENT)?;
+        let emit2_len = emitter
+            .emit(
+                SyslogSeverity::Warning,
+                "carrier flap detected on rmii0",
+                t0,
+                &mut emit2_buf,
+            )
+            .ok_or(Status::INVALID_ARGUMENT)?;
+        let dropped_by_rate_limit = emitter
+            .emit(SyslogSeverity::Debug, "suppressed", t0, &mut emit3_buf)
+            .is_none();
+
+        let emit3_len = emitter
+            .emit(SyslogSeverity::Notice, "recovered", 150, &mut emit3_buf)
+            .ok_or(Status::INVALID_ARGUMENT)?;
+
+        let encode_failed_on_tiny = emitter
+            .emit(SyslogSeverity::Error, "tiny", 400, &mut tiny_buf)
+            .is_none();
+
+        let lim = emitter.rate_limiter().ok_or(Status::INVALID_ARGUMENT)?;
+        let limiter_emitted = lim.emitted_count();
+        let limiter_dropped = lim.dropped_count();
+        let emitter_stats = emitter.stats();
+
+        Ok(Outcome {
+            default_burst,
+            default_refill_ms,
+            one_shot_len,
+            rfc3164_len,
+            payload_len,
+            emit1_len,
+            emit2_len,
+            dropped_by_rate_limit,
+            emit3_len,
+            encode_failed_on_tiny,
+            emitter_stats,
+            limiter_emitted,
+            limiter_dropped,
+        })
+    });
+
+    let out = res.unwrap();
+    assert_eq!(
+        allocs, 0,
+        "UdpSyslogEmitter steady-state paths must allocate nothing"
+    );
+    assert_eq!(out.default_burst, DEFAULT_SYSLOG_BURST);
+    assert_eq!(out.default_refill_ms, DEFAULT_SYSLOG_REFILL_INTERVAL_MS);
+
+    let parsed_one_shot = parse_eth_ipv4_udp(&one_shot_buf[..out.one_shot_len]).unwrap();
+    assert_eq!(parsed_one_shot.udp.src_port, DEFAULT_SYSLOG_SRC_PORT);
+    assert_eq!(parsed_one_shot.udp.dst_port, SYSLOG_UDP_PORT);
+    assert_eq!(
+        core::str::from_utf8(parsed_one_shot.payload).unwrap(),
+        "<131>1 - node-0abcde lemnosd - - - link down"
+    );
+
+    let parsed_3164 = parse_eth_ipv4_udp(&rfc3164_buf[..out.rfc3164_len]).unwrap();
+    assert_eq!(parsed_3164.ipv4.identification, 9);
+    assert_eq!(parsed_3164.udp.dst_port, SYSLOG_UDP_PORT);
+    assert_eq!(
+        core::str::from_utf8(parsed_3164.payload).unwrap(),
+        "<28>node-0abcde netd: tx retry"
+    );
+
+    assert_eq!(
+        core::str::from_utf8(&payload_buf[..out.payload_len]).unwrap(),
+        "<133>1 - node_1 app_1 - - - ok  next"
+    );
+
+    let parsed_e1 = parse_eth_ipv4_udp(&emit1_buf[..out.emit1_len]).unwrap();
+    assert_eq!(parsed_e1.ipv4.identification, 1);
+    assert_eq!(
+        core::str::from_utf8(parsed_e1.payload).unwrap(),
+        "<134>1 - node-0abcde lemnosd - - - boot complete"
+    );
+
+    let parsed_e2 = parse_eth_ipv4_udp(&emit2_buf[..out.emit2_len]).unwrap();
+    assert_eq!(parsed_e2.ipv4.identification, 2);
+    assert_eq!(
+        core::str::from_utf8(parsed_e2.payload).unwrap(),
+        "<132>1 - node-0abcde lemnosd - - - carrier flap detected on rmii0"
+    );
+
+    assert!(out.dropped_by_rate_limit);
+
+    let parsed_e3 = parse_eth_ipv4_udp(&emit3_buf[..out.emit3_len]).unwrap();
+    assert_eq!(parsed_e3.ipv4.identification, 3);
+    assert_eq!(
+        core::str::from_utf8(parsed_e3.payload).unwrap(),
+        "<133>1 - node-0abcde lemnosd - - - recovered"
+    );
+
+    assert!(out.encode_failed_on_tiny);
+    assert_eq!(out.limiter_emitted, 4);
+    assert_eq!(out.limiter_dropped, 1);
+    assert_eq!(
+        out.emitter_stats,
+        SyslogEmitterStats {
+            emitted: 3,
+            rate_limited: 1,
+            encode_failed: 1,
+            last_frame_len: out.emit3_len as u16,
+            max_frame_len: out.emit2_len as u16,
         }
     );
 }
