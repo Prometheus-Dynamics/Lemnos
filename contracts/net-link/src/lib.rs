@@ -96,11 +96,13 @@ pub use syslog::{
     encode_syslog_payload,
 };
 pub use telemetry_udp::{
-    DEFAULT_TELEMETRY_BURST, DEFAULT_TELEMETRY_REFILL_INTERVAL_MS, TELEMETRY_SEQ_HEADER_LEN,
-    TELEMETRY_SEQ_MAGIC, TELEMETRY_SEQ_MAX_BODY_LEN, TELEMETRY_SEQ_VERSION,
-    TELEMETRY_UDP_MAX_FRAME_LEN, TELEMETRY_UDP_MAX_PAYLOAD_LEN, TelemetryRateLimiter,
-    UdpTelemetryEmitter, UdpTelemetryHeader, UdpTelemetrySeq, UdpTelemetryStats,
-    build_udp_datagram_frame, build_udp_datagram_frame_with_id, crc32c, crc32c_update,
+    DEFAULT_TELEMETRY_BURST, DEFAULT_TELEMETRY_REFILL_INTERVAL_MS,
+    DEFAULT_TELEMETRY_RX_MAX_STREAMS, TELEMETRY_SEQ_HEADER_LEN, TELEMETRY_SEQ_MAGIC,
+    TELEMETRY_SEQ_MAX_BODY_LEN, TELEMETRY_SEQ_VERSION, TELEMETRY_UDP_MAX_FRAME_LEN,
+    TELEMETRY_UDP_MAX_PAYLOAD_LEN, TelemetryRateLimiter, TelemetryRxPacket, TelemetryRxStats,
+    TelemetrySeqOrder, TelemetryStreamState, UdpTelemetryEmitter, UdpTelemetryHeader,
+    UdpTelemetryReceiver, UdpTelemetrySeq, UdpTelemetryStats, build_udp_datagram_frame,
+    build_udp_datagram_frame_with_id, crc32c, crc32c_update,
 };
 pub use usb_ncm_link::{HostLeaseState, UsbNcmAutoLink};
 
