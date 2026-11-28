@@ -8,6 +8,14 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod mdns;
+
+pub use mdns::{
+    DNS_CLASS_IN, DNS_TYPE_A, DNS_TYPE_ANY, DNS_TYPE_PTR, DNS_TYPE_SRV, DNS_TYPE_TXT,
+    MDNS_CLASS_CACHE_FLUSH, MDNS_CLASS_IN_FLUSH, MDNS_DEFAULT_TTL_SECS, MDNS_HEADER_LEN,
+    MDNS_MULTICAST_IPV4, MDNS_PORT, MdnsServiceConfig, build_mdns_announcement, handle_mdns_query,
+};
+
 use lemnos_contract_mcu_registry::{DeviceEntry, DeviceHealth, McuDeviceRegistry, MetricKey};
 pub use lemnos_core::{Result, Status};
 

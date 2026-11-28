@@ -3,9 +3,10 @@ use lemnos_contract_mcu_registry::{
 };
 use lemnos_contract_net_link::{
     DEFAULT_HOSTNAME_PREFIX, DHCPV4_HEADER_LEN, DHCPV4_MAGIC_COOKIE, DHCPV4_MIN_REPLY_LEN,
-    Dhcpv4MessageType, Dhcpv4OfferConfig, Dhcpv4ReplyInfo, Ipv4Addr, Ipv4Config, LinkState,
-    LinkTransport, MacAddr, NetLink, NetLinkSnapshot, Result, Status, UsbNcmIdentity,
-    handle_dhcpv4_request,
+    DNS_CLASS_IN, DNS_TYPE_A, DNS_TYPE_PTR, Dhcpv4MessageType, Dhcpv4OfferConfig, Dhcpv4ReplyInfo,
+    Ipv4Addr, Ipv4Config, LinkState, LinkTransport, MacAddr, MdnsServiceConfig, NetLink,
+    NetLinkSnapshot, Result, Status, UsbNcmIdentity, build_mdns_announcement,
+    handle_dhcpv4_request, handle_mdns_query,
 };
 use lemnos_measure::test_alloc::{Counting, allocations};
 
@@ -212,4 +213,61 @@ fn steady_state_dhcpv4_responder_allocates_nothing() {
     assert_eq!(ack_buf[16..20], h);
     assert_eq!(ack_buf[20..24], s);
     assert_eq!(ack_buf[240..243], [53, 1, 5]);
+}
+
+#[test]
+fn steady_state_mdns_responder_allocates_nothing() {
+    let id = UsbNcmIdentity::from_efuse_mac([0x10, 0x22, 0x33, 0x0A, 0xBC, 0xDE]);
+    let mut host_buf = [0u8; 32];
+
+    // Pre-build a standard A query for "node-0abcde.local."
+    let mut a_query = [0u8; 64];
+    a_query[5] = 1; // QDCOUNT = 1
+    a_query[12] = 11;
+    a_query[13..24].copy_from_slice(b"node-0abcde");
+    a_query[24] = 5;
+    a_query[25..30].copy_from_slice(b"local");
+    a_query[30] = 0;
+    a_query[31..33].copy_from_slice(&DNS_TYPE_A.to_be_bytes());
+    a_query[33..35].copy_from_slice(&DNS_CLASS_IN.to_be_bytes());
+
+    // Pre-build a PTR query for "_http._tcp.local."
+    let mut ptr_query = [0u8; 64];
+    ptr_query[5] = 1;
+    ptr_query[12] = 5;
+    ptr_query[13..18].copy_from_slice(b"_http");
+    ptr_query[18] = 4;
+    ptr_query[19..23].copy_from_slice(b"_tcp");
+    ptr_query[23] = 5;
+    ptr_query[24..29].copy_from_slice(b"local");
+    ptr_query[29] = 0;
+    ptr_query[30..32].copy_from_slice(&DNS_TYPE_PTR.to_be_bytes());
+    ptr_query[32..34].copy_from_slice(&DNS_CLASS_IN.to_be_bytes());
+
+    let mut resp_a = [0u8; 512];
+    let mut resp_ptr = [0u8; 512];
+    let mut announce = [0u8; 512];
+
+    let (res, allocs) = allocations(|| -> Result<(Option<usize>, Option<usize>, usize)> {
+        let host = id.format_hostname(DEFAULT_HOSTNAME_PREFIX, &mut host_buf)?;
+        let cfg = MdnsServiceConfig::new(host, "_http._tcp", 80, id.device_ip)
+            .with_txt(&["path=/", "api=v1"]);
+        let a_len = handle_mdns_query(&cfg, &a_query[..35], &mut resp_a)?;
+        let ptr_len = handle_mdns_query(&cfg, &ptr_query[..34], &mut resp_ptr)?;
+        let ann_len = build_mdns_announcement(&cfg, &mut announce)?;
+        Ok((a_len, ptr_len, ann_len))
+    });
+
+    let (a_len, ptr_len, ann_len) = res.unwrap();
+    assert_eq!(
+        allocs, 0,
+        "mDNS responder steady-state paths must allocate nothing"
+    );
+    assert!(a_len.unwrap() > 12);
+    assert!(ptr_len.unwrap() > 12);
+    assert!(ann_len > 12);
+    assert_eq!(u16::from_be_bytes([resp_a[6], resp_a[7]]), 1);
+    assert_eq!(u16::from_be_bytes([resp_ptr[6], resp_ptr[7]]), 1);
+    assert_eq!(u16::from_be_bytes([resp_ptr[10], resp_ptr[11]]), 3);
+    assert_eq!(u16::from_be_bytes([announce[6], announce[7]]), 4);
 }
