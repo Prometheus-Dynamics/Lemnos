@@ -16,6 +16,7 @@ pub mod link_local;
 pub mod mdns;
 pub mod responder;
 pub mod sntp;
+pub mod usb_ncm_link;
 
 pub use auto_ip::{
     AUTO_IP_DHCP_RETRY_INTERVAL_MS, AUTO_IP_MIN_DHCP_RETRY_INTERVAL_MS, AutoIpManager, AutoIpMode,
@@ -56,6 +57,7 @@ pub use sntp::{
     NTP_UNIX_EPOCH_OFFSET_SECS, NTP_VERSION_4, NtpMode, NtpTimestamp, SNTP_PACKET_LEN, SNTP_PORT,
     SntpPacket, SntpSample, handle_sntp_client_request, parse_sntp_server_reply,
 };
+pub use usb_ncm_link::{HostLeaseState, UsbNcmAutoLink};
 
 use lemnos_contract_mcu_registry::{DeviceEntry, DeviceHealth, McuDeviceRegistry, MetricKey};
 pub use lemnos_core::{Result, Status};
