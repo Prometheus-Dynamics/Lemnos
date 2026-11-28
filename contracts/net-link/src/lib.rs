@@ -28,6 +28,7 @@ pub mod sntp;
 pub mod sntp_client;
 pub mod syslog;
 pub mod telemetry_udp;
+pub mod udp_beacon;
 pub mod usb_ncm_link;
 
 pub use acl::{
@@ -126,6 +127,11 @@ pub use telemetry_udp::{
     UdpTelemetryReceiver, UdpTelemetrySeq, UdpTelemetryStats, build_udp_datagram_frame,
     build_udp_datagram_frame_with_id, crc32c, crc32c_update,
 };
+pub use udp_beacon::{
+    BeaconTarget, BeaconTxStats, DEFAULT_BEACON_INTERVAL_MS, DEFAULT_BEACON_MAX_PAYLOAD,
+    DEFAULT_BEACON_TTL, IPV4_MULTICAST_MAC_PREFIX, UdpBroadcastBeacon, build_udp_beacon_frame,
+    ipv4_multicast_mac, is_ipv4_multicast, subnet_broadcast_ipv4,
+};
 pub use usb_ncm_link::{HostLeaseState, UsbNcmAutoLink};
 
 use lemnos_contract_mcu_registry::{DeviceEntry, DeviceHealth, McuDeviceRegistry, MetricKey};
@@ -197,6 +203,9 @@ impl Ipv4Addr {
 
     /// Loopback address (`127.0.0.1`).
     pub const LOOPBACK: Self = Self([127, 0, 0, 1]);
+
+    /// Limited broadcast address (`255.255.255.255`).
+    pub const BROADCAST: Self = Self([255, 255, 255, 255]);
 
     /// Constructs an IPv4 address from four octets (`a.b.c.d`).
     pub const fn new(a: u8, b: u8, c: u8, d: u8) -> Self {
