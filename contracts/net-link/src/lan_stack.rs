@@ -2,11 +2,11 @@
 //!
 //! [`LanServiceStack`] combines [`AutoIpManager`], [`LanDiscoveryService`],
 //! [`ArpNeighborCache`], an optional fail-closed [`NetAclFilter`], an optional RFC 2236
-//! [`IgmpV2Client`], and optional [`UdpBroadcastBeacon`] / [`UdpBroadcastBeaconRx`] endpoints
-//! behind a single Ethernet II frame interface. It synchronizes IPv4 address changes
-//! automatically, learns ARP neighbors passively, avoids duplicate mDNS traffic, and exports
-//! [`NetStackDiagnostics`] snapshots without heap allocation, floating-point math, 64-bit
-//! division, or `unsafe` code.
+//! [`IgmpV2Client`], optional [`UdpBroadcastBeacon`] / [`UdpBroadcastBeaconRx`] endpoints, and an
+//! optional IEEE 802.1AB [`LldpAdvertiser`] behind a single Ethernet II frame interface. It
+//! synchronizes IPv4 address changes automatically, learns ARP neighbors passively, avoids
+//! duplicate mDNS traffic, and exports [`NetStackDiagnostics`] snapshots without heap allocation,
+//! floating-point math, 64-bit division, or `unsafe` code.
 
 use crate::acl::{AclStats, NetAclFilter};
 use crate::arp_cache::{ArpNeighborCache, ArpNeighborEntry, DEFAULT_ARP_CACHE_MAX_ENTRIES};
@@ -16,6 +16,7 @@ use crate::frame::EthernetHeader;
 use crate::igmp::{IgmpRxEvent, IgmpStats, IgmpV2Client};
 use crate::lan_discovery::{DiscoveryRxEvent, LanDiscoveryService};
 use crate::link_local::{ArpPacket, ETHERTYPE_ARP};
+use crate::lldp::{LldpAdvertiser, LldpStats};
 use crate::mdns::{MDNS_PORT, MdnsAnnouncePhase, MdnsServiceConfig};
 use crate::mdns_peers::MdnsPeer;
 use crate::responder::ResponderAction;
@@ -71,7 +72,8 @@ pub enum LanStackAction {
 
 /// Zero-allocation `#![no_std]` LAN service stack uniting automatic IPv4 configuration, mDNS
 /// service discovery, ARP neighbor caching, optional fail-closed ACL filtering, optional RFC 2236
-/// IGMPv2 group management, and optional UDP broadcast/multicast beacon TX/RX.
+/// IGMPv2 group management, optional UDP broadcast/multicast beacon TX/RX, and optional IEEE
+/// 802.1AB LLDP advertising.
 ///
 /// [`AutoIpManager`] handles DHCPv4, RFC 3927 link-local fallback, ARP replies, ICMPv4 Echo,
 /// optional SNTPv4, and application UDP forwarding. [`LanDiscoveryService`] is the sole owner of
@@ -92,6 +94,8 @@ pub struct LanServiceStack<
     igmp: Option<IgmpV2Client>,
     beacon_tx: Option<UdpBroadcastBeacon>,
     beacon_rx: Option<UdpBroadcastBeaconRx>,
+    lldp: Option<LldpAdvertiser>,
+    shutting_down: bool,
 }
 
 impl<'a, const MAX_PEERS: usize, const MAX_ARP: usize> LanServiceStack<'a, MAX_PEERS, MAX_ARP> {
@@ -107,6 +111,8 @@ impl<'a, const MAX_PEERS: usize, const MAX_ARP: usize> LanServiceStack<'a, MAX_P
             igmp: None,
             beacon_tx: None,
             beacon_rx: None,
+            lldp: None,
+            shutting_down: false,
         }
     }
 
@@ -251,6 +257,36 @@ impl<'a, const MAX_PEERS: usize, const MAX_ARP: usize> LanServiceStack<'a, MAX_P
         self.beacon_rx = None;
     }
 
+    /// Installs an IEEE 802.1AB [`LldpAdvertiser`] polled during [`Self::poll_tx`] whenever the
+    /// link is up (both before and after IPv4 acquisition).
+    pub const fn with_lldp(mut self, lldp: LldpAdvertiser) -> Self {
+        self.lldp = Some(lldp);
+        self
+    }
+
+    /// Replaces or clears the active [`LldpAdvertiser`].
+    ///
+    /// Synchronizes the active IPv4 address into `lldp` immediately when one is already held.
+    pub fn set_lldp(&mut self, mut lldp: Option<LldpAdvertiser>) {
+        if let (Some(adv), Some(ip)) = (lldp.as_mut(), self.auto_ip.active_ip()) {
+            *adv = adv.with_mgmt_ipv4(Some(ip));
+        }
+        self.lldp = lldp;
+    }
+
+    /// Removes any active [`LldpAdvertiser`].
+    pub fn clear_lldp(&mut self) {
+        self.lldp = None;
+    }
+
+    /// Schedules an immediate LLDP advertisement at `now_ms` when an [`LldpAdvertiser`] is
+    /// installed and enabled.
+    pub fn trigger_lldp_refresh(&mut self, now_ms: u64) {
+        if let Some(lldp) = self.lldp.as_mut() {
+            lldp.trigger_refresh(now_ms as u32);
+        }
+    }
+
     /// Replaces the advertised and browsed DNS-SD service type (for example `"_http._tcp"`).
     ///
     /// Clears cached peers from the previous service type and re-arms announcements and browse
@@ -268,9 +304,10 @@ impl<'a, const MAX_PEERS: usize, const MAX_ARP: usize> LanServiceStack<'a, MAX_P
     /// Updates link carrier state at monotonic timestamp `now_ms` without emitting a frame.
     ///
     /// - `link_up == false`: transitions down, clears [`ArpNeighborCache`], clears discovery
-    ///   peers, clears the beacon TX source IPv4 address, and queues an RFC 6762 §10.1 `TTL = 0`
-    ///   mDNS goodbye when an address was previously announced.
-    /// - `false -> true`: starts DHCPv4 discovery at `now_ms`.
+    ///   peers, clears the beacon TX source IPv4 address, clears LLDP management IPv4 state, and
+    ///   queues an RFC 6762 §10.1 `TTL = 0` mDNS goodbye when an address was previously announced.
+    /// - `false -> true`: starts DHCPv4 discovery and schedules an immediate LLDP advertisement at
+    ///   `now_ms`.
     /// - `true -> true`: idempotent no-op.
     pub fn set_link_up(&mut self, link_up: bool, now_ms: u64) {
         if !link_up {
@@ -280,12 +317,20 @@ impl<'a, const MAX_PEERS: usize, const MAX_ARP: usize> LanServiceStack<'a, MAX_P
             if let Some(beacon) = self.beacon_tx.as_mut() {
                 beacon.set_source_ip(Ipv4Addr::UNSPECIFIED);
             }
+            if let Some(lldp) = self.lldp.as_mut() {
+                lldp.on_link_down();
+            }
+            self.shutting_down = false;
             return;
         }
         if self.auto_ip.is_link_up() {
             return;
         }
+        self.shutting_down = false;
         self.auto_ip.set_link_up(true, now_ms);
+        if let Some(lldp) = self.lldp.as_mut() {
+            lldp.on_link_up(now_ms as u32);
+        }
         self.sync_active_ip(now_ms);
     }
 
@@ -326,12 +371,19 @@ impl<'a, const MAX_PEERS: usize, const MAX_ARP: usize> LanServiceStack<'a, MAX_P
         }
     }
 
-    /// Initiates graceful mDNS shutdown at monotonic timestamp `now_ms`.
+    /// Initiates graceful mDNS and LLDP shutdown at monotonic timestamp `now_ms`.
     ///
-    /// Stops answering mDNS queries and issuing browse queries while queueing a `TTL = 0` goodbye
-    /// frame for [`Self::poll_tx`] to drain.
+    /// Stops answering mDNS queries and issuing browse queries while queueing a `TTL = 0` mDNS
+    /// goodbye frame and (when an enabled [`LldpAdvertiser`] is installed) a `TTL = 0` LLDP
+    /// shutdown frame for [`Self::poll_tx`] to drain.
     pub fn shutdown(&mut self, now_ms: u64) {
+        self.shutting_down = true;
         self.discovery.shutdown(now_ms);
+        if let Some(lldp) = self.lldp.as_mut()
+            && lldp.is_enabled()
+        {
+            lldp.schedule_shutdown();
+        }
     }
 
     /// Resets mDNS browse query backoff so a `PTR` query fires on the next [`Self::poll_tx`] call
@@ -453,7 +505,8 @@ impl<'a, const MAX_PEERS: usize, const MAX_ARP: usize> LanServiceStack<'a, MAX_P
     /// the next due L2 Ethernet II frame into `out`.
     ///
     /// Transmission priority:
-    /// 1. Pending RFC 6762 §10.1 `TTL = 0` mDNS goodbye frame (drained even when link is down).
+    /// 1. Pending RFC 6762 §10.1 `TTL = 0` mDNS goodbye frame (drained even when link is down) and
+    ///    pending IEEE 802.1AB `TTL = 0` LLDP shutdown frame (when link is up).
     /// 2. [`AutoIpManager`] DHCPv4 and RFC 3927 link-local ARP frames (when link is up).
     /// 3. [`LanDiscoveryService`] mDNS startup announcements, steady refreshes, and `PTR` browse
     ///    queries (when link is up and an active IPv4 address is held).
@@ -461,6 +514,8 @@ impl<'a, const MAX_PEERS: usize, const MAX_ARP: usize> LanServiceStack<'a, MAX_P
     ///    an active IPv4 address is held), emitted before multicast beacons.
     /// 5. Optional [`UdpBroadcastBeacon`] periodic beacon frames (when link is up and an active
     ///    IPv4 address is held).
+    /// 6. Optional [`LldpAdvertiser`] periodic and IP-refresh Layer 2 advertisements (when link is
+    ///    up, both before and after IPv4 acquisition).
     ///
     /// Returns `Ok(Some(len))` when a frame was written into `out`, `Ok(None)` when idle, or
     /// `Err(Status::BUFFER_TOO_SMALL)` when a due frame does not fit in `out`.
@@ -480,6 +535,15 @@ impl<'a, const MAX_PEERS: usize, const MAX_ARP: usize> LanServiceStack<'a, MAX_P
 
         if !self.auto_ip.is_link_up() {
             return Ok(None);
+        }
+
+        // Priority 1b: Drain queued IEEE 802.1AB TTL=0 LLDP shutdown frame immediately while link
+        // is up.
+        if let Some(lldp) = self.lldp.as_mut()
+            && lldp.is_shutdown_pending()
+            && let Some(len) = lldp.poll_tx(now_ms as u32, out)?
+        {
+            return Ok(Some(len));
         }
 
         // Priority 2: DHCPv4 and RFC 3927 link-local ARP protocol frames.
@@ -522,6 +586,14 @@ impl<'a, const MAX_PEERS: usize, const MAX_ARP: usize> LanServiceStack<'a, MAX_P
             return Ok(Some(len));
         }
 
+        // Priority 6: Optional Layer 2 LLDP advertisements (active both before and after IPv4
+        // acquisition).
+        if let Some(lldp) = self.lldp.as_mut()
+            && let Some(len) = lldp.poll_tx(now_ms as u32, out)?
+        {
+            return Ok(Some(len));
+        }
+
         Ok(None)
     }
 
@@ -555,12 +627,19 @@ impl<'a, const MAX_PEERS: usize, const MAX_ARP: usize> LanServiceStack<'a, MAX_P
             }
             _ => u64::MAX,
         };
+        let lldp_next = match self.lldp.as_ref() {
+            Some(lldp) => match lldp.next_action_ms() {
+                Some(due) => due as u64,
+                None => u64::MAX,
+            },
+            None => u64::MAX,
+        };
         earliest_ms(
             earliest_ms(
                 self.auto_ip.next_action_ms(),
                 self.discovery.next_action_ms(),
             ),
-            earliest_ms(igmp_next, beacon_next),
+            earliest_ms(earliest_ms(igmp_next, beacon_next), lldp_next),
         )
     }
 
@@ -733,6 +812,25 @@ impl<'a, const MAX_PEERS: usize, const MAX_ARP: usize> LanServiceStack<'a, MAX_P
         }
     }
 
+    /// Returns a shared reference to the active [`LldpAdvertiser`], if installed.
+    pub const fn lldp(&self) -> Option<&LldpAdvertiser> {
+        self.lldp.as_ref()
+    }
+
+    /// Returns a mutable reference to the active [`LldpAdvertiser`], if installed.
+    pub fn lldp_mut(&mut self) -> Option<&mut LldpAdvertiser> {
+        self.lldp.as_mut()
+    }
+
+    /// Returns cumulative transmit statistics for the active LLDP advertiser, or
+    /// [`LldpStats::zero`] when none is installed.
+    pub const fn lldp_stats(&self) -> LldpStats {
+        match &self.lldp {
+            Some(lldp) => lldp.stats(),
+            None => LldpStats::zero(),
+        }
+    }
+
     /// Resolves `ip` to its cached Ethernet MAC address at `now_ms`, refreshing LRU recency.
     pub fn lookup_arp(&mut self, ip: Ipv4Addr, now_ms: u64) -> Option<MacAddr> {
         self.arp_cache.lookup(ip, now_ms as u32)
@@ -754,9 +852,15 @@ impl<'a, const MAX_PEERS: usize, const MAX_ARP: usize> LanServiceStack<'a, MAX_P
     }
 
     fn sync_active_ip(&mut self, now_ms: u64) {
+        if self.shutting_down {
+            return;
+        }
         let active = self.auto_ip.active_ip();
         if let Some(beacon) = self.beacon_tx.as_mut() {
             beacon.set_source_ip(active.unwrap_or(Ipv4Addr::UNSPECIFIED));
+        }
+        if let Some(lldp) = self.lldp.as_mut() {
+            lldp.set_mgmt_ipv4(active, now_ms as u32);
         }
         if self.discovery.local_ip() == active {
             return;
@@ -2059,5 +2163,157 @@ mod tests {
         stack.clear_igmp();
         assert_eq!(stack.igmp(), None);
         assert_eq!(stack.igmp_stats(), IgmpStats::zero());
+    }
+
+    #[test]
+    fn lldp_link_up_pre_dhcp_ip_refresh_periodic_and_shutdown() {
+        use crate::lldp::{
+            DEFAULT_LLDP_TTL_SECS, LLDP_NEAREST_BRIDGE_MAC, LldpAdvertiser, LldpStats,
+            parse_lldp_frame,
+        };
+
+        const SVC: MdnsServiceConfig<'static> =
+            MdnsServiceConfig::new("node-lldp", "_http._tcp", 80, Ipv4Addr::UNSPECIFIED)
+                .with_ttl(60);
+        const CONST_STACK: LanServiceStack<'static> = LanServiceStack::new(DEV_MAC, SVC).with_lldp(
+            LldpAdvertiser::new(DEV_MAC)
+                .with_port_name("eth0")
+                .with_system_name("node-lldp")
+                .with_system_desc("lemnos-mcu")
+                .with_tx_interval_ms(5_000)
+                .with_ttl_secs(DEFAULT_LLDP_TTL_SECS),
+        );
+        const HAS_LLDP: bool = CONST_STACK.lldp().is_some();
+        const INIT_LLDP_STATS: LldpStats = CONST_STACK.lldp_stats();
+
+        let has_lldp = HAS_LLDP;
+        let init_lldp_stats = INIT_LLDP_STATS;
+        assert!(has_lldp);
+        assert_eq!(init_lldp_stats, LldpStats::zero());
+
+        // Bare stack without LLDP stays idle and reports zero stats.
+        let mut bare: LanServiceStack<'_, 4, 8> = LanServiceStack::new(DEV_MAC, SVC);
+        assert_eq!(bare.lldp(), None);
+        assert_eq!(bare.lldp_mut(), None);
+        assert_eq!(bare.lldp_stats(), LldpStats::zero());
+        bare.trigger_lldp_refresh(500);
+
+        let mut stack = CONST_STACK;
+        let server_cfg = server_offer_cfg(3_600);
+        let mut tx_buf = [0u8; 512];
+
+        // While link is down, LLDP stays silent.
+        assert_eq!(stack.poll_tx(500, &mut tx_buf), Ok(None));
+        assert_eq!(stack.next_action_ms(), u64::MAX);
+        assert_eq!(stack.lldp_stats(), LldpStats::zero());
+
+        // Link up emits DHCPDISCOVER first; next poll emits pre-DHCP LLDP without IPv4.
+        let discover_len = stack.on_link_change(true, 1_000, &mut tx_buf).unwrap();
+        let mut discover_copy = [0u8; 512];
+        discover_copy[..discover_len].copy_from_slice(&tx_buf[..discover_len]);
+
+        assert_eq!(stack.next_action_ms(), 1_000);
+        let pre_ip_len = stack.poll_tx(1_000, &mut tx_buf).unwrap().unwrap();
+        let pre_ip = parse_lldp_frame(&tx_buf[..pre_ip_len]).unwrap();
+        assert_eq!(pre_ip.src_mac, DEV_MAC);
+        assert_eq!(pre_ip.dst_mac, LLDP_NEAREST_BRIDGE_MAC);
+        assert_eq!(pre_ip.chassis_mac(), Some(DEV_MAC));
+        assert_eq!(pre_ip.port_id_str(), Some("eth0"));
+        assert_eq!(pre_ip.system_name_str(), Some("node-lldp"));
+        assert_eq!(pre_ip.system_desc_str(), Some("lemnos-mcu"));
+        assert_eq!(pre_ip.ttl_secs, DEFAULT_LLDP_TTL_SECS);
+        assert_eq!(pre_ip.mgmt_ipv4, None);
+        assert_eq!(stack.lldp_stats().frames_sent, 1);
+
+        // Complete DHCP handshake at t = 1_020 -> sync_active_ip arms immediate LLDP refresh.
+        complete_dhcp_handshake(
+            &mut stack,
+            &server_cfg,
+            1_020,
+            &discover_copy[..discover_len],
+        );
+        assert_eq!(stack.active_ip(), Some(OFFERED_IP));
+        assert_eq!(stack.lldp().unwrap().mgmt_ipv4(), Some(OFFERED_IP));
+
+        // Drain mDNS startup announcement and PTR browse query first.
+        let ann_len = stack.poll_tx(1_050, &mut tx_buf).unwrap().unwrap();
+        assert_eq!(
+            parse_eth_ipv4_udp(&tx_buf[..ann_len]).unwrap().udp.dst_port,
+            MDNS_PORT
+        );
+        let ptr_len = stack.poll_tx(1_050, &mut tx_buf).unwrap().unwrap();
+        assert_eq!(
+            parse_eth_ipv4_udp(&tx_buf[..ptr_len]).unwrap().udp.dst_port,
+            MDNS_PORT
+        );
+
+        // Priority 6: Updated LLDP frame emits with Management IPv4 TLV!
+        let post_ip_len = stack.poll_tx(1_050, &mut tx_buf).unwrap().unwrap();
+        let post_ip = parse_lldp_frame(&tx_buf[..post_ip_len]).unwrap();
+        assert_eq!(post_ip.mgmt_ipv4, Some(OFFERED_IP));
+        assert_eq!(post_ip.mgmt_if_index, Some(1));
+        assert_eq!(post_ip.ttl_secs, DEFAULT_LLDP_TTL_SECS);
+        assert_eq!(stack.lldp_stats().frames_sent, 2);
+        assert_eq!(stack.poll_tx(1_050, &mut tx_buf), Ok(None));
+
+        // Periodic LLDP cadence fires at 1_030 + 5_000 = 6_030 (DHCPACK landed at 1_020 + 10).
+        assert_eq!(stack.lldp().unwrap().next_action_ms(), Some(6_030));
+        let mut saw_periodic = false;
+        for _ in 0..8 {
+            let Some(len) = stack.poll_tx(6_030, &mut tx_buf).unwrap() else {
+                break;
+            };
+            if let Ok(lldp) = parse_lldp_frame(&tx_buf[..len]) {
+                assert_eq!(lldp.mgmt_ipv4, Some(OFFERED_IP));
+                assert_eq!(lldp.ttl_secs, DEFAULT_LLDP_TTL_SECS);
+                saw_periodic = true;
+                break;
+            }
+        }
+        assert!(saw_periodic);
+        assert_eq!(stack.lldp_stats().frames_sent, 3);
+
+        // Manual refresh emits immediately at t = 7_000.
+        stack.trigger_lldp_refresh(7_000);
+        let ref_len = stack.poll_tx(7_000, &mut tx_buf).unwrap().unwrap();
+        assert_eq!(
+            parse_lldp_frame(&tx_buf[..ref_len]).unwrap().mgmt_ipv4,
+            Some(OFFERED_IP)
+        );
+        assert_eq!(stack.lldp_stats().frames_sent, 4);
+
+        // Graceful shutdown emits mDNS TTL=0 goodbye followed immediately by LLDP TTL=0 shutdown.
+        stack.shutdown(8_000);
+        let goodbye_len = stack.poll_tx(8_000, &mut tx_buf).unwrap().unwrap();
+        assert_eq!(
+            parse_eth_ipv4_udp(&tx_buf[..goodbye_len])
+                .unwrap()
+                .udp
+                .dst_port,
+            MDNS_PORT
+        );
+        assert_eq!(stack.next_action_ms(), 0);
+        let sd_len = stack.poll_tx(8_000, &mut tx_buf).unwrap().unwrap();
+        let sd = parse_lldp_frame(&tx_buf[..sd_len]).unwrap();
+        assert!(sd.is_shutdown());
+        assert_eq!(sd.ttl_secs, 0);
+        assert_eq!(sd.mgmt_ipv4, Some(OFFERED_IP));
+        assert_eq!(stack.lldp_stats().frames_sent, 5);
+        assert_eq!(stack.lldp_stats().shutdown_frames_sent, 1);
+
+        // No further LLDP frames emit after shutdown.
+        assert_eq!(stack.poll_tx(20_000, &mut tx_buf), Ok(None));
+        assert_eq!(stack.lldp_stats().frames_sent, 5);
+
+        // Runtime set_lldp syncs active IPv4 immediately; link-down clears mgmt_ipv4.
+        stack.set_lldp(Some(LldpAdvertiser::new(DEV_MAC)));
+        assert_eq!(stack.lldp().unwrap().mgmt_ipv4(), Some(OFFERED_IP));
+        assert!(stack.lldp_mut().is_some());
+        let _ = stack.on_link_change(false, 21_000, &mut tx_buf).unwrap();
+        assert_eq!(stack.lldp().unwrap().mgmt_ipv4(), None);
+
+        stack.clear_lldp();
+        assert_eq!(stack.lldp(), None);
+        assert_eq!(stack.lldp_stats(), LldpStats::zero());
     }
 }

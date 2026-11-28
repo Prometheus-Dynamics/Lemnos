@@ -9,35 +9,37 @@ use lemnos_contract_net_link::{
     DEFAULT_BEACON_INTERVAL_MS, DEFAULT_BEACON_TTL, DEFAULT_DNS_CACHE_MAX_ENTRIES,
     DEFAULT_DNS_CLIENT_PORT, DEFAULT_DNS_TIMEOUT_MS, DEFAULT_HOSTNAME_PREFIX,
     DEFAULT_IGMP_MAX_GROUPS, DEFAULT_IGMP_UNSOLICITED_DELAY_MS, DEFAULT_LAN_STACK_MAX_PEERS,
-    DEFAULT_PING_MAX_INFLIGHT, DEFAULT_PING_PAYLOAD_LEN, DEFAULT_PING_TIMEOUT_US,
-    DEFAULT_SNTP_CLIENT_PORT, DEFAULT_SNTP_TIMEOUT_US, DEFAULT_SYSLOG_BURST,
-    DEFAULT_SYSLOG_REFILL_INTERVAL_MS, DEFAULT_SYSLOG_SRC_PORT, DEFAULT_TELEMETRY_BURST,
-    DEFAULT_TELEMETRY_REFILL_INTERVAL_MS, DEFAULT_TELEMETRY_RX_MAX_STREAMS,
-    DHCPV4_CLIENT_MAX_DISCOVER_ATTEMPTS, DHCPV4_CLIENT_PORT, DHCPV4_HEADER_LEN,
-    DHCPV4_MAGIC_COOKIE, DHCPV4_MIN_REPLY_LEN, DHCPV4_SERVER_PORT, DNS_CACHE_MAX_HOST_LEN,
-    DNS_CACHE_MAX_TTL_SECS, DNS_CLASS_IN, DNS_HEADER_LEN, DNS_MAX_QUERY_FRAME_LEN, DNS_TYPE_A,
-    DNS_TYPE_PTR, DNS_UDP_PORT, Dhcpv4ClientState, Dhcpv4ClientStateMachine, Dhcpv4Lease,
-    Dhcpv4MessageType, Dhcpv4OfferConfig, Dhcpv4ReplyInfo, DiscoveryRxEvent, DiscoveryTxKind,
-    DnsAQueryClient, DnsARecord, DnsCache, DnsCacheEntry, DnsCacheStats, DnsClientStats,
-    ETH_IPV4_UDP_HEADER_LEN, ETHERNET_HEADER_LEN, ETHERTYPE_ARP, ETHERTYPE_IPV4, EthernetHeader,
-    HostLeaseState, ICMPV4_HEADER_LEN, ICMPV4_TYPE_ECHO_REPLY, ICMPV4_TYPE_ECHO_REQUEST,
-    IGMP_ALL_ROUTERS_GROUP, IGMP_ALL_SYSTEMS_GROUP, IGMP_FRAME_LEN, IGMP_IPV4_HEADER_LEN,
-    IGMP_MSG_LEAVE, IGMP_MSG_QUERY, IGMP_MSG_V2_REPORT, IGMP_PACKET_LEN, IP_PROTO_ICMPV4,
-    IP_PROTO_IGMP, IP_PROTO_TCP, IP_PROTO_UDP, IPV4_DEFAULT_TTL, IPV4_MIN_HEADER_LEN,
-    IPV4_ROUTER_ALERT_OPTION, IcmpPingClient, Icmpv4EchoInfo, IgmpRxEvent, IgmpStats, IgmpV2Client,
-    IgmpV2Message, Ipv4Addr, Ipv4Cidr, Ipv4Config, Ipv4Header, LanDiscoveryService,
-    LanServiceStack, LanStackAction, LinkFlapStats, LinkLocalFallback, LinkLocalState,
-    LinkLocalStateMachine, LinkState, LinkTransport, MDNS_ANNOUNCE_BURST_INTERVALS_MS,
+    DEFAULT_LLDP_TTL_SECS, DEFAULT_LLDP_TX_INTERVAL_MS, DEFAULT_PING_MAX_INFLIGHT,
+    DEFAULT_PING_PAYLOAD_LEN, DEFAULT_PING_TIMEOUT_US, DEFAULT_SNTP_CLIENT_PORT,
+    DEFAULT_SNTP_TIMEOUT_US, DEFAULT_SYSLOG_BURST, DEFAULT_SYSLOG_REFILL_INTERVAL_MS,
+    DEFAULT_SYSLOG_SRC_PORT, DEFAULT_TELEMETRY_BURST, DEFAULT_TELEMETRY_REFILL_INTERVAL_MS,
+    DEFAULT_TELEMETRY_RX_MAX_STREAMS, DHCPV4_CLIENT_MAX_DISCOVER_ATTEMPTS, DHCPV4_CLIENT_PORT,
+    DHCPV4_HEADER_LEN, DHCPV4_MAGIC_COOKIE, DHCPV4_MIN_REPLY_LEN, DHCPV4_SERVER_PORT,
+    DNS_CACHE_MAX_HOST_LEN, DNS_CACHE_MAX_TTL_SECS, DNS_CLASS_IN, DNS_HEADER_LEN,
+    DNS_MAX_QUERY_FRAME_LEN, DNS_TYPE_A, DNS_TYPE_PTR, DNS_UDP_PORT, Dhcpv4ClientState,
+    Dhcpv4ClientStateMachine, Dhcpv4Lease, Dhcpv4MessageType, Dhcpv4OfferConfig, Dhcpv4ReplyInfo,
+    DiscoveryRxEvent, DiscoveryTxKind, DnsAQueryClient, DnsARecord, DnsCache, DnsCacheEntry,
+    DnsCacheStats, DnsClientStats, ETH_IPV4_UDP_HEADER_LEN, ETHERNET_HEADER_LEN, ETHERTYPE_ARP,
+    ETHERTYPE_IPV4, ETHERTYPE_LLDP, EthernetHeader, HostLeaseState, ICMPV4_HEADER_LEN,
+    ICMPV4_TYPE_ECHO_REPLY, ICMPV4_TYPE_ECHO_REQUEST, IGMP_ALL_ROUTERS_GROUP,
+    IGMP_ALL_SYSTEMS_GROUP, IGMP_FRAME_LEN, IGMP_IPV4_HEADER_LEN, IGMP_MSG_LEAVE, IGMP_MSG_QUERY,
+    IGMP_MSG_V2_REPORT, IGMP_PACKET_LEN, IP_PROTO_ICMPV4, IP_PROTO_IGMP, IP_PROTO_TCP,
+    IP_PROTO_UDP, IPV4_DEFAULT_TTL, IPV4_MIN_HEADER_LEN, IPV4_ROUTER_ALERT_OPTION, IcmpPingClient,
+    Icmpv4EchoInfo, IgmpRxEvent, IgmpStats, IgmpV2Client, IgmpV2Message, Ipv4Addr, Ipv4Cidr,
+    Ipv4Config, Ipv4Header, LLDP_CHASSIS_SUBTYPE_MAC, LLDP_MAX_STR_LEN, LLDP_MIN_FRAME_LEN,
+    LLDP_NEAREST_BRIDGE_MAC, LLDP_PORT_SUBTYPE_IF_NAME, LanDiscoveryService, LanServiceStack,
+    LanStackAction, LinkFlapStats, LinkLocalFallback, LinkLocalState, LinkLocalStateMachine,
+    LinkState, LinkTransport, LldpAdvertiser, LldpStats, MDNS_ANNOUNCE_BURST_INTERVALS_MS,
     MDNS_ANNOUNCE_INITIAL_DELAY_MS, MDNS_CLASS_QU_BIT, MDNS_DEFAULT_REFRESH_INTERVAL_MS,
     MDNS_DEFAULT_TTL_SECS, MDNS_HEADER_LEN, MDNS_MAX_KNOWN_ANSWERS, MDNS_MULTICAST_IPV4,
     MDNS_PEER_MAX_HOST_LEN, MDNS_PEER_MAX_TXT_SUMMARY_LEN, MDNS_PORT, MDNS_QUERY_BASE_INTERVAL_MS,
     MDNS_QUERY_MAX_INTERVAL_MS, METRIC_ARP_NEIGHBORS, METRIC_DISCOVERY_PEERS, METRIC_LINK_FLAPS,
-    METRIC_LINK_HEALTH_PERMILLE, MacAddr, MdnsAnnouncePhase, MdnsAnnounceScheduler, MdnsPeer,
-    MdnsPeerCache, MdnsQueryScheduler, MdnsServiceConfig, MdnsTxKind,
-    NET_HEALTH_DEGRADED_THRESHOLD_PERMILLE, NET_HEALTH_MAX_PERMILLE, NetAclFilter, NetLink,
-    NetLinkSnapshot, NetStackDiagnostics, NtpTimestamp, PING_ECHO_FRAME_LEN, PeerCacheEvent,
-    PingInflightEntry, PingReply, PingStats, ReceivedBeacon, ResponderAction, Result,
-    SNTP_FRAME_LEN, SNTP_MAX_STRATUM, SNTP_MIN_STRATUM, SNTP_PACKET_LEN, SNTP_PORT,
+    METRIC_LINK_HEALTH_PERMILLE, MIN_LLDP_TX_INTERVAL_MS, MacAddr, MdnsAnnouncePhase,
+    MdnsAnnounceScheduler, MdnsPeer, MdnsPeerCache, MdnsQueryScheduler, MdnsServiceConfig,
+    MdnsTxKind, NET_HEALTH_DEGRADED_THRESHOLD_PERMILLE, NET_HEALTH_MAX_PERMILLE, NetAclFilter,
+    NetLink, NetLinkSnapshot, NetStackDiagnostics, NtpTimestamp, PING_ECHO_FRAME_LEN,
+    PeerCacheEvent, PingInflightEntry, PingReply, PingStats, ReceivedBeacon, ResponderAction,
+    Result, SNTP_FRAME_LEN, SNTP_MAX_STRATUM, SNTP_MIN_STRATUM, SNTP_PACKET_LEN, SNTP_PORT,
     SYSLOG_MAX_FRAME_LEN, SYSLOG_MAX_PAYLOAD_LEN, SYSLOG_UDP_PORT, SntpClientStats,
     SntpClockClient, SntpClockSample, SntpPacket, SntpPendingRequest, SntpSample,
     StaticLinkResponder, Status, SyslogEmitterStats, SyslogFacility, SyslogFormat,
@@ -49,14 +51,14 @@ use lemnos_contract_net_link::{
     UdpTelemetrySeq, UdpTelemetryStats, UsbNcmAutoLink, UsbNcmIdentity, build_a_query_frame,
     build_arp_request_frame, build_eth_arp_frame, build_eth_ipv4_packet, build_eth_ipv4_udp,
     build_igmpv2_leave_frame, build_igmpv2_query_frame, build_igmpv2_report_frame,
-    build_mdns_announcement, build_mdns_goodbye, build_mdns_ptr_query, build_syslog_frame,
-    build_syslog_frame_with_format, build_udp_beacon_frame, build_udp_datagram_frame,
-    build_udp_datagram_frame_with_id, crc32c, crc32c_update, encode_syslog_payload,
-    handle_arp_for_ipv4, handle_dhcpv4_request, handle_icmpv4_echo_request,
+    build_lldp_frame, build_mdns_announcement, build_mdns_goodbye, build_mdns_ptr_query,
+    build_syslog_frame, build_syslog_frame_with_format, build_udp_beacon_frame,
+    build_udp_datagram_frame, build_udp_datagram_frame_with_id, crc32c, crc32c_update,
+    encode_syslog_payload, handle_arp_for_ipv4, handle_dhcpv4_request, handle_icmpv4_echo_request,
     handle_icmpv4_echo_request_in_place, handle_mdns_query, handle_sntp_client_request,
     internet_checksum, ipv4_multicast_mac, is_ipv4_link_local, is_ipv4_multicast,
     is_joinable_multicast_group, is_link_local_ipv4, is_loopback_ipv4, is_private_or_link_local,
-    is_rfc1918, multicast_mac_for_ipv4, parse_eth_ipv4_udp, parse_igmpv2_frame,
+    is_rfc1918, multicast_mac_for_ipv4, parse_eth_ipv4_udp, parse_igmpv2_frame, parse_lldp_frame,
     parse_sntp_server_reply, parse_udp_beacon_frame, subnet_broadcast_ipv4,
     verify_internet_checksum,
 };
@@ -5326,4 +5328,188 @@ fn steady_state_igmpv2_and_lan_stack_allocate_nothing() {
         }
     );
     assert_eq!(out.stack_beacon_stats.frames_sent, 1);
+}
+
+#[test]
+fn steady_state_lldp_and_lan_stack_allocate_nothing() {
+    let dev_mac = MacAddr::new([0x02, 0x11, 0x22, 0x33, 0x44, 0x55]);
+    let server_mac = MacAddr::new([0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0x01]);
+    let server_ip = Ipv4Addr::new(192, 168, 50, 1);
+    let offered_ip = Ipv4Addr::new(192, 168, 50, 42);
+    let netmask = Ipv4Addr::new(255, 255, 255, 0);
+    let server_cfg = Dhcpv4OfferConfig::new(server_ip, offered_ip, netmask, Some(server_ip), 3_600);
+    let server_udp_params = UdpFrameParams::new(
+        server_mac,
+        MacAddr::BROADCAST,
+        server_ip,
+        Ipv4Addr::BROADCAST,
+        DHCPV4_SERVER_PORT,
+        DHCPV4_CLIENT_PORT,
+    );
+
+    let mut direct_buf = [0u8; 256];
+    let mut tx_buf = [0u8; 512];
+    let mut discover_buf = [0u8; 512];
+    let mut dhcp_reply = [0u8; DHCPV4_MIN_REPLY_LEN];
+    let mut server_buf = [0u8; 512];
+
+    struct Outcome {
+        direct_len: usize,
+        direct_ttl: u16,
+        direct_mgmt_ip: Option<Ipv4Addr>,
+        adv_stats: LldpStats,
+        stack_stats: LldpStats,
+    }
+
+    let (res, allocs) = allocations(|| -> Result<Outcome> {
+        // 1. Direct LLDP encode & parse.
+        let direct_len = build_lldp_frame(
+            dev_mac,
+            Some("eth0"),
+            DEFAULT_LLDP_TTL_SECS,
+            Some("node-01"),
+            Some("lemnos-mcu"),
+            Some(offered_ip),
+            1,
+            &mut direct_buf,
+        )?;
+        let (eth, _) = EthernetHeader::parse(&direct_buf[..direct_len])?;
+        if eth.ethertype != ETHERTYPE_LLDP || direct_len < LLDP_MIN_FRAME_LEN {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+        let parsed_direct = parse_lldp_frame(&direct_buf[..direct_len])?;
+        if parsed_direct.dst_mac != LLDP_NEAREST_BRIDGE_MAC
+            || parsed_direct.chassis_id_subtype != LLDP_CHASSIS_SUBTYPE_MAC
+            || parsed_direct.port_id_subtype != LLDP_PORT_SUBTYPE_IF_NAME
+        {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+
+        // 2. Standalone LldpAdvertiser initial emit, IP refresh, periodic cadence, and shutdown.
+        let default_adv = LldpAdvertiser::new(dev_mac);
+        if default_adv.tx_interval_ms() != DEFAULT_LLDP_TX_INTERVAL_MS {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+        let mut adv = default_adv
+            .with_port_name("eth0")
+            .with_system_name("node-01")
+            .with_system_desc("lemnos-mcu")
+            .with_tx_interval_ms(MIN_LLDP_TX_INTERVAL_MS)
+            .with_ttl_secs(DEFAULT_LLDP_TTL_SECS);
+        if adv.system_desc().map_or(0, str::len) > LLDP_MAX_STR_LEN {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+        let l1 = adv
+            .poll_tx(1_000, &mut tx_buf)?
+            .ok_or(Status::FAILED_PRECONDITION)?;
+        if parse_lldp_frame(&tx_buf[..l1])?.mgmt_ipv4.is_some() {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+        adv.set_mgmt_ipv4(Some(offered_ip), 1_200);
+        let l2 = adv
+            .poll_tx(1_200, &mut tx_buf)?
+            .ok_or(Status::FAILED_PRECONDITION)?;
+        if parse_lldp_frame(&tx_buf[..l2])?.mgmt_ipv4 != Some(offered_ip) {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+        adv.schedule_shutdown();
+        let l3 = adv
+            .poll_tx(1_500, &mut tx_buf)?
+            .ok_or(Status::FAILED_PRECONDITION)?;
+        if !parse_lldp_frame(&tx_buf[..l3])?.is_shutdown() {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+
+        // 3. LanServiceStack end-to-end: link-up -> pre-DHCP LLDP -> DHCP -> IPv4 LLDP -> shutdown.
+        let svc = MdnsServiceConfig::new("node-lldp", "_http._tcp", 80, Ipv4Addr::UNSPECIFIED)
+            .with_ttl(60);
+        let mut stack: LanServiceStack<'_, 4, 8> = LanServiceStack::new(dev_mac, svc).with_lldp(
+            LldpAdvertiser::new(dev_mac)
+                .with_port_name("eth0")
+                .with_system_name("node-lldp")
+                .with_system_desc("lemnos-mcu")
+                .with_tx_interval_ms(5_000)
+                .with_ttl_secs(DEFAULT_LLDP_TTL_SECS),
+        );
+
+        let discover_len = stack.on_link_change(true, 1_000, &mut tx_buf)?;
+        discover_buf[..discover_len].copy_from_slice(&tx_buf[..discover_len]);
+
+        // Pre-DHCP LLDP advertisement without Management IPv4 TLV.
+        let pre_len = stack
+            .poll_tx(1_000, &mut tx_buf)?
+            .ok_or(Status::FAILED_PRECONDITION)?;
+        if parse_lldp_frame(&tx_buf[..pre_len])?.mgmt_ipv4.is_some() {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+
+        // Complete DHCPv4 handshake.
+        let discover_parsed = parse_eth_ipv4_udp(&discover_buf[..discover_len])?;
+        let offer_info =
+            handle_dhcpv4_request(&server_cfg, discover_parsed.payload, &mut dhcp_reply)?;
+        let offer_len = build_eth_ipv4_udp(
+            &server_udp_params,
+            &dhcp_reply[..offer_info.reply_len],
+            &mut server_buf,
+        )?;
+        let LanStackAction::SendFrame(req_len) =
+            stack.handle_ethernet_frame(&server_buf[..offer_len], 1_020, 0, &mut tx_buf)
+        else {
+            return Err(Status::INVALID_ARGUMENT);
+        };
+        let req_parsed = parse_eth_ipv4_udp(&tx_buf[..req_len])?;
+        let ack_info = handle_dhcpv4_request(&server_cfg, req_parsed.payload, &mut dhcp_reply)?;
+        let ack_len = build_eth_ipv4_udp(
+            &server_udp_params,
+            &dhcp_reply[..ack_info.reply_len],
+            &mut server_buf,
+        )?;
+        if stack.handle_ethernet_frame(&server_buf[..ack_len], 1_030, 0, &mut tx_buf)
+            != LanStackAction::None
+        {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+
+        // Drain mDNS announcement + PTR query, then updated LLDP frame with Management IPv4 TLV.
+        let _ = stack.poll_tx(1_050, &mut tx_buf)?;
+        let _ = stack.poll_tx(1_050, &mut tx_buf)?;
+        let post_len = stack
+            .poll_tx(1_050, &mut tx_buf)?
+            .ok_or(Status::FAILED_PRECONDITION)?;
+        if parse_lldp_frame(&tx_buf[..post_len])?.mgmt_ipv4 != Some(offered_ip) {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+
+        // Graceful shutdown emits mDNS goodbye then LLDP TTL=0 shutdown frame.
+        stack.shutdown(2_000);
+        let _ = stack.poll_tx(2_000, &mut tx_buf)?;
+        let sd_len = stack
+            .poll_tx(2_000, &mut tx_buf)?
+            .ok_or(Status::FAILED_PRECONDITION)?;
+        let sd = parse_lldp_frame(&tx_buf[..sd_len])?;
+        if !sd.is_shutdown() || sd.mgmt_ipv4 != Some(offered_ip) {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+
+        Ok(Outcome {
+            direct_len,
+            direct_ttl: parsed_direct.ttl_secs,
+            direct_mgmt_ip: parsed_direct.mgmt_ipv4,
+            adv_stats: adv.stats(),
+            stack_stats: stack.lldp_stats(),
+        })
+    });
+
+    let out = res.unwrap();
+    assert_eq!(
+        allocs, 0,
+        "LLDP and LanServiceStack LLDP paths must allocate nothing"
+    );
+    assert!(out.direct_len >= LLDP_MIN_FRAME_LEN);
+    assert_eq!(out.direct_ttl, DEFAULT_LLDP_TTL_SECS);
+    assert_eq!(out.direct_mgmt_ip, Some(offered_ip));
+    assert_eq!(out.adv_stats.frames_sent, 3);
+    assert_eq!(out.adv_stats.shutdown_frames_sent, 1);
+    assert_eq!(out.stack_stats.frames_sent, 3);
+    assert_eq!(out.stack_stats.shutdown_frames_sent, 1);
 }
