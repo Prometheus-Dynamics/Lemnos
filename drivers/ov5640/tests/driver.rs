@@ -171,3 +171,41 @@ fn steady_state_operations_allocate_nothing() {
     });
     assert_eq!(allocs, 0);
 }
+
+#[test]
+fn budget_capped_exposure_enforces_frame_headroom_without_allocating() {
+    use lemnos_driver_ov5640::EXPOSURE_MIN;
+
+    let bus = mock_ov5640(DEFAULT_ADDRESS);
+    let mut cam = Ov5640::with_default_address(bus.clone());
+    let mut delay = MockDelay::new();
+    cam.configure_mode(Mode::Hd720p, &mut delay).unwrap();
+
+    let period_us = cam.frame_period_us();
+    assert!(period_us > 16_000);
+    let max_us = cam.max_exposure_us(500);
+    assert!(max_us <= period_us - 500);
+
+    let applied = cam.set_budget_capped_exposure_us(50_000, 500).unwrap();
+    assert!(applied <= cam.vts() - EXPOSURE_MARGIN);
+    assert!(Mode::Hd720p.info().lines_to_exposure_us(applied) <= period_us - 500);
+    assert_eq!(
+        unpack_exposure_lines([
+            bus.register(DEFAULT_ADDRESS, reg::EXPOSURE_HI),
+            bus.register(DEFAULT_ADDRESS, reg::EXPOSURE_MID),
+            bus.register(DEFAULT_ADDRESS, reg::EXPOSURE_LO),
+        ]),
+        applied
+    );
+
+    assert_eq!(
+        cam.set_budget_capped_exposure_us(5_000, period_us + 100),
+        Ok(EXPOSURE_MIN)
+    );
+
+    bus.set_logging(false);
+    let ((), allocs) = allocations(|| {
+        let _ = cam.set_budget_capped_exposure_us(30_000, 500).unwrap();
+    });
+    assert_eq!(allocs, 0, "OV5640 set_budget_capped_exposure_us allocated");
+}

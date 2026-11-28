@@ -117,3 +117,49 @@ fn async_steady_state_allocates_nothing() {
     });
     assert_eq!(allocs, 0);
 }
+
+#[test]
+fn async_budget_capped_exposure_enforces_headroom_and_allocates_nothing() {
+    use lemnos_driver_ov5640::{EXPOSURE_MARGIN, EXPOSURE_MIN};
+
+    let bus = mock_ov5640(DEFAULT_ADDRESS);
+    let mut cam = Ov5640::with_default_address(bus.clone());
+    let mut delay = MockDelay::new();
+
+    block_on(async {
+        cam.configure_mode_async(Mode::Fhd1080p, &mut delay)
+            .await
+            .unwrap();
+        let period_us = cam.frame_period_us();
+        assert!(period_us > 33_000);
+        let max_us = cam.max_exposure_us(1_000);
+        assert!(max_us <= period_us - 1_000);
+
+        let lines = cam
+            .set_budget_capped_exposure_us_async(100_000, 1_000)
+            .await
+            .unwrap();
+        assert!(lines <= cam.vts() - EXPOSURE_MARGIN);
+        assert!(Mode::Fhd1080p.info().lines_to_exposure_us(lines) <= period_us - 1_000);
+
+        assert_eq!(
+            cam.set_budget_capped_exposure_us_async(5_000, period_us + 100)
+                .await,
+            Ok(EXPOSURE_MIN)
+        );
+    });
+
+    bus.set_logging(false);
+    let ((), allocs) = allocations(|| {
+        block_on(async {
+            let _ = cam
+                .set_budget_capped_exposure_us_async(50_000, 500)
+                .await
+                .unwrap();
+        });
+    });
+    assert_eq!(
+        allocs, 0,
+        "async OV5640 set_budget_capped_exposure_us_async allocated"
+    );
+}

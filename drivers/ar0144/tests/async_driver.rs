@@ -188,3 +188,47 @@ fn async_steady_state_allocates_nothing() {
     });
     assert_eq!(allocs, 0);
 }
+
+#[test]
+fn async_budget_capped_exposure_enforces_headroom_and_allocates_nothing() {
+    use lemnos_driver_ar0144::{EXPOSURE_MARGIN, EXPOSURE_MIN};
+
+    let mut cam = Ar0144::with_default_address(MockAsyncAr0144Bus::new(DEFAULT_ADDRESS));
+    let mut delay = MockDelay::new();
+
+    block_on(async {
+        cam.configure_mode_async(Mode::Binned640x400Fps120, &mut delay)
+            .await
+            .unwrap();
+        let period_us = cam.frame_period_us();
+        assert!(period_us > 8_000);
+        let max_us = cam.max_exposure_us(500);
+        assert!(max_us <= period_us - 500);
+
+        let lines = cam
+            .set_budget_capped_exposure_us_async(50_000, 500)
+            .await
+            .unwrap();
+        assert!(lines <= cam.vts() - EXPOSURE_MARGIN);
+        assert!(Mode::Binned640x400Fps120.info().lines_to_exposure_us(lines) <= period_us - 500);
+
+        assert_eq!(
+            cam.set_budget_capped_exposure_us_async(2_000, period_us + 100)
+                .await,
+            Ok(EXPOSURE_MIN)
+        );
+    });
+
+    let ((), allocs) = allocations(|| {
+        block_on(async {
+            let _ = cam
+                .set_budget_capped_exposure_us_async(25_000, 500)
+                .await
+                .unwrap();
+        });
+    });
+    assert_eq!(
+        allocs, 0,
+        "async AR0144 set_budget_capped_exposure_us_async allocated"
+    );
+}

@@ -246,3 +246,39 @@ fn steady_state_operations_allocate_nothing() {
     });
     assert_eq!(allocs, 0);
 }
+
+#[test]
+fn budget_capped_exposure_enforces_frame_headroom_without_allocating() {
+    use lemnos_driver_ar0144::EXPOSURE_MIN;
+
+    let mut cam = Ar0144::with_default_address(MockAr0144Bus::new(DEFAULT_ADDRESS));
+    let mut delay = MockDelay::new();
+    cam.configure_mode(Mode::Full1280x800Fps120, &mut delay)
+        .unwrap();
+
+    let period_us = cam.frame_period_us();
+    assert!(period_us > 8_000);
+    let max_us = cam.max_exposure_us(500);
+    assert!(max_us <= period_us - 500);
+
+    let applied = cam.set_budget_capped_exposure_us(50_000, 500).unwrap();
+    assert!(applied <= cam.vts() - EXPOSURE_MARGIN);
+    assert!(
+        Mode::Full1280x800Fps120
+            .info()
+            .lines_to_exposure_us(applied)
+            <= period_us - 500
+    );
+    assert_eq!(cam.bus().reg(reg::COARSE_INTEGRATION_TIME), applied);
+
+    assert_eq!(
+        cam.set_budget_capped_exposure_us(4_000, period_us + 100),
+        Ok(EXPOSURE_MIN)
+    );
+
+    cam.bus_mut().record = false;
+    let ((), allocs) = allocations(|| {
+        let _ = cam.set_budget_capped_exposure_us(30_000, 500).unwrap();
+    });
+    assert_eq!(allocs, 0, "AR0144 set_budget_capped_exposure_us allocated");
+}
