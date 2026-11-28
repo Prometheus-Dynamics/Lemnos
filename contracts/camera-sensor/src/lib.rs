@@ -73,10 +73,12 @@
 #![forbid(unsafe_code)]
 
 pub mod control;
+pub mod coordinator;
 
 #[cfg(feature = "async")]
 pub use control::{AsyncBudgetCappedExposure, AsyncCameraControl, AsyncFrameRateVtsControl};
 pub use control::{BudgetCappedExposure, CameraControl, FrameRateVtsControl};
+pub use coordinator::{CoordinatedTransition, ExposureVtsCoordinator, TransitionOrder};
 
 use lemnos_core::{Decode, Encode, Field, Reader, Result, Shape, Status, Writer, contract};
 

@@ -16,3 +16,6 @@ async = []
 [dependencies]
 lemnos-core = { path = "../../engine/core" }
 lemnos-contract-camera-receiver = { path = "../camera-receiver" }
+
+[dev-dependencies]
+lemnos-measure = { path = "../../engine/measure", features = ["alloc-count"] }

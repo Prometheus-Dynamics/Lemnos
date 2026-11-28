@@ -375,3 +375,111 @@ fn generic_frame_rate_vts_control_dials_period_and_allocates_nothing() {
     });
     assert_eq!(allocs, 0);
 }
+
+#[test]
+fn exposure_vts_coordinator_enforces_i2c_write_order_and_allocates_nothing() {
+    use lemnos_contract_camera_sensor::{ExposureVtsCoordinator, TransitionOrder};
+    use lemnos_hal::mock::MockOp;
+
+    fn written_regs(bus: &MockI2c) -> Vec<u16> {
+        let mut regs = Vec::new();
+        for xfer in bus.transfers() {
+            for op in xfer.ops {
+                if let MockOp::Write(bytes) = op
+                    && bytes.len() >= 3
+                {
+                    let base = u16::from_be_bytes([bytes[0], bytes[1]]);
+                    for off in 0..(bytes.len() - 2) {
+                        regs.push(base.wrapping_add(off as u16));
+                    }
+                }
+            }
+        }
+        regs
+    }
+
+    let is_exp = |r: u16| matches!(r, reg::EXPOSURE_HI | reg::EXPOSURE_MID | reg::EXPOSURE_LO);
+    let is_vts = |r: u16| r == reg::TIMING_VTS_HI || r == reg::TIMING_VTS_HI + 1;
+
+    let bus = mock_ov9281(DEFAULT_ADDRESS);
+    let mut cam = Ov9281::with_default_address(bus.clone());
+    let mut delay = MockDelay::new();
+    let coord = ExposureVtsCoordinator::new(500);
+
+    // 1280x800: min_vts = 910. Start lengthened at VTS = 1600 with full exposure.
+    cam.configure_mode(Mode::Full1280x800, &mut delay).unwrap();
+    cam.set_vts(1_600).unwrap();
+    cam.set_budget_capped_exposure_us(50_000, 500).unwrap();
+
+    // Multi-step shrink: 1600 -> 1200 -> 910. Exposure must precede VTS.
+    for target_vts in [1_200u16, 910] {
+        bus.clear_log();
+        let tr = coord.transition_vts(&mut cam, target_vts, 50_000).unwrap();
+        assert_eq!(tr.order, TransitionOrder::ExposureThenVts);
+        assert_eq!(tr.applied_vts, target_vts);
+        assert!(tr.exposure_native <= u32::from(target_vts - EXPOSURE_MARGIN));
+
+        let regs = written_regs(&bus);
+        let last_exp = regs
+            .iter()
+            .rposition(|&r| is_exp(r))
+            .expect("shrink must write exposure");
+        let first_vts = regs
+            .iter()
+            .position(|&r| is_vts(r))
+            .expect("shrink must write VTS");
+        assert!(
+            last_exp < first_vts,
+            "shrink to VTS {target_vts} wrote VTS before exposure: {regs:#x?}"
+        );
+    }
+
+    // Unchanged VTS writes exposure only (zero VTS writes).
+    bus.clear_log();
+    let same = coord.transition_vts(&mut cam, 910, 2_000).unwrap();
+    assert_eq!(same.order, TransitionOrder::ExposureOnly);
+    assert_eq!(same.applied_vts, 910);
+    let same_regs = written_regs(&bus);
+    assert!(same_regs.iter().any(|&r| is_exp(r)));
+    assert!(!same_regs.iter().any(|&r| is_vts(r)));
+
+    // Lengthen 910 -> 1200 -> 1600. VTS must precede exposure.
+    for target_vts in [1_200u16, 1_600] {
+        bus.clear_log();
+        let tr = coord.transition_vts(&mut cam, target_vts, 50_000).unwrap();
+        assert_eq!(tr.order, TransitionOrder::VtsThenExposure);
+        assert_eq!(tr.applied_vts, target_vts);
+
+        let regs = written_regs(&bus);
+        let last_vts = regs
+            .iter()
+            .rposition(|&r| is_vts(r))
+            .expect("lengthen must write VTS");
+        let first_exp = regs
+            .iter()
+            .position(|&r| is_exp(r))
+            .expect("lengthen must write exposure");
+        assert!(
+            last_vts < first_exp,
+            "lengthen to VTS {target_vts} wrote exposure before VTS: {regs:#x?}"
+        );
+    }
+
+    // Target period helper shrinks cleanly to 10_000 us.
+    let by_period = coord
+        .transition_target_period_us(&mut cam, 10_000, 50_000)
+        .unwrap();
+    assert_eq!(by_period.order, TransitionOrder::ExposureThenVts);
+    assert!(by_period.applied_vts < 1_600);
+
+    bus.set_logging(false);
+    let ((), allocs) = allocations(|| {
+        let _ = coord.transition_vts(&mut cam, 1_600, 50_000).unwrap();
+        let _ = coord.transition_vts(&mut cam, 910, 50_000).unwrap();
+        let _ = coord.transition_vts(&mut cam, 910, 2_000).unwrap();
+        let _ = coord
+            .transition_target_period_us(&mut cam, 12_000, 50_000)
+            .unwrap();
+    });
+    assert_eq!(allocs, 0);
+}

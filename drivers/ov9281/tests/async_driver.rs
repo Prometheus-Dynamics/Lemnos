@@ -279,3 +279,101 @@ fn generic_async_frame_rate_vts_control_dials_period_and_allocates_nothing() {
     });
     assert_eq!(allocs, 0);
 }
+
+#[test]
+fn async_exposure_vts_coordinator_enforces_i2c_write_order_and_allocates_nothing() {
+    use lemnos_contract_camera_sensor::{ExposureVtsCoordinator, TransitionOrder};
+    use lemnos_driver_ov9281::EXPOSURE_MARGIN;
+    use lemnos_hal::mock::MockOp;
+
+    fn written_regs(bus: &MockI2c) -> Vec<u16> {
+        let mut regs = Vec::new();
+        for xfer in bus.transfers() {
+            for op in xfer.ops {
+                if let MockOp::Write(bytes) = op
+                    && bytes.len() >= 3
+                {
+                    let base = u16::from_be_bytes([bytes[0], bytes[1]]);
+                    for off in 0..(bytes.len() - 2) {
+                        regs.push(base.wrapping_add(off as u16));
+                    }
+                }
+            }
+        }
+        regs
+    }
+
+    let is_exp = |r: u16| matches!(r, reg::EXPOSURE_HI | reg::EXPOSURE_MID | reg::EXPOSURE_LO);
+    let is_vts = |r: u16| r == reg::TIMING_VTS_HI || r == reg::TIMING_VTS_HI + 1;
+
+    let bus = mock_ov9281(DEFAULT_ADDRESS);
+    let mut cam = Ov9281::with_default_address(bus.clone());
+    let mut delay = MockDelay::new();
+    let coord = ExposureVtsCoordinator::new(500);
+
+    block_on(async {
+        cam.configure_mode_async(Mode::Full1280x800, &mut delay)
+            .await
+            .unwrap();
+        cam.set_vts_async(1_600).await.unwrap();
+        cam.set_budget_capped_exposure_us_async(50_000, 500)
+            .await
+            .unwrap();
+
+        // Shrink 1600 -> 1200 -> 910: exposure before VTS.
+        for target_vts in [1_200u16, 910] {
+            bus.clear_log();
+            let tr = coord
+                .transition_vts_async(&mut cam, target_vts, 50_000)
+                .await
+                .unwrap();
+            assert_eq!(tr.order, TransitionOrder::ExposureThenVts);
+            assert_eq!(tr.applied_vts, target_vts);
+            assert!(tr.exposure_native <= u32::from(target_vts - EXPOSURE_MARGIN));
+
+            let regs = written_regs(&bus);
+            let last_exp = regs.iter().rposition(|&r| is_exp(r)).unwrap();
+            let first_vts = regs.iter().position(|&r| is_vts(r)).unwrap();
+            assert!(last_exp < first_vts);
+        }
+
+        // Unchanged VTS: exposure only.
+        bus.clear_log();
+        let same = coord
+            .transition_vts_async(&mut cam, 910, 2_000)
+            .await
+            .unwrap();
+        assert_eq!(same.order, TransitionOrder::ExposureOnly);
+        let same_regs = written_regs(&bus);
+        assert!(same_regs.iter().any(|&r| is_exp(r)));
+        assert!(!same_regs.iter().any(|&r| is_vts(r)));
+
+        // Lengthen via target period to 14_000 us: VTS before exposure.
+        bus.clear_log();
+        let up = coord
+            .transition_target_period_us_async(&mut cam, 14_000, 50_000)
+            .await
+            .unwrap();
+        assert_eq!(up.order, TransitionOrder::VtsThenExposure);
+        assert!(up.applied_vts > 910);
+        let up_regs = written_regs(&bus);
+        let last_vts = up_regs.iter().rposition(|&r| is_vts(r)).unwrap();
+        let first_exp = up_regs.iter().position(|&r| is_exp(r)).unwrap();
+        assert!(last_vts < first_exp);
+    });
+
+    bus.set_logging(false);
+    let ((), allocs) = allocations(|| {
+        block_on(async {
+            let _ = coord
+                .transition_vts_async(&mut cam, 910, 50_000)
+                .await
+                .unwrap();
+            let _ = coord
+                .transition_target_period_us_async(&mut cam, 14_000, 50_000)
+                .await
+                .unwrap();
+        });
+    });
+    assert_eq!(allocs, 0);
+}

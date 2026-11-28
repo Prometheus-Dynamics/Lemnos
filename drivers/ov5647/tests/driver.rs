@@ -633,3 +633,125 @@ fn generic_frame_rate_vts_control_dials_period_and_allocates_nothing() {
     });
     assert_eq!(allocs, 0);
 }
+
+#[test]
+fn exposure_vts_coordinator_enforces_i2c_write_order_and_allocates_nothing() {
+    use lemnos_contract_camera_sensor::{ExposureVtsCoordinator, TransitionOrder};
+    use lemnos_driver_ov5647::{VBLANK_MIN, VTS_720P_50HZ, VTS_720P_60HZ};
+    use lemnos_hal::mock::MockOp;
+
+    fn written_regs(bus: &MockI2c) -> Vec<u16> {
+        let mut regs = Vec::new();
+        for xfer in bus.transfers() {
+            for op in xfer.ops {
+                if let MockOp::Write(bytes) = op
+                    && bytes.len() >= 3
+                {
+                    let base = u16::from_be_bytes([bytes[0], bytes[1]]);
+                    for off in 0..(bytes.len() - 2) {
+                        regs.push(base.wrapping_add(off as u16));
+                    }
+                }
+            }
+        }
+        regs
+    }
+
+    let is_exp = |r: u16| matches!(r, reg::EXP_HI | reg::EXP_MID | reg::EXP_LO);
+    let is_vts = |r: u16| matches!(r, reg::VTS_HI | reg::VTS_LO);
+
+    let bus = mock_sensor(DEFAULT_ADDRESS);
+    let mut cam = Ov5647::new(bus.clone(), SensorConfig::default()).unwrap();
+    let mut delay = MockDelay::new();
+    let coord = ExposureVtsCoordinator::new(1_000);
+
+    // Unconfigured sensor is refused cleanly.
+    assert_eq!(
+        coord.transition_vts(&mut cam, VTS_720P_60HZ, 10_000),
+        Err(Status::INVALID_ARGUMENT)
+    );
+
+    // 720p RAW8: min_vts = 724. Start at VTS = 907 (50 Hz) with full exposure.
+    cam.configure_mode(Mode::Hd720pRaw8, &mut delay).unwrap();
+    cam.set_vts(VTS_720P_50HZ).unwrap();
+    cam.set_budget_capped_exposure_us(100_000, 1_000).unwrap();
+
+    // Multi-step shrink: 907 -> 756 -> 724. Exposure must be written strictly BEFORE VTS.
+    for target_vts in [VTS_720P_60HZ, 724u16] {
+        bus.clear_log();
+        let tr = coord.transition_vts(&mut cam, target_vts, 100_000).unwrap();
+        assert_eq!(tr.order, TransitionOrder::ExposureThenVts);
+        assert_eq!(tr.applied_vts, target_vts);
+        assert!(tr.exposure_native <= u32::from(target_vts - VBLANK_MIN));
+
+        let regs = written_regs(&bus);
+        let last_exp = regs
+            .iter()
+            .rposition(|&r| is_exp(r))
+            .expect("shrink must write exposure");
+        let first_vts = regs
+            .iter()
+            .position(|&r| is_vts(r))
+            .expect("shrink must write VTS");
+        assert!(
+            last_exp < first_vts,
+            "shrink to VTS {target_vts} wrote VTS before exposure: {regs:#x?}"
+        );
+    }
+
+    // Unchanged VTS writes exposure only (zero VTS register writes).
+    bus.clear_log();
+    let same = coord.transition_vts(&mut cam, 724, 5_000).unwrap();
+    assert_eq!(same.order, TransitionOrder::ExposureOnly);
+    assert_eq!(same.applied_vts, 724);
+    let same_regs = written_regs(&bus);
+    assert!(same_regs.iter().any(|&r| is_exp(r)));
+    assert!(!same_regs.iter().any(|&r| is_vts(r)));
+
+    // Lengthen 724 -> 756 -> 907. VTS must be written strictly BEFORE exposure.
+    for target_vts in [VTS_720P_60HZ, VTS_720P_50HZ] {
+        bus.clear_log();
+        let tr = coord.transition_vts(&mut cam, target_vts, 100_000).unwrap();
+        assert_eq!(tr.order, TransitionOrder::VtsThenExposure);
+        assert_eq!(tr.applied_vts, target_vts);
+
+        let regs = written_regs(&bus);
+        let last_vts = regs
+            .iter()
+            .rposition(|&r| is_vts(r))
+            .expect("lengthen must write VTS");
+        let first_exp = regs
+            .iter()
+            .position(|&r| is_exp(r))
+            .expect("lengthen must write exposure");
+        assert!(
+            last_vts < first_exp,
+            "lengthen to VTS {target_vts} wrote exposure before VTS: {regs:#x?}"
+        );
+    }
+
+    // Target period helper transitions back to 60 Hz (16_667 us -> VTS 756).
+    let by_period = coord
+        .transition_target_period_us(&mut cam, 16_667, 100_000)
+        .unwrap();
+    assert_eq!(by_period.order, TransitionOrder::ExposureThenVts);
+    assert_eq!(by_period.applied_vts, VTS_720P_60HZ);
+
+    // Zero heap allocations in steady-state coordinated transitions.
+    bus.set_logging(false);
+    let ((), allocs) = allocations(|| {
+        let _ = coord
+            .transition_vts(&mut cam, VTS_720P_50HZ, 50_000)
+            .unwrap();
+        let _ = coord
+            .transition_vts(&mut cam, VTS_720P_60HZ, 50_000)
+            .unwrap();
+        let _ = coord
+            .transition_vts(&mut cam, VTS_720P_60HZ, 5_000)
+            .unwrap();
+        let _ = coord
+            .transition_target_period_us(&mut cam, 20_000, 50_000)
+            .unwrap();
+    });
+    assert_eq!(allocs, 0);
+}
