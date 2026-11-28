@@ -492,6 +492,356 @@ impl UsbNcmIdentity {
     }
 }
 
+/// UDP destination port for DHCPv4 server messages (RFC 2131).
+pub const DHCPV4_SERVER_PORT: u16 = 67;
+
+/// UDP destination port for DHCPv4 client messages (RFC 2131).
+pub const DHCPV4_CLIENT_PORT: u16 = 68;
+
+/// Fixed DHCPv4 header length in bytes (236-byte BOOTP header plus 4-byte magic cookie).
+pub const DHCPV4_HEADER_LEN: usize = 240;
+
+/// Minimum DHCPv4 reply packet length in bytes.
+pub const DHCPV4_MIN_REPLY_LEN: usize = 300;
+
+/// DHCPv4 options magic cookie (`99.130.83.99`, RFC 2131).
+pub const DHCPV4_MAGIC_COOKIE: [u8; 4] = [0x63, 0x82, 0x53, 0x63];
+
+/// Default DHCPv4 address lease duration in seconds (1 hour).
+pub const DEFAULT_DHCPV4_LEASE_SECS: u32 = 3600;
+
+/// DHCPv4 message type carried in option 53 (RFC 2132).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum Dhcpv4MessageType {
+    /// Client broadcast to locate available servers (`DHCPDISCOVER`).
+    Discover = 1,
+    /// Server response offering an IPv4 lease (`DHCPOFFER`).
+    Offer = 2,
+    /// Client request for offered or existing parameters (`DHCPREQUEST`).
+    Request = 3,
+    /// Client notice that the offered address is already in use (`DHCPDECLINE`).
+    Decline = 4,
+    /// Server confirmation with committed parameters (`DHCPACK`).
+    Ack = 5,
+    /// Server refusal of a client's address request (`DHCPNAK`).
+    Nak = 6,
+    /// Client release of an active lease (`DHCPRELEASE`).
+    Release = 7,
+    /// Client request for local configuration parameters only (`DHCPINFORM`).
+    Inform = 8,
+}
+
+impl Dhcpv4MessageType {
+    /// Decodes a raw option 53 message type octet.
+    pub const fn from_u8(value: u8) -> Option<Self> {
+        match value {
+            1 => Some(Self::Discover),
+            2 => Some(Self::Offer),
+            3 => Some(Self::Request),
+            4 => Some(Self::Decline),
+            5 => Some(Self::Ack),
+            6 => Some(Self::Nak),
+            7 => Some(Self::Release),
+            8 => Some(Self::Inform),
+            _ => None,
+        }
+    }
+}
+
+/// Static lease parameters offered by the minimal single-client DHCPv4 responder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Dhcpv4OfferConfig {
+    /// IPv4 address of the responding DHCPv4 server (option 54 and `siaddr`).
+    pub server_ip: Ipv4Addr,
+    /// IPv4 address offered to the client (`yiaddr`).
+    pub offered_ip: Ipv4Addr,
+    /// IPv4 subnet mask advertised in option 1.
+    pub subnet_mask: Ipv4Addr,
+    /// Optional default router IPv4 address advertised in option 3.
+    pub router: Option<Ipv4Addr>,
+    /// Optional DNS resolver IPv4 address advertised in option 6.
+    pub dns: Option<Ipv4Addr>,
+    /// Lease duration in seconds advertised in option 51.
+    pub lease_secs: u32,
+}
+
+impl Dhcpv4OfferConfig {
+    /// Constructs a DHCPv4 offer configuration without a DNS option.
+    pub const fn new(
+        server_ip: Ipv4Addr,
+        offered_ip: Ipv4Addr,
+        subnet_mask: Ipv4Addr,
+        router: Option<Ipv4Addr>,
+        lease_secs: u32,
+    ) -> Self {
+        Self {
+            server_ip,
+            offered_ip,
+            subnet_mask,
+            router,
+            dns: None,
+            lease_secs,
+        }
+    }
+
+    /// Sets the optional DNS resolver IPv4 address advertised in option 6.
+    pub const fn with_dns(mut self, dns: Ipv4Addr) -> Self {
+        self.dns = Some(dns);
+        self
+    }
+
+    /// Builds a point-to-point DHCPv4 offer configuration from a [`UsbNcmIdentity`].
+    pub const fn from_usb_ncm(id: &UsbNcmIdentity) -> Self {
+        let subnet_mask = match Ipv4Addr::netmask_from_prefix(id.prefix_len) {
+            Ok(mask) => mask,
+            Err(_) => Ipv4Addr::new(255, 255, 255, 252),
+        };
+        Self {
+            server_ip: id.device_ip,
+            offered_ip: id.host_ip,
+            subnet_mask,
+            router: Some(id.device_ip),
+            dns: None,
+            lease_secs: DEFAULT_DHCPV4_LEASE_SECS,
+        }
+    }
+
+    /// Builds a `/24` DHCPv4 offer configuration from a [`UsbNcmIdentity`].
+    pub const fn from_usb_ncm_slash24(id: &UsbNcmIdentity) -> Self {
+        Self {
+            server_ip: id.device_ip,
+            offered_ip: id.host_ip,
+            subnet_mask: Ipv4Addr::new(255, 255, 255, 0),
+            router: Some(id.device_ip),
+            dns: None,
+            lease_secs: DEFAULT_DHCPV4_LEASE_SECS,
+        }
+    }
+
+    /// Validates that server, offered, and mask addresses are specified, distinct, and leased.
+    ///
+    /// Returns `Err(Status::INVALID_ARGUMENT)` when any required address is `0.0.0.0`,
+    /// `server_ip == offered_ip`, or `lease_secs == 0`.
+    pub const fn validate(self) -> Result<Self> {
+        if self.server_ip.is_unspecified()
+            || self.offered_ip.is_unspecified()
+            || self.subnet_mask.is_unspecified()
+            || self.server_ip.to_u32() == self.offered_ip.to_u32()
+            || self.lease_secs == 0
+        {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+        Ok(self)
+    }
+}
+
+/// Parsed metadata describing a generated DHCPv4 reply packet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Dhcpv4ReplyInfo {
+    /// Incoming client DHCPv4 message type.
+    pub request_type: Dhcpv4MessageType,
+    /// Outgoing server DHCPv4 message type.
+    pub reply_type: Dhcpv4MessageType,
+    /// Transaction identifier echoed from the client request.
+    pub xid: u32,
+    /// Client Ethernet MAC address extracted from `chaddr`.
+    pub client_mac: MacAddr,
+    /// `true` when the client set the BOOTP broadcast flag (`0x8000`).
+    pub broadcast: bool,
+    /// Number of valid bytes written to the reply buffer.
+    pub reply_len: usize,
+}
+
+/// Parses an untrusted RFC 2131 DHCPv4 client packet and encodes a reply without allocating.
+///
+/// Responds to `DHCPDISCOVER` with `DHCPOFFER`, and to `DHCPREQUEST` with `DHCPACK` or
+/// `DHCPNAK` (when the client requests a different IPv4 address). Returns
+/// `Err(Status::NOT_FOUND)` when a `DHCPREQUEST` targets another server identifier,
+/// `Err(Status::NOT_SUPPORTED)` for unhandled message types, and
+/// `Err(Status::INVALID_ARGUMENT)` for invalid configurations or malformed packets.
+pub fn handle_dhcpv4_request(
+    config: &Dhcpv4OfferConfig,
+    request: &[u8],
+    reply_buf: &mut [u8; DHCPV4_MIN_REPLY_LEN],
+) -> Result<Dhcpv4ReplyInfo> {
+    let config = config.validate()?;
+
+    if request.len() < DHCPV4_HEADER_LEN {
+        return Err(Status::INVALID_ARGUMENT);
+    }
+    if request[0] != 1 {
+        return Err(Status::INVALID_ARGUMENT);
+    }
+    if request[1] != 1 || request[2] != 6 {
+        return Err(Status::INVALID_ARGUMENT);
+    }
+    if request[236..240] != DHCPV4_MAGIC_COOKIE {
+        return Err(Status::INVALID_ARGUMENT);
+    }
+
+    let xid = u32::from_be_bytes([request[4], request[5], request[6], request[7]]);
+    let flags = [request[10], request[11]];
+    let broadcast = (flags[0] & 0x80) != 0;
+    let client_mac = MacAddr::new([
+        request[28],
+        request[29],
+        request[30],
+        request[31],
+        request[32],
+        request[33],
+    ]);
+
+    let mut msg_type: Option<Dhcpv4MessageType> = None;
+    let mut req_server_id: Option<Ipv4Addr> = None;
+    let mut req_ip: Option<Ipv4Addr> = None;
+
+    let mut pos = DHCPV4_HEADER_LEN;
+    while pos < request.len() {
+        let code = request[pos];
+        if code == 0 {
+            pos += 1;
+            continue;
+        }
+        if code == 255 {
+            break;
+        }
+        let Some(len_idx) = pos.checked_add(1) else {
+            return Err(Status::INVALID_ARGUMENT);
+        };
+        if len_idx >= request.len() {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+        let opt_len = request[len_idx] as usize;
+        let Some(val_start) = pos.checked_add(2) else {
+            return Err(Status::INVALID_ARGUMENT);
+        };
+        let Some(end) = val_start.checked_add(opt_len) else {
+            return Err(Status::INVALID_ARGUMENT);
+        };
+        if end > request.len() {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+
+        match code {
+            53 => {
+                if opt_len != 1 {
+                    return Err(Status::INVALID_ARGUMENT);
+                }
+                msg_type = Some(
+                    Dhcpv4MessageType::from_u8(request[val_start])
+                        .ok_or(Status::INVALID_ARGUMENT)?,
+                );
+            }
+            54 => {
+                if opt_len != 4 {
+                    return Err(Status::INVALID_ARGUMENT);
+                }
+                req_server_id = Some(Ipv4Addr::new(
+                    request[val_start],
+                    request[val_start + 1],
+                    request[val_start + 2],
+                    request[val_start + 3],
+                ));
+            }
+            50 => {
+                if opt_len != 4 {
+                    return Err(Status::INVALID_ARGUMENT);
+                }
+                req_ip = Some(Ipv4Addr::new(
+                    request[val_start],
+                    request[val_start + 1],
+                    request[val_start + 2],
+                    request[val_start + 3],
+                ));
+            }
+            _ => {}
+        }
+        pos = end;
+    }
+
+    let Some(request_type) = msg_type else {
+        return Err(Status::INVALID_ARGUMENT);
+    };
+
+    let reply_type = match request_type {
+        Dhcpv4MessageType::Discover => Dhcpv4MessageType::Offer,
+        Dhcpv4MessageType::Request => {
+            if req_server_id.is_some_and(|sid| sid != config.server_ip) {
+                return Err(Status::NOT_FOUND);
+            }
+            if req_ip.is_some_and(|ip| ip != config.offered_ip) {
+                Dhcpv4MessageType::Nak
+            } else {
+                Dhcpv4MessageType::Ack
+            }
+        }
+        _ => return Err(Status::NOT_SUPPORTED),
+    };
+
+    reply_buf.fill(0);
+    reply_buf[0] = 2;
+    reply_buf[1] = 1;
+    reply_buf[2] = 6;
+    reply_buf[3] = 0;
+    reply_buf[4..8].copy_from_slice(&xid.to_be_bytes());
+    reply_buf[10..12].copy_from_slice(&flags);
+    if reply_type != Dhcpv4MessageType::Nak {
+        reply_buf[16..20].copy_from_slice(&config.offered_ip.octets());
+        reply_buf[20..24].copy_from_slice(&config.server_ip.octets());
+    }
+    reply_buf[28..34].copy_from_slice(&client_mac.octets());
+    reply_buf[236..240].copy_from_slice(&DHCPV4_MAGIC_COOKIE);
+
+    let mut out = DHCPV4_HEADER_LEN;
+    reply_buf[out] = 53;
+    reply_buf[out + 1] = 1;
+    reply_buf[out + 2] = reply_type as u8;
+    out += 3;
+
+    reply_buf[out] = 54;
+    reply_buf[out + 1] = 4;
+    reply_buf[out + 2..out + 6].copy_from_slice(&config.server_ip.octets());
+    out += 6;
+
+    if reply_type != Dhcpv4MessageType::Nak {
+        reply_buf[out] = 51;
+        reply_buf[out + 1] = 4;
+        reply_buf[out + 2..out + 6].copy_from_slice(&config.lease_secs.to_be_bytes());
+        out += 6;
+
+        reply_buf[out] = 1;
+        reply_buf[out + 1] = 4;
+        reply_buf[out + 2..out + 6].copy_from_slice(&config.subnet_mask.octets());
+        out += 6;
+
+        if let Some(router) = config.router {
+            reply_buf[out] = 3;
+            reply_buf[out + 1] = 4;
+            reply_buf[out + 2..out + 6].copy_from_slice(&router.octets());
+            out += 6;
+        }
+
+        if let Some(dns) = config.dns {
+            reply_buf[out] = 6;
+            reply_buf[out + 1] = 4;
+            reply_buf[out + 2..out + 6].copy_from_slice(&dns.octets());
+            out += 6;
+        }
+    }
+
+    reply_buf[out] = 255;
+
+    Ok(Dhcpv4ReplyInfo {
+        request_type,
+        reply_type,
+        xid,
+        client_mac,
+        broadcast,
+        reply_len: DHCPV4_MIN_REPLY_LEN,
+    })
+}
+
 /// Generic zero-allocation synchronous network link trait.
 pub trait NetLink {
     /// Captures the current link state, addressing, and counter snapshot.
@@ -1052,5 +1402,532 @@ mod tests {
         assert_eq!(snap.gateway, None);
         assert_eq!(snap.config, ID.device_ipv4_config());
         assert_eq!(snap.counters, NetLinkCounters::zero());
+    }
+
+    fn build_dhcpv4_request(
+        xid: u32,
+        flags: u16,
+        client_mac: [u8; 6],
+        options: &[u8],
+        out: &mut [u8; DHCPV4_MIN_REPLY_LEN],
+    ) -> usize {
+        out.fill(0);
+        out[0] = 1;
+        out[1] = 1;
+        out[2] = 6;
+        out[4..8].copy_from_slice(&xid.to_be_bytes());
+        out[10..12].copy_from_slice(&flags.to_be_bytes());
+        out[28..34].copy_from_slice(&client_mac);
+        out[236..240].copy_from_slice(&DHCPV4_MAGIC_COOKIE);
+        let end = DHCPV4_HEADER_LEN + options.len();
+        out[DHCPV4_HEADER_LEN..end].copy_from_slice(options);
+        end
+    }
+
+    #[test]
+    fn dhcpv4_constants_message_types_and_config_validation() {
+        let server_port = DHCPV4_SERVER_PORT;
+        let client_port = DHCPV4_CLIENT_PORT;
+        let header_len = DHCPV4_HEADER_LEN;
+        let min_reply_len = DHCPV4_MIN_REPLY_LEN;
+        let cookie = DHCPV4_MAGIC_COOKIE;
+        let lease_secs = DEFAULT_DHCPV4_LEASE_SECS;
+
+        assert_eq!(server_port, 67);
+        assert_eq!(client_port, 68);
+        assert_eq!(header_len, 240);
+        assert_eq!(min_reply_len, 300);
+        assert_eq!(cookie, [0x63, 0x82, 0x53, 0x63]);
+        assert_eq!(lease_secs, 3600);
+
+        assert_eq!(Dhcpv4MessageType::from_u8(0), None);
+        assert_eq!(
+            Dhcpv4MessageType::from_u8(1),
+            Some(Dhcpv4MessageType::Discover)
+        );
+        assert_eq!(
+            Dhcpv4MessageType::from_u8(2),
+            Some(Dhcpv4MessageType::Offer)
+        );
+        assert_eq!(
+            Dhcpv4MessageType::from_u8(3),
+            Some(Dhcpv4MessageType::Request)
+        );
+        assert_eq!(
+            Dhcpv4MessageType::from_u8(4),
+            Some(Dhcpv4MessageType::Decline)
+        );
+        assert_eq!(Dhcpv4MessageType::from_u8(5), Some(Dhcpv4MessageType::Ack));
+        assert_eq!(Dhcpv4MessageType::from_u8(6), Some(Dhcpv4MessageType::Nak));
+        assert_eq!(
+            Dhcpv4MessageType::from_u8(7),
+            Some(Dhcpv4MessageType::Release)
+        );
+        assert_eq!(
+            Dhcpv4MessageType::from_u8(8),
+            Some(Dhcpv4MessageType::Inform)
+        );
+        assert_eq!(Dhcpv4MessageType::from_u8(9), None);
+        assert_eq!(Dhcpv4MessageType::from_u8(255), None);
+
+        assert_eq!(Dhcpv4MessageType::Discover as u8, 1);
+        assert_eq!(Dhcpv4MessageType::Offer as u8, 2);
+        assert_eq!(Dhcpv4MessageType::Request as u8, 3);
+        assert_eq!(Dhcpv4MessageType::Decline as u8, 4);
+        assert_eq!(Dhcpv4MessageType::Ack as u8, 5);
+        assert_eq!(Dhcpv4MessageType::Nak as u8, 6);
+        assert_eq!(Dhcpv4MessageType::Release as u8, 7);
+        assert_eq!(Dhcpv4MessageType::Inform as u8, 8);
+
+        const BASE_CFG: Dhcpv4OfferConfig = Dhcpv4OfferConfig::new(
+            Ipv4Addr::new(10, 42, 7, 1),
+            Ipv4Addr::new(10, 42, 7, 2),
+            Ipv4Addr::new(255, 255, 255, 252),
+            Some(Ipv4Addr::new(10, 42, 7, 1)),
+            DEFAULT_DHCPV4_LEASE_SECS,
+        );
+        let base_cfg = BASE_CFG;
+        assert_eq!(base_cfg.validate(), Ok(base_cfg));
+        assert_eq!(base_cfg.dns, None);
+
+        let with_dns = base_cfg.with_dns(Ipv4Addr::new(1, 1, 1, 1));
+        assert_eq!(with_dns.dns, Some(Ipv4Addr::new(1, 1, 1, 1)));
+        assert_eq!(with_dns.validate(), Ok(with_dns));
+
+        let mut bad_prefix_id =
+            UsbNcmIdentity::from_efuse_mac([0x10, 0x22, 0x33, 0x44, 0x55, 0x66]);
+        bad_prefix_id.prefix_len = 99;
+        let fallback_cfg = Dhcpv4OfferConfig::from_usb_ncm(&bad_prefix_id);
+        assert_eq!(fallback_cfg.subnet_mask, Ipv4Addr::new(255, 255, 255, 252));
+
+        let bad_server = Dhcpv4OfferConfig {
+            server_ip: Ipv4Addr::UNSPECIFIED,
+            ..base_cfg
+        };
+        assert_eq!(bad_server.validate(), Err(Status::INVALID_ARGUMENT));
+
+        let bad_offered = Dhcpv4OfferConfig {
+            offered_ip: Ipv4Addr::UNSPECIFIED,
+            ..base_cfg
+        };
+        assert_eq!(bad_offered.validate(), Err(Status::INVALID_ARGUMENT));
+
+        let bad_mask = Dhcpv4OfferConfig {
+            subnet_mask: Ipv4Addr::UNSPECIFIED,
+            ..base_cfg
+        };
+        assert_eq!(bad_mask.validate(), Err(Status::INVALID_ARGUMENT));
+
+        let same_ip = Dhcpv4OfferConfig {
+            offered_ip: base_cfg.server_ip,
+            ..base_cfg
+        };
+        assert_eq!(same_ip.validate(), Err(Status::INVALID_ARGUMENT));
+
+        let zero_lease = Dhcpv4OfferConfig {
+            lease_secs: 0,
+            ..base_cfg
+        };
+        assert_eq!(zero_lease.validate(), Err(Status::INVALID_ARGUMENT));
+
+        let mut req = [0u8; DHCPV4_MIN_REPLY_LEN];
+        let req_len = build_dhcpv4_request(
+            0x0102_0304,
+            0x8000,
+            [0x02, 0x11, 0x22, 0x33, 0x44, 0x55],
+            &[53, 1, 1, 255],
+            &mut req,
+        );
+        let mut reply = [0u8; DHCPV4_MIN_REPLY_LEN];
+        assert_eq!(
+            handle_dhcpv4_request(&same_ip, &req[..req_len], &mut reply),
+            Err(Status::INVALID_ARGUMENT)
+        );
+        assert_eq!(
+            handle_dhcpv4_request(&zero_lease, &req[..req_len], &mut reply),
+            Err(Status::INVALID_ARGUMENT)
+        );
+        assert_eq!(
+            handle_dhcpv4_request(&bad_server, &req[..req_len], &mut reply),
+            Err(Status::INVALID_ARGUMENT)
+        );
+    }
+
+    #[test]
+    fn dhcpv4_discover_produces_offer_for_usb_ncm_slash30_and_slash24() {
+        const ID: UsbNcmIdentity =
+            UsbNcmIdentity::from_efuse_mac([0x10, 0x22, 0x33, 0x0A, 0xBC, 0xDE]);
+        const CFG_30: Dhcpv4OfferConfig = Dhcpv4OfferConfig::from_usb_ncm(&ID);
+        const CFG_24: Dhcpv4OfferConfig =
+            Dhcpv4OfferConfig::from_usb_ncm_slash24(&ID).with_dns(Ipv4Addr::new(9, 9, 9, 9));
+
+        let id = ID;
+        let cfg_30 = CFG_30;
+        let cfg_24 = CFG_24;
+        let s = id.device_ip.octets();
+        let h = id.host_ip.octets();
+        let lease = DEFAULT_DHCPV4_LEASE_SECS.to_be_bytes();
+
+        assert_eq!(cfg_30.server_ip, id.device_ip);
+        assert_eq!(cfg_30.offered_ip, id.host_ip);
+        assert_eq!(cfg_30.subnet_mask, Ipv4Addr::new(255, 255, 255, 252));
+        assert_eq!(cfg_30.router, Some(id.device_ip));
+        assert_eq!(cfg_30.dns, None);
+        assert_eq!(cfg_30.lease_secs, DEFAULT_DHCPV4_LEASE_SECS);
+
+        assert_eq!(cfg_24.server_ip, id.device_ip);
+        assert_eq!(cfg_24.offered_ip, id.host_ip);
+        assert_eq!(cfg_24.subnet_mask, Ipv4Addr::new(255, 255, 255, 0));
+        assert_eq!(cfg_24.router, Some(id.device_ip));
+        assert_eq!(cfg_24.dns, Some(Ipv4Addr::new(9, 9, 9, 9)));
+        assert_eq!(cfg_24.lease_secs, DEFAULT_DHCPV4_LEASE_SECS);
+
+        let mut req = [0u8; DHCPV4_MIN_REPLY_LEN];
+        let req_len = build_dhcpv4_request(
+            0x1234_5678,
+            0x8000,
+            id.host_mac.octets(),
+            &[53, 1, 1, 255],
+            &mut req,
+        );
+
+        let mut reply = [0xAAu8; DHCPV4_MIN_REPLY_LEN];
+        let info = handle_dhcpv4_request(&cfg_30, &req[..req_len], &mut reply).unwrap();
+        assert_eq!(info.request_type, Dhcpv4MessageType::Discover);
+        assert_eq!(info.reply_type, Dhcpv4MessageType::Offer);
+        assert_eq!(info.xid, 0x1234_5678);
+        assert_eq!(info.client_mac, id.host_mac);
+        assert!(info.broadcast);
+        assert_eq!(info.reply_len, DHCPV4_MIN_REPLY_LEN);
+
+        // Verify BOOTP header fields.
+        assert_eq!(reply[0], 2);
+        assert_eq!(reply[1], 1);
+        assert_eq!(reply[2], 6);
+        assert_eq!(reply[3], 0);
+        assert_eq!(reply[4..8], 0x1234_5678u32.to_be_bytes());
+        assert_eq!(reply[8..10], [0, 0]);
+        assert_eq!(reply[10..12], [0x80, 0x00]);
+        assert_eq!(reply[12..16], [0; 4]);
+        assert_eq!(reply[16..20], h);
+        assert_eq!(reply[20..24], s);
+        assert_eq!(reply[24..28], [0; 4]);
+        assert_eq!(reply[28..34], id.host_mac.octets());
+        assert_eq!(reply[34..236], [0u8; 202]);
+        assert_eq!(reply[236..240], DHCPV4_MAGIC_COOKIE);
+
+        // Verify /30 TLV options: 53, 54, 51, 1, 3, 255.
+        assert_eq!(reply[240..243], [53, 1, 2]);
+        assert_eq!(reply[243..249], [54, 4, s[0], s[1], s[2], s[3]]);
+        assert_eq!(
+            reply[249..255],
+            [51, 4, lease[0], lease[1], lease[2], lease[3]]
+        );
+        assert_eq!(reply[255..261], [1, 4, 255, 255, 255, 252]);
+        assert_eq!(reply[261..267], [3, 4, s[0], s[1], s[2], s[3]]);
+        assert_eq!(reply[267], 255);
+        assert_eq!(reply[268..300], [0u8; 32]);
+
+        // Verify /24 config with DNS option 6 and unicast flags.
+        let req_len_unicast = build_dhcpv4_request(
+            0xCAFE_BABE,
+            0x0000,
+            id.host_mac.octets(),
+            &[53, 1, 1, 255],
+            &mut req,
+        );
+        reply.fill(0x55);
+        let info_24 = handle_dhcpv4_request(&cfg_24, &req[..req_len_unicast], &mut reply).unwrap();
+        assert_eq!(info_24.request_type, Dhcpv4MessageType::Discover);
+        assert_eq!(info_24.reply_type, Dhcpv4MessageType::Offer);
+        assert_eq!(info_24.xid, 0xCAFE_BABE);
+        assert_eq!(info_24.client_mac, id.host_mac);
+        assert!(!info_24.broadcast);
+        assert_eq!(info_24.reply_len, DHCPV4_MIN_REPLY_LEN);
+        assert_eq!(reply[10..12], [0x00, 0x00]);
+        assert_eq!(reply[16..20], h);
+        assert_eq!(reply[20..24], s);
+
+        // Verify /24 TLV options: 53, 54, 51, 1, 3, 6, 255.
+        assert_eq!(reply[240..243], [53, 1, 2]);
+        assert_eq!(reply[243..249], [54, 4, s[0], s[1], s[2], s[3]]);
+        assert_eq!(
+            reply[249..255],
+            [51, 4, lease[0], lease[1], lease[2], lease[3]]
+        );
+        assert_eq!(reply[255..261], [1, 4, 255, 255, 255, 0]);
+        assert_eq!(reply[261..267], [3, 4, s[0], s[1], s[2], s[3]]);
+        assert_eq!(reply[267..273], [6, 4, 9, 9, 9, 9]);
+        assert_eq!(reply[273], 255);
+        assert_eq!(reply[274..300], [0u8; 26]);
+
+        // Verify config with neither router nor DNS omits options 3 and 6.
+        let bare_cfg = Dhcpv4OfferConfig::new(
+            id.device_ip,
+            id.host_ip,
+            Ipv4Addr::new(255, 255, 255, 252),
+            None,
+            600,
+        );
+        let sl = 600u32.to_be_bytes();
+        reply.fill(0xCC);
+        handle_dhcpv4_request(&bare_cfg, &req[..req_len_unicast], &mut reply).unwrap();
+        assert_eq!(reply[240..243], [53, 1, 2]);
+        assert_eq!(reply[243..249], [54, 4, s[0], s[1], s[2], s[3]]);
+        assert_eq!(reply[249..255], [51, 4, sl[0], sl[1], sl[2], sl[3]]);
+        assert_eq!(reply[255..261], [1, 4, 255, 255, 255, 252]);
+        assert_eq!(reply[261], 255);
+        assert_eq!(reply[262..300], [0u8; 38]);
+    }
+
+    #[test]
+    fn dhcpv4_request_produces_ack_nak_or_not_found() {
+        let id = UsbNcmIdentity::from_efuse_mac([0x10, 0x22, 0x33, 0x44, 0x55, 0x66]);
+        let cfg = Dhcpv4OfferConfig::from_usb_ncm(&id);
+        let s = cfg.server_ip.octets();
+        let h = cfg.offered_ip.octets();
+        let lease = cfg.lease_secs.to_be_bytes();
+
+        let mut req = [0u8; DHCPV4_MIN_REPLY_LEN];
+        let mut reply = [0u8; DHCPV4_MIN_REPLY_LEN];
+
+        // Matching server ID and requested IP -> DHCPACK.
+        let ack_opts = [
+            53, 1, 3, 54, 4, s[0], s[1], s[2], s[3], 50, 4, h[0], h[1], h[2], h[3], 255,
+        ];
+        let req_len = build_dhcpv4_request(
+            0xDEAD_BEEF,
+            0x0000,
+            id.host_mac.octets(),
+            &ack_opts,
+            &mut req,
+        );
+        reply.fill(0xEE);
+        let info = handle_dhcpv4_request(&cfg, &req[..req_len], &mut reply).unwrap();
+        assert_eq!(info.request_type, Dhcpv4MessageType::Request);
+        assert_eq!(info.reply_type, Dhcpv4MessageType::Ack);
+        assert_eq!(info.xid, 0xDEAD_BEEF);
+        assert_eq!(info.client_mac, id.host_mac);
+        assert!(!info.broadcast);
+        assert_eq!(info.reply_len, DHCPV4_MIN_REPLY_LEN);
+        assert_eq!(reply[16..20], h);
+        assert_eq!(reply[20..24], s);
+        assert_eq!(reply[240..243], [53, 1, 5]);
+        assert_eq!(reply[243..249], [54, 4, s[0], s[1], s[2], s[3]]);
+        assert_eq!(
+            reply[249..255],
+            [51, 4, lease[0], lease[1], lease[2], lease[3]]
+        );
+        assert_eq!(reply[255..261], [1, 4, 255, 255, 255, 252]);
+        assert_eq!(reply[261..267], [3, 4, s[0], s[1], s[2], s[3]]);
+        assert_eq!(reply[267], 255);
+        assert_eq!(reply[268..300], [0u8; 32]);
+
+        // Renewal DHCPREQUEST without options 50/54 -> DHCPACK.
+        let renew_len = build_dhcpv4_request(
+            0x0000_0042,
+            0x0000,
+            id.host_mac.octets(),
+            &[53, 1, 3, 255],
+            &mut req,
+        );
+        let renew_info = handle_dhcpv4_request(&cfg, &req[..renew_len], &mut reply).unwrap();
+        assert_eq!(renew_info.reply_type, Dhcpv4MessageType::Ack);
+        assert_eq!(reply[16..20], h);
+        assert_eq!(reply[240..243], [53, 1, 5]);
+
+        // Wrong requested IP -> DHCPNAK with yiaddr == 0.0.0.0 and options 53=6, 54, 255.
+        let nak_opts = [
+            53, 1, 3, 54, 4, s[0], s[1], s[2], s[3], 50, 4, 192, 168, 99, 99, 255,
+        ];
+        let nak_len = build_dhcpv4_request(
+            0x5566_7788,
+            0x8000,
+            id.host_mac.octets(),
+            &nak_opts,
+            &mut req,
+        );
+        reply.fill(0xFF);
+        let nak_info = handle_dhcpv4_request(&cfg, &req[..nak_len], &mut reply).unwrap();
+        assert_eq!(nak_info.request_type, Dhcpv4MessageType::Request);
+        assert_eq!(nak_info.reply_type, Dhcpv4MessageType::Nak);
+        assert_eq!(nak_info.xid, 0x5566_7788);
+        assert_eq!(nak_info.client_mac, id.host_mac);
+        assert!(nak_info.broadcast);
+        assert_eq!(nak_info.reply_len, DHCPV4_MIN_REPLY_LEN);
+        assert_eq!(reply[0], 2);
+        assert_eq!(reply[10..12], [0x80, 0x00]);
+        assert_eq!(reply[16..20], [0, 0, 0, 0]);
+        assert_eq!(reply[20..24], [0, 0, 0, 0]);
+        assert_eq!(reply[28..34], id.host_mac.octets());
+        assert_eq!(reply[236..240], DHCPV4_MAGIC_COOKIE);
+        assert_eq!(reply[240..243], [53, 1, 6]);
+        assert_eq!(reply[243..249], [54, 4, s[0], s[1], s[2], s[3]]);
+        assert_eq!(reply[249], 255);
+        assert_eq!(reply[250..300], [0u8; 50]);
+
+        // Different server ID -> Err(Status::NOT_FOUND).
+        let other_sid_opts = [
+            53, 1, 3, 54, 4, 192, 168, 1, 1, 50, 4, h[0], h[1], h[2], h[3], 255,
+        ];
+        let other_len = build_dhcpv4_request(
+            0x9999_0001,
+            0x0000,
+            id.host_mac.octets(),
+            &other_sid_opts,
+            &mut req,
+        );
+        assert_eq!(
+            handle_dhcpv4_request(&cfg, &req[..other_len], &mut reply),
+            Err(Status::NOT_FOUND)
+        );
+    }
+
+    #[test]
+    fn dhcpv4_preserves_broadcast_flag_and_skips_pad_options() {
+        let id = UsbNcmIdentity::from_efuse_mac([0x24, 0x50, 0x60, 0x9A, 0xBC, 0xDE]);
+        let cfg = Dhcpv4OfferConfig::from_usb_ncm(&id);
+
+        // Leading PADs, unknown option 55, PAD, option 53, PAD, END, then trailing bytes after END.
+        let opts = [
+            0, 0, 55, 3, 1, 3, 6, 0, 53, 1, 1, 0, 255, 0xDE, 0xAD, 0xBE, 0xEF,
+        ];
+        let mut req = [0u8; DHCPV4_MIN_REPLY_LEN];
+        let mut reply = [0u8; DHCPV4_MIN_REPLY_LEN];
+
+        let len_bcast =
+            build_dhcpv4_request(0x1122_3344, 0x8001, id.host_mac.octets(), &opts, &mut req);
+        let info_bcast = handle_dhcpv4_request(&cfg, &req[..len_bcast], &mut reply).unwrap();
+        assert!(info_bcast.broadcast);
+        assert_eq!(info_bcast.reply_type, Dhcpv4MessageType::Offer);
+        assert_eq!(reply[10..12], [0x80, 0x01]);
+
+        let len_ucast =
+            build_dhcpv4_request(0x1122_3345, 0x0001, id.host_mac.octets(), &opts, &mut req);
+        let info_ucast = handle_dhcpv4_request(&cfg, &req[..len_ucast], &mut reply).unwrap();
+        assert!(!info_ucast.broadcast);
+        assert_eq!(info_ucast.reply_type, Dhcpv4MessageType::Offer);
+        assert_eq!(reply[10..12], [0x00, 0x01]);
+    }
+
+    #[test]
+    fn dhcpv4_rejects_malformed_and_unsupported_packets() {
+        let id = UsbNcmIdentity::from_efuse_mac([0x7D, 0x80, 0x90, 0x00, 0x11, 0x22]);
+        let cfg = Dhcpv4OfferConfig::from_usb_ncm(&id);
+        let mut req = [0u8; DHCPV4_MIN_REPLY_LEN];
+        let mut reply = [0u8; DHCPV4_MIN_REPLY_LEN];
+
+        // Truncated packet (< 240 bytes).
+        assert_eq!(
+            handle_dhcpv4_request(&cfg, &[], &mut reply),
+            Err(Status::INVALID_ARGUMENT)
+        );
+        assert_eq!(
+            handle_dhcpv4_request(&cfg, &[0u8; DHCPV4_HEADER_LEN - 1], &mut reply),
+            Err(Status::INVALID_ARGUMENT)
+        );
+
+        // Wrong BOOTP op (2 = BOOTREPLY).
+        let len = build_dhcpv4_request(1, 0, id.host_mac.octets(), &[53, 1, 1, 255], &mut req);
+        req[0] = 2;
+        assert_eq!(
+            handle_dhcpv4_request(&cfg, &req[..len], &mut reply),
+            Err(Status::INVALID_ARGUMENT)
+        );
+
+        // Bad htype.
+        let len = build_dhcpv4_request(1, 0, id.host_mac.octets(), &[53, 1, 1, 255], &mut req);
+        req[1] = 2;
+        assert_eq!(
+            handle_dhcpv4_request(&cfg, &req[..len], &mut reply),
+            Err(Status::INVALID_ARGUMENT)
+        );
+
+        // Bad hlen.
+        let len = build_dhcpv4_request(1, 0, id.host_mac.octets(), &[53, 1, 1, 255], &mut req);
+        req[2] = 8;
+        assert_eq!(
+            handle_dhcpv4_request(&cfg, &req[..len], &mut reply),
+            Err(Status::INVALID_ARGUMENT)
+        );
+
+        // Wrong magic cookie.
+        let len = build_dhcpv4_request(1, 0, id.host_mac.octets(), &[53, 1, 1, 255], &mut req);
+        req[239] ^= 0x01;
+        assert_eq!(
+            handle_dhcpv4_request(&cfg, &req[..len], &mut reply),
+            Err(Status::INVALID_ARGUMENT)
+        );
+
+        // Missing option 53 (bare header and PAD+END only).
+        let bare_len = build_dhcpv4_request(1, 0, id.host_mac.octets(), &[], &mut req);
+        assert_eq!(
+            handle_dhcpv4_request(&cfg, &req[..bare_len], &mut reply),
+            Err(Status::INVALID_ARGUMENT)
+        );
+        let pad_only_len = build_dhcpv4_request(1, 0, id.host_mac.octets(), &[0, 0, 255], &mut req);
+        assert_eq!(
+            handle_dhcpv4_request(&cfg, &req[..pad_only_len], &mut reply),
+            Err(Status::INVALID_ARGUMENT)
+        );
+
+        // Truncated TLV option (missing length byte).
+        let trunc_code =
+            build_dhcpv4_request(1, 0, id.host_mac.octets(), &[53, 1, 1, 55], &mut req);
+        assert_eq!(
+            handle_dhcpv4_request(&cfg, &req[..trunc_code], &mut reply),
+            Err(Status::INVALID_ARGUMENT)
+        );
+
+        // Truncated TLV option (payload shorter than declared length).
+        let trunc_val = build_dhcpv4_request(
+            1,
+            0,
+            id.host_mac.octets(),
+            &[53, 1, 1, 50, 4, 10, 42, 1],
+            &mut req,
+        );
+        assert_eq!(
+            handle_dhcpv4_request(&cfg, &req[..trunc_val], &mut reply),
+            Err(Status::INVALID_ARGUMENT)
+        );
+
+        // Bad lengths for options 53/54/50 and unknown option 53 values.
+        for bad_opts in [
+            &[53u8, 0, 255][..],
+            &[53, 2, 1, 0, 255][..],
+            &[53, 1, 0, 255][..],
+            &[53, 1, 9, 255][..],
+            &[53, 1, 3, 54, 3, 10, 42, 1, 255][..],
+            &[53, 1, 3, 50, 2, 10, 42, 255][..],
+        ] {
+            let bad_len = build_dhcpv4_request(1, 0, id.host_mac.octets(), bad_opts, &mut req);
+            assert_eq!(
+                handle_dhcpv4_request(&cfg, &req[..bad_len], &mut reply),
+                Err(Status::INVALID_ARGUMENT)
+            );
+        }
+
+        // Non-request message types -> Err(Status::NOT_SUPPORTED).
+        for unsupported in [
+            Dhcpv4MessageType::Offer,
+            Dhcpv4MessageType::Decline,
+            Dhcpv4MessageType::Ack,
+            Dhcpv4MessageType::Nak,
+            Dhcpv4MessageType::Release,
+            Dhcpv4MessageType::Inform,
+        ] {
+            let unsup_len = build_dhcpv4_request(
+                1,
+                0,
+                id.host_mac.octets(),
+                &[53, 1, unsupported as u8, 255],
+                &mut req,
+            );
+            assert_eq!(
+                handle_dhcpv4_request(&cfg, &req[..unsup_len], &mut reply),
+                Err(Status::NOT_SUPPORTED)
+            );
+        }
     }
 }

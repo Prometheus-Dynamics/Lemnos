@@ -2,8 +2,10 @@ use lemnos_contract_mcu_registry::{
     DeviceClass, DeviceDescriptor, DeviceHealth, McuDeviceRegistry, MetricKey,
 };
 use lemnos_contract_net_link::{
-    DEFAULT_HOSTNAME_PREFIX, Ipv4Addr, Ipv4Config, LinkState, LinkTransport, MacAddr, NetLink,
-    NetLinkSnapshot, Result, Status, UsbNcmIdentity,
+    DEFAULT_HOSTNAME_PREFIX, DHCPV4_HEADER_LEN, DHCPV4_MAGIC_COOKIE, DHCPV4_MIN_REPLY_LEN,
+    Dhcpv4MessageType, Dhcpv4OfferConfig, Dhcpv4ReplyInfo, Ipv4Addr, Ipv4Config, LinkState,
+    LinkTransport, MacAddr, NetLink, NetLinkSnapshot, Result, Status, UsbNcmIdentity,
+    handle_dhcpv4_request,
 };
 use lemnos_measure::test_alloc::{Counting, allocations};
 
@@ -141,4 +143,73 @@ fn steady_state_usb_ncm_identity_allocates_nothing() {
     assert_eq!(entry.metric(MetricKey::LinkSpeedMbps), Some(0));
     assert_eq!(entry.metric(MetricKey::LinkFullDuplex), Some(0));
     assert_eq!(entry.metric(MetricKey::ErrorCount), Some(0));
+}
+
+#[test]
+fn steady_state_dhcpv4_responder_allocates_nothing() {
+    let id = UsbNcmIdentity::from_efuse_mac([0x10, 0x22, 0x33, 0x0A, 0xBC, 0xDE]);
+    let s = id.device_ip.octets();
+    let h = id.host_ip.octets();
+
+    let mut discover_req = [0u8; DHCPV4_MIN_REPLY_LEN];
+    discover_req[0] = 1;
+    discover_req[1] = 1;
+    discover_req[2] = 6;
+    discover_req[4..8].copy_from_slice(&0xAABB_CCDDu32.to_be_bytes());
+    discover_req[10..12].copy_from_slice(&0x8000u16.to_be_bytes());
+    discover_req[28..34].copy_from_slice(&id.host_mac.octets());
+    discover_req[236..240].copy_from_slice(&DHCPV4_MAGIC_COOKIE);
+    let discover_opts = [53u8, 1, 1, 255];
+    let discover_len = DHCPV4_HEADER_LEN + discover_opts.len();
+    discover_req[DHCPV4_HEADER_LEN..discover_len].copy_from_slice(&discover_opts);
+
+    let mut request_req = [0u8; DHCPV4_MIN_REPLY_LEN];
+    request_req[0] = 1;
+    request_req[1] = 1;
+    request_req[2] = 6;
+    request_req[4..8].copy_from_slice(&0xAABB_CCDEu32.to_be_bytes());
+    request_req[10..12].copy_from_slice(&0x0000u16.to_be_bytes());
+    request_req[28..34].copy_from_slice(&id.host_mac.octets());
+    request_req[236..240].copy_from_slice(&DHCPV4_MAGIC_COOKIE);
+    let request_opts = [
+        53u8, 1, 3, 54, 4, s[0], s[1], s[2], s[3], 50, 4, h[0], h[1], h[2], h[3], 255,
+    ];
+    let request_len = DHCPV4_HEADER_LEN + request_opts.len();
+    request_req[DHCPV4_HEADER_LEN..request_len].copy_from_slice(&request_opts);
+
+    let mut offer_buf = [0u8; DHCPV4_MIN_REPLY_LEN];
+    let mut ack_buf = [0u8; DHCPV4_MIN_REPLY_LEN];
+
+    let (res, allocs) = allocations(|| -> Result<(Dhcpv4ReplyInfo, Dhcpv4ReplyInfo)> {
+        let cfg = Dhcpv4OfferConfig::from_usb_ncm(&id);
+        let offer = handle_dhcpv4_request(&cfg, &discover_req[..discover_len], &mut offer_buf)?;
+        let ack = handle_dhcpv4_request(&cfg, &request_req[..request_len], &mut ack_buf)?;
+        Ok((offer, ack))
+    });
+
+    let (offer, ack) = res.unwrap();
+    assert_eq!(
+        allocs, 0,
+        "DHCPv4 responder steady-state paths must allocate nothing"
+    );
+
+    assert_eq!(offer.request_type, Dhcpv4MessageType::Discover);
+    assert_eq!(offer.reply_type, Dhcpv4MessageType::Offer);
+    assert_eq!(offer.xid, 0xAABB_CCDD);
+    assert_eq!(offer.client_mac, id.host_mac);
+    assert!(offer.broadcast);
+    assert_eq!(offer.reply_len, DHCPV4_MIN_REPLY_LEN);
+    assert_eq!(offer_buf[16..20], h);
+    assert_eq!(offer_buf[20..24], s);
+    assert_eq!(offer_buf[240..243], [53, 1, 2]);
+
+    assert_eq!(ack.request_type, Dhcpv4MessageType::Request);
+    assert_eq!(ack.reply_type, Dhcpv4MessageType::Ack);
+    assert_eq!(ack.xid, 0xAABB_CCDE);
+    assert_eq!(ack.client_mac, id.host_mac);
+    assert!(!ack.broadcast);
+    assert_eq!(ack.reply_len, DHCPV4_MIN_REPLY_LEN);
+    assert_eq!(ack_buf[16..20], h);
+    assert_eq!(ack_buf[20..24], s);
+    assert_eq!(ack_buf[240..243], [53, 1, 5]);
 }
