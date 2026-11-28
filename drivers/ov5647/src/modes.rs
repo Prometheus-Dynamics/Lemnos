@@ -376,3 +376,32 @@ pub(crate) const FULL_2592X1944_10BPP: &[RegVal] = &[
     (0x3503, 0x03),
     (0x0100, 0x01),
 ];
+
+/// Window override applied on top of [`BINNED_1296X972_10BPP`] for centered `1280x960` 30 fps
+/// (2x2 binned full-FOV crop; OV5647 datasheet Section 5.1 timing registers).
+pub(crate) const WINDOW_1280X960_OVERRIDE: &[RegVal] = &[
+    (0x3808, 0x05),
+    (0x3809, 0x00), // TIMING_X_OUTPUT_SIZE = 1280
+    (0x380a, 0x03),
+    (0x380b, 0xc0), // TIMING_Y_OUTPUT_SIZE = 960
+    (0x3811, 0x14), // ISP X crop offset (12 + 8)
+    (0x3813, 0x0c), // ISP Y crop offset (6 + 6)
+];
+
+/// Window and line-length override applied on top of [`BINNED_1296X972_10BPP`] for `1280x720`
+/// 60 fps (`HTS = 1800`, `VTS = 756` at `81.6667 MHz` pixel clock = `60.0 fps`; OV5647 datasheet
+/// Section 5.1 timing registers).
+pub(crate) const WINDOW_1280X720_60FPS_OVERRIDE: &[RegVal] = &[
+    (0x3802, 0x00),
+    (0x3803, 0xfc), // TIMING_Y_START = 252
+    (0x3806, 0x06),
+    (0x3807, 0x9b), // TIMING_Y_END = 1691 (1440 raw rows -> 720 2x2-binned rows)
+    (0x3808, 0x05),
+    (0x3809, 0x00), // TIMING_X_OUTPUT_SIZE = 1280
+    (0x380a, 0x02),
+    (0x380b, 0xd0), // TIMING_Y_OUTPUT_SIZE = 720
+    (0x380c, 0x07),
+    (0x380d, 0x08), // TIMING_HTS = 1800
+    (0x3811, 0x14), // ISP X crop offset
+    (0x3813, 0x04), // ISP Y crop offset
+];

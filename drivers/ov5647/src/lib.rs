@@ -9,12 +9,14 @@
 //! and power-down pins, and MIPI-CSI receiver setup belong to the board crate.
 //!
 //! Register addresses, chip ID (`0x5647`), 2-lane MIPI-CSI mode tables (`640x480` 60 fps,
-//! `1296x972` 30 fps 2x2 binned, `1920x1080` 30 fps center-cropped, and `2592x1944` 15 fps full
-//! resolution), exposure/gain encodings, `MIPI_CTRL00` LP-11 stream gating and test-pattern codes
+//! `1280x720` 60 fps, `1280x960` 30 fps, `1296x972` 30 fps 2x2 binned, `1920x1080` 30 fps
+//! center-cropped, and `2592x1944` 15 fps full resolution), PLL descriptors (`0x3034..=0x303C`,
+//! `0x3106`), exposure/gain encodings, `MIPI_CTRL00` LP-11 stream gating and test-pattern codes
 //! follow the OmniVision OV5647 datasheet and upstream Linux kernel v6.12
 //! (`drivers/media/i2c/ov5647.c`).
 
 #![no_std]
+#![forbid(unsafe_code)]
 
 mod modes;
 
@@ -127,6 +129,14 @@ pub enum Mode {
     Vga640x480Raw10,
     /// `640x480` 60 fps, 2x2 binned + subsampled full-FOV, 8-bit `SBGGR8`.
     Vga640x480Raw8,
+    /// `1280x720` 60 fps, 2x2 binned 16:9 HD crop, 10-bit `SBGGR10`.
+    Hd720pRaw10,
+    /// `1280x720` 60 fps, 2x2 binned 16:9 HD crop, 8-bit `SBGGR8`.
+    Hd720pRaw8,
+    /// `1280x960` 30 fps, 2x2 binned centered 4:3 full-FOV crop, 10-bit `SBGGR10`.
+    Binned1280x960Raw10,
+    /// `1280x960` 30 fps, 2x2 binned centered 4:3 full-FOV crop, 8-bit `SBGGR8`.
+    Binned1280x960Raw8,
     /// `1296x972` 30 fps, 2x2 binned full-FOV, 10-bit `SBGGR10`.
     Binned1296x972Raw10,
     /// `1296x972` 30 fps, 2x2 binned full-FOV, 8-bit `SBGGR8`.
@@ -297,6 +307,25 @@ const fn div_u64_fallback(n: u64, d: u64) -> u64 {
     q
 }
 
+/// PLL register descriptor for one OV5647 mode at `25 MHz` `XVCLK` (OV5647 datasheet Section 5.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PllConfig {
+    /// Nominal external `XVCLK` reference clock in Hz (`25_000_000`).
+    pub input_clk_hz: u32,
+    /// `SC_CMMN_PLL_CTRL0` (`0x3034`: `0x18` RAW8, `0x1A` RAW10).
+    pub pll_ctrl0: u8,
+    /// `SC_CMMN_PLL_CTRL1` (`0x3035`: system/MIPI divider).
+    pub pll_ctrl1: u8,
+    /// `SC_CMMN_PLL_CTRL2` (`0x3036`: PLL multiplier).
+    pub pll_ctrl2: u8,
+    /// `SC_CMMN_PLL_CTRL3` (`0x303C`: PLL root/pre-divider).
+    pub pll_ctrl3: u8,
+    /// `SYSCLK_DIV` (`0x3106`: system clock divider).
+    pub sysclk_div: u8,
+    /// Active MIPI CSI-2 data lanes (`2`).
+    pub mipi_lanes: u8,
+}
+
 /// Converts a Q8.8 fixed-point gain (`256` = `1.0x`, `512` = `2.0x`) to the OV5647's 10-bit Q4.4
 /// analogue gain register value (`16` = `1.0x`, clamped to `0..=GAIN_MAX`).
 pub const fn gain_q8_to_reg(gain_q8: u16) -> u16 {
@@ -308,7 +337,47 @@ pub const fn gain_q8_to_reg(gain_q8: u16) -> u16 {
     }
 }
 
+/// Converts a 10-bit Q4.4 analogue gain register value (`16` = `1.0x`, `0..=GAIN_MAX`) back into
+/// Q8.8 fixed-point gain (`256` = `1.0x`).
+pub const fn gain_reg_to_q8(gain_reg: u16) -> u16 {
+    let clamped = if gain_reg > GAIN_MAX {
+        GAIN_MAX
+    } else {
+        gain_reg
+    };
+    clamped << 4
+}
+
 impl Mode {
+    /// PLL register configuration for this mode at `25 MHz` `XVCLK`.
+    pub const fn pll_config(self) -> PllConfig {
+        let pll_ctrl0 = match self.info().format {
+            RawFormat::Raw8 => PLL_CTRL0_RAW8,
+            RawFormat::Raw10 => PLL_CTRL0_RAW10,
+        };
+        let pll_ctrl2 = match self {
+            Self::Vga640x480Raw10 | Self::Vga640x480Raw8 => 0x46,
+            Self::Hd720pRaw10
+            | Self::Hd720pRaw8
+            | Self::Binned1280x960Raw10
+            | Self::Binned1280x960Raw8
+            | Self::Binned1296x972Raw10
+            | Self::Binned1296x972Raw8
+            | Self::Hd1080pRaw10
+            | Self::Hd1080pRaw8 => 0x62,
+            Self::Full2592x1944Raw10 | Self::Full2592x1944Raw8 => 0x69,
+        };
+        PllConfig {
+            input_clk_hz: 25_000_000,
+            pll_ctrl0,
+            pll_ctrl1: 0x21,
+            pll_ctrl2,
+            pll_ctrl3: 0x11,
+            sysclk_div: 0xF5,
+            mipi_lanes: 2,
+        }
+    }
+
     /// Geometry, format and timing parameters for this mode.
     pub const fn info(self) -> ModeInfo {
         match self {
@@ -329,6 +398,42 @@ impl Mode {
                 hts: 1852,
                 vts: 0x01F8,
                 pixel_rate_hz: 55_000_000,
+            },
+            Self::Hd720pRaw10 => ModeInfo {
+                width: 1280,
+                height: 720,
+                fps: 60,
+                format: RawFormat::Raw10,
+                hts: 1800,
+                vts: 0x02F4,
+                pixel_rate_hz: 81_666_700,
+            },
+            Self::Hd720pRaw8 => ModeInfo {
+                width: 1280,
+                height: 720,
+                fps: 60,
+                format: RawFormat::Raw8,
+                hts: 1800,
+                vts: 0x02F4,
+                pixel_rate_hz: 81_666_700,
+            },
+            Self::Binned1280x960Raw10 => ModeInfo {
+                width: 1280,
+                height: 960,
+                fps: 30,
+                format: RawFormat::Raw10,
+                hts: 1896,
+                vts: 0x059B,
+                pixel_rate_hz: 81_666_700,
+            },
+            Self::Binned1280x960Raw8 => ModeInfo {
+                width: 1280,
+                height: 960,
+                fps: 30,
+                format: RawFormat::Raw8,
+                hts: 1896,
+                vts: 0x059B,
+                pixel_rate_hz: 81_666_700,
             },
             Self::Binned1296x972Raw10 => ModeInfo {
                 width: 1296,
@@ -390,9 +495,22 @@ impl Mode {
     const fn reg_table(self) -> &'static [modes::RegVal] {
         match self {
             Self::Vga640x480Raw10 | Self::Vga640x480Raw8 => modes::VGA_640X480_10BPP,
-            Self::Binned1296x972Raw10 | Self::Binned1296x972Raw8 => modes::BINNED_1296X972_10BPP,
+            Self::Hd720pRaw10
+            | Self::Hd720pRaw8
+            | Self::Binned1280x960Raw10
+            | Self::Binned1280x960Raw8
+            | Self::Binned1296x972Raw10
+            | Self::Binned1296x972Raw8 => modes::BINNED_1296X972_10BPP,
             Self::Hd1080pRaw10 | Self::Hd1080pRaw8 => modes::HD_1920X1080_10BPP,
             Self::Full2592x1944Raw10 | Self::Full2592x1944Raw8 => modes::FULL_2592X1944_10BPP,
+        }
+    }
+
+    const fn window_overrides(self) -> &'static [modes::RegVal] {
+        match self {
+            Self::Binned1280x960Raw10 | Self::Binned1280x960Raw8 => modes::WINDOW_1280X960_OVERRIDE,
+            Self::Hd720pRaw10 | Self::Hd720pRaw8 => modes::WINDOW_1280X720_60FPS_OVERRIDE,
+            _ => &[],
         }
     }
 }
@@ -560,6 +678,9 @@ impl<I: I2c> Ov5647<I> {
                 delay.delay_ms(SW_RESET_WAIT_MS);
             }
         }
+        for &(addr, val) in mode.window_overrides() {
+            self.write_reg(addr, val)?;
+        }
 
         let pll_ctrl0 = match mode.info().format {
             RawFormat::Raw8 => PLL_CTRL0_RAW8,
@@ -710,6 +831,46 @@ impl<I: I2c> Ov5647<I> {
         self.write_reg(reg::ISP_CTRL3D, pattern as u8)
     }
 
+    /// Reads the programmed whole-line exposure from `EXP_HI..=EXP_LO` (`0x3500..=0x3502`).
+    pub fn read_exposure_lines(&mut self) -> Result<u16> {
+        let hi = self.read_reg(reg::EXP_HI)?;
+        let mid = self.read_reg(reg::EXP_MID)?;
+        let lo = self.read_reg(reg::EXP_LO)?;
+        Ok(((u16::from(hi & 0x0F)) << 12) | (u16::from(mid) << 4) | u16::from(lo >> 4))
+    }
+
+    /// Reads the programmed exposure in microseconds against the active [`Mode`] timing.
+    pub fn read_exposure_us(&mut self) -> Result<u32> {
+        let mode = self.mode.ok_or(Status::INVALID_ARGUMENT)?;
+        let lines = self.read_exposure_lines()?;
+        Ok(mode.info().lines_to_exposure_us(lines))
+    }
+
+    /// Reads the programmed 10-bit analogue gain register from `GAIN_HI..=GAIN_LO` (`0x350A..=0x350B`).
+    pub fn read_gain(&mut self) -> Result<u16> {
+        let hi = self.read_reg(reg::GAIN_HI)?;
+        let lo = self.read_reg(reg::GAIN_LO)?;
+        Ok(((u16::from(hi & 0x03)) << 8) | u16::from(lo))
+    }
+
+    /// Reads the programmed analogue gain converted to Q8.8 fixed-point (`256` = `1.0x`).
+    pub fn read_gain_q8(&mut self) -> Result<u16> {
+        Ok(gain_reg_to_q8(self.read_gain()?))
+    }
+
+    /// Reads `(manual_exposure, manual_gain)` flags from `AEC_AGC` (`0x3503`).
+    pub fn read_manual_controls(&mut self) -> Result<(bool, bool)> {
+        let cur = self.read_reg(reg::AEC_AGC)?;
+        Ok(((cur & AEC_MANUAL_BIT) != 0, (cur & AGC_MANUAL_BIT) != 0))
+    }
+
+    /// Reads `(hflip, vflip)` flags from `TIMING_TC_REG21` (`0x3821`) and `TIMING_TC_REG20` (`0x3820`).
+    pub fn read_flips(&mut self) -> Result<(bool, bool)> {
+        let h = (self.read_reg(reg::TIMING_TC_REG21)? & FLIP_MASK) == FLIP_MASK;
+        let v = (self.read_reg(reg::TIMING_TC_REG20)? & FLIP_MASK) == FLIP_MASK;
+        Ok((h, v))
+    }
+
     /// Reads one 8-bit register at a 16-bit big-endian SCCB/I2C address.
     pub fn read_reg(&mut self, register: u16) -> Result<u8> {
         let addr = register.to_be_bytes();
@@ -759,6 +920,9 @@ impl<I: lemnos_hal::asynch::i2c::I2c> Ov5647<I> {
             if addr == reg::SW_RESET && val != 0 {
                 delay.delay_ms(SW_RESET_WAIT_MS).await;
             }
+        }
+        for &(addr, val) in mode.window_overrides() {
+            self.write_reg_async(addr, val).await?;
         }
 
         let pll_ctrl0 = match mode.info().format {
@@ -902,6 +1066,46 @@ impl<I: lemnos_hal::asynch::i2c::I2c> Ov5647<I> {
     /// Async twin of [`set_test_pattern`](Self::set_test_pattern).
     pub async fn set_test_pattern_async(&mut self, pattern: TestPattern) -> Result<()> {
         self.write_reg_async(reg::ISP_CTRL3D, pattern as u8).await
+    }
+
+    /// Async twin of [`read_exposure_lines`](Self::read_exposure_lines).
+    pub async fn read_exposure_lines_async(&mut self) -> Result<u16> {
+        let hi = self.read_reg_async(reg::EXP_HI).await?;
+        let mid = self.read_reg_async(reg::EXP_MID).await?;
+        let lo = self.read_reg_async(reg::EXP_LO).await?;
+        Ok(((u16::from(hi & 0x0F)) << 12) | (u16::from(mid) << 4) | u16::from(lo >> 4))
+    }
+
+    /// Async twin of [`read_exposure_us`](Self::read_exposure_us).
+    pub async fn read_exposure_us_async(&mut self) -> Result<u32> {
+        let mode = self.mode.ok_or(Status::INVALID_ARGUMENT)?;
+        let lines = self.read_exposure_lines_async().await?;
+        Ok(mode.info().lines_to_exposure_us(lines))
+    }
+
+    /// Async twin of [`read_gain`](Self::read_gain).
+    pub async fn read_gain_async(&mut self) -> Result<u16> {
+        let hi = self.read_reg_async(reg::GAIN_HI).await?;
+        let lo = self.read_reg_async(reg::GAIN_LO).await?;
+        Ok(((u16::from(hi & 0x03)) << 8) | u16::from(lo))
+    }
+
+    /// Async twin of [`read_gain_q8`](Self::read_gain_q8).
+    pub async fn read_gain_q8_async(&mut self) -> Result<u16> {
+        Ok(gain_reg_to_q8(self.read_gain_async().await?))
+    }
+
+    /// Async twin of [`read_manual_controls`](Self::read_manual_controls).
+    pub async fn read_manual_controls_async(&mut self) -> Result<(bool, bool)> {
+        let cur = self.read_reg_async(reg::AEC_AGC).await?;
+        Ok(((cur & AEC_MANUAL_BIT) != 0, (cur & AGC_MANUAL_BIT) != 0))
+    }
+
+    /// Async twin of [`read_flips`](Self::read_flips).
+    pub async fn read_flips_async(&mut self) -> Result<(bool, bool)> {
+        let h = (self.read_reg_async(reg::TIMING_TC_REG21).await? & FLIP_MASK) == FLIP_MASK;
+        let v = (self.read_reg_async(reg::TIMING_TC_REG20).await? & FLIP_MASK) == FLIP_MASK;
+        Ok((h, v))
     }
 
     /// Async twin of [`read_reg`](Self::read_reg).

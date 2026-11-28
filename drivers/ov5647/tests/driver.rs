@@ -303,3 +303,76 @@ fn generic_camera_control_trait_drives_ov5647_without_alloc() {
     let (_, allocs) = allocations(|| run_generic_ae(&mut cam));
     assert_eq!(allocs, 0);
 }
+
+#[test]
+fn configures_1280x960_30fps_and_1280x720_60fps_with_pll_and_readback() {
+    use lemnos_driver_ov5647::gain_reg_to_q8;
+
+    let bus = mock_sensor(DEFAULT_ADDRESS);
+    let mut cam = Ov5647::new(bus.clone(), SensorConfig::default()).unwrap();
+    let mut delay = MockDelay::new();
+
+    // 1280x960 @ 30 fps (RAW10 & RAW8).
+    cam.configure_mode(Mode::Binned1280x960Raw10, &mut delay)
+        .unwrap();
+    let info960 = Mode::Binned1280x960Raw10.info();
+    assert_eq!(
+        (info960.width, info960.height, info960.fps),
+        (1280, 960, 30)
+    );
+    assert_eq!(cam.frame_rate_hz_x10(), Some(300));
+    assert_eq!(bus.value(DEFAULT_ADDRESS, 0x3808, 2), 1280);
+    assert_eq!(bus.value(DEFAULT_ADDRESS, 0x380A, 2), 960);
+    assert_eq!(bus.value(DEFAULT_ADDRESS, 0x380C, 2), 1896);
+    assert_eq!(bus.value(DEFAULT_ADDRESS, reg::VTS_HI, 2), 0x059B);
+
+    let pll960 = Mode::Binned1280x960Raw10.pll_config();
+    assert_eq!(pll960.input_clk_hz, 25_000_000);
+    assert_eq!(pll960.pll_ctrl0, 0x1A);
+    assert_eq!(pll960.pll_ctrl1, 0x21);
+    assert_eq!(pll960.pll_ctrl2, 0x62);
+    assert_eq!(pll960.pll_ctrl3, 0x11);
+    assert_eq!(pll960.sysclk_div, 0xF5);
+    assert_eq!(pll960.mipi_lanes, 2);
+
+    // 1280x720 @ 60 fps (RAW8).
+    cam.configure_mode(Mode::Hd720pRaw8, &mut delay).unwrap();
+    let info720 = Mode::Hd720pRaw8.info();
+    assert_eq!(
+        (info720.width, info720.height, info720.fps),
+        (1280, 720, 60)
+    );
+    assert_eq!(info720.format, RawFormat::Raw8);
+    assert_eq!(cam.frame_rate_hz_x10(), Some(600));
+    assert_eq!(bus.value(DEFAULT_ADDRESS, 0x3808, 2), 1280);
+    assert_eq!(bus.value(DEFAULT_ADDRESS, 0x380A, 2), 720);
+    assert_eq!(bus.value(DEFAULT_ADDRESS, 0x380C, 2), 1800);
+    assert_eq!(bus.value(DEFAULT_ADDRESS, reg::VTS_HI, 2), 0x02F4);
+    assert_eq!(bus.register(DEFAULT_ADDRESS, reg::PLL_CTRL0), 0x18);
+    assert_eq!(Mode::Hd720pRaw8.pll_config().pll_ctrl0, 0x18);
+    assert_eq!(Mode::Vga640x480Raw10.pll_config().pll_ctrl2, 0x46);
+    assert_eq!(Mode::Full2592x1944Raw10.pll_config().pll_ctrl2, 0x69);
+
+    // Live register readbacks match programmed values.
+    cam.set_manual_controls(true, false).unwrap();
+    assert_eq!(cam.read_manual_controls().unwrap(), (true, false));
+    cam.set_manual_controls(true, true).unwrap();
+    assert_eq!(cam.read_manual_controls().unwrap(), (true, true));
+
+    let lines = cam.set_exposure_us(10_000).unwrap();
+    assert_eq!(cam.read_exposure_lines().unwrap(), lines);
+    let us = cam.read_exposure_us().unwrap();
+    assert!((9_970..=10_030).contains(&us));
+
+    let g_reg = cam.set_gain_q8(512).unwrap();
+    assert_eq!(g_reg, 32);
+    assert_eq!(cam.read_gain().unwrap(), 32);
+    assert_eq!(cam.read_gain_q8().unwrap(), 512);
+    assert_eq!(gain_reg_to_q8(16), 256);
+
+    cam.set_hflip(true).unwrap();
+    cam.set_vflip(false).unwrap();
+    assert_eq!(cam.read_flips().unwrap(), (true, false));
+    cam.set_vflip(true).unwrap();
+    assert_eq!(cam.read_flips().unwrap(), (true, true));
+}

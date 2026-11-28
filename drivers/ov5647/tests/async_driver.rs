@@ -52,6 +52,15 @@ fn async_configure_stream_and_controls_match_sync() {
         assert_eq!(cam.set_gain_q8_async(512).await.unwrap(), 32);
         cam.set_hflip_async(true).await.unwrap();
         cam.set_vflip_async(true).await.unwrap();
+        assert_eq!(
+            cam.read_manual_controls_async().await.unwrap(),
+            (true, true)
+        );
+        assert_eq!(cam.read_exposure_lines_async().await.unwrap(), 297);
+        assert!(cam.read_exposure_us_async().await.unwrap() > 9_000);
+        assert_eq!(cam.read_gain_async().await.unwrap(), 32);
+        assert_eq!(cam.read_gain_q8_async().await.unwrap(), 512);
+        assert_eq!(cam.read_flips_async().await.unwrap(), (true, true));
 
         bus.fail_next(ErrorKind::Busy);
         assert_eq!(cam.stream_on_async().await, Err(Status::BUSY));
