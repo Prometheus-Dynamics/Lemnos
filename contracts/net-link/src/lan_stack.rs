@@ -3,10 +3,11 @@
 //! [`LanServiceStack`] combines [`AutoIpManager`], [`LanDiscoveryService`],
 //! [`ArpNeighborCache`], an optional fail-closed [`NetAclFilter`], an optional RFC 2236
 //! [`IgmpV2Client`], optional [`UdpBroadcastBeacon`] / [`UdpBroadcastBeaconRx`] endpoints, an
-//! optional IEEE 802.1AB [`LldpAdvertiser`], and an optional [`LldpNeighborTable`] behind a single
-//! Ethernet II frame interface. It synchronizes IPv4 address changes automatically, learns ARP
-//! neighbors passively, avoids duplicate mDNS traffic, and exports [`NetStackDiagnostics`]
-//! snapshots without heap allocation, floating-point math, 64-bit division, or `unsafe` code.
+//! optional IEEE 802.1AB [`LldpAdvertiser`], an optional [`LldpNeighborTable`], and an optional
+//! [`WolDetector`] behind a single Ethernet II frame interface. It synchronizes IPv4 address
+//! changes automatically, learns ARP neighbors passively, avoids duplicate mDNS traffic, and
+//! exports [`NetStackDiagnostics`] snapshots without heap allocation, floating-point math, 64-bit
+//! division, or `unsafe` code.
 
 use crate::acl::{AclStats, NetAclFilter};
 use crate::arp_cache::{ArpNeighborCache, ArpNeighborEntry, DEFAULT_ARP_CACHE_MAX_ENTRIES};
@@ -23,6 +24,7 @@ use crate::mdns::{MDNS_PORT, MdnsAnnouncePhase, MdnsServiceConfig};
 use crate::mdns_peers::MdnsPeer;
 use crate::responder::ResponderAction;
 use crate::udp_beacon::{BeaconRxStats, BeaconTxStats, UdpBroadcastBeacon, UdpBroadcastBeaconRx};
+use crate::wol::{ETHERTYPE_WOL, WolDetector, WolStats, WolTransport};
 use crate::{Ipv4Addr, LinkTransport, MacAddr, NetLinkSnapshot};
 use lemnos_contract_mcu_registry::McuDeviceRegistry;
 use lemnos_core::{Result, Status};
@@ -70,20 +72,29 @@ pub enum LanStackAction {
         /// Length in bytes of the UDP beacon payload.
         payload_len: usize,
     },
+    /// Incoming Wake-on-LAN magic packet matched the installed [`WolDetector`].
+    WakeOnLan {
+        /// Source Ethernet MAC address of the wake sender.
+        src_mac: MacAddr,
+        /// Source IPv4 address when carried over UDP, or `None` for Layer 2 EtherType `0x0842`.
+        src_ip: Option<Ipv4Addr>,
+        /// Transport (`EtherType 0x0842` or `UDP`).
+        transport: WolTransport,
+    },
 }
 
 /// Zero-allocation `#![no_std]` LAN service stack uniting automatic IPv4 configuration, mDNS
 /// service discovery, ARP neighbor caching, optional fail-closed ACL filtering, optional RFC 2236
-/// IGMPv2 group management, optional UDP broadcast/multicast beacon TX/RX, and optional IEEE
-/// 802.1AB LLDP advertising and neighbor tracking.
+/// IGMPv2 group management, optional UDP broadcast/multicast beacon TX/RX, optional IEEE 802.1AB
+/// LLDP advertising and neighbor tracking, and optional Wake-on-LAN RX detection.
 ///
 /// [`AutoIpManager`] handles DHCPv4, RFC 3927 link-local fallback, ARP replies, ICMPv4 Echo,
 /// optional SNTPv4, and application UDP forwarding. [`LanDiscoveryService`] is the sole owner of
 /// mDNS announcements, goodbyes, browse queries, query replies, and peer caching so no duplicate
 /// mDNS packets are emitted. [`ArpNeighborCache`] passively learns peer IPv4-to-MAC mappings from
 /// incoming ARP traffic. When installed, [`NetAclFilter`] inspects every incoming Ethernet II
-/// frame fail-closed before LLDP RX, IGMPv2, beacon RX, ARP caching, discovery, or protocol
-/// dispatch.
+/// frame fail-closed before LLDP RX, IGMPv2, Wake-on-LAN RX, beacon RX, ARP caching, discovery, or
+/// protocol dispatch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LanServiceStack<
     'a,
@@ -99,6 +110,7 @@ pub struct LanServiceStack<
     beacon_rx: Option<UdpBroadcastBeaconRx>,
     lldp: Option<LldpAdvertiser>,
     lldp_neighbors: Option<LldpNeighborTable>,
+    wol: Option<WolDetector>,
     shutting_down: bool,
 }
 
@@ -117,6 +129,7 @@ impl<'a, const MAX_PEERS: usize, const MAX_ARP: usize> LanServiceStack<'a, MAX_P
             beacon_rx: None,
             lldp: None,
             lldp_neighbors: None,
+            wol: None,
             shutting_down: false,
         }
     }
@@ -309,6 +322,23 @@ impl<'a, const MAX_PEERS: usize, const MAX_ARP: usize> LanServiceStack<'a, MAX_P
         self.lldp_neighbors = None;
     }
 
+    /// Installs a [`WolDetector`] evaluated on incoming Ethernet II frames after any active
+    /// [`NetAclFilter`].
+    pub const fn with_wol(mut self, wol: WolDetector) -> Self {
+        self.wol = Some(wol);
+        self
+    }
+
+    /// Replaces or clears the active [`WolDetector`].
+    pub fn set_wol(&mut self, wol: Option<WolDetector>) {
+        self.wol = wol;
+    }
+
+    /// Removes any active [`WolDetector`].
+    pub fn clear_wol(&mut self) {
+        self.wol = None;
+    }
+
     /// Replaces the advertised and browsed DNS-SD service type (for example `"_http._tcp"`).
     ///
     /// Clears cached peers from the previous service type and re-arms announcements and browse
@@ -461,6 +491,29 @@ impl<'a, const MAX_PEERS: usize, const MAX_ARP: usize> LanServiceStack<'a, MAX_P
                 igmp.handle_ethernet_frame(frame, active_ip, now_ms as u32),
                 IgmpRxEvent::Ignored
             ) {
+                return LanStackAction::None;
+            }
+        }
+
+        if let Some(wol) = self.wol.as_mut() {
+            let prev_stats = wol.stats();
+            if let Some(pkt) = wol.handle_ethernet_frame(frame) {
+                return LanStackAction::WakeOnLan {
+                    src_mac: pkt.src_mac,
+                    src_ip: pkt.src_ip,
+                    transport: pkt.transport,
+                };
+            }
+            if frame.len() >= ETHERNET_HEADER_LEN
+                && u16::from_be_bytes([frame[12], frame[13]]) == ETHERTYPE_WOL
+            {
+                return LanStackAction::None;
+            }
+            let after_stats = wol.stats();
+            if after_stats.rejected_target_mismatch != prev_stats.rejected_target_mismatch
+                || after_stats.rejected_bad_password != prev_stats.rejected_bad_password
+                || after_stats.rejected_malformed != prev_stats.rejected_malformed
+            {
                 return LanStackAction::None;
             }
         }
@@ -898,6 +951,25 @@ impl<'a, const MAX_PEERS: usize, const MAX_ARP: usize> LanServiceStack<'a, MAX_P
         match self.lldp_neighbors.as_mut() {
             Some(table) => table.prune_expired(now_ms as u32),
             None => 0,
+        }
+    }
+
+    /// Returns a shared reference to the active [`WolDetector`], if installed.
+    pub const fn wol(&self) -> Option<&WolDetector> {
+        self.wol.as_ref()
+    }
+
+    /// Returns a mutable reference to the active [`WolDetector`], if installed.
+    pub fn wol_mut(&mut self) -> Option<&mut WolDetector> {
+        self.wol.as_mut()
+    }
+
+    /// Returns cumulative Wake-on-LAN statistics for the active detector, or [`WolStats::zero`]
+    /// when none is installed.
+    pub const fn wol_stats(&self) -> WolStats {
+        match &self.wol {
+            Some(wol) => wol.stats(),
+            None => WolStats::zero(),
         }
     }
 
@@ -2547,5 +2619,215 @@ mod tests {
         stack.clear_lldp_neighbors();
         assert_eq!(stack.lldp_neighbors(), None);
         assert_eq!(stack.lldp_neighbor_stats(), LldpNeighborStats::zero());
+    }
+
+    #[test]
+    fn wol_l2_and_udp_magic_packet_secureon_acl_and_mismatch_handling() {
+        use crate::wol::{
+            WOL_L2_FRAME_LEN, WOL_L2_MAX_FRAME_LEN, WOL_UDP_MAX_FRAME_LEN, WOL_UDP_PORT,
+            WolPassword, build_wol_l2_frame, build_wol_udp_frame,
+        };
+
+        const SECRET: WolPassword = WolPassword::Len6([0x10, 0x20, 0x30, 0x40, 0x50, 0x60]);
+        const WRONG_SECRET: WolPassword = WolPassword::Len6([0x10, 0x20, 0x30, 0x40, 0x50, 0x61]);
+        const OTHER_TARGET: MacAddr = MacAddr::new([0x02, 0x99, 0x88, 0x77, 0x66, 0x55]);
+        const SVC: MdnsServiceConfig<'static> =
+            MdnsServiceConfig::new("node-wol", "_http._tcp", 80, Ipv4Addr::UNSPECIFIED)
+                .with_ttl(60);
+        const CONST_STACK: LanServiceStack<'static> = LanServiceStack::new(DEV_MAC, SVC)
+            .with_wol(WolDetector::new(DEV_MAC).with_password(SECRET));
+        const HAS_WOL: bool = CONST_STACK.wol().is_some();
+        const INIT_WOL_STATS: WolStats = CONST_STACK.wol_stats();
+
+        let has_wol = HAS_WOL;
+        let init_wol_stats = INIT_WOL_STATS;
+        assert!(has_wol);
+        assert_eq!(init_wol_stats, WolStats::zero());
+
+        // Bare stack without WoL reports None and zero stats.
+        let mut bare: LanServiceStack<'_, 4, 8> = LanServiceStack::new(DEV_MAC, SVC);
+        assert_eq!(bare.wol(), None);
+        assert_eq!(bare.wol_mut(), None);
+        assert_eq!(bare.wol_stats(), WolStats::zero());
+
+        let mut acl = NetAclFilter::lan_only();
+        acl.allow_udp_port(DHCPV4_CLIENT_PORT).unwrap();
+        acl.allow_udp_port(WOL_UDP_PORT).unwrap();
+        acl.allow_udp_port(5_800).unwrap();
+
+        let mut stack = CONST_STACK.with_acl(acl);
+        let server_cfg = server_offer_cfg(3_600);
+        let mut tx_buf = [0u8; 512];
+        let mut l2_buf = [0u8; WOL_L2_MAX_FRAME_LEN];
+        let mut udp_buf = [0u8; WOL_UDP_MAX_FRAME_LEN];
+        let mut rx_buf = [0u8; 256];
+
+        // While link is down, incoming WoL frames are ignored before ACL or detector.
+        let l2_ok_len = build_wol_l2_frame(PEER_MAC, DEV_MAC, SECRET, &mut l2_buf).unwrap();
+        assert_eq!(
+            stack.handle_ethernet_frame(&l2_buf[..l2_ok_len], 500, 0, &mut tx_buf),
+            LanStackAction::None
+        );
+        assert_eq!(stack.wol_stats(), WolStats::zero());
+        assert_eq!(stack.acl_stats(), AclStats::zero());
+
+        // Bring link up and acquire IPv4 address via DHCP.
+        let discover_len = stack.on_link_change(true, 1_000, &mut tx_buf).unwrap();
+        complete_dhcp_handshake(&mut stack, &server_cfg, 1_020, &tx_buf[..discover_len]);
+        assert_eq!(stack.active_ip(), Some(OFFERED_IP));
+
+        // 1. Valid Layer 2 (0x0842) magic packet with SecureOn wakes node through lan_only() ACL.
+        assert_eq!(
+            stack.handle_ethernet_frame(&l2_buf[..l2_ok_len], 1_100, 0, &mut tx_buf),
+            LanStackAction::WakeOnLan {
+                src_mac: PEER_MAC,
+                src_ip: None,
+                transport: WolTransport::EtherType,
+            }
+        );
+
+        // 2. Valid UDP port 9 magic packet with SecureOn wakes node and carries src_ip.
+        let udp_ok_len = build_wol_udp_frame(
+            PEER_MAC,
+            DEV_MAC,
+            PEER_IP,
+            OFFERED_IP,
+            WOL_UDP_PORT,
+            DEV_MAC,
+            SECRET,
+            &mut udp_buf,
+        )
+        .unwrap();
+        assert_eq!(
+            stack.handle_ethernet_frame(&udp_buf[..udp_ok_len], 1_110, 0, &mut tx_buf),
+            LanStackAction::WakeOnLan {
+                src_mac: PEER_MAC,
+                src_ip: Some(PEER_IP),
+                transport: WolTransport::Udp {
+                    dst_port: WOL_UDP_PORT,
+                },
+            }
+        );
+
+        // 3. Wrong SecureOn password over UDP port 9 is consumed (does NOT leak to ForwardUdp).
+        let bad_pw_len = build_wol_udp_frame(
+            PEER_MAC,
+            DEV_MAC,
+            PEER_IP,
+            OFFERED_IP,
+            WOL_UDP_PORT,
+            DEV_MAC,
+            WRONG_SECRET,
+            &mut udp_buf,
+        )
+        .unwrap();
+        assert_eq!(
+            stack.handle_ethernet_frame(&udp_buf[..bad_pw_len], 1_120, 0, &mut tx_buf),
+            LanStackAction::None
+        );
+
+        // 4. Target MAC mismatch over UDP port 9 is consumed (does NOT leak to ForwardUdp).
+        let wrong_mac_len = build_wol_udp_frame(
+            PEER_MAC,
+            DEV_MAC,
+            PEER_IP,
+            OFFERED_IP,
+            WOL_UDP_PORT,
+            OTHER_TARGET,
+            SECRET,
+            &mut udp_buf,
+        )
+        .unwrap();
+        assert_eq!(
+            stack.handle_ethernet_frame(&udp_buf[..wrong_mac_len], 1_130, 0, &mut tx_buf),
+            LanStackAction::None
+        );
+
+        // 5. Malformed payload on UDP port 9 is consumed (does NOT leak to ForwardUdp).
+        let bad_udp_params =
+            UdpFrameParams::new(PEER_MAC, DEV_MAC, PEER_IP, OFFERED_IP, 41_000, WOL_UDP_PORT);
+        let bad_udp_len = build_eth_ipv4_udp(&bad_udp_params, b"not-magic", &mut rx_buf).unwrap();
+        assert_eq!(
+            stack.handle_ethernet_frame(&rx_buf[..bad_udp_len], 1_140, 0, &mut tx_buf),
+            LanStackAction::None
+        );
+
+        // 6. Unrelated application UDP on port 5800 reaches ForwardUdp without altering WoL stats.
+        let app_params = UdpFrameParams::new(PEER_MAC, DEV_MAC, PEER_IP, OFFERED_IP, 41_001, 5_800);
+        let app_len = build_eth_ipv4_udp(&app_params, b"app-ok", &mut rx_buf).unwrap();
+        assert_eq!(
+            stack.handle_ethernet_frame(&rx_buf[..app_len], 1_150, 0, &mut tx_buf),
+            LanStackAction::ForwardUdp {
+                src_ip: PEER_IP,
+                src_port: 41_001,
+                dst_port: 5_800,
+                payload_offset: ETH_IPV4_UDP_HEADER_LEN,
+                payload_len: 6,
+            }
+        );
+
+        assert_eq!(
+            stack.wol_stats(),
+            WolStats {
+                wakes_matched: 2,
+                l2_wakes_matched: 1,
+                udp_wakes_matched: 1,
+                rejected_target_mismatch: 1,
+                rejected_bad_password: 1,
+                rejected_malformed: 1,
+            }
+        );
+
+        // 7. ACL blocks public-IP UDP WoL and truncated L2 WoL before WolDetector sees them.
+        let stats_before_acl = stack.wol_stats();
+        let pub_udp_len = build_wol_udp_frame(
+            PEER_MAC,
+            DEV_MAC,
+            Ipv4Addr::new(198, 51, 100, 9),
+            OFFERED_IP,
+            WOL_UDP_PORT,
+            DEV_MAC,
+            SECRET,
+            &mut udp_buf,
+        )
+        .unwrap();
+        assert_eq!(
+            stack.handle_ethernet_frame(&udp_buf[..pub_udp_len], 1_160, 0, &mut tx_buf),
+            LanStackAction::None
+        );
+        assert_eq!(
+            stack.handle_ethernet_frame(&l2_buf[..WOL_L2_FRAME_LEN - 1], 1_170, 0, &mut tx_buf),
+            LanStackAction::None
+        );
+        assert_eq!(stack.wol_stats(), stats_before_acl);
+        assert_eq!(stack.acl_stats().denied_ip, 1);
+        assert_eq!(stack.acl_stats().denied_malformed, 1);
+
+        // 8. Disabling L2 WoL in ACL blocks 0x0842 before WolDetector sees it.
+        stack.set_acl(Some(NetAclFilter::lan_only().with_allow_wol(false)));
+        assert_eq!(
+            stack.handle_ethernet_frame(&l2_buf[..l2_ok_len], 1_180, 0, &mut tx_buf),
+            LanStackAction::None
+        );
+        assert_eq!(stack.acl_stats().denied_ip, 1);
+        assert_eq!(stack.wol_stats(), stats_before_acl);
+
+        // 9. Runtime set_wol, wol_mut, and clear_wol management.
+        stack.clear_acl();
+        stack.set_wol(Some(WolDetector::new(DEV_MAC)));
+        assert!(stack.wol_mut().is_some());
+        assert_eq!(
+            stack.handle_ethernet_frame(&l2_buf[..l2_ok_len], 1_190, 0, &mut tx_buf),
+            LanStackAction::WakeOnLan {
+                src_mac: PEER_MAC,
+                src_ip: None,
+                transport: WolTransport::EtherType,
+            }
+        );
+        assert_eq!(stack.wol_stats().wakes_matched, 1);
+
+        stack.clear_wol();
+        assert_eq!(stack.wol(), None);
+        assert_eq!(stack.wol_stats(), WolStats::zero());
     }
 }

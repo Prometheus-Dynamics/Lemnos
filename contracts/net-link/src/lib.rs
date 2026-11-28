@@ -32,6 +32,7 @@ pub mod syslog;
 pub mod telemetry_udp;
 pub mod udp_beacon;
 pub mod usb_ncm_link;
+pub mod wol;
 
 pub use acl::{
     AclAction, AclDecision, AclProto, AclRule, AclStats, DEFAULT_ACL_MAX_ALLOWED_PORTS,
@@ -152,6 +153,13 @@ pub use udp_beacon::{
     is_ipv4_multicast, parse_udp_beacon_frame, subnet_broadcast_ipv4,
 };
 pub use usb_ncm_link::{HostLeaseState, UsbNcmAutoLink};
+pub use wol::{
+    ETHERTYPE_WOL, WOL_ALT_UDP_PORT, WOL_L2_FRAME_LEN, WOL_L2_MAX_FRAME_LEN, WOL_MAC_REPETITIONS,
+    WOL_MAGIC_LEN, WOL_SECUREON_LEN_4, WOL_SECUREON_LEN_6, WOL_SYNC_LEN, WOL_UDP_FRAME_LEN,
+    WOL_UDP_MAX_FRAME_LEN, WOL_UDP_PORT, WolDetector, WolMagicPacket, WolPassword, WolStats,
+    WolTransport, build_wol_l2_frame, build_wol_magic_payload, build_wol_udp_frame,
+    parse_wol_magic_packet, parse_wol_magic_packet_with_port, parse_wol_magic_payload,
+};
 
 use lemnos_contract_mcu_registry::{DeviceEntry, DeviceHealth, McuDeviceRegistry, MetricKey};
 pub use lemnos_core::{Result, Status};

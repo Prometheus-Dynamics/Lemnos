@@ -21,7 +21,7 @@ use lemnos_contract_net_link::{
     Dhcpv4MessageType, Dhcpv4OfferConfig, Dhcpv4ReplyInfo, DiscoveryRxEvent, DiscoveryTxKind,
     DnsAQueryClient, DnsARecord, DnsCache, DnsCacheEntry, DnsCacheStats, DnsClientStats,
     ETH_IPV4_UDP_HEADER_LEN, ETHERNET_HEADER_LEN, ETHERTYPE_ARP, ETHERTYPE_IPV4, ETHERTYPE_LLDP,
-    EthernetHeader, HostLeaseState, ICMPV4_HEADER_LEN, ICMPV4_TYPE_ECHO_REPLY,
+    ETHERTYPE_WOL, EthernetHeader, HostLeaseState, ICMPV4_HEADER_LEN, ICMPV4_TYPE_ECHO_REPLY,
     ICMPV4_TYPE_ECHO_REQUEST, IGMP_ALL_ROUTERS_GROUP, IGMP_ALL_SYSTEMS_GROUP, IGMP_FRAME_LEN,
     IGMP_IPV4_HEADER_LEN, IGMP_MSG_LEAVE, IGMP_MSG_QUERY, IGMP_MSG_V2_REPORT, IGMP_PACKET_LEN,
     IP_PROTO_ICMPV4, IP_PROTO_IGMP, IP_PROTO_TCP, IP_PROTO_UDP, IPV4_DEFAULT_TTL,
@@ -50,18 +50,23 @@ use lemnos_contract_net_link::{
     TelemetryRateLimiter, TelemetryRxPacket, TelemetryRxStats, TelemetrySeqOrder,
     TelemetryStreamState, UdpBroadcastBeacon, UdpBroadcastBeaconRx, UdpFrameParams,
     UdpSyslogEmitter, UdpTelemetryEmitter, UdpTelemetryHeader, UdpTelemetryReceiver,
-    UdpTelemetrySeq, UdpTelemetryStats, UsbNcmAutoLink, UsbNcmIdentity, build_a_query_frame,
+    UdpTelemetrySeq, UdpTelemetryStats, UsbNcmAutoLink, UsbNcmIdentity, WOL_ALT_UDP_PORT,
+    WOL_L2_FRAME_LEN, WOL_L2_MAX_FRAME_LEN, WOL_MAC_REPETITIONS, WOL_MAGIC_LEN, WOL_SECUREON_LEN_4,
+    WOL_SECUREON_LEN_6, WOL_SYNC_LEN, WOL_UDP_FRAME_LEN, WOL_UDP_MAX_FRAME_LEN, WOL_UDP_PORT,
+    WolDetector, WolMagicPacket, WolPassword, WolStats, WolTransport, build_a_query_frame,
     build_arp_request_frame, build_eth_arp_frame, build_eth_ipv4_packet, build_eth_ipv4_udp,
     build_igmpv2_leave_frame, build_igmpv2_query_frame, build_igmpv2_report_frame,
     build_lldp_frame, build_mdns_announcement, build_mdns_goodbye, build_mdns_ptr_query,
     build_syslog_frame, build_syslog_frame_with_format, build_udp_beacon_frame,
-    build_udp_datagram_frame, build_udp_datagram_frame_with_id, crc32c, crc32c_update,
-    encode_syslog_payload, handle_arp_for_ipv4, handle_dhcpv4_request, handle_icmpv4_echo_request,
+    build_udp_datagram_frame, build_udp_datagram_frame_with_id, build_wol_l2_frame,
+    build_wol_magic_payload, build_wol_udp_frame, crc32c, crc32c_update, encode_syslog_payload,
+    handle_arp_for_ipv4, handle_dhcpv4_request, handle_icmpv4_echo_request,
     handle_icmpv4_echo_request_in_place, handle_mdns_query, handle_sntp_client_request,
     internet_checksum, ipv4_multicast_mac, is_ipv4_link_local, is_ipv4_multicast,
     is_joinable_multicast_group, is_link_local_ipv4, is_loopback_ipv4, is_private_or_link_local,
     is_rfc1918, multicast_mac_for_ipv4, parse_eth_ipv4_udp, parse_igmpv2_frame, parse_lldp_frame,
-    parse_sntp_server_reply, parse_udp_beacon_frame, subnet_broadcast_ipv4,
+    parse_sntp_server_reply, parse_udp_beacon_frame, parse_wol_magic_packet,
+    parse_wol_magic_packet_with_port, parse_wol_magic_payload, subnet_broadcast_ipv4,
     verify_internet_checksum,
 };
 use lemnos_measure::test_alloc::{Counting, allocations};
@@ -5694,4 +5699,266 @@ fn steady_state_lldp_neighbor_table_and_lan_stack_allocate_nothing() {
     assert_eq!(out.stack_stats.neighbors_evicted_shutdown, 1);
     assert_eq!(out.stack_stats.active_neighbors, 0);
     assert_eq!(out.acl_stats.allowed, 3);
+}
+
+#[test]
+fn steady_state_wol_and_lan_stack_allocate_nothing() {
+    let dev_mac = MacAddr::new([0x02, 0x11, 0x22, 0x33, 0x44, 0x55]);
+    let other_mac = MacAddr::new([0x02, 0x99, 0x88, 0x77, 0x66, 0x55]);
+    let host_mac = MacAddr::new([0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0x01]);
+    let host_ip = Ipv4Addr::new(192, 168, 50, 10);
+    let dev_ip = Ipv4Addr::new(192, 168, 50, 42);
+    let bcast_ip = Ipv4Addr::new(192, 168, 50, 255);
+    let pw4 = WolPassword::Len4([0x11, 0x22, 0x33, 0x44]);
+    let pw6 = WolPassword::Len6([0xA1, 0xB2, 0xC3, 0xD4, 0xE5, 0xF6]);
+    let bad_pw6 = WolPassword::Len6([0xA1, 0xB2, 0xC3, 0xD4, 0xE5, 0xF7]);
+
+    let mut payload_buf = [0u8; WOL_MAGIC_LEN + WOL_SECUREON_LEN_6];
+    let mut l2_buf = [0u8; WOL_L2_MAX_FRAME_LEN];
+    let mut udp9_buf = [0u8; WOL_UDP_MAX_FRAME_LEN];
+    let mut udp7_buf = [0u8; WOL_UDP_MAX_FRAME_LEN];
+    let mut custom_buf = [0u8; WOL_UDP_MAX_FRAME_LEN];
+    let mut wrong_mac_buf = [0u8; WOL_L2_MAX_FRAME_LEN];
+    let mut bad_pw_buf = [0u8; WOL_UDP_MAX_FRAME_LEN];
+    let mut bad_udp_buf = [0u8; 128];
+    let mut pub_udp_buf = [0u8; WOL_UDP_MAX_FRAME_LEN];
+    let mut tx_buf = [0u8; 256];
+
+    struct Outcome {
+        parsed_l2: WolMagicPacket,
+        parsed_udp9: WolMagicPacket,
+        parsed_udp7: WolMagicPacket,
+        parsed_custom: WolMagicPacket,
+        det_stats: WolStats,
+        stack_l2_action: LanStackAction,
+        stack_udp_action: LanStackAction,
+        stack_bad_pw_action: LanStackAction,
+        stack_acl_deny_action: LanStackAction,
+        stack_wol_stats: WolStats,
+        stack_acl_stats: AclStats,
+        ct_eq_ok: bool,
+    }
+
+    let (res, allocs) = allocations(|| -> Result<Outcome> {
+        let p_len = build_wol_magic_payload(dev_mac, pw4, &mut payload_buf)?;
+        if p_len != WOL_SYNC_LEN + WOL_MAC_REPETITIONS * 6 + WOL_SECUREON_LEN_4 {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+        let (p_mac, p_pw) = parse_wol_magic_payload(&payload_buf[..p_len])?;
+        if p_mac != dev_mac || !p_pw.ct_eq(pw4) {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+
+        let l2_len = build_wol_l2_frame(host_mac, dev_mac, pw6, &mut l2_buf)?;
+        if l2_len != WOL_L2_MAX_FRAME_LEN || l2_len < WOL_L2_FRAME_LEN {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+        let (l2_eth, _) = EthernetHeader::parse(&l2_buf[..l2_len])?;
+        if l2_eth.ethertype != ETHERTYPE_WOL {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+        let parsed_l2 = parse_wol_magic_packet(&l2_buf[..l2_len])?;
+
+        let udp9_len = build_wol_udp_frame(
+            host_mac,
+            MacAddr::BROADCAST,
+            host_ip,
+            bcast_ip,
+            WOL_UDP_PORT,
+            dev_mac,
+            pw6,
+            &mut udp9_buf,
+        )?;
+        if udp9_len != WOL_UDP_MAX_FRAME_LEN || udp9_len < WOL_UDP_FRAME_LEN {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+        let parsed_udp9 = parse_wol_magic_packet(&udp9_buf[..udp9_len])?;
+
+        let udp7_len = build_wol_udp_frame(
+            host_mac,
+            MacAddr::BROADCAST,
+            host_ip,
+            bcast_ip,
+            WOL_ALT_UDP_PORT,
+            dev_mac,
+            WolPassword::None,
+            &mut udp7_buf,
+        )?;
+        let parsed_udp7 = parse_wol_magic_packet(&udp7_buf[..udp7_len])?;
+
+        let custom_len = build_wol_udp_frame(
+            host_mac,
+            MacAddr::BROADCAST,
+            host_ip,
+            bcast_ip,
+            40_009,
+            dev_mac,
+            pw4,
+            &mut custom_buf,
+        )?;
+        let parsed_custom = parse_wol_magic_packet_with_port(&custom_buf[..custom_len], 40_009)?;
+
+        let wrong_mac_len = build_wol_l2_frame(host_mac, other_mac, pw6, &mut wrong_mac_buf)?;
+        let bad_pw_len = build_wol_udp_frame(
+            host_mac,
+            dev_mac,
+            host_ip,
+            dev_ip,
+            WOL_UDP_PORT,
+            dev_mac,
+            bad_pw6,
+            &mut bad_pw_buf,
+        )?;
+        let bad_udp_len = build_eth_ipv4_udp(
+            &UdpFrameParams::new(host_mac, dev_mac, host_ip, dev_ip, 41_000, WOL_UDP_PORT),
+            b"bad-wol",
+            &mut bad_udp_buf,
+        )?;
+        let pub_udp_len = build_wol_udp_frame(
+            host_mac,
+            dev_mac,
+            Ipv4Addr::new(198, 51, 100, 9),
+            dev_ip,
+            WOL_UDP_PORT,
+            dev_mac,
+            pw6,
+            &mut pub_udp_buf,
+        )?;
+
+        // 1. Standalone WolDetector.
+        let mut det = WolDetector::new(dev_mac).with_password(pw6);
+        if det.handle_ethernet_frame(&l2_buf[..l2_len]).is_none() {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+        if det.handle_ethernet_frame(&udp9_buf[..udp9_len]).is_none() {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+        if det
+            .handle_ethernet_frame(&wrong_mac_buf[..wrong_mac_len])
+            .is_some()
+        {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+        if det
+            .handle_ethernet_frame(&bad_pw_buf[..bad_pw_len])
+            .is_some()
+        {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+        if det
+            .handle_ethernet_frame(&bad_udp_buf[..bad_udp_len])
+            .is_some()
+        {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+        // Unrelated port 7 UDP packet ignored silently when listening on port 9.
+        if det.handle_ethernet_frame(&udp7_buf[..udp7_len]).is_some() {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+
+        // 2. LanServiceStack with NetAclFilter::lan_only() + WolDetector.
+        let svc = MdnsServiceConfig::new("node-wol", "_http._tcp", 80, Ipv4Addr::UNSPECIFIED)
+            .with_ttl(60);
+        let mut acl = NetAclFilter::lan_only();
+        acl.allow_udp_port(WOL_UDP_PORT)?;
+        let mut stack: LanServiceStack<'_, 4, 8> = LanServiceStack::new(dev_mac, svc)
+            .with_acl(acl)
+            .with_wol(WolDetector::new(dev_mac).with_password(pw6));
+        stack.set_link_up(true, 1_000);
+
+        let stack_l2_action = stack.handle_ethernet_frame(&l2_buf[..l2_len], 1_100, 0, &mut tx_buf);
+        let stack_udp_action =
+            stack.handle_ethernet_frame(&udp9_buf[..udp9_len], 1_110, 0, &mut tx_buf);
+        let stack_bad_pw_action =
+            stack.handle_ethernet_frame(&bad_pw_buf[..bad_pw_len], 1_120, 0, &mut tx_buf);
+        let stack_acl_deny_action =
+            stack.handle_ethernet_frame(&pub_udp_buf[..pub_udp_len], 1_130, 0, &mut tx_buf);
+
+        Ok(Outcome {
+            parsed_l2,
+            parsed_udp9,
+            parsed_udp7,
+            parsed_custom,
+            det_stats: det.stats(),
+            stack_l2_action,
+            stack_udp_action,
+            stack_bad_pw_action,
+            stack_acl_deny_action,
+            stack_wol_stats: stack.wol_stats(),
+            stack_acl_stats: stack.acl_stats(),
+            ct_eq_ok: pw6.ct_eq(pw6) && !pw6.ct_eq(bad_pw6),
+        })
+    });
+
+    let out = res.unwrap();
+    assert_eq!(
+        allocs, 0,
+        "Wake-on-LAN codec, WolDetector, and LanServiceStack WoL paths must allocate nothing"
+    );
+    assert!(out.ct_eq_ok);
+    assert_eq!(out.parsed_l2.target_mac, dev_mac);
+    assert_eq!(out.parsed_l2.password, pw6);
+    assert_eq!(out.parsed_l2.transport, WolTransport::EtherType);
+    assert_eq!(out.parsed_l2.src_ip, None);
+    assert_eq!(
+        out.parsed_udp9.transport,
+        WolTransport::Udp {
+            dst_port: WOL_UDP_PORT,
+        }
+    );
+    assert_eq!(out.parsed_udp9.src_ip, Some(host_ip));
+    assert_eq!(
+        out.parsed_udp7.transport,
+        WolTransport::Udp {
+            dst_port: WOL_ALT_UDP_PORT,
+        }
+    );
+    assert_eq!(
+        out.parsed_custom.transport,
+        WolTransport::Udp { dst_port: 40_009 }
+    );
+    assert_eq!(
+        out.det_stats,
+        WolStats {
+            wakes_matched: 2,
+            l2_wakes_matched: 1,
+            udp_wakes_matched: 1,
+            rejected_target_mismatch: 1,
+            rejected_bad_password: 1,
+            rejected_malformed: 1,
+        }
+    );
+    assert_eq!(
+        out.stack_l2_action,
+        LanStackAction::WakeOnLan {
+            src_mac: host_mac,
+            src_ip: None,
+            transport: WolTransport::EtherType,
+        }
+    );
+    assert_eq!(
+        out.stack_udp_action,
+        LanStackAction::WakeOnLan {
+            src_mac: host_mac,
+            src_ip: Some(host_ip),
+            transport: WolTransport::Udp {
+                dst_port: WOL_UDP_PORT,
+            },
+        }
+    );
+    assert_eq!(out.stack_bad_pw_action, LanStackAction::None);
+    assert_eq!(out.stack_acl_deny_action, LanStackAction::None);
+    assert_eq!(
+        out.stack_wol_stats,
+        WolStats {
+            wakes_matched: 2,
+            l2_wakes_matched: 1,
+            udp_wakes_matched: 1,
+            rejected_target_mismatch: 0,
+            rejected_bad_password: 1,
+            rejected_malformed: 0,
+        }
+    );
+    assert_eq!(out.stack_acl_stats.allowed, 3);
+    assert_eq!(out.stack_acl_stats.denied_ip, 1);
 }
