@@ -5,22 +5,23 @@ use lemnos_contract_net_link::{
     ARP_FRAME_LEN, ARP_PACKET_LEN, ArpAction, ArpCacheEvent, ArpNeighborCache, ArpNeighborEntry,
     ArpOpcode, ArpPacket, AutoIpManager, AutoIpMode, DEFAULT_ARP_CACHE_MAX_ENTRIES,
     DEFAULT_ARP_CACHE_TTL_MS, DEFAULT_DNS_CACHE_MAX_ENTRIES, DEFAULT_DNS_CLIENT_PORT,
-    DEFAULT_DNS_TIMEOUT_MS, DEFAULT_HOSTNAME_PREFIX, DEFAULT_PING_MAX_INFLIGHT,
-    DEFAULT_PING_PAYLOAD_LEN, DEFAULT_PING_TIMEOUT_US, DEFAULT_SNTP_CLIENT_PORT,
-    DEFAULT_SNTP_TIMEOUT_US, DEFAULT_SYSLOG_BURST, DEFAULT_SYSLOG_REFILL_INTERVAL_MS,
-    DEFAULT_SYSLOG_SRC_PORT, DEFAULT_TELEMETRY_BURST, DEFAULT_TELEMETRY_REFILL_INTERVAL_MS,
-    DEFAULT_TELEMETRY_RX_MAX_STREAMS, DHCPV4_CLIENT_MAX_DISCOVER_ATTEMPTS, DHCPV4_CLIENT_PORT,
-    DHCPV4_HEADER_LEN, DHCPV4_MAGIC_COOKIE, DHCPV4_MIN_REPLY_LEN, DHCPV4_SERVER_PORT,
-    DNS_CACHE_MAX_HOST_LEN, DNS_CACHE_MAX_TTL_SECS, DNS_CLASS_IN, DNS_HEADER_LEN,
-    DNS_MAX_QUERY_FRAME_LEN, DNS_TYPE_A, DNS_TYPE_PTR, DNS_UDP_PORT, Dhcpv4ClientState,
-    Dhcpv4ClientStateMachine, Dhcpv4Lease, Dhcpv4MessageType, Dhcpv4OfferConfig, Dhcpv4ReplyInfo,
-    DiscoveryRxEvent, DiscoveryTxKind, DnsAQueryClient, DnsARecord, DnsCache, DnsCacheEntry,
-    DnsCacheStats, DnsClientStats, ETH_IPV4_UDP_HEADER_LEN, ETHERNET_HEADER_LEN, ETHERTYPE_ARP,
-    ETHERTYPE_IPV4, EthernetHeader, HostLeaseState, ICMPV4_HEADER_LEN, ICMPV4_TYPE_ECHO_REPLY,
-    ICMPV4_TYPE_ECHO_REQUEST, IP_PROTO_ICMPV4, IP_PROTO_UDP, IPV4_DEFAULT_TTL, IPV4_MIN_HEADER_LEN,
-    IcmpPingClient, Icmpv4EchoInfo, Ipv4Addr, Ipv4Config, Ipv4Header, LanDiscoveryService,
-    LinkFlapStats, LinkLocalFallback, LinkLocalState, LinkLocalStateMachine, LinkState,
-    LinkTransport, MDNS_ANNOUNCE_BURST_INTERVALS_MS, MDNS_ANNOUNCE_INITIAL_DELAY_MS,
+    DEFAULT_DNS_TIMEOUT_MS, DEFAULT_HOSTNAME_PREFIX, DEFAULT_LAN_STACK_MAX_PEERS,
+    DEFAULT_PING_MAX_INFLIGHT, DEFAULT_PING_PAYLOAD_LEN, DEFAULT_PING_TIMEOUT_US,
+    DEFAULT_SNTP_CLIENT_PORT, DEFAULT_SNTP_TIMEOUT_US, DEFAULT_SYSLOG_BURST,
+    DEFAULT_SYSLOG_REFILL_INTERVAL_MS, DEFAULT_SYSLOG_SRC_PORT, DEFAULT_TELEMETRY_BURST,
+    DEFAULT_TELEMETRY_REFILL_INTERVAL_MS, DEFAULT_TELEMETRY_RX_MAX_STREAMS,
+    DHCPV4_CLIENT_MAX_DISCOVER_ATTEMPTS, DHCPV4_CLIENT_PORT, DHCPV4_HEADER_LEN,
+    DHCPV4_MAGIC_COOKIE, DHCPV4_MIN_REPLY_LEN, DHCPV4_SERVER_PORT, DNS_CACHE_MAX_HOST_LEN,
+    DNS_CACHE_MAX_TTL_SECS, DNS_CLASS_IN, DNS_HEADER_LEN, DNS_MAX_QUERY_FRAME_LEN, DNS_TYPE_A,
+    DNS_TYPE_PTR, DNS_UDP_PORT, Dhcpv4ClientState, Dhcpv4ClientStateMachine, Dhcpv4Lease,
+    Dhcpv4MessageType, Dhcpv4OfferConfig, Dhcpv4ReplyInfo, DiscoveryRxEvent, DiscoveryTxKind,
+    DnsAQueryClient, DnsARecord, DnsCache, DnsCacheEntry, DnsCacheStats, DnsClientStats,
+    ETH_IPV4_UDP_HEADER_LEN, ETHERNET_HEADER_LEN, ETHERTYPE_ARP, ETHERTYPE_IPV4, EthernetHeader,
+    HostLeaseState, ICMPV4_HEADER_LEN, ICMPV4_TYPE_ECHO_REPLY, ICMPV4_TYPE_ECHO_REQUEST,
+    IP_PROTO_ICMPV4, IP_PROTO_UDP, IPV4_DEFAULT_TTL, IPV4_MIN_HEADER_LEN, IcmpPingClient,
+    Icmpv4EchoInfo, Ipv4Addr, Ipv4Config, Ipv4Header, LanDiscoveryService, LanServiceStack,
+    LanStackAction, LinkFlapStats, LinkLocalFallback, LinkLocalState, LinkLocalStateMachine,
+    LinkState, LinkTransport, MDNS_ANNOUNCE_BURST_INTERVALS_MS, MDNS_ANNOUNCE_INITIAL_DELAY_MS,
     MDNS_CLASS_QU_BIT, MDNS_DEFAULT_REFRESH_INTERVAL_MS, MDNS_DEFAULT_TTL_SECS, MDNS_HEADER_LEN,
     MDNS_MAX_KNOWN_ANSWERS, MDNS_MULTICAST_IPV4, MDNS_PEER_MAX_HOST_LEN,
     MDNS_PEER_MAX_TXT_SUMMARY_LEN, MDNS_PORT, MDNS_QUERY_BASE_INTERVAL_MS,
@@ -3970,4 +3971,238 @@ fn steady_state_dns_cache_and_client_allocate_nothing() {
             rejected: 0,
         }
     );
+}
+
+#[test]
+fn steady_state_lan_service_stack_allocates_nothing() {
+    struct Outcome {
+        discover_len: usize,
+        ann_len: usize,
+        browse_len: usize,
+        arp_action: LanStackAction,
+        peer_action: LanStackAction,
+        icmp_action: LanStackAction,
+        udp_action: LanStackAction,
+        arp_mac: Option<MacAddr>,
+        peer_ip: Option<Ipv4Addr>,
+        diag: NetStackDiagnostics,
+        synced: bool,
+        goodbye_len: usize,
+    }
+
+    let dev_mac = MacAddr::new([0x02, 0x11, 0x22, 0x33, 0x44, 0x71]);
+    let server_mac = MacAddr::new([0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0x71]);
+    let peer_mac = MacAddr::new([0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0x72]);
+    let server_ip = Ipv4Addr::new(192, 168, 60, 1);
+    let offered_ip = Ipv4Addr::new(192, 168, 60, 42);
+    let peer_ip = Ipv4Addr::new(192, 168, 60, 77);
+    let subnet_mask = Ipv4Addr::new(255, 255, 255, 0);
+    let bcast_ip = Ipv4Addr::new(255, 255, 255, 255);
+    let mcast_mac = multicast_mac_for_ipv4(MDNS_MULTICAST_IPV4).unwrap();
+
+    let server_cfg =
+        Dhcpv4OfferConfig::new(server_ip, offered_ip, subnet_mask, Some(server_ip), 3_600);
+
+    // Pre-build incoming ARP request frame from peer_ip targeting offered_ip.
+    let arp_req = ArpPacket {
+        opcode: ArpOpcode::Request,
+        sender_mac: peer_mac,
+        sender_ip: peer_ip,
+        target_mac: MacAddr::ZERO,
+        target_ip: offered_ip,
+    };
+    let mut arp_frame = [0u8; 64];
+    let arp_in_len =
+        build_eth_arp_frame(peer_mac, MacAddr::BROADCAST, &arp_req, &mut arp_frame).unwrap();
+
+    // Pre-build incoming mDNS peer announcement frame for "node-b".
+    let peer_mdns_cfg = MdnsServiceConfig::new("node-b", "_http._tcp", 8080, peer_ip)
+        .with_txt(&["role=hub"])
+        .with_ttl(60);
+    let mut peer_dns = [0u8; 256];
+    let peer_dns_len = build_mdns_announcement(&peer_mdns_cfg, &mut peer_dns).unwrap();
+    let peer_mdns_params = UdpFrameParams::new(
+        peer_mac,
+        mcast_mac,
+        peer_ip,
+        MDNS_MULTICAST_IPV4,
+        MDNS_PORT,
+        MDNS_PORT,
+    );
+    let mut peer_frame = [0u8; 320];
+    let peer_in_len = build_eth_ipv4_udp(
+        &peer_mdns_params,
+        &peer_dns[..peer_dns_len],
+        &mut peer_frame,
+    )
+    .unwrap();
+
+    // Pre-build incoming ICMPv4 Echo Request frame.
+    let mut icmp_req = [0u8; 32];
+    let icmp_req_len = ICMPV4_HEADER_LEN + 4;
+    icmp_req[0] = ICMPV4_TYPE_ECHO_REQUEST;
+    icmp_req[4..6].copy_from_slice(&0x2468u16.to_be_bytes());
+    icmp_req[6..8].copy_from_slice(&0x0001u16.to_be_bytes());
+    icmp_req[ICMPV4_HEADER_LEN..icmp_req_len].copy_from_slice(b"ping");
+    let icmp_csum = internet_checksum(&icmp_req[..icmp_req_len]).to_be_bytes();
+    icmp_req[2] = icmp_csum[0];
+    icmp_req[3] = icmp_csum[1];
+    let mut icmp_frame = [0u8; 128];
+    let icmp_in_len = build_eth_ipv4_packet(
+        peer_mac,
+        dev_mac,
+        peer_ip,
+        offered_ip,
+        IP_PROTO_ICMPV4,
+        IPV4_DEFAULT_TTL,
+        0x0011,
+        &icmp_req[..icmp_req_len],
+        &mut icmp_frame,
+    )
+    .unwrap();
+
+    // Pre-build incoming application UDP datagram frame (port 5800).
+    let app_params = UdpFrameParams::new(peer_mac, dev_mac, peer_ip, offered_ip, 41_000, 5_800);
+    let mut app_frame = [0u8; 128];
+    let app_in_len = build_eth_ipv4_udp(&app_params, b"app-msg", &mut app_frame).unwrap();
+
+    let mut reg: McuDeviceRegistry<4> = McuDeviceRegistry::new();
+    reg.register(
+        DeviceDescriptor::new("eth0", DeviceClass::NetworkPhy, "rmii-phy").with_bus_label("rmii0"),
+    )
+    .unwrap();
+
+    let mut tx_buf = [0u8; 512];
+    let mut server_buf = [0u8; 512];
+    let mut dhcp_reply = [0u8; DHCPV4_MIN_REPLY_LEN];
+    let server_udp_params = UdpFrameParams::new(
+        server_mac,
+        MacAddr::BROADCAST,
+        server_ip,
+        bcast_ip,
+        DHCPV4_SERVER_PORT,
+        DHCPV4_CLIENT_PORT,
+    );
+
+    let (res, allocs) = allocations(|| -> Result<Outcome> {
+        let svc = MdnsServiceConfig::new("node-a", "_http._tcp", 80, Ipv4Addr::UNSPECIFIED)
+            .with_txt(&["role=sensor"])
+            .with_ttl(60);
+        let mut stack: LanServiceStack<'_, 4, 8> =
+            LanServiceStack::new(dev_mac, svc).with_arp_ttl_ms(10_000);
+
+        let discover_len = stack.on_link_change(true, 1_000, &mut tx_buf)?;
+        let discover_parsed = parse_eth_ipv4_udp(&tx_buf[..discover_len])?;
+        let offer_info =
+            handle_dhcpv4_request(&server_cfg, discover_parsed.payload, &mut dhcp_reply)?;
+        let offer_len = build_eth_ipv4_udp(
+            &server_udp_params,
+            &dhcp_reply[..offer_info.reply_len],
+            &mut server_buf,
+        )?;
+        let LanStackAction::SendFrame(req_len) =
+            stack.handle_ethernet_frame(&server_buf[..offer_len], 1_020, 0, &mut tx_buf)
+        else {
+            return Err(Status::INVALID_ARGUMENT);
+        };
+        let req_parsed = parse_eth_ipv4_udp(&tx_buf[..req_len])?;
+        let ack_info = handle_dhcpv4_request(&server_cfg, req_parsed.payload, &mut dhcp_reply)?;
+        let ack_len = build_eth_ipv4_udp(
+            &server_udp_params,
+            &dhcp_reply[..ack_info.reply_len],
+            &mut server_buf,
+        )?;
+        if stack.handle_ethernet_frame(&server_buf[..ack_len], 1_030, 0, &mut tx_buf)
+            != LanStackAction::None
+        {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+
+        let ann_len = stack
+            .poll_tx(1_030, &mut tx_buf)?
+            .ok_or(Status::INVALID_ARGUMENT)?;
+        let browse_len = stack
+            .poll_tx(1_030, &mut tx_buf)?
+            .ok_or(Status::INVALID_ARGUMENT)?;
+
+        let arp_action =
+            stack.handle_ethernet_frame(&arp_frame[..arp_in_len], 1_100, 0, &mut tx_buf);
+        let peer_action =
+            stack.handle_ethernet_frame(&peer_frame[..peer_in_len], 1_110, 0, &mut tx_buf);
+        let icmp_action =
+            stack.handle_ethernet_frame(&icmp_frame[..icmp_in_len], 1_120, 0, &mut tx_buf);
+        let udp_action =
+            stack.handle_ethernet_frame(&app_frame[..app_in_len], 1_130, 0, &mut tx_buf);
+
+        let arp_mac = stack.lookup_arp(peer_ip, 1_140);
+        let peer_ip_found = stack.lookup_peer("node-b", 1_140).map(|p| p.ipv4);
+        let diag = stack.diagnostics(1_150);
+        let synced = stack.sync_to_registry("eth0", 1_150, &mut reg);
+        let goodbye_len = stack.on_link_change(false, 2_000, &mut tx_buf)?;
+
+        Ok(Outcome {
+            discover_len,
+            ann_len,
+            browse_len,
+            arp_action,
+            peer_action,
+            icmp_action,
+            udp_action,
+            arp_mac,
+            peer_ip: peer_ip_found,
+            diag,
+            synced,
+            goodbye_len,
+        })
+    });
+
+    let out = res.unwrap();
+    assert_eq!(
+        allocs, 0,
+        "LanServiceStack steady-state paths must allocate nothing"
+    );
+
+    let default_peers = DEFAULT_LAN_STACK_MAX_PEERS;
+    assert_eq!(default_peers, 8);
+    assert_eq!(
+        out.discover_len,
+        ETH_IPV4_UDP_HEADER_LEN + DHCPV4_MIN_REPLY_LEN
+    );
+    assert!(out.ann_len > ETH_IPV4_UDP_HEADER_LEN);
+    assert!(out.browse_len > ETH_IPV4_UDP_HEADER_LEN);
+    assert_eq!(
+        out.arp_action,
+        LanStackAction::SendFrame(ETHERNET_HEADER_LEN + ARP_PACKET_LEN)
+    );
+    assert_eq!(out.peer_action, LanStackAction::None);
+    assert_eq!(
+        out.icmp_action,
+        LanStackAction::SendFrame(ETHERNET_HEADER_LEN + IPV4_MIN_HEADER_LEN + icmp_req_len)
+    );
+    assert_eq!(
+        out.udp_action,
+        LanStackAction::ForwardUdp {
+            src_ip: peer_ip,
+            src_port: 41_000,
+            dst_port: 5_800,
+            payload_offset: ETH_IPV4_UDP_HEADER_LEN,
+            payload_len: 7,
+        }
+    );
+    assert_eq!(out.arp_mac, Some(peer_mac));
+    assert_eq!(out.peer_ip, Some(peer_ip));
+    assert!(out.synced);
+    assert!(out.goodbye_len > ETH_IPV4_UDP_HEADER_LEN);
+    assert_eq!(out.diag.arp_neighbors, 1);
+    assert_eq!(out.diag.discovery_peers, 1);
+    assert_eq!(out.diag.link_health_permille(), NET_HEALTH_MAX_PERMILLE);
+    assert_eq!(out.diag.device_health(), DeviceHealth::Healthy);
+
+    let entry = reg.get("eth0").unwrap();
+    assert_eq!(entry.health(), DeviceHealth::Healthy);
+    assert_eq!(entry.metric(MetricKey::LinkUp), Some(1));
+    assert_eq!(entry.metric(METRIC_LINK_HEALTH_PERMILLE), Some(1_000));
+    assert_eq!(entry.metric(METRIC_LINK_FLAPS), Some(1));
+    assert_eq!(entry.metric(METRIC_ARP_NEIGHBORS), Some(1));
+    assert_eq!(entry.metric(METRIC_DISCOVERY_PEERS), Some(1));
 }

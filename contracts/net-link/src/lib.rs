@@ -17,6 +17,7 @@ pub mod frame;
 pub mod icmp;
 pub mod icmp_ping;
 pub mod lan_discovery;
+pub mod lan_stack;
 pub mod link_local;
 pub mod mdns;
 pub mod mdns_peers;
@@ -68,6 +69,7 @@ pub use icmp_ping::{
     PING_ECHO_FRAME_LEN, PingInflightEntry, PingReply, PingStats,
 };
 pub use lan_discovery::{DiscoveryRxEvent, DiscoveryTxKind, LanDiscoveryService};
+pub use lan_stack::{DEFAULT_LAN_STACK_MAX_PEERS, LanServiceStack, LanStackAction};
 pub use link_local::{
     ARP_HLEN_ETHERNET, ARP_HTYPE_ETHERNET, ARP_PACKET_LEN, ARP_PLEN_IPV4, ARP_PTYPE_IPV4,
     ArpAction, ArpOpcode, ArpPacket, ETHERTYPE_ARP, LINK_LOCAL_ANNOUNCE_INTERVAL_MS,
