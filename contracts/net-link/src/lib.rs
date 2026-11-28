@@ -23,6 +23,7 @@ pub mod responder;
 pub mod sntp;
 pub mod sntp_client;
 pub mod syslog;
+pub mod telemetry_udp;
 pub mod usb_ncm_link;
 
 pub use arp_cache::{
@@ -93,6 +94,13 @@ pub use syslog::{
     SYSLOG_UDP_PORT, SyslogEmitterStats, SyslogFacility, SyslogFormat, SyslogRateLimiter,
     SyslogSeverity, UdpSyslogEmitter, build_syslog_frame, build_syslog_frame_with_format,
     encode_syslog_payload,
+};
+pub use telemetry_udp::{
+    DEFAULT_TELEMETRY_BURST, DEFAULT_TELEMETRY_REFILL_INTERVAL_MS, TELEMETRY_SEQ_HEADER_LEN,
+    TELEMETRY_SEQ_MAGIC, TELEMETRY_SEQ_MAX_BODY_LEN, TELEMETRY_SEQ_VERSION,
+    TELEMETRY_UDP_MAX_FRAME_LEN, TELEMETRY_UDP_MAX_PAYLOAD_LEN, TelemetryRateLimiter,
+    UdpTelemetryEmitter, UdpTelemetryHeader, UdpTelemetrySeq, UdpTelemetryStats,
+    build_udp_datagram_frame, build_udp_datagram_frame_with_id, crc32c, crc32c_update,
 };
 pub use usb_ncm_link::{HostLeaseState, UsbNcmAutoLink};
 

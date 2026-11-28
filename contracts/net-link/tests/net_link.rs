@@ -7,19 +7,19 @@ use lemnos_contract_net_link::{
     DEFAULT_ARP_CACHE_TTL_MS, DEFAULT_HOSTNAME_PREFIX, DEFAULT_PING_MAX_INFLIGHT,
     DEFAULT_PING_PAYLOAD_LEN, DEFAULT_PING_TIMEOUT_US, DEFAULT_SNTP_CLIENT_PORT,
     DEFAULT_SNTP_TIMEOUT_US, DEFAULT_SYSLOG_BURST, DEFAULT_SYSLOG_REFILL_INTERVAL_MS,
-    DEFAULT_SYSLOG_SRC_PORT, DHCPV4_CLIENT_MAX_DISCOVER_ATTEMPTS, DHCPV4_CLIENT_PORT,
-    DHCPV4_HEADER_LEN, DHCPV4_MAGIC_COOKIE, DHCPV4_MIN_REPLY_LEN, DHCPV4_SERVER_PORT, DNS_CLASS_IN,
-    DNS_TYPE_A, DNS_TYPE_PTR, Dhcpv4ClientState, Dhcpv4ClientStateMachine, Dhcpv4Lease,
-    Dhcpv4MessageType, Dhcpv4OfferConfig, Dhcpv4ReplyInfo, DiscoveryRxEvent, DiscoveryTxKind,
-    ETH_IPV4_UDP_HEADER_LEN, ETHERNET_HEADER_LEN, ETHERTYPE_ARP, ETHERTYPE_IPV4, EthernetHeader,
-    HostLeaseState, ICMPV4_HEADER_LEN, ICMPV4_TYPE_ECHO_REPLY, ICMPV4_TYPE_ECHO_REQUEST,
-    IP_PROTO_ICMPV4, IP_PROTO_UDP, IPV4_DEFAULT_TTL, IPV4_MIN_HEADER_LEN, IcmpPingClient,
-    Icmpv4EchoInfo, Ipv4Addr, Ipv4Config, Ipv4Header, LanDiscoveryService, LinkFlapStats,
-    LinkLocalFallback, LinkLocalState, LinkLocalStateMachine, LinkState, LinkTransport,
-    MDNS_ANNOUNCE_BURST_INTERVALS_MS, MDNS_ANNOUNCE_INITIAL_DELAY_MS, MDNS_CLASS_QU_BIT,
-    MDNS_DEFAULT_REFRESH_INTERVAL_MS, MDNS_DEFAULT_TTL_SECS, MDNS_HEADER_LEN,
-    MDNS_MAX_KNOWN_ANSWERS, MDNS_MULTICAST_IPV4, MDNS_PEER_MAX_HOST_LEN,
-    MDNS_PEER_MAX_TXT_SUMMARY_LEN, MDNS_PORT, MDNS_QUERY_BASE_INTERVAL_MS,
+    DEFAULT_SYSLOG_SRC_PORT, DEFAULT_TELEMETRY_BURST, DEFAULT_TELEMETRY_REFILL_INTERVAL_MS,
+    DHCPV4_CLIENT_MAX_DISCOVER_ATTEMPTS, DHCPV4_CLIENT_PORT, DHCPV4_HEADER_LEN,
+    DHCPV4_MAGIC_COOKIE, DHCPV4_MIN_REPLY_LEN, DHCPV4_SERVER_PORT, DNS_CLASS_IN, DNS_TYPE_A,
+    DNS_TYPE_PTR, Dhcpv4ClientState, Dhcpv4ClientStateMachine, Dhcpv4Lease, Dhcpv4MessageType,
+    Dhcpv4OfferConfig, Dhcpv4ReplyInfo, DiscoveryRxEvent, DiscoveryTxKind, ETH_IPV4_UDP_HEADER_LEN,
+    ETHERNET_HEADER_LEN, ETHERTYPE_ARP, ETHERTYPE_IPV4, EthernetHeader, HostLeaseState,
+    ICMPV4_HEADER_LEN, ICMPV4_TYPE_ECHO_REPLY, ICMPV4_TYPE_ECHO_REQUEST, IP_PROTO_ICMPV4,
+    IP_PROTO_UDP, IPV4_DEFAULT_TTL, IPV4_MIN_HEADER_LEN, IcmpPingClient, Icmpv4EchoInfo, Ipv4Addr,
+    Ipv4Config, Ipv4Header, LanDiscoveryService, LinkFlapStats, LinkLocalFallback, LinkLocalState,
+    LinkLocalStateMachine, LinkState, LinkTransport, MDNS_ANNOUNCE_BURST_INTERVALS_MS,
+    MDNS_ANNOUNCE_INITIAL_DELAY_MS, MDNS_CLASS_QU_BIT, MDNS_DEFAULT_REFRESH_INTERVAL_MS,
+    MDNS_DEFAULT_TTL_SECS, MDNS_HEADER_LEN, MDNS_MAX_KNOWN_ANSWERS, MDNS_MULTICAST_IPV4,
+    MDNS_PEER_MAX_HOST_LEN, MDNS_PEER_MAX_TXT_SUMMARY_LEN, MDNS_PORT, MDNS_QUERY_BASE_INTERVAL_MS,
     MDNS_QUERY_MAX_INTERVAL_MS, MacAddr, MdnsAnnouncePhase, MdnsAnnounceScheduler, MdnsPeer,
     MdnsPeerCache, MdnsQueryScheduler, MdnsServiceConfig, MdnsTxKind, NetLink, NetLinkSnapshot,
     NtpTimestamp, PING_ECHO_FRAME_LEN, PeerCacheEvent, PingInflightEntry, PingReply, PingStats,
@@ -27,13 +27,17 @@ use lemnos_contract_net_link::{
     SNTP_PORT, SYSLOG_MAX_FRAME_LEN, SYSLOG_MAX_PAYLOAD_LEN, SYSLOG_UDP_PORT, SntpClientStats,
     SntpClockClient, SntpClockSample, SntpPacket, SntpPendingRequest, SntpSample,
     StaticLinkResponder, Status, SyslogEmitterStats, SyslogFacility, SyslogFormat,
-    SyslogRateLimiter, SyslogSeverity, UdpFrameParams, UdpSyslogEmitter, UsbNcmAutoLink,
-    UsbNcmIdentity, build_arp_request_frame, build_eth_arp_frame, build_eth_ipv4_packet,
-    build_eth_ipv4_udp, build_mdns_announcement, build_mdns_goodbye, build_mdns_ptr_query,
-    build_syslog_frame, build_syslog_frame_with_format, encode_syslog_payload, handle_arp_for_ipv4,
-    handle_dhcpv4_request, handle_icmpv4_echo_request, handle_icmpv4_echo_request_in_place,
-    handle_mdns_query, handle_sntp_client_request, internet_checksum, is_ipv4_link_local,
-    multicast_mac_for_ipv4, parse_eth_ipv4_udp, parse_sntp_server_reply, verify_internet_checksum,
+    SyslogRateLimiter, SyslogSeverity, TELEMETRY_SEQ_HEADER_LEN, TELEMETRY_SEQ_VERSION,
+    TELEMETRY_UDP_MAX_FRAME_LEN, TELEMETRY_UDP_MAX_PAYLOAD_LEN, TelemetryRateLimiter,
+    UdpFrameParams, UdpSyslogEmitter, UdpTelemetryEmitter, UdpTelemetryHeader, UdpTelemetrySeq,
+    UdpTelemetryStats, UsbNcmAutoLink, UsbNcmIdentity, build_arp_request_frame,
+    build_eth_arp_frame, build_eth_ipv4_packet, build_eth_ipv4_udp, build_mdns_announcement,
+    build_mdns_goodbye, build_mdns_ptr_query, build_syslog_frame, build_syslog_frame_with_format,
+    build_udp_datagram_frame, build_udp_datagram_frame_with_id, crc32c, crc32c_update,
+    encode_syslog_payload, handle_arp_for_ipv4, handle_dhcpv4_request, handle_icmpv4_echo_request,
+    handle_icmpv4_echo_request_in_place, handle_mdns_query, handle_sntp_client_request,
+    internet_checksum, is_ipv4_link_local, multicast_mac_for_ipv4, parse_eth_ipv4_udp,
+    parse_sntp_server_reply, verify_internet_checksum,
 };
 use lemnos_measure::test_alloc::{Counting, allocations};
 
@@ -3062,6 +3066,179 @@ fn steady_state_udp_syslog_emitter_allocates_nothing() {
             encode_failed: 1,
             last_frame_len: out.emit3_len as u16,
             max_frame_len: out.emit2_len as u16,
+        }
+    );
+}
+
+#[test]
+fn steady_state_udp_telemetry_emitter_allocates_nothing() {
+    struct Outcome {
+        default_burst: u32,
+        default_refill_ms: u32,
+        crc_check: u32,
+        crc_inc: u32,
+        raw_one_shot_len: usize,
+        raw_id_len: usize,
+        seq_len: usize,
+        seq_hdr: UdpTelemetryHeader,
+        emit1_len: usize,
+        emit2_len: usize,
+        throttled: bool,
+        emit3_len: usize,
+        short_buf_err: bool,
+        next_seq_after: u32,
+        limiter_emitted: u32,
+        limiter_dropped: u32,
+        stats: UdpTelemetryStats,
+    }
+
+    let src_mac = MacAddr::new([0x02, 0x11, 0x22, 0x33, 0x44, 0x11]);
+    let dst_mac = MacAddr::new([0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0x11]);
+    let src_ip = Ipv4Addr::new(10, 42, 9, 1);
+    let dst_ip = Ipv4Addr::new(10, 42, 9, 2);
+
+    let mut raw_one_shot_buf = [0u8; TELEMETRY_UDP_MAX_FRAME_LEN];
+    let mut raw_id_buf = [0u8; TELEMETRY_UDP_MAX_FRAME_LEN];
+    let mut seq_buf = [0u8; TELEMETRY_UDP_MAX_PAYLOAD_LEN];
+    let mut emit1_buf = [0u8; TELEMETRY_UDP_MAX_FRAME_LEN];
+    let mut emit2_buf = [0u8; TELEMETRY_UDP_MAX_FRAME_LEN];
+    let mut emit3_buf = [0u8; TELEMETRY_UDP_MAX_FRAME_LEN];
+    let mut tiny_buf = [0u8; 32];
+
+    let (res, allocs) = allocations(|| -> Result<Outcome> {
+        let default_lim = TelemetryRateLimiter::default_limiter();
+        let default_burst = default_lim.burst();
+        let default_refill_ms = default_lim.refill_interval_ms();
+
+        let crc_check = crc32c(b"123456789");
+        let crc_inc = !crc32c_update(crc32c_update(!0u32, b"1234"), b"56789");
+
+        let raw_one_shot_len = build_udp_datagram_frame(
+            src_mac,
+            dst_mac,
+            src_ip,
+            dst_ip,
+            49_200,
+            5_900,
+            b"raw-one-shot",
+            &mut raw_one_shot_buf,
+        )?;
+        let raw_id_len = build_udp_datagram_frame_with_id(
+            src_mac,
+            dst_mac,
+            src_ip,
+            dst_ip,
+            49_200,
+            5_900,
+            0x002A,
+            b"with-id",
+            &mut raw_id_buf,
+        )?;
+
+        let mut standalone_seq = UdpTelemetrySeq::new(4);
+        let seq_len = standalone_seq.encode(12_345, b"seq-body", &mut seq_buf)?;
+        let (seq_hdr, _) = UdpTelemetrySeq::parse(&seq_buf[..seq_len])?;
+
+        let mut emitter = UdpTelemetryEmitter::new(src_mac, dst_mac, src_ip, dst_ip, 49_200, 5_900)
+            .with_seq(7)
+            .with_rate_limiter(TelemetryRateLimiter::new(2, 100));
+
+        let t0 = u32::MAX - 49;
+        let emit1_len = emitter.emit(100_000, b"pkt-0", t0, &mut emit1_buf)?;
+        let emit2_len = emitter.emit_raw(b"raw-burst-longer-sample", t0, &mut emit2_buf)?;
+        let throttled = emitter.emit(100_100, b"busy", t0, &mut emit3_buf) == Err(Status::BUSY);
+
+        // 100 ms across u32::MAX wraparound refills 1 token.
+        let emit3_len = emitter.emit(200_000, b"pkt-1-after-wrap", 51, &mut emit3_buf)?;
+        let short_buf_err =
+            emitter.emit(200_100, b"tiny", 151, &mut tiny_buf) == Err(Status::BUFFER_TOO_SMALL);
+
+        let next_seq_after = emitter.seq().ok_or(Status::INVALID_ARGUMENT)?.next_seq();
+        let lim = emitter.rate_limiter().ok_or(Status::INVALID_ARGUMENT)?;
+        let limiter_emitted = lim.emitted_count();
+        let limiter_dropped = lim.dropped_count();
+        let stats = emitter.stats();
+
+        Ok(Outcome {
+            default_burst,
+            default_refill_ms,
+            crc_check,
+            crc_inc,
+            raw_one_shot_len,
+            raw_id_len,
+            seq_len,
+            seq_hdr,
+            emit1_len,
+            emit2_len,
+            throttled,
+            emit3_len,
+            short_buf_err,
+            next_seq_after,
+            limiter_emitted,
+            limiter_dropped,
+            stats,
+        })
+    });
+
+    let out = res.unwrap();
+    assert_eq!(
+        allocs, 0,
+        "UdpTelemetryEmitter steady-state paths must allocate nothing"
+    );
+    assert_eq!(out.default_burst, DEFAULT_TELEMETRY_BURST);
+    assert_eq!(out.default_refill_ms, DEFAULT_TELEMETRY_REFILL_INTERVAL_MS);
+    assert_eq!(out.crc_check, 0xE306_9283);
+    assert_eq!(out.crc_inc, 0xE306_9283);
+
+    let parsed_raw = parse_eth_ipv4_udp(&raw_one_shot_buf[..out.raw_one_shot_len]).unwrap();
+    assert_eq!(parsed_raw.ipv4.identification, 0);
+    assert_eq!(parsed_raw.payload, b"raw-one-shot");
+
+    let parsed_id = parse_eth_ipv4_udp(&raw_id_buf[..out.raw_id_len]).unwrap();
+    assert_eq!(parsed_id.ipv4.identification, 0x002A);
+    assert_eq!(parsed_id.payload, b"with-id");
+
+    assert_eq!(out.seq_len, TELEMETRY_SEQ_HEADER_LEN + b"seq-body".len());
+    assert_eq!(out.seq_hdr.version, TELEMETRY_SEQ_VERSION);
+    assert_eq!(out.seq_hdr.stream_id, 4);
+    assert_eq!(out.seq_hdr.seq, 0);
+    assert_eq!(out.seq_hdr.timestamp_us, 12_345);
+
+    let parsed_e1 = parse_eth_ipv4_udp(&emit1_buf[..out.emit1_len]).unwrap();
+    assert_eq!(parsed_e1.ipv4.identification, 1);
+    let (hdr1, body1) = UdpTelemetrySeq::parse(parsed_e1.payload).unwrap();
+    assert_eq!(hdr1.stream_id, 7);
+    assert_eq!(hdr1.seq, 0);
+    assert_eq!(hdr1.timestamp_us, 100_000);
+    assert_eq!(body1, b"pkt-0");
+
+    let parsed_e2 = parse_eth_ipv4_udp(&emit2_buf[..out.emit2_len]).unwrap();
+    assert_eq!(parsed_e2.ipv4.identification, 2);
+    assert_eq!(parsed_e2.payload, b"raw-burst-longer-sample");
+
+    assert!(out.throttled);
+
+    let parsed_e3 = parse_eth_ipv4_udp(&emit3_buf[..out.emit3_len]).unwrap();
+    assert_eq!(parsed_e3.ipv4.identification, 3);
+    let (hdr3, body3) = UdpTelemetrySeq::parse(parsed_e3.payload).unwrap();
+    assert_eq!(hdr3.stream_id, 7);
+    assert_eq!(hdr3.seq, 1);
+    assert_eq!(hdr3.timestamp_us, 200_000);
+    assert_eq!(body3, b"pkt-1-after-wrap");
+
+    assert!(out.short_buf_err);
+    assert_eq!(out.next_seq_after, 2);
+    assert_eq!(out.limiter_emitted, 4);
+    assert_eq!(out.limiter_dropped, 1);
+    assert_eq!(
+        out.stats,
+        UdpTelemetryStats {
+            emitted: 3,
+            rate_limited: 1,
+            encode_failed: 1,
+            tx_bytes: (out.emit1_len + out.emit2_len + out.emit3_len) as u64,
+            last_frame_len: out.emit3_len as u16,
+            max_frame_len: out.emit3_len as u16,
         }
     );
 }
