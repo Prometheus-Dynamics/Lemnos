@@ -1,9 +1,10 @@
-//! Zero-allocation `#![no_std]` RFC 1035 unicast DNS `A` record query client.
+//! Zero-allocation `#![no_std]` RFC 1035 unicast DNS `A` record query client and cache.
 //!
 //! Encodes RFC 1035 standard `IN A` queries, wraps them into Ethernet II + IPv4 + UDP/53 frames,
 //! tracks one pending query inline, parses incoming replies with a strict backward-only
-//! compression-pointer guard, and expires timed-out queries using wrap-safe monotonic millisecond
-//! timestamps without heap allocation, floating-point math, 64-bit division, or `unsafe` code.
+//! compression-pointer guard, caches resolved IPv4 addresses with wrap-safe monotonic TTL aging
+//! and LRU eviction, and expires timed-out queries without heap allocation, floating-point math,
+//! 64-bit division, or `unsafe` code.
 
 use crate::frame::{
     ETH_IPV4_UDP_HEADER_LEN, IPV4_DEFAULT_TTL, UdpFrameParams, build_eth_ipv4_udp,
@@ -39,6 +40,15 @@ pub const DNS_MAX_QUERY_FRAME_LEN: usize = ETH_IPV4_UDP_HEADER_LEN + DNS_MAX_QUE
 
 /// Maximum RFC 1035 compression pointer jumps allowed while parsing a single domain name (`8`).
 pub const DNS_MAX_POINTER_JUMPS: usize = 8;
+
+/// Default maximum number of cached host entries in [`DnsCache`].
+pub const DEFAULT_DNS_CACHE_MAX_ENTRIES: usize = 8;
+
+/// Maximum cached canonical ASCII hostname length excluding an optional trailing dot (`128`).
+pub const DNS_CACHE_MAX_HOST_LEN: usize = 128;
+
+/// Maximum cached DNS `A` record TTL in seconds (24 hours -> `86_400_000` ms, wrap-safe in `u32`).
+pub const DNS_CACHE_MAX_TTL_SECS: u32 = 86_400;
 
 /// Maximum wire length of an uncompressed RFC 1035 domain name including the root label (`255`).
 const DNS_MAX_WIRE_NAME_LEN: usize = 255;
@@ -408,6 +418,426 @@ pub fn parse_dns_a_response(packet: &[u8], expected_txid: u16) -> Result<Option<
     Ok(None)
 }
 
+const fn is_cacheable_ip(ip: Ipv4Addr) -> bool {
+    let b = ip.octets();
+    let is_broadcast = b[0] == 0xFF && b[1] == 0xFF && b[2] == 0xFF && b[3] == 0xFF;
+    !ip.is_unspecified() && !is_broadcast
+}
+
+/// Validates `hostname` using the same RFC 1035 label rules as [`encode_dns_a_query`], strips at
+/// most one trailing `.`, requires length `1..=DNS_CACHE_MAX_HOST_LEN`, and writes the lowercase
+/// canonical ASCII bytes into `out`.
+fn canonicalize_cache_host(
+    hostname: &str,
+    out: &mut [u8; DNS_CACHE_MAX_HOST_LEN],
+) -> Option<usize> {
+    let raw = hostname.as_bytes();
+    let stripped = raw.strip_suffix(b".").unwrap_or(raw);
+    if stripped.is_empty() || stripped.len() > DNS_CACHE_MAX_HOST_LEN {
+        return None;
+    }
+
+    for label in stripped.split(|&b| b == b'.') {
+        if label.is_empty() || label.len() > DNS_MAX_LABEL_LEN {
+            return None;
+        }
+        for &b in label {
+            if !(b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+                return None;
+            }
+        }
+    }
+
+    for (dst, &src) in out.iter_mut().zip(stripped.iter()) {
+        *dst = src.to_ascii_lowercase();
+    }
+    Some(stripped.len())
+}
+
+/// Cached DNS `A` record stored inline inside [`DnsCache`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct DnsCacheEntry {
+    host: [u8; DNS_CACHE_MAX_HOST_LEN],
+    host_len: u8,
+    /// Cached IPv4 host address from the resolved `IN A` record.
+    pub ip: Ipv4Addr,
+    /// Wrap-safe monotonic timestamp in milliseconds when this entry was inserted or refreshed.
+    pub inserted_at_ms: u32,
+    /// Wrap-safe monotonic timestamp in milliseconds when this entry was last inserted or hit.
+    pub last_used_ms: u32,
+    /// Clamped entry time-to-live in milliseconds (`ttl_secs * 1_000`).
+    pub ttl_ms: u32,
+    /// Clamped entry time-to-live in seconds (`<= DNS_CACHE_MAX_TTL_SECS`).
+    pub ttl_secs: u32,
+}
+
+impl DnsCacheEntry {
+    /// Zeroed placeholder entry usable in `const` and `#![no_std]` contexts.
+    pub const EMPTY: Self = Self {
+        host: [0; DNS_CACHE_MAX_HOST_LEN],
+        host_len: 0,
+        ip: Ipv4Addr::UNSPECIFIED,
+        inserted_at_ms: 0,
+        last_used_ms: 0,
+        ttl_ms: 0,
+        ttl_secs: 0,
+    };
+
+    /// Returns a zeroed placeholder entry equivalent to [`Self::EMPTY`].
+    pub const fn empty() -> Self {
+        Self::EMPTY
+    }
+
+    /// Returns the canonical lowercase ASCII hostname without any trailing dot.
+    pub fn host(&self) -> &str {
+        let len = usize::from(self.host_len).min(DNS_CACHE_MAX_HOST_LEN);
+        core::str::from_utf8(&self.host[..len]).unwrap_or("")
+    }
+
+    /// Returns the cached IPv4 address.
+    pub const fn ip(&self) -> Ipv4Addr {
+        self.ip
+    }
+
+    /// Returns `true` when this entry has expired at wrap-safe monotonic timestamp `now_ms`.
+    ///
+    /// Entries with `ttl_ms == 0` are always treated as expired.
+    pub const fn is_expired(&self, now_ms: u32) -> bool {
+        self.ttl_ms == 0 || now_ms.wrapping_sub(self.inserted_at_ms) >= self.ttl_ms
+    }
+
+    /// Returns the remaining time-to-live in milliseconds at wrap-safe monotonic timestamp
+    /// `now_ms`, or `0` once expired.
+    pub const fn remaining_ttl_ms(&self, now_ms: u32) -> u32 {
+        let elapsed = now_ms.wrapping_sub(self.inserted_at_ms);
+        self.ttl_ms.saturating_sub(elapsed)
+    }
+
+    fn matches_canonical(&self, canonical: &[u8]) -> bool {
+        usize::from(self.host_len) == canonical.len() && &self.host[..canonical.len()] == canonical
+    }
+}
+
+impl Default for DnsCacheEntry {
+    fn default() -> Self {
+        Self::EMPTY
+    }
+}
+
+/// Saturating lookup, insertion, eviction, and expiration counters for [`DnsCache`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct DnsCacheStats {
+    /// Total live cache hits returned by [`DnsCache::lookup`].
+    pub hits: u32,
+    /// Total cache misses returned by [`DnsCache::lookup`] (including expired or invalid names).
+    pub misses: u32,
+    /// Total entries inserted into an empty, expired, or evicted slot.
+    pub inserts: u32,
+    /// Total live existing entries updated in place by [`DnsCache::insert`].
+    pub updates: u32,
+    /// Total live entries evicted via LRU replacement when inserting into a full cache.
+    pub evictions: u32,
+    /// Total expired entries cleared on lookup, prune, overwrite, or slot reuse.
+    pub expirations: u32,
+    /// Total insertions rejected for zero capacity, invalid hostname, or invalid IPv4 address.
+    pub rejected: u32,
+}
+
+impl DnsCacheStats {
+    /// Returns zeroed cache statistics usable in `const` and `static` contexts.
+    pub const fn zero() -> Self {
+        Self {
+            hits: 0,
+            misses: 0,
+            inserts: 0,
+            updates: 0,
+            evictions: 0,
+            expirations: 0,
+            rejected: 0,
+        }
+    }
+}
+
+/// Fixed-capacity zero-allocation DNS `A` record cache with wrap-safe TTL aging and LRU eviction.
+///
+/// Stores up to `MAX_ENTRIES` canonical lowercase ASCII hostnames inline, clamps TTLs to
+/// [`DNS_CACHE_MAX_TTL_SECS`], honors RFC 1035 `TTL = 0` records without caching them, reuses
+/// expired slots before evicting any live entry, and evicts the least-recently-used live entry
+/// when full.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DnsCache<const MAX_ENTRIES: usize = DEFAULT_DNS_CACHE_MAX_ENTRIES> {
+    slots: [Option<DnsCacheEntry>; MAX_ENTRIES],
+    stats: DnsCacheStats,
+}
+
+impl<const MAX_ENTRIES: usize> DnsCache<MAX_ENTRIES> {
+    /// Creates an empty DNS `A` record cache with zeroed statistics.
+    pub const fn new() -> Self {
+        Self {
+            slots: [None; MAX_ENTRIES],
+            stats: DnsCacheStats::zero(),
+        }
+    }
+
+    /// Returns the fixed maximum number of cache slots (`MAX_ENTRIES`).
+    pub const fn capacity(&self) -> usize {
+        MAX_ENTRIES
+    }
+
+    /// Returns the number of live (non-expired) entries at wrap-safe monotonic timestamp `now_ms`.
+    pub fn len(&self, now_ms: u32) -> usize {
+        let mut count = 0usize;
+        for slot in &self.slots {
+            if let Some(entry) = slot.as_ref()
+                && !entry.is_expired(now_ms)
+            {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    /// Returns `true` when no live entries remain at wrap-safe monotonic timestamp `now_ms`.
+    pub fn is_empty(&self, now_ms: u32) -> bool {
+        self.len(now_ms) == 0
+    }
+
+    /// Returns a copy of the cumulative cache statistics.
+    pub const fn stats(&self) -> DnsCacheStats {
+        self.stats
+    }
+
+    /// Resets cumulative cache statistics to zero without modifying cached entries.
+    pub fn reset_stats(&mut self) {
+        self.stats = DnsCacheStats::zero();
+    }
+
+    /// Removes all entries from the cache without modifying cumulative statistics.
+    pub fn clear(&mut self) {
+        self.slots.fill(None);
+    }
+
+    /// Inserts or updates a hostname-to-IPv4 mapping at wrap-safe monotonic timestamp `now_ms`.
+    ///
+    /// Rejects zero-capacity caches, invalid or overly long hostnames, `0.0.0.0`, and
+    /// `255.255.255.255` by incrementing [`DnsCacheStats::rejected`] and returning `false`.
+    ///
+    /// An RFC 1035 zero-TTL record (`ttl_s == 0`) is never cached: any existing entry for `host`
+    /// is removed and `false` is returned without incrementing [`DnsCacheStats::rejected`].
+    ///
+    /// Positive TTLs are clamped to [`DNS_CACHE_MAX_TTL_SECS`]. Existing hostnames are matched
+    /// case-insensitively (ignoring a single optional trailing `.`) and updated in place. New
+    /// hostnames use the first empty slot, then the first expired slot, and finally evict the
+    /// least-recently-used live entry (ties broken by lowest slot index).
+    pub fn insert(&mut self, host: &str, ip: Ipv4Addr, ttl_s: u32, now_ms: u32) -> bool {
+        if MAX_ENTRIES == 0 || !is_cacheable_ip(ip) {
+            self.stats.rejected = self.stats.rejected.saturating_add(1);
+            return false;
+        }
+
+        let mut canonical = [0u8; DNS_CACHE_MAX_HOST_LEN];
+        let Some(host_len) = canonicalize_cache_host(host, &mut canonical) else {
+            self.stats.rejected = self.stats.rejected.saturating_add(1);
+            return false;
+        };
+        let key = &canonical[..host_len];
+
+        if ttl_s == 0 {
+            for slot in &mut self.slots {
+                if slot
+                    .as_ref()
+                    .is_some_and(|entry| entry.matches_canonical(key))
+                {
+                    *slot = None;
+                    break;
+                }
+            }
+            return false;
+        }
+
+        let clamped_ttl_s = ttl_s.min(DNS_CACHE_MAX_TTL_SECS);
+        let ttl_ms = clamped_ttl_s * 1_000;
+
+        for slot in &mut self.slots {
+            if let Some(entry) = slot.as_mut()
+                && entry.matches_canonical(key)
+            {
+                let was_expired = entry.is_expired(now_ms);
+                entry.ip = ip;
+                entry.inserted_at_ms = now_ms;
+                entry.last_used_ms = now_ms;
+                entry.ttl_ms = ttl_ms;
+                entry.ttl_secs = clamped_ttl_s;
+                if was_expired {
+                    self.stats.expirations = self.stats.expirations.saturating_add(1);
+                    self.stats.inserts = self.stats.inserts.saturating_add(1);
+                } else {
+                    self.stats.updates = self.stats.updates.saturating_add(1);
+                }
+                return true;
+            }
+        }
+
+        let mut empty_idx: Option<usize> = None;
+        let mut expired_idx: Option<usize> = None;
+        let mut lru: Option<(usize, u32)> = None;
+
+        for (idx, slot) in self.slots.iter().enumerate() {
+            match slot {
+                None => {
+                    if empty_idx.is_none() {
+                        empty_idx = Some(idx);
+                    }
+                }
+                Some(entry) => {
+                    if entry.is_expired(now_ms) {
+                        if expired_idx.is_none() {
+                            expired_idx = Some(idx);
+                        }
+                    } else {
+                        let age = now_ms.wrapping_sub(entry.last_used_ms);
+                        match lru {
+                            None => lru = Some((idx, age)),
+                            Some((_, best_age)) if age > best_age => lru = Some((idx, age)),
+                            Some(_) => {}
+                        }
+                    }
+                }
+            }
+        }
+
+        let target_idx = if let Some(idx) = empty_idx {
+            idx
+        } else if let Some(idx) = expired_idx {
+            self.stats.expirations = self.stats.expirations.saturating_add(1);
+            idx
+        } else if let Some((idx, _)) = lru {
+            self.stats.evictions = self.stats.evictions.saturating_add(1);
+            idx
+        } else {
+            return false;
+        };
+
+        self.slots[target_idx] = Some(DnsCacheEntry {
+            host: canonical,
+            host_len: host_len as u8,
+            ip,
+            inserted_at_ms: now_ms,
+            last_used_ms: now_ms,
+            ttl_ms,
+            ttl_secs: clamped_ttl_s,
+        });
+        self.stats.inserts = self.stats.inserts.saturating_add(1);
+        true
+    }
+
+    /// Looks up `host` at wrap-safe monotonic timestamp `now_ms`, updating LRU recency and
+    /// statistics.
+    ///
+    /// Matches case-insensitively and ignores a single optional trailing `.`. Returns `Some(ip)`
+    /// and updates `last_used_ms = now_ms` on a live hit. Clears any matching expired entry,
+    /// updates expiration and miss counters, and returns `None` on expiry, absence, or invalid
+    /// hostname.
+    pub fn lookup(&mut self, host: &str, now_ms: u32) -> Option<Ipv4Addr> {
+        let mut canonical = [0u8; DNS_CACHE_MAX_HOST_LEN];
+        let Some(host_len) = canonicalize_cache_host(host, &mut canonical) else {
+            self.stats.misses = self.stats.misses.saturating_add(1);
+            return None;
+        };
+        let key = &canonical[..host_len];
+
+        for slot in &mut self.slots {
+            let expired = match slot.as_mut() {
+                Some(entry) if entry.matches_canonical(key) => {
+                    if entry.is_expired(now_ms) {
+                        true
+                    } else {
+                        entry.last_used_ms = now_ms;
+                        self.stats.hits = self.stats.hits.saturating_add(1);
+                        return Some(entry.ip);
+                    }
+                }
+                _ => continue,
+            };
+            if expired {
+                *slot = None;
+                self.stats.expirations = self.stats.expirations.saturating_add(1);
+                self.stats.misses = self.stats.misses.saturating_add(1);
+                return None;
+            }
+        }
+
+        self.stats.misses = self.stats.misses.saturating_add(1);
+        None
+    }
+
+    /// Inspects a live cached entry for `host` at `now_ms` without updating LRU recency or
+    /// statistics.
+    pub fn peek(&self, host: &str, now_ms: u32) -> Option<&DnsCacheEntry> {
+        let mut canonical = [0u8; DNS_CACHE_MAX_HOST_LEN];
+        let host_len = canonicalize_cache_host(host, &mut canonical)?;
+        let key = &canonical[..host_len];
+
+        for slot in &self.slots {
+            if let Some(entry) = slot.as_ref()
+                && entry.matches_canonical(key)
+            {
+                return if entry.is_expired(now_ms) {
+                    None
+                } else {
+                    Some(entry)
+                };
+            }
+        }
+        None
+    }
+
+    /// Removes the entry matching `host` (case-insensitively, ignoring an optional trailing `.`).
+    ///
+    /// Returns `true` when an entry was removed, or `false` when not present or `host` is invalid.
+    pub fn remove(&mut self, host: &str) -> bool {
+        let mut canonical = [0u8; DNS_CACHE_MAX_HOST_LEN];
+        let Some(host_len) = canonicalize_cache_host(host, &mut canonical) else {
+            return false;
+        };
+        let key = &canonical[..host_len];
+
+        for slot in &mut self.slots {
+            if slot
+                .as_ref()
+                .is_some_and(|entry| entry.matches_canonical(key))
+            {
+                *slot = None;
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Clears all entries expired at wrap-safe monotonic timestamp `now_ms`, adds the removed
+    /// count to [`DnsCacheStats::expirations`], and returns the number of pruned entries.
+    pub fn prune(&mut self, now_ms: u32) -> usize {
+        let mut removed = 0usize;
+        for slot in &mut self.slots {
+            if slot.as_ref().is_some_and(|entry| entry.is_expired(now_ms)) {
+                *slot = None;
+                removed += 1;
+            }
+        }
+        if removed > 0 {
+            let delta = u32::try_from(removed).unwrap_or(u32::MAX);
+            self.stats.expirations = self.stats.expirations.saturating_add(delta);
+        }
+        removed
+    }
+}
+
+impl<const MAX_ENTRIES: usize> Default for DnsCache<MAX_ENTRIES> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Zero-allocation RFC 1035 unicast DNS `A` query client tracking one pending query at a time.
 ///
 /// Encodes Ethernet II + IPv4 + UDP/53 query frames into caller-provided buffers, validates
@@ -419,6 +849,8 @@ pub struct DnsAQueryClient {
     client_port: u16,
     next_ip_id: u16,
     pending: Option<DnsPendingQuery>,
+    pending_host: [u8; DNS_CACHE_MAX_HOST_LEN],
+    pending_host_len: u8,
     stats: DnsClientStats,
 }
 
@@ -441,6 +873,8 @@ impl DnsAQueryClient {
             client_port: port,
             next_ip_id: 1,
             pending: None,
+            pending_host: [0; DNS_CACHE_MAX_HOST_LEN],
+            pending_host_len: 0,
             stats: DnsClientStats::zero(),
         }
     }
@@ -460,6 +894,16 @@ impl DnsAQueryClient {
         self.pending
     }
 
+    /// Returns the canonical lowercase ASCII hostname of the active pending query when it fits
+    /// within [`DNS_CACHE_MAX_HOST_LEN`].
+    pub fn pending_hostname(&self) -> Option<&str> {
+        if self.pending.is_none() || self.pending_host_len == 0 {
+            return None;
+        }
+        let len = usize::from(self.pending_host_len).min(DNS_CACHE_MAX_HOST_LEN);
+        core::str::from_utf8(&self.pending_host[..len]).ok()
+    }
+
     /// Returns a copy of the cumulative query and TTL statistics.
     pub const fn stats(&self) -> DnsClientStats {
         self.stats
@@ -467,7 +911,7 @@ impl DnsAQueryClient {
 
     /// Clears any active pending query without modifying cumulative statistics.
     pub fn clear_pending(&mut self) {
-        self.pending = None;
+        self.clear_pending_slot();
     }
 
     /// Resets cumulative statistics to zero without modifying any active pending query.
@@ -517,6 +961,12 @@ impl DnsAQueryClient {
             txid,
             sent_at_ms: now_ms,
         });
+        self.pending_host.fill(0);
+        if let Some(len) = canonicalize_cache_host(hostname, &mut self.pending_host) {
+            self.pending_host_len = len as u8;
+        } else {
+            self.pending_host_len = 0;
+        }
         self.stats.sent = self.stats.sent.saturating_add(1);
 
         Ok(written)
@@ -552,7 +1002,7 @@ impl DnsAQueryClient {
 
         match parse_dns_a_response(parsed.payload, pending.txid) {
             Ok(Some((addr, ttl_secs))) => {
-                self.pending = None;
+                self.clear_pending_slot();
                 if self.stats.resolved == 0 || ttl_secs > self.stats.max_ttl_secs {
                     self.stats.max_ttl_secs = ttl_secs;
                 }
@@ -567,7 +1017,7 @@ impl DnsAQueryClient {
                 })
             }
             Ok(None) => {
-                self.pending = None;
+                self.clear_pending_slot();
                 self.stats.nxdomain_or_error = self.stats.nxdomain_or_error.saturating_add(1);
                 None
             }
@@ -576,6 +1026,37 @@ impl DnsAQueryClient {
                 None
             }
         }
+    }
+
+    /// Validates an untrusted incoming Ethernet II frame against the active pending query and
+    /// inserts any resolved `IN A` record into `cache` at wrap-safe monotonic timestamp `now_ms`.
+    ///
+    /// Behaves identically to [`Self::ingest_ethernet_frame`], additionally caching resolved
+    /// records whose pending hostname fits within [`DNS_CACHE_MAX_HOST_LEN`]. Ignored, rejected,
+    /// or `NXDOMAIN`/error frames leave `cache` unchanged; zero-TTL records invalidate any
+    /// existing entry for that hostname without being cached.
+    pub fn ingest_ethernet_frame_into_cache<const MAX_ENTRIES: usize>(
+        &mut self,
+        frame: &[u8],
+        now_ms: u32,
+        cache: &mut DnsCache<MAX_ENTRIES>,
+    ) -> Option<DnsARecord> {
+        let mut host_buf = [0u8; DNS_CACHE_MAX_HOST_LEN];
+        let host_len = if self.pending.is_some() && self.pending_host_len > 0 {
+            let len = usize::from(self.pending_host_len).min(DNS_CACHE_MAX_HOST_LEN);
+            host_buf[..len].copy_from_slice(&self.pending_host[..len]);
+            len
+        } else {
+            0
+        };
+
+        let record = self.ingest_ethernet_frame(frame)?;
+        if host_len > 0
+            && let Ok(host) = core::str::from_utf8(&host_buf[..host_len])
+        {
+            let _ = cache.insert(host, record.addr, record.ttl_secs, now_ms);
+        }
+        Some(record)
     }
 
     /// Expires the active pending query when its wrap-safe monotonic age
@@ -588,12 +1069,19 @@ impl DnsAQueryClient {
             return false;
         };
         if now_ms.wrapping_sub(pending.sent_at_ms) >= timeout_ms {
-            self.pending = None;
+            self.clear_pending_slot();
             self.stats.timed_out = self.stats.timed_out.saturating_add(1);
             true
         } else {
             false
         }
+    }
+
+    fn clear_pending_slot(&mut self) {
+        self.pending = None;
+        let len = usize::from(self.pending_host_len).min(DNS_CACHE_MAX_HOST_LEN);
+        self.pending_host[..len].fill(0);
+        self.pending_host_len = 0;
     }
 
     fn alloc_ip_id(&mut self) -> u16 {
@@ -1624,5 +2112,486 @@ mod tests {
         assert_eq!(client.stats().sent, 2);
         assert_eq!(client.stats().resolved, 1);
         assert_eq!(client.stats().timed_out, 1);
+    }
+
+    #[test]
+    fn dns_cache_constants_const_constructors_and_zero_capacity() {
+        let default_max = DEFAULT_DNS_CACHE_MAX_ENTRIES;
+        let max_host = DNS_CACHE_MAX_HOST_LEN;
+        let max_ttl = DNS_CACHE_MAX_TTL_SECS;
+
+        assert_eq!(default_max, 8);
+        assert_eq!(max_host, 128);
+        assert_eq!(max_ttl, 86_400);
+
+        const EMPTY_ENTRY: DnsCacheEntry = DnsCacheEntry::EMPTY;
+        const EMPTY_FN_ENTRY: DnsCacheEntry = DnsCacheEntry::empty();
+        const EMPTY_IP: Ipv4Addr = EMPTY_ENTRY.ip();
+        const EMPTY_EXPIRED: bool = EMPTY_ENTRY.is_expired(0);
+        const EMPTY_REM: u32 = EMPTY_ENTRY.remaining_ttl_ms(0);
+        const ZERO_STATS: DnsCacheStats = DnsCacheStats::zero();
+        const CONST_CACHE: DnsCache = DnsCache::new();
+        const CONST_CAP: usize = CONST_CACHE.capacity();
+        const CONST_STATS: DnsCacheStats = CONST_CACHE.stats();
+
+        let empty_ip = EMPTY_IP;
+        let empty_expired = EMPTY_EXPIRED;
+        let empty_rem = EMPTY_REM;
+        let const_cap = CONST_CAP;
+        let const_stats = CONST_STATS;
+
+        assert_eq!(EMPTY_ENTRY, EMPTY_FN_ENTRY);
+        assert_eq!(DnsCacheEntry::default(), EMPTY_ENTRY);
+        assert_eq!(EMPTY_ENTRY.host(), "");
+        assert_eq!(empty_ip, Ipv4Addr::UNSPECIFIED);
+        assert!(empty_expired);
+        assert_eq!(empty_rem, 0);
+        assert_eq!(const_cap, DEFAULT_DNS_CACHE_MAX_ENTRIES);
+        assert_eq!(const_stats, ZERO_STATS);
+        assert_eq!(DnsCacheStats::default(), ZERO_STATS);
+        assert_eq!(DnsCache::default(), CONST_CACHE);
+        assert_eq!(CONST_CACHE.len(0), 0);
+        assert!(CONST_CACHE.is_empty(0));
+
+        // Zero-capacity cache rejects inserts cleanly and misses lookups.
+        let mut zero_cache: DnsCache<0> = DnsCache::new();
+        assert_eq!(zero_cache.capacity(), 0);
+        assert!(zero_cache.is_empty(100));
+        assert!(!zero_cache.insert("node-a.local", Ipv4Addr::new(10, 0, 0, 1), 60, 100));
+        assert_eq!(zero_cache.lookup("node-a.local", 100), None);
+        assert_eq!(zero_cache.peek("node-a.local", 100), None);
+        assert!(!zero_cache.remove("node-a.local"));
+        assert_eq!(zero_cache.prune(100), 0);
+        assert_eq!(zero_cache.stats().rejected, 1);
+        assert_eq!(zero_cache.stats().misses, 1);
+        assert_eq!(zero_cache.stats().inserts, 0);
+    }
+
+    #[test]
+    fn dns_cache_canonicalization_validation_ttl_zero_and_clamping() {
+        let mut cache: DnsCache<4> = DnsCache::new();
+        let ip1 = Ipv4Addr::new(10, 42, 7, 10);
+        let ip2 = Ipv4Addr::new(10, 42, 7, 11);
+
+        // Case-insensitive ASCII matching + optional single trailing dot equivalence.
+        assert!(cache.insert("Node-A.Local.", ip1, 60, 1_000));
+        assert_eq!(cache.len(1_000), 1);
+        assert!(!cache.is_empty(1_000));
+        assert_eq!(cache.lookup("node-a.local", 1_500), Some(ip1));
+        assert_eq!(cache.lookup("NODE-a.LOCAL.", 2_000), Some(ip1));
+
+        let entry = cache.peek("Node-A.Local", 2_500).unwrap();
+        assert_eq!(entry.host(), "node-a.local");
+        assert_eq!(entry.ip(), ip1);
+        assert_eq!(entry.inserted_at_ms, 1_000);
+        assert_eq!(entry.last_used_ms, 2_000);
+        assert_eq!(entry.ttl_secs, 60);
+        assert_eq!(entry.ttl_ms, 60_000);
+        assert_eq!(entry.remaining_ttl_ms(2_500), 58_500);
+
+        // Updating a live entry increments updates (not inserts).
+        assert!(cache.insert("NODE-A.local", ip2, 120, 3_000));
+        assert_eq!(cache.lookup("node-a.local.", 3_500), Some(ip2));
+        assert_eq!(cache.stats().inserts, 1);
+        assert_eq!(cache.stats().updates, 1);
+        assert_eq!(cache.stats().hits, 3);
+
+        // RFC 1035 TTL = 0 invalidates existing entry without caching or counting as rejected.
+        let rejected_before = cache.stats().rejected;
+        assert!(!cache.insert("Node-A.Local.", ip1, 0, 4_000));
+        assert_eq!(cache.stats().rejected, rejected_before);
+        assert_eq!(cache.len(4_000), 0);
+        assert_eq!(cache.peek("node-a.local", 4_000), None);
+        assert!(!cache.insert("fresh-zero.local", ip1, 0, 4_000));
+        assert_eq!(cache.stats().rejected, rejected_before);
+        assert_eq!(cache.peek("fresh-zero.local", 4_000), None);
+
+        // TTL > DNS_CACHE_MAX_TTL_SECS is clamped to 86_400 s (86_400_000 ms).
+        assert!(cache.insert("capped.local", ip1, u32::MAX, 5_000));
+        let capped = cache.peek("capped.local", 5_000).unwrap();
+        assert_eq!(capped.ttl_secs, DNS_CACHE_MAX_TTL_SECS);
+        assert_eq!(capped.ttl_ms, DNS_CACHE_MAX_TTL_SECS * 1_000);
+
+        // Reject unspecified (0.0.0.0) and broadcast (255.255.255.255) IPv4 addresses.
+        assert!(!cache.insert("bad-zero.local", Ipv4Addr::UNSPECIFIED, 60, 5_000));
+        assert!(!cache.insert(
+            "bad-bcast.local",
+            Ipv4Addr::new(255, 255, 255, 255),
+            60,
+            5_000
+        ));
+        assert_eq!(cache.stats().rejected, 2);
+
+        // 128-byte hostname (with and without trailing dot) succeeds; 129-byte hostname rejected.
+        let mut max_128 = [b'a'; 129];
+        max_128[63] = b'.';
+        max_128[124] = b'.';
+        max_128[128] = b'.';
+        let host_128 = core::str::from_utf8(&max_128[..128]).unwrap();
+        let host_128_dot = core::str::from_utf8(&max_128[..129]).unwrap();
+        assert!(cache.insert(host_128_dot, ip2, 30, 5_000));
+        assert_eq!(cache.lookup(host_128, 5_100), Some(ip2));
+
+        let mut too_long_129 = [b'b'; 129];
+        too_long_129[63] = b'.';
+        too_long_129[125] = b'.';
+        let host_129 = core::str::from_utf8(&too_long_129).unwrap();
+
+        let bad_64_label = [b'z'; 64];
+        let bad_64_str = core::str::from_utf8(&bad_64_label).unwrap();
+        let mut expected_rejected = 2u32;
+        for bad in [
+            "",
+            ".",
+            "..",
+            ".node.local",
+            "node..local",
+            "node.local..",
+            bad_64_str,
+            host_129,
+            "bad host.local",
+            "bad/host.local",
+            "caf\u{00E9}.local",
+        ] {
+            assert!(
+                !cache.insert(bad, ip1, 60, 5_000),
+                "expected insert rejection for {bad:?}"
+            );
+            expected_rejected += 1;
+            let misses_before = cache.stats().misses;
+            assert_eq!(cache.lookup(bad, 5_000), None);
+            assert_eq!(cache.stats().misses, misses_before + 1);
+            assert_eq!(cache.peek(bad, 5_000), None);
+            assert!(!cache.remove(bad));
+        }
+        assert_eq!(cache.stats().rejected, expected_rejected);
+
+        // remove, clear, and reset_stats.
+        assert!(cache.remove("CAPPED.LOCAL."));
+        assert!(!cache.remove("capped.local"));
+        assert_eq!(cache.len(5_100), 1);
+        cache.clear();
+        assert!(cache.is_empty(5_100));
+        assert!(cache.stats().inserts > 0);
+        cache.reset_stats();
+        assert_eq!(cache.stats(), DnsCacheStats::zero());
+    }
+
+    #[test]
+    fn dns_cache_wrap_safe_ttl_aging_prune_and_expired_reinsert() {
+        let mut cache: DnsCache<4> = DnsCache::new();
+        let ip1 = Ipv4Addr::new(198, 51, 100, 1);
+        let ip2 = Ipv4Addr::new(198, 51, 100, 2);
+        let ip3 = Ipv4Addr::new(198, 51, 100, 3);
+
+        // Insert across u32::MAX wrap boundary: t0 = u32::MAX - 4_000, TTL = 10 s (10_000 ms).
+        let t0 = u32::MAX - 4_000;
+        assert!(cache.insert("wrap-a.local", ip1, 10, t0));
+        assert!(cache.insert("wrap-b.local", ip2, 20, t0));
+
+        // At 5_998: elapsed = 9_999 ms -> both live.
+        assert_eq!(cache.len(5_998), 2);
+        let e_a = cache.peek("wrap-a.local", 5_998).unwrap();
+        assert!(!e_a.is_expired(5_998));
+        assert_eq!(e_a.remaining_ttl_ms(5_998), 1);
+
+        // At 5_999: elapsed = 10_000 ms -> wrap-a expired, wrap-b still live (10_000 ms left).
+        assert_eq!(cache.len(5_999), 1);
+        assert_eq!(cache.peek("wrap-a.local", 5_999), None);
+        assert_eq!(
+            cache
+                .peek("wrap-b.local", 5_999)
+                .unwrap()
+                .remaining_ttl_ms(5_999),
+            10_000
+        );
+
+        // Looking up an expired entry clears it and increments expirations + misses.
+        assert_eq!(cache.lookup("wrap-a.local", 5_999), None);
+        assert_eq!(cache.stats().expirations, 1);
+        assert_eq!(cache.stats().misses, 1);
+
+        // Re-inserting an expired entry for the same host counts expiration + insert (not update).
+        assert!(cache.insert("wrap-c.local", ip3, 5, 10_000));
+        assert!(cache.insert("WRAP-C.local.", ip1, 30, 15_000));
+        assert_eq!(cache.stats().expirations, 2);
+        assert_eq!(cache.stats().inserts, 4);
+        assert_eq!(cache.stats().updates, 0);
+        assert_eq!(cache.lookup("wrap-c.local", 15_100), Some(ip1));
+
+        // prune() clears all expired entries and adds count to stats.expirations.
+        // At 45_000: wrap-b (expired at 15_999) and wrap-c (expired at 45_000) are both expired.
+        assert_eq!(cache.prune(45_000), 2);
+        assert_eq!(cache.prune(45_000), 0);
+        assert!(cache.is_empty(45_000));
+        assert_eq!(cache.stats().expirations, 4);
+    }
+
+    #[test]
+    fn dns_cache_expired_slot_reuse_and_lru_eviction() {
+        let ip1 = Ipv4Addr::new(192, 0, 2, 1);
+        let ip2 = Ipv4Addr::new(192, 0, 2, 2);
+        let ip3 = Ipv4Addr::new(192, 0, 2, 3);
+
+        // 1. Expired slot is reused before evicting any live entry, even if the live entry has an
+        //    older last_used_ms.
+        let mut reuse_cache: DnsCache<2> = DnsCache::new();
+        assert!(reuse_cache.insert("long.local", ip1, 60, 1_000));
+        assert!(reuse_cache.insert("short.local", ip2, 5, 2_000));
+        assert!(reuse_cache.insert("fresh.local", ip3, 30, 7_000));
+        assert_eq!(reuse_cache.peek("long.local", 7_000).unwrap().ip(), ip1);
+        assert_eq!(reuse_cache.peek("fresh.local", 7_000).unwrap().ip(), ip3);
+        assert_eq!(reuse_cache.peek("short.local", 7_000), None);
+        assert_eq!(reuse_cache.stats().expirations, 1);
+        assert_eq!(reuse_cache.stats().evictions, 0);
+        assert_eq!(reuse_cache.stats().inserts, 3);
+
+        // 2. Wrap-safe LRU eviction updated by lookup(), while peek() does NOT perturb LRU.
+        let mut lru_cache: DnsCache<2> = DnsCache::new();
+        assert!(lru_cache.insert("a.local", ip1, 60, u32::MAX - 20));
+        assert!(lru_cache.insert("b.local", ip2, 60, u32::MAX - 5));
+        // Touch a.local via lookup -> now b.local is least recently used.
+        assert_eq!(lru_cache.lookup("a.local", 10), Some(ip1));
+        // Peek b.local -> must NOT refresh b.local's LRU timestamp.
+        assert_eq!(lru_cache.peek("b.local", 15).unwrap().ip(), ip2);
+        assert_eq!(
+            lru_cache.peek("b.local", 15).unwrap().last_used_ms,
+            u32::MAX - 5
+        );
+        // Insert c.local at 20 -> evicts b.local (age 26 > a.local age 10).
+        assert!(lru_cache.insert("c.local", ip3, 60, 20));
+        assert_eq!(lru_cache.peek("a.local", 20).unwrap().ip(), ip1);
+        assert_eq!(lru_cache.peek("c.local", 20).unwrap().ip(), ip3);
+        assert_eq!(lru_cache.peek("b.local", 20), None);
+        assert_eq!(lru_cache.stats().evictions, 1);
+
+        // 3. Equal-age LRU tie is broken by lowest slot index.
+        let mut tie_cache: DnsCache<2> = DnsCache::new();
+        assert!(tie_cache.insert("slot0.local", ip1, 60, 100));
+        assert!(tie_cache.insert("slot1.local", ip2, 60, 100));
+        assert!(tie_cache.insert("slot2.local", ip3, 60, 200));
+        assert_eq!(tie_cache.peek("slot0.local", 200), None);
+        assert_eq!(tie_cache.peek("slot1.local", 200).unwrap().ip(), ip2);
+        assert_eq!(tie_cache.peek("slot2.local", 200).unwrap().ip(), ip3);
+        assert_eq!(tie_cache.stats().evictions, 1);
+    }
+
+    #[test]
+    fn dns_client_ingest_into_cache_end_to_end() {
+        let mut client = DnsAQueryClient::with_client_port(54_111);
+        let mut cache: DnsCache<4> = DnsCache::new();
+        let mut query_frame = [0u8; DNS_MAX_QUERY_FRAME_LEN];
+        let mut reply_pkt = [0u8; 256];
+        let mut reply_frame = [0u8; 384];
+
+        assert_eq!(client.pending_hostname(), None);
+
+        // 1. Start query with mixed case + trailing dot, reject bad pointer reply first, then
+        //    resolve cleanly into cache.
+        let _ = client
+            .start_query_frame(
+                CLIENT_MAC,
+                DNS_MAC,
+                CLIENT_IP,
+                DNS_IP,
+                "Api.Example.COM.",
+                0x9001,
+                1_000,
+                &mut query_frame,
+            )
+            .unwrap();
+        assert_eq!(client.pending_hostname(), Some("api.example.com"));
+
+        // Self-looping compression pointer reply is rejected and leaves pending + cache intact.
+        let mut bad_loop = [0u8; 20];
+        bad_loop[0..2].copy_from_slice(&0x9001u16.to_be_bytes());
+        bad_loop[2..4].copy_from_slice(&0x8180u16.to_be_bytes());
+        bad_loop[4..6].copy_from_slice(&1u16.to_be_bytes());
+        bad_loop[12] = 0xC0;
+        bad_loop[13] = 0x0C;
+        let bad_len = wrap_udp_frame(
+            DNS_MAC,
+            CLIENT_MAC,
+            DNS_IP,
+            CLIENT_IP,
+            DNS_UDP_PORT,
+            54_111,
+            &bad_loop,
+            &mut reply_frame,
+        );
+        assert_eq!(
+            client.ingest_ethernet_frame_into_cache(&reply_frame[..bad_len], 1_050, &mut cache),
+            None
+        );
+        assert_eq!(client.pending_hostname(), Some("api.example.com"));
+        assert_eq!(cache.stats(), DnsCacheStats::zero());
+
+        // Valid CNAME + A reply populates cache under canonical lowercase name.
+        let resolved_ip = Ipv4Addr::new(198, 51, 100, 88);
+        let r1_len = build_cname_and_a_reply_pkt(0x9001, resolved_ip, 120, &mut reply_pkt);
+        let f1_len = wrap_udp_frame(
+            DNS_MAC,
+            CLIENT_MAC,
+            DNS_IP,
+            CLIENT_IP,
+            DNS_UDP_PORT,
+            54_111,
+            &reply_pkt[..r1_len],
+            &mut reply_frame,
+        );
+        let rec1 = client
+            .ingest_ethernet_frame_into_cache(&reply_frame[..f1_len], 1_100, &mut cache)
+            .unwrap();
+        assert_eq!(rec1.addr, resolved_ip);
+        assert_eq!(rec1.ttl_secs, 120);
+        assert_eq!(client.pending_hostname(), None);
+        assert_eq!(cache.lookup("API.example.com", 2_000), Some(resolved_ip));
+        assert_eq!(cache.stats().inserts, 1);
+        assert_eq!(cache.stats().hits, 1);
+
+        // 2. NXDOMAIN reply clears pending_hostname and leaves cache untouched.
+        let _ = client
+            .start_query_frame(
+                CLIENT_MAC,
+                DNS_MAC,
+                CLIENT_IP,
+                DNS_IP,
+                "missing.example.com",
+                0x9002,
+                3_000,
+                &mut query_frame,
+            )
+            .unwrap();
+        assert_eq!(client.pending_hostname(), Some("missing.example.com"));
+        let nx_pkt_len = build_simple_reply_pkt(0x9002, 3, &mut reply_pkt);
+        let nx_frame_len = wrap_udp_frame(
+            DNS_MAC,
+            CLIENT_MAC,
+            DNS_IP,
+            CLIENT_IP,
+            DNS_UDP_PORT,
+            54_111,
+            &reply_pkt[..nx_pkt_len],
+            &mut reply_frame,
+        );
+        let stats_before_nx = cache.stats();
+        assert_eq!(
+            client.ingest_ethernet_frame_into_cache(
+                &reply_frame[..nx_frame_len],
+                3_050,
+                &mut cache
+            ),
+            None
+        );
+        assert_eq!(client.pending_hostname(), None);
+        assert_eq!(cache.stats(), stats_before_nx);
+        assert_eq!(cache.peek("missing.example.com", 3_050), None);
+
+        // 3. Zero-TTL reply returns Some(record) while invalidating existing cache entry and not
+        //    caching the zero-TTL record.
+        let _ = client
+            .start_query_frame(
+                CLIENT_MAC,
+                DNS_MAC,
+                CLIENT_IP,
+                DNS_IP,
+                "api.example.com",
+                0x9003,
+                4_000,
+                &mut query_frame,
+            )
+            .unwrap();
+        let zero_ttl_ip = Ipv4Addr::new(198, 51, 100, 99);
+        let z_pkt_len = build_cname_and_a_reply_pkt(0x9003, zero_ttl_ip, 0, &mut reply_pkt);
+        let z_frame_len = wrap_udp_frame(
+            DNS_MAC,
+            CLIENT_MAC,
+            DNS_IP,
+            CLIENT_IP,
+            DNS_UDP_PORT,
+            54_111,
+            &reply_pkt[..z_pkt_len],
+            &mut reply_frame,
+        );
+        let rec_zero = client
+            .ingest_ethernet_frame_into_cache(&reply_frame[..z_frame_len], 4_050, &mut cache)
+            .unwrap();
+        assert_eq!(rec_zero.addr, zero_ttl_ip);
+        assert_eq!(rec_zero.ttl_secs, 0);
+        assert_eq!(client.pending_hostname(), None);
+        assert_eq!(cache.peek("api.example.com", 4_050), None);
+        assert_eq!(cache.stats().rejected, 0);
+
+        // 4. Long valid hostname (> 128 bytes) works with start_query_frame and
+        //    ingest_ethernet_frame_into_cache without polluting cache or incrementing rejected.
+        let mut long_host_bytes = [b'x'; 140];
+        long_host_bytes[63] = b'.';
+        long_host_bytes[127] = b'.';
+        let long_host = core::str::from_utf8(&long_host_bytes).unwrap();
+        let _ = client
+            .start_query_frame(
+                CLIENT_MAC,
+                DNS_MAC,
+                CLIENT_IP,
+                DNS_IP,
+                long_host,
+                0x9004,
+                5_000,
+                &mut query_frame,
+            )
+            .unwrap();
+        assert!(client.has_pending());
+        assert_eq!(client.pending_hostname(), None);
+        let long_pkt_len =
+            build_cname_and_a_reply_pkt(0x9004, Ipv4Addr::new(203, 0, 113, 5), 60, &mut reply_pkt);
+        let long_frame_len = wrap_udp_frame(
+            DNS_MAC,
+            CLIENT_MAC,
+            DNS_IP,
+            CLIENT_IP,
+            DNS_UDP_PORT,
+            54_111,
+            &reply_pkt[..long_pkt_len],
+            &mut reply_frame,
+        );
+        let stats_before_long = cache.stats();
+        let rec_long = client
+            .ingest_ethernet_frame_into_cache(&reply_frame[..long_frame_len], 5_050, &mut cache)
+            .unwrap();
+        assert_eq!(rec_long.addr, Ipv4Addr::new(203, 0, 113, 5));
+        assert_eq!(cache.stats(), stats_before_long);
+
+        // 5. clear_pending and expire_timeout both clear pending_hostname.
+        let _ = client
+            .start_query_frame(
+                CLIENT_MAC,
+                DNS_MAC,
+                CLIENT_IP,
+                DNS_IP,
+                "clear-me.local",
+                0x9005,
+                6_000,
+                &mut query_frame,
+            )
+            .unwrap();
+        assert_eq!(client.pending_hostname(), Some("clear-me.local"));
+        client.clear_pending();
+        assert_eq!(client.pending_hostname(), None);
+
+        let _ = client
+            .start_query_frame(
+                CLIENT_MAC,
+                DNS_MAC,
+                CLIENT_IP,
+                DNS_IP,
+                "timeout-me.local",
+                0x9006,
+                7_000,
+                &mut query_frame,
+            )
+            .unwrap();
+        assert_eq!(client.pending_hostname(), Some("timeout-me.local"));
+        assert!(client.expire_timeout(10_000, DEFAULT_DNS_TIMEOUT_MS));
+        assert_eq!(client.pending_hostname(), None);
     }
 }

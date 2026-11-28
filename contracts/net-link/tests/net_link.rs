@@ -4,18 +4,19 @@ use lemnos_contract_mcu_registry::{
 use lemnos_contract_net_link::{
     ARP_FRAME_LEN, ARP_PACKET_LEN, ArpAction, ArpCacheEvent, ArpNeighborCache, ArpNeighborEntry,
     ArpOpcode, ArpPacket, AutoIpManager, AutoIpMode, DEFAULT_ARP_CACHE_MAX_ENTRIES,
-    DEFAULT_ARP_CACHE_TTL_MS, DEFAULT_DNS_CLIENT_PORT, DEFAULT_DNS_TIMEOUT_MS,
-    DEFAULT_HOSTNAME_PREFIX, DEFAULT_PING_MAX_INFLIGHT, DEFAULT_PING_PAYLOAD_LEN,
-    DEFAULT_PING_TIMEOUT_US, DEFAULT_SNTP_CLIENT_PORT, DEFAULT_SNTP_TIMEOUT_US,
-    DEFAULT_SYSLOG_BURST, DEFAULT_SYSLOG_REFILL_INTERVAL_MS, DEFAULT_SYSLOG_SRC_PORT,
-    DEFAULT_TELEMETRY_BURST, DEFAULT_TELEMETRY_REFILL_INTERVAL_MS,
+    DEFAULT_ARP_CACHE_TTL_MS, DEFAULT_DNS_CACHE_MAX_ENTRIES, DEFAULT_DNS_CLIENT_PORT,
+    DEFAULT_DNS_TIMEOUT_MS, DEFAULT_HOSTNAME_PREFIX, DEFAULT_PING_MAX_INFLIGHT,
+    DEFAULT_PING_PAYLOAD_LEN, DEFAULT_PING_TIMEOUT_US, DEFAULT_SNTP_CLIENT_PORT,
+    DEFAULT_SNTP_TIMEOUT_US, DEFAULT_SYSLOG_BURST, DEFAULT_SYSLOG_REFILL_INTERVAL_MS,
+    DEFAULT_SYSLOG_SRC_PORT, DEFAULT_TELEMETRY_BURST, DEFAULT_TELEMETRY_REFILL_INTERVAL_MS,
     DEFAULT_TELEMETRY_RX_MAX_STREAMS, DHCPV4_CLIENT_MAX_DISCOVER_ATTEMPTS, DHCPV4_CLIENT_PORT,
-    DHCPV4_HEADER_LEN, DHCPV4_MAGIC_COOKIE, DHCPV4_MIN_REPLY_LEN, DHCPV4_SERVER_PORT, DNS_CLASS_IN,
-    DNS_HEADER_LEN, DNS_MAX_QUERY_FRAME_LEN, DNS_TYPE_A, DNS_TYPE_PTR, DNS_UDP_PORT,
-    Dhcpv4ClientState, Dhcpv4ClientStateMachine, Dhcpv4Lease, Dhcpv4MessageType, Dhcpv4OfferConfig,
-    Dhcpv4ReplyInfo, DiscoveryRxEvent, DiscoveryTxKind, DnsAQueryClient, DnsARecord,
-    DnsClientStats, ETH_IPV4_UDP_HEADER_LEN, ETHERNET_HEADER_LEN, ETHERTYPE_ARP, ETHERTYPE_IPV4,
-    EthernetHeader, HostLeaseState, ICMPV4_HEADER_LEN, ICMPV4_TYPE_ECHO_REPLY,
+    DHCPV4_HEADER_LEN, DHCPV4_MAGIC_COOKIE, DHCPV4_MIN_REPLY_LEN, DHCPV4_SERVER_PORT,
+    DNS_CACHE_MAX_HOST_LEN, DNS_CACHE_MAX_TTL_SECS, DNS_CLASS_IN, DNS_HEADER_LEN,
+    DNS_MAX_QUERY_FRAME_LEN, DNS_TYPE_A, DNS_TYPE_PTR, DNS_UDP_PORT, Dhcpv4ClientState,
+    Dhcpv4ClientStateMachine, Dhcpv4Lease, Dhcpv4MessageType, Dhcpv4OfferConfig, Dhcpv4ReplyInfo,
+    DiscoveryRxEvent, DiscoveryTxKind, DnsAQueryClient, DnsARecord, DnsCache, DnsCacheEntry,
+    DnsCacheStats, DnsClientStats, ETH_IPV4_UDP_HEADER_LEN, ETHERNET_HEADER_LEN, ETHERTYPE_ARP,
+    ETHERTYPE_IPV4, EthernetHeader, HostLeaseState, ICMPV4_HEADER_LEN, ICMPV4_TYPE_ECHO_REPLY,
     ICMPV4_TYPE_ECHO_REQUEST, IP_PROTO_ICMPV4, IP_PROTO_UDP, IPV4_DEFAULT_TTL, IPV4_MIN_HEADER_LEN,
     IcmpPingClient, Icmpv4EchoInfo, Ipv4Addr, Ipv4Config, Ipv4Header, LanDiscoveryService,
     LinkFlapStats, LinkLocalFallback, LinkLocalState, LinkLocalStateMachine, LinkState,
@@ -3813,6 +3814,160 @@ fn steady_state_dns_a_query_client_allocates_nothing() {
             rejected: 1,
             last_ttl_secs: 300,
             max_ttl_secs: 300,
+        }
+    );
+}
+
+#[test]
+fn steady_state_dns_cache_and_client_allocate_nothing() {
+    struct Outcome {
+        record: DnsARecord,
+        hit_ip: Option<Ipv4Addr>,
+        evicted_ip: Option<Ipv4Addr>,
+        peek_entry: DnsCacheEntry,
+        pruned: usize,
+        live_after_prune: usize,
+        cache_stats: DnsCacheStats,
+    }
+
+    let client_mac = MacAddr::new([0x02, 0x11, 0x22, 0x33, 0x44, 0x61]);
+    let dns_mac = MacAddr::new([0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0x63]);
+    let client_ip = Ipv4Addr::new(10, 42, 21, 1);
+    let dns_ip = Ipv4Addr::new(10, 42, 21, 53);
+    let resolved_ip = Ipv4Addr::new(198, 51, 100, 51);
+    let ip_b = Ipv4Addr::new(198, 51, 100, 52);
+    let ip_c = Ipv4Addr::new(198, 51, 100, 53);
+
+    // Pre-build a valid RFC 1035 DNS reply for txid 0x5151 with an IN A record (TTL = 30 s).
+    let mut reply_pkt = [0u8; 64];
+    reply_pkt[0..2].copy_from_slice(&0x5151u16.to_be_bytes());
+    reply_pkt[2..4].copy_from_slice(&0x8180u16.to_be_bytes());
+    reply_pkt[4..6].copy_from_slice(&1u16.to_be_bytes());
+    reply_pkt[6..8].copy_from_slice(&1u16.to_be_bytes());
+    let mut pos = DNS_HEADER_LEN;
+    reply_pkt[pos] = 3;
+    reply_pkt[pos + 1..pos + 4].copy_from_slice(b"api");
+    pos += 4;
+    reply_pkt[pos] = 7;
+    reply_pkt[pos + 1..pos + 8].copy_from_slice(b"example");
+    pos += 8;
+    reply_pkt[pos] = 3;
+    reply_pkt[pos + 1..pos + 4].copy_from_slice(b"com");
+    pos += 4;
+    reply_pkt[pos] = 0;
+    pos += 1;
+    reply_pkt[pos..pos + 2].copy_from_slice(&DNS_TYPE_A.to_be_bytes());
+    reply_pkt[pos + 2..pos + 4].copy_from_slice(&DNS_CLASS_IN.to_be_bytes());
+    pos += 4;
+    reply_pkt[pos] = 0xC0;
+    reply_pkt[pos + 1] = 0x0C;
+    pos += 2;
+    reply_pkt[pos..pos + 2].copy_from_slice(&DNS_TYPE_A.to_be_bytes());
+    reply_pkt[pos + 2..pos + 4].copy_from_slice(&DNS_CLASS_IN.to_be_bytes());
+    reply_pkt[pos + 4..pos + 8].copy_from_slice(&30u32.to_be_bytes());
+    reply_pkt[pos + 8..pos + 10].copy_from_slice(&4u16.to_be_bytes());
+    pos += 10;
+    reply_pkt[pos..pos + 4].copy_from_slice(&resolved_ip.octets());
+    let reply_pkt_len = pos + 4;
+
+    let reply_params = UdpFrameParams::new(
+        dns_mac,
+        client_mac,
+        dns_ip,
+        client_ip,
+        DNS_UDP_PORT,
+        DEFAULT_DNS_CLIENT_PORT,
+    );
+    let mut reply_frame = [0u8; 256];
+    let reply_frame_len =
+        build_eth_ipv4_udp(&reply_params, &reply_pkt[..reply_pkt_len], &mut reply_frame).unwrap();
+
+    let mut query_buf = [0u8; DNS_MAX_QUERY_FRAME_LEN];
+
+    let (res, allocs) = allocations(|| -> Result<Outcome> {
+        let mut client = DnsAQueryClient::new();
+        let mut cache: DnsCache<2> = DnsCache::new();
+
+        let _ = client.start_query_frame(
+            client_mac,
+            dns_mac,
+            client_ip,
+            dns_ip,
+            "Api.Example.COM.",
+            0x5151,
+            1_000,
+            &mut query_buf,
+        )?;
+        if client.pending_hostname() != Some("api.example.com") {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+
+        let record = client
+            .ingest_ethernet_frame_into_cache(&reply_frame[..reply_frame_len], 1_050, &mut cache)
+            .ok_or(Status::INVALID_ARGUMENT)?;
+
+        let hit_ip = cache.lookup("API.example.com", 1_500);
+        if !cache.insert("node-b.local.", ip_b, 60, 1_200) {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+        // Cache is full (2 slots): api.example.com was touched at 1_500, node-b.local at 1_200,
+        // so inserting node-c.local at 2_000 evicts node-b.local via LRU.
+        if !cache.insert("node-c.local", ip_c, 10, 2_000) {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+        let evicted_ip = cache.lookup("node-b.local", 2_100);
+        let peek_entry = *cache
+            .peek("api.example.com", 2_100)
+            .ok_or(Status::INVALID_ARGUMENT)?;
+
+        // At 12_000: node-c.local (10 s TTL from 2_000) has expired while api.example.com lives.
+        let pruned = cache.prune(12_000);
+        let live_after_prune = cache.len(12_000);
+
+        Ok(Outcome {
+            record,
+            hit_ip,
+            evicted_ip,
+            peek_entry,
+            pruned,
+            live_after_prune,
+            cache_stats: cache.stats(),
+        })
+    });
+
+    let out = res.unwrap();
+    assert_eq!(
+        allocs, 0,
+        "DnsCache and DnsAQueryClient::ingest_ethernet_frame_into_cache must allocate nothing"
+    );
+
+    let default_cap = DEFAULT_DNS_CACHE_MAX_ENTRIES;
+    let max_host = DNS_CACHE_MAX_HOST_LEN;
+    let max_ttl = DNS_CACHE_MAX_TTL_SECS;
+    assert_eq!(default_cap, 8);
+    assert_eq!(max_host, 128);
+    assert_eq!(max_ttl, 86_400);
+    assert_ne!(out.peek_entry, DnsCacheEntry::EMPTY);
+
+    assert_eq!(out.record.addr, resolved_ip);
+    assert_eq!(out.record.ttl_secs, 30);
+    assert_eq!(out.hit_ip, Some(resolved_ip));
+    assert_eq!(out.evicted_ip, None);
+    assert_eq!(out.peek_entry.host(), "api.example.com");
+    assert_eq!(out.peek_entry.ip(), resolved_ip);
+    assert_eq!(out.peek_entry.remaining_ttl_ms(2_100), 28_950);
+    assert_eq!(out.pruned, 1);
+    assert_eq!(out.live_after_prune, 1);
+    assert_eq!(
+        out.cache_stats,
+        DnsCacheStats {
+            hits: 1,
+            misses: 1,
+            inserts: 3,
+            updates: 0,
+            evictions: 1,
+            expirations: 1,
+            rejected: 0,
         }
     );
 }

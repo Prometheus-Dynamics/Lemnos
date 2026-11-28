@@ -45,11 +45,12 @@ pub use diagnostics::{
     NET_HEALTH_DEGRADED_THRESHOLD_PERMILLE, NET_HEALTH_MAX_PERMILLE, NetStackDiagnostics,
 };
 pub use dns_client::{
-    DEFAULT_DNS_CLIENT_PORT, DEFAULT_DNS_TIMEOUT_MS, DNS_HEADER_LEN, DNS_MAX_HOSTNAME_LEN,
+    DEFAULT_DNS_CACHE_MAX_ENTRIES, DEFAULT_DNS_CLIENT_PORT, DEFAULT_DNS_TIMEOUT_MS,
+    DNS_CACHE_MAX_HOST_LEN, DNS_CACHE_MAX_TTL_SECS, DNS_HEADER_LEN, DNS_MAX_HOSTNAME_LEN,
     DNS_MAX_LABEL_LEN, DNS_MAX_POINTER_JUMPS, DNS_MAX_QUERY_FRAME_LEN, DNS_MAX_QUERY_PACKET_LEN,
-    DNS_UDP_PORT, DnsAQueryClient, DnsARecord, DnsClientStats, DnsPendingQuery,
-    build_a_query_frame, build_a_query_frame_with_ports, encode_dns_a_query, parse_dns_a_response,
-    skip_dns_name,
+    DNS_UDP_PORT, DnsAQueryClient, DnsARecord, DnsCache, DnsCacheEntry, DnsCacheStats,
+    DnsClientStats, DnsPendingQuery, build_a_query_frame, build_a_query_frame_with_ports,
+    encode_dns_a_query, parse_dns_a_response, skip_dns_name,
 };
 pub use frame::{
     ETH_IPV4_UDP_HEADER_LEN, ETHERNET_HEADER_LEN, ETHERTYPE_IPV4, EthernetHeader, IP_PROTO_UDP,
