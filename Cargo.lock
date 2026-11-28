@@ -1398,6 +1398,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "lemnos-contract-net-link"
+version = "2.0.1-dev"
+dependencies = [
+ "lemnos-contract-mcu-registry",
+ "lemnos-core",
+ "lemnos-measure",
+]
+
+[[package]]
 name = "lemnos-contract-net-phy"
 version = "2.0.1-dev"
 dependencies = [
