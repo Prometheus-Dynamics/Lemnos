@@ -17,6 +17,7 @@ pub mod diagnostics;
 pub mod dns_client;
 pub mod frame;
 pub mod health;
+pub mod health_peers;
 pub mod icmp;
 pub mod icmp_ping;
 pub mod igmp;
@@ -88,6 +89,12 @@ pub use health::{
     LAN_SUBSYSTEM_MDNS, LAN_SUBSYSTEM_PTP, LAN_SUBSYSTEM_SNTP, LAN_SUBSYSTEM_WOL, LanHealthBeacon,
     LanHealthSnapshot, LanHealthVerdict, decode_lan_health_beacon, encode_lan_health_beacon,
     write_lan_health_json,
+};
+pub use health_peers::{
+    DEFAULT_LAN_HEALTH_MAX_PEERS, DEFAULT_LAN_HEALTH_PEER_EXPIRE_MS,
+    DEFAULT_LAN_HEALTH_PEER_STALE_MS, LAN_HEALTH_PEER_JSON_ENTRY_MAX_LEN,
+    LAN_HEALTH_PEERS_JSON_HEADER_MAX_LEN, LanHealthFleetSummary, LanHealthPeerEntry,
+    LanHealthPeerTable, LanHealthPeerTableStats, LanHealthPeerUpdate, write_lan_health_peers_json,
 };
 pub use icmp::{
     ICMPV4_HEADER_LEN, ICMPV4_TYPE_ECHO_REPLY, ICMPV4_TYPE_ECHO_REQUEST, IP_PROTO_ICMPV4,

@@ -11,11 +11,13 @@ use lemnos_contract_net_link::{
     DEFAULT_ARP_CACHE_MAX_ENTRIES, DEFAULT_ARP_CACHE_TTL_MS, DEFAULT_BEACON_INTERVAL_MS,
     DEFAULT_BEACON_TTL, DEFAULT_DNS_CACHE_MAX_ENTRIES, DEFAULT_DNS_CLIENT_PORT,
     DEFAULT_DNS_TIMEOUT_MS, DEFAULT_HOSTNAME_PREFIX, DEFAULT_IGMP_MAX_GROUPS,
-    DEFAULT_IGMP_UNSOLICITED_DELAY_MS, DEFAULT_LAN_STACK_MAX_PEERS, DEFAULT_LLDP_MAX_NEIGHBORS,
-    DEFAULT_LLDP_TTL_SECS, DEFAULT_LLDP_TX_INTERVAL_MS, DEFAULT_PING_MAX_INFLIGHT,
-    DEFAULT_PING_PAYLOAD_LEN, DEFAULT_PING_TIMEOUT_US, DEFAULT_SNTP_CLIENT_PORT,
-    DEFAULT_SNTP_TIMEOUT_US, DEFAULT_SYSLOG_BURST, DEFAULT_SYSLOG_REFILL_INTERVAL_MS,
-    DEFAULT_SYSLOG_SRC_PORT, DEFAULT_TELEMETRY_BURST, DEFAULT_TELEMETRY_REFILL_INTERVAL_MS,
+    DEFAULT_IGMP_UNSOLICITED_DELAY_MS, DEFAULT_LAN_HEALTH_MAX_PEERS,
+    DEFAULT_LAN_HEALTH_PEER_EXPIRE_MS, DEFAULT_LAN_HEALTH_PEER_STALE_MS,
+    DEFAULT_LAN_STACK_MAX_PEERS, DEFAULT_LLDP_MAX_NEIGHBORS, DEFAULT_LLDP_TTL_SECS,
+    DEFAULT_LLDP_TX_INTERVAL_MS, DEFAULT_PING_MAX_INFLIGHT, DEFAULT_PING_PAYLOAD_LEN,
+    DEFAULT_PING_TIMEOUT_US, DEFAULT_SNTP_CLIENT_PORT, DEFAULT_SNTP_TIMEOUT_US,
+    DEFAULT_SYSLOG_BURST, DEFAULT_SYSLOG_REFILL_INTERVAL_MS, DEFAULT_SYSLOG_SRC_PORT,
+    DEFAULT_TELEMETRY_BURST, DEFAULT_TELEMETRY_REFILL_INTERVAL_MS,
     DEFAULT_TELEMETRY_RX_MAX_STREAMS, DHCPV4_CLIENT_MAX_DISCOVER_ATTEMPTS, DHCPV4_CLIENT_PORT,
     DHCPV4_HEADER_LEN, DHCPV4_MAGIC_COOKIE, DHCPV4_MIN_REPLY_LEN, DHCPV4_SERVER_PORT,
     DNS_CACHE_MAX_HOST_LEN, DNS_CACHE_MAX_TTL_SECS, DNS_CLASS_IN, DNS_HEADER_LEN,
@@ -33,12 +35,14 @@ use lemnos_contract_net_link::{
     LAN_HEALTH_BEACON_VERSION, LAN_HEALTH_FLAG_ACD_CONFLICTED, LAN_HEALTH_FLAG_HAS_ACTIVE_IP,
     LAN_HEALTH_FLAG_HAS_PTP_DELAY, LAN_HEALTH_FLAG_HAS_PTP_OFFSET, LAN_HEALTH_FLAG_LINK_UP,
     LAN_HEALTH_FLAG_PTP_LOCKED, LAN_HEALTH_FLAG_SHUTTING_DOWN, LAN_HEALTH_JSON_MAX_LEN,
-    LAN_SUBSYSTEM_ACD, LAN_SUBSYSTEM_ACL, LAN_SUBSYSTEM_ARP, LAN_SUBSYSTEM_AUTO_IP,
-    LAN_SUBSYSTEM_BEACON_RX, LAN_SUBSYSTEM_BEACON_TX, LAN_SUBSYSTEM_ICMP, LAN_SUBSYSTEM_IGMP,
-    LAN_SUBSYSTEM_LLDP_RX, LAN_SUBSYSTEM_LLDP_TX, LAN_SUBSYSTEM_MDNS, LAN_SUBSYSTEM_PTP,
-    LAN_SUBSYSTEM_SNTP, LAN_SUBSYSTEM_WOL, LLDP_CHASSIS_SUBTYPE_MAC, LLDP_MAX_STR_LEN,
-    LLDP_MIN_FRAME_LEN, LLDP_NEAREST_BRIDGE_MAC, LLDP_PORT_SUBTYPE_IF_NAME, LanDiscoveryService,
-    LanHealthBeacon, LanHealthSnapshot, LanHealthVerdict, LanServiceStack, LanStackAction,
+    LAN_HEALTH_PEER_JSON_ENTRY_MAX_LEN, LAN_HEALTH_PEERS_JSON_HEADER_MAX_LEN, LAN_SUBSYSTEM_ACD,
+    LAN_SUBSYSTEM_ACL, LAN_SUBSYSTEM_ARP, LAN_SUBSYSTEM_AUTO_IP, LAN_SUBSYSTEM_BEACON_RX,
+    LAN_SUBSYSTEM_BEACON_TX, LAN_SUBSYSTEM_ICMP, LAN_SUBSYSTEM_IGMP, LAN_SUBSYSTEM_LLDP_RX,
+    LAN_SUBSYSTEM_LLDP_TX, LAN_SUBSYSTEM_MDNS, LAN_SUBSYSTEM_PTP, LAN_SUBSYSTEM_SNTP,
+    LAN_SUBSYSTEM_WOL, LLDP_CHASSIS_SUBTYPE_MAC, LLDP_MAX_STR_LEN, LLDP_MIN_FRAME_LEN,
+    LLDP_NEAREST_BRIDGE_MAC, LLDP_PORT_SUBTYPE_IF_NAME, LanDiscoveryService, LanHealthBeacon,
+    LanHealthFleetSummary, LanHealthPeerEntry, LanHealthPeerTable, LanHealthPeerTableStats,
+    LanHealthPeerUpdate, LanHealthSnapshot, LanHealthVerdict, LanServiceStack, LanStackAction,
     LinkFlapStats, LinkLocalFallback, LinkLocalState, LinkLocalStateMachine, LinkState,
     LinkTransport, LldpAdvertiser, LldpNeighbor, LldpNeighborEvent, LldpNeighborStats,
     LldpNeighborTable, LldpStats, MDNS_ANNOUNCE_BURST_INTERVALS_MS, MDNS_ANNOUNCE_INITIAL_DELAY_MS,
@@ -83,7 +87,7 @@ use lemnos_contract_net_link::{
     parse_igmpv2_frame, parse_lldp_frame, parse_ptp_ethernet_frame, parse_sntp_server_reply,
     parse_udp_beacon_frame, parse_wol_magic_packet, parse_wol_magic_packet_with_port,
     parse_wol_magic_payload, subnet_broadcast_ipv4, verify_internet_checksum,
-    write_lan_health_json,
+    write_lan_health_json, write_lan_health_peers_json,
 };
 use lemnos_measure::test_alloc::{Counting, allocations};
 
@@ -7050,4 +7054,220 @@ fn steady_state_health_beacon_and_json_allocate_nothing() {
     let max_json = core::str::from_utf8(&max_json_buf[..out.max_json_len]).unwrap();
     assert!(max_json.contains("\"captured_ms\":18446744073709551615"));
     assert!(max_json.contains("\"ptp_offset_ns\":-9223372036854775808"));
+}
+
+#[test]
+fn steady_state_health_peer_table_and_peers_json_allocate_nothing() {
+    struct Outcome {
+        u1: LanHealthPeerUpdate,
+        u1_refresh: LanHealthPeerUpdate,
+        u2: LanHealthPeerUpdate,
+        u3: LanHealthPeerUpdate,
+        u4_evict: LanHealthPeerUpdate,
+        peer1: LanHealthPeerEntry,
+        summary: LanHealthFleetSummary,
+        table_stats: LanHealthPeerTableStats,
+        rx_stats: BeaconRxStats,
+        json_len: usize,
+    }
+
+    assert_eq!(DEFAULT_LAN_HEALTH_MAX_PEERS, 8);
+    assert_eq!(DEFAULT_LAN_HEALTH_PEER_STALE_MS, 5_000);
+    assert_eq!(DEFAULT_LAN_HEALTH_PEER_EXPIRE_MS, 15_000);
+
+    let beacon_port = 5_940u16;
+    let mac1 = MacAddr::new([0x02, 0x10, 0x00, 0x00, 0x00, 0x01]);
+    let mac2 = MacAddr::new([0x02, 0x10, 0x00, 0x00, 0x00, 0x02]);
+    let mac3 = MacAddr::new([0x02, 0x10, 0x00, 0x00, 0x00, 0x03]);
+    let mac4 = MacAddr::new([0x02, 0x10, 0x00, 0x00, 0x00, 0x04]);
+    let ip1 = Ipv4Addr::new(192, 168, 90, 11);
+    let ip2 = Ipv4Addr::new(192, 168, 90, 12);
+    let ip3 = Ipv4Addr::new(192, 168, 90, 13);
+    let ip4 = Ipv4Addr::new(192, 168, 90, 14);
+
+    let make_lease = |ip: Ipv4Addr| Dhcpv4Lease {
+        assigned_ip: ip,
+        server_ip: Ipv4Addr::new(192, 168, 90, 1),
+        subnet_mask: Ipv4Addr::new(255, 255, 255, 0),
+        router: Some(Ipv4Addr::new(192, 168, 90, 1)),
+        dns: None,
+        lease_secs: 3_600,
+        obtained_ms: 0,
+        t1_renew_ms: 0,
+        t2_rebind_ms: 0,
+        expires_ms: 0,
+    };
+
+    let mut snap1 = LanHealthSnapshot::zero();
+    snap1.captured_ms = 1_000;
+    snap1.active_subsystems = LAN_SUBSYSTEM_AUTO_IP | LAN_SUBSYSTEM_PTP;
+    snap1.link_up = true;
+    snap1.active_ip = Some(ip1);
+    snap1.auto_ip_mode = AutoIpMode::DhcpBound(make_lease(ip1));
+    snap1.ptp_locked = true;
+    snap1.ptp_offset_ns = Some(-25_400);
+    snap1.ptp_mean_path_delay_ns = Some(8_000);
+    snap1.verdict = snap1.classify_verdict();
+
+    let mut snap1_v2 = snap1;
+    snap1_v2.captured_ms = 1_500;
+
+    let mut snap2 = LanHealthSnapshot::zero();
+    snap2.captured_ms = 1_100;
+    snap2.link_up = true;
+    snap2.active_ip = Some(ip2);
+    snap2.auto_ip_mode = AutoIpMode::LinkLocalActive(ip2);
+    snap2.acd_conflicts = 2;
+    snap2.acl_denied = 1;
+    snap2.malformed_frames = 3;
+    snap2.ptp_offset_ns = Some(60_000);
+    snap2.verdict = snap2.classify_verdict();
+
+    let mut snap3 = LanHealthSnapshot::zero();
+    snap3.captured_ms = 3_000;
+    snap3.shutting_down = true;
+    snap3.verdict = snap3.classify_verdict();
+
+    let mut snap4 = LanHealthSnapshot::zero();
+    snap4.captured_ms = 7_000;
+    snap4.link_up = true;
+    snap4.active_ip = Some(ip4);
+    snap4.auto_ip_mode = AutoIpMode::DhcpBound(make_lease(ip4));
+    snap4.acl_denied = 4;
+    snap4.ptp_offset_ns = Some(i64::MIN);
+    snap4.ptp_mean_path_delay_ns = Some(i64::MIN);
+    snap4.verdict = snap4.classify_verdict();
+
+    let mut tx1: UdpBroadcastBeacon<LAN_HEALTH_BEACON_LEN> =
+        UdpBroadcastBeacon::broadcast(mac1, ip1, beacon_port, 500);
+    let mut tx2: UdpBroadcastBeacon<LAN_HEALTH_BEACON_LEN> =
+        UdpBroadcastBeacon::broadcast(mac2, ip2, beacon_port, 1_000);
+    let mut tx3: UdpBroadcastBeacon<LAN_HEALTH_BEACON_LEN> =
+        UdpBroadcastBeacon::broadcast(mac3, ip3, beacon_port, 1_000);
+    let mut tx4: UdpBroadcastBeacon<LAN_HEALTH_BEACON_LEN> =
+        UdpBroadcastBeacon::broadcast(mac4, ip4, beacon_port, 1_000);
+
+    let mut beacon_rx =
+        UdpBroadcastBeaconRx::new(beacon_port).with_magic_prefix(LAN_HEALTH_BEACON_MAGIC);
+    let mut table: LanHealthPeerTable<3> = LanHealthPeerTable::new()
+        .with_stale_timeout_ms(DEFAULT_LAN_HEALTH_PEER_STALE_MS)
+        .with_expire_timeout_ms(DEFAULT_LAN_HEALTH_PEER_EXPIRE_MS);
+
+    let mut payload_buf = [0u8; LAN_HEALTH_BEACON_LEN];
+    let mut eth_buf = [0u8; 256];
+    let mut json_buf =
+        [0u8; LAN_HEALTH_PEERS_JSON_HEADER_MAX_LEN + 3 * LAN_HEALTH_PEER_JSON_ENTRY_MAX_LEN];
+
+    let (res, allocs) = allocations(|| -> Result<Outcome> {
+        // Peer 1 initial insert at t=1_000.
+        let p_len = encode_lan_health_beacon(&snap1, &mut payload_buf)?;
+        tx1.set_payload(&payload_buf[..p_len])?;
+        let f_len = tx1.poll_tx(1_000, &mut eth_buf)?.ok_or(Status::NOT_FOUND)?;
+        let u1 = table.ingest_ethernet_frame(&mut beacon_rx, &eth_buf[..f_len], 1_000)?;
+
+        // Peer 2 insert at t=1_100 (will become oldest after peer 1 refreshes).
+        let p_len = encode_lan_health_beacon(&snap2, &mut payload_buf)?;
+        tx2.set_payload(&payload_buf[..p_len])?;
+        let f_len = tx2.poll_tx(1_100, &mut eth_buf)?.ok_or(Status::NOT_FOUND)?;
+        let u2 = table.ingest_ethernet_frame(&mut beacon_rx, &eth_buf[..f_len], 1_100)?;
+
+        // Peer 1 in-place refresh at t=1_500.
+        let p_len = encode_lan_health_beacon(&snap1_v2, &mut payload_buf)?;
+        tx1.set_payload(&payload_buf[..p_len])?;
+        let f_len = tx1.poll_tx(1_500, &mut eth_buf)?.ok_or(Status::NOT_FOUND)?;
+        let u1_refresh = table.ingest_ethernet_frame(&mut beacon_rx, &eth_buf[..f_len], 1_500)?;
+
+        // Peer 3 insert at t=3_000 (table now full).
+        let p_len = encode_lan_health_beacon(&snap3, &mut payload_buf)?;
+        tx3.set_payload(&payload_buf[..p_len])?;
+        let f_len = tx3.poll_tx(3_000, &mut eth_buf)?.ok_or(Status::NOT_FOUND)?;
+        let u3 = table.ingest_ethernet_frame(&mut beacon_rx, &eth_buf[..f_len], 3_000)?;
+
+        // Peer 4 insert at t=7_000 deterministically evicts oldest peer (slot 1 -> mac2).
+        let p_len = encode_lan_health_beacon(&snap4, &mut payload_buf)?;
+        tx4.set_payload(&payload_buf[..p_len])?;
+        let f_len = tx4.poll_tx(7_000, &mut eth_buf)?.ok_or(Status::NOT_FOUND)?;
+        let u4_evict = table.ingest_ethernet_frame(&mut beacon_rx, &eth_buf[..f_len], 7_000)?;
+
+        let peer1 = *table.get_by_mac(mac1, 7_000).ok_or(Status::NOT_FOUND)?;
+        let summary = table.fleet_summary(7_000);
+        let json_len = write_lan_health_peers_json(&table, 7_000, &mut json_buf)?;
+
+        Ok(Outcome {
+            u1,
+            u1_refresh,
+            u2,
+            u3,
+            u4_evict,
+            peer1,
+            summary,
+            table_stats: table.stats(),
+            rx_stats: beacon_rx.stats(),
+            json_len,
+        })
+    });
+
+    let out = res.unwrap();
+    assert_eq!(
+        allocs, 0,
+        "LanHealthPeerTable ingest, eviction, fleet_summary, and /v1/net/peers JSON must allocate nothing"
+    );
+
+    assert_eq!(out.u1, LanHealthPeerUpdate::Inserted(0));
+    assert_eq!(out.u2, LanHealthPeerUpdate::Inserted(1));
+    assert_eq!(out.u1_refresh, LanHealthPeerUpdate::Updated(0));
+    assert_eq!(out.u3, LanHealthPeerUpdate::Inserted(2));
+    assert_eq!(
+        out.u4_evict,
+        LanHealthPeerUpdate::Evicted {
+            slot: 1,
+            evicted_mac: mac2,
+        }
+    );
+    assert_eq!(out.peer1.beacons_received, 2);
+    assert_eq!(out.peer1.ptp_offset_us, Some(-25));
+    assert_eq!(out.peer1.ptp_mean_path_delay_us, Some(8));
+    assert_eq!(
+        out.summary,
+        LanHealthFleetSummary {
+            total_peers: 3,
+            ready_peers: 0,
+            degraded_peers: 1,
+            faulted_peers: 1,
+            stale_peers: 1,
+            ptp_locked_peers: 1,
+            total_acd_conflicts: 0,
+            total_acl_denied: 4,
+            total_malformed_frames: 0,
+            max_abs_ptp_offset_us: 9_223_372_036_854_775,
+        }
+    );
+    assert_eq!(
+        out.table_stats,
+        LanHealthPeerTableStats {
+            beacons_ingested: 5,
+            malformed_beacons: 0,
+            peers_evicted: 1,
+            peers_expired: 0,
+        }
+    );
+    assert_eq!(out.rx_stats.frames_accepted, 5);
+    assert!(
+        out.json_len
+            <= LAN_HEALTH_PEERS_JSON_HEADER_MAX_LEN + 3 * LAN_HEALTH_PEER_JSON_ENTRY_MAX_LEN
+    );
+
+    let json = core::str::from_utf8(&json_buf[..out.json_len]).unwrap();
+    assert!(json.contains("\"now_ms\":7000"));
+    assert!(json.contains("\"total\":3"));
+    assert!(json.contains("\"stale\":1"));
+    assert!(json.contains("\"max_abs_ptp_offset_us\":9223372036854775"));
+    assert!(json.contains("\"mac\":\"02:10:00:00:00:01\""));
+    assert!(json.contains("\"ptp_offset_us\":-25"));
+    assert!(json.contains("\"mac\":\"02:10:00:00:00:04\""));
+    assert!(json.contains("\"ptp_offset_us\":-9223372036854775"));
+    assert!(json.contains("\"mac\":\"02:10:00:00:00:03\""));
+    assert!(!json.contains("02:10:00:00:00:02"));
+    assert!(!json.contains("\"min\""));
+    assert!(!json.contains("\"min_"));
 }
