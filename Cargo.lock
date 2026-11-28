@@ -3071,6 +3071,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "lemnos-driver-rtl8201"
+version = "2.0.1-dev"
+dependencies = [
+ "lemnos-contract-mcu-registry",
+ "lemnos-contract-net-link",
+ "lemnos-contract-net-phy",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
 name = "lemnos-driver-sc035hgs"
 version = "2.0.1-dev"
 dependencies = [
