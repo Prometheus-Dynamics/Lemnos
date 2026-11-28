@@ -282,3 +282,38 @@ fn budget_capped_exposure_enforces_frame_headroom_without_allocating() {
     });
     assert_eq!(allocs, 0, "AR0144 set_budget_capped_exposure_us allocated");
 }
+
+#[test]
+fn generic_budget_capped_exposure_trait_clamps_and_allocates_nothing() {
+    use lemnos_driver_ar0144::{BudgetCappedExposure, CameraControl, EXPOSURE_MARGIN};
+
+    fn clamp_ae<C: CameraControl + BudgetCappedExposure>(
+        cam: &mut C,
+        desired_us: u32,
+        guard_us: u32,
+    ) -> (u32, u32, u32) {
+        let frame_us = cam.frame_period_us().unwrap();
+        let max_us = cam.max_exposure_us(guard_us).unwrap();
+        let lines = cam
+            .set_budget_capped_exposure_us(desired_us, guard_us)
+            .unwrap();
+        (frame_us, max_us, lines)
+    }
+
+    let mut cam = Ar0144::with_default_address(MockAr0144Bus::new(DEFAULT_ADDRESS));
+    let mut delay = MockDelay::new();
+    cam.configure_mode(Mode::Full1280x800Fps120, &mut delay)
+        .unwrap();
+    let vts = cam.vts();
+
+    let (frame_us, max_us, lines) = clamp_ae(&mut cam, 50_000, 500);
+    assert!(max_us <= frame_us - 500);
+    assert!(lines <= u32::from(vts - EXPOSURE_MARGIN));
+    assert_eq!(cam.vts(), vts);
+
+    cam.bus_mut().record = false;
+    let (_, allocs) = allocations(|| {
+        let _ = clamp_ae(&mut cam, 50_000, 500);
+    });
+    assert_eq!(allocs, 0);
+}

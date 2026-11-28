@@ -29,8 +29,8 @@ use lemnos_hal::delay::DelayNs;
 use lemnos_hal::i2c::I2c;
 
 #[cfg(feature = "async")]
-pub use lemnos_contract_camera_sensor::AsyncCameraControl;
-pub use lemnos_contract_camera_sensor::CameraControl;
+pub use lemnos_contract_camera_sensor::{AsyncBudgetCappedExposure, AsyncCameraControl};
+pub use lemnos_contract_camera_sensor::{BudgetCappedExposure, CameraControl};
 pub use lemnos_core::{Result, Status};
 
 /// Default 7-bit I2C / SCCB address of the SmartSens SC035HGS (`0x30`).
@@ -1137,6 +1137,24 @@ impl<I: I2c> CameraControl for Sc035hgs<I> {
     }
 }
 
+impl<I: I2c> BudgetCappedExposure for Sc035hgs<I> {
+    fn frame_period_us(&self) -> Option<u32> {
+        Some(Sc035hgs::frame_period_us(self))
+    }
+
+    fn max_exposure_us(&self, vblank_guard_us: u32) -> Option<u32> {
+        Some(Sc035hgs::max_exposure_us(self, vblank_guard_us))
+    }
+
+    fn set_budget_capped_exposure_us(
+        &mut self,
+        desired_us: u32,
+        vblank_guard_us: u32,
+    ) -> Result<u32> {
+        Sc035hgs::set_budget_capped_exposure_us(self, desired_us, vblank_guard_us).map(u32::from)
+    }
+}
+
 #[cfg(feature = "async")]
 impl<I: lemnos_hal::asynch::i2c::I2c> Sc035hgs<I> {
     /// Async twin of [`read_chip_id`](Self::read_chip_id).
@@ -1453,6 +1471,27 @@ impl<I: lemnos_hal::asynch::i2c::I2c> AsyncCameraControl for Sc035hgs<I> {
 
     async fn set_vflip_async(&mut self, flip: bool) -> Result<()> {
         Sc035hgs::set_vflip_async(self, flip).await
+    }
+}
+
+#[cfg(feature = "async")]
+impl<I: lemnos_hal::asynch::i2c::I2c> AsyncBudgetCappedExposure for Sc035hgs<I> {
+    fn frame_period_us(&self) -> Option<u32> {
+        Some(Sc035hgs::frame_period_us(self))
+    }
+
+    fn max_exposure_us(&self, vblank_guard_us: u32) -> Option<u32> {
+        Some(Sc035hgs::max_exposure_us(self, vblank_guard_us))
+    }
+
+    async fn set_budget_capped_exposure_us_async(
+        &mut self,
+        desired_us: u32,
+        vblank_guard_us: u32,
+    ) -> Result<u32> {
+        Sc035hgs::set_budget_capped_exposure_us_async(self, desired_us, vblank_guard_us)
+            .await
+            .map(u32::from)
     }
 }
 

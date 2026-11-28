@@ -106,3 +106,44 @@ fn async_budget_capped_exposure_enforces_headroom_and_allocates_nothing() {
         "async SC2336 set_budget_capped_exposure_us_async allocated"
     );
 }
+
+#[test]
+fn generic_async_budget_capped_exposure_trait_clamps_and_allocates_nothing() {
+    use lemnos_driver_sc2336::{AsyncBudgetCappedExposure, AsyncCameraControl, EXPOSURE_MARGIN};
+
+    async fn clamp_ae_async<C: AsyncCameraControl + AsyncBudgetCappedExposure>(
+        cam: &mut C,
+        desired_us: u32,
+        guard_us: u32,
+    ) -> (u32, u32, u32) {
+        let frame_us = cam.frame_period_us().unwrap();
+        let max_us = cam.max_exposure_us(guard_us).unwrap();
+        let lines = cam
+            .set_budget_capped_exposure_us_async(desired_us, guard_us)
+            .await
+            .unwrap();
+        (frame_us, max_us, lines)
+    }
+
+    let bus = mock_sc2336();
+    let mut cam = Sc2336::with_default_address(bus.clone());
+    let mut delay = MockDelay::new();
+    block_on(async {
+        cam.configure_mode_async(Mode::Hd720pRaw10, &mut delay)
+            .await
+            .unwrap();
+        let vts = cam.vts();
+        let (frame_us, max_us, lines) = clamp_ae_async(&mut cam, 80_000, 800).await;
+        assert!(max_us <= frame_us - 800);
+        assert!(lines <= u32::from(vts - EXPOSURE_MARGIN));
+        assert_eq!(cam.vts(), vts);
+    });
+    bus.set_logging(false);
+
+    let (_, allocs) = allocations(|| {
+        block_on(async {
+            let _ = clamp_ae_async(&mut cam, 80_000, 800).await;
+        });
+    });
+    assert_eq!(allocs, 0);
+}

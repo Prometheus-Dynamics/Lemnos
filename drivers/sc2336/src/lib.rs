@@ -28,8 +28,8 @@ use lemnos_hal::delay::DelayNs;
 use lemnos_hal::i2c::I2c;
 
 #[cfg(feature = "async")]
-pub use lemnos_contract_camera_sensor::AsyncCameraControl;
-pub use lemnos_contract_camera_sensor::CameraControl;
+pub use lemnos_contract_camera_sensor::{AsyncBudgetCappedExposure, AsyncCameraControl};
+pub use lemnos_contract_camera_sensor::{BudgetCappedExposure, CameraControl};
 pub use lemnos_core::{Result, Status};
 
 /// Default 7-bit I2C / SCCB address of the SmartSens SC2336 (`0x30`).
@@ -1014,6 +1014,24 @@ impl<I: I2c> CameraControl for Sc2336<I> {
     }
 }
 
+impl<I: I2c> BudgetCappedExposure for Sc2336<I> {
+    fn frame_period_us(&self) -> Option<u32> {
+        Some(Sc2336::frame_period_us(self))
+    }
+
+    fn max_exposure_us(&self, vblank_guard_us: u32) -> Option<u32> {
+        Some(Sc2336::max_exposure_us(self, vblank_guard_us))
+    }
+
+    fn set_budget_capped_exposure_us(
+        &mut self,
+        desired_us: u32,
+        vblank_guard_us: u32,
+    ) -> Result<u32> {
+        Sc2336::set_budget_capped_exposure_us(self, desired_us, vblank_guard_us).map(u32::from)
+    }
+}
+
 #[cfg(feature = "async")]
 impl<I: lemnos_hal::asynch::i2c::I2c> Sc2336<I> {
     /// Async twin of [`chip_id`](Self::chip_id).
@@ -1285,6 +1303,27 @@ impl<I: lemnos_hal::asynch::i2c::I2c> AsyncCameraControl for Sc2336<I> {
 
     async fn set_vflip_async(&mut self, flip: bool) -> Result<()> {
         Sc2336::set_vflip_async(self, flip).await
+    }
+}
+
+#[cfg(feature = "async")]
+impl<I: lemnos_hal::asynch::i2c::I2c> AsyncBudgetCappedExposure for Sc2336<I> {
+    fn frame_period_us(&self) -> Option<u32> {
+        Some(Sc2336::frame_period_us(self))
+    }
+
+    fn max_exposure_us(&self, vblank_guard_us: u32) -> Option<u32> {
+        Some(Sc2336::max_exposure_us(self, vblank_guard_us))
+    }
+
+    async fn set_budget_capped_exposure_us_async(
+        &mut self,
+        desired_us: u32,
+        vblank_guard_us: u32,
+    ) -> Result<u32> {
+        Sc2336::set_budget_capped_exposure_us_async(self, desired_us, vblank_guard_us)
+            .await
+            .map(u32::from)
     }
 }
 
