@@ -9,11 +9,13 @@
 //!
 //! Clause 22 register definitions (`BMCR`, `BMSR`, `PHYSID1/2`, `ADVERTISE`, `LPA`, IEEE 802.3
 //! Table 28B-3 auto-negotiation priority resolution, and latched-low `BMSR.LSTATUS` double-read),
-//! IC+ OUI/model identifiers (`0x0243` / `0x0C54`, mask `0xFFF0`), and Page Control register
-//! (`0x14`, default page `16`) follow IEEE 802.3 Clause 22, the IC+ IP101G/IP101GR datasheet, and
-//! Linux v6.12 `drivers/net/phy/icplus.c`.
+//! IC+ OUI/model identifiers (`0x0243` / `0x0C54`, mask `0xFFF0`), Page Control register (`0x14`,
+//! default page `16`), and Page 16 Chip Specific Status Register (`CSSR`, `0x1E`) follow IEEE
+//! 802.3 Clause 22, the IC+ IP101G/IP101GR datasheet, and Linux v6.12
+//! `drivers/net/phy/icplus.c`.
 
 #![no_std]
+#![forbid(unsafe_code)]
 
 use lemnos_core::status_of;
 use lemnos_hal::delay::DelayNs;
@@ -21,6 +23,7 @@ use lemnos_hal::digital::{Error as DigitalError, OutputPin};
 use lemnos_hal::mdio::{MAX_PHY_ADDR, MAX_REG_ADDR};
 use lemnos_hal::{ErrorKind, HalError, MdioBus};
 
+pub use lemnos_contract_net_link::{LinkState, LinkTransport, NetLinkSnapshot};
 pub use lemnos_core::{Result, Status};
 
 /// Common default 5-bit MDIO PHY address (`1`).
@@ -67,8 +70,32 @@ pub mod reg {
     pub const EXPANSION: u8 = 0x06;
     /// IP101G Page 16 PHY Specific Control Register (`0x10`).
     pub const PHY_SPEC_CTRL: u8 = 0x10;
+    /// IP101G Page 16 PHY Interrupt Control/Status Register (`0x11`).
+    pub const PHY_INTR_CTRL: u8 = 0x11;
+    /// IP101G Page 16 PHY Status Monitoring Register (`0x12`).
+    pub const PHY_STATUS_MON: u8 = 0x12;
     /// IP101G Page Control Register (`0x14`, default `16`).
     pub const PAGE_CTRL: u8 = 0x14;
+    /// IP101G / IP101GR Page 16 Chip Specific Status Register (`0x1E`, `CSSR`).
+    pub const CSSR: u8 = 0x1E;
+}
+
+/// Bit definitions for IP101G / IP101GR Page 16 `CSSR` (`0x1E`, IC+ IP101G/IP101GR datasheet).
+pub mod cssr {
+    /// Bit 8: live link status (`1` = up, `0` = down).
+    pub const LINK_UP: u16 = 1 << 8;
+    /// Bit 3: forced MDIX channel indicator.
+    pub const FORCE_MDIX: u16 = 1 << 3;
+    /// Bits `[2:0]`: Operation Mode Indicator (`op_mode`) mask.
+    pub const OP_MODE_MASK: u16 = 0x0007;
+    /// `op_mode = 1`: 10BASE-T half duplex.
+    pub const OP_MODE_10M_HALF: u16 = 1;
+    /// `op_mode = 2`: 100BASE-TX half duplex.
+    pub const OP_MODE_100M_HALF: u16 = 2;
+    /// `op_mode = 5`: 10BASE-T full duplex.
+    pub const OP_MODE_10M_FULL: u16 = 5;
+    /// `op_mode = 6`: 100BASE-TX full duplex.
+    pub const OP_MODE_100M_FULL: u16 = 6;
 }
 
 /// Bit definitions for `BMCR` (`0x00`).
@@ -170,6 +197,16 @@ pub enum LinkSpeed {
     Mbps100,
 }
 
+impl LinkSpeed {
+    /// Link rate in megabits per second (`10` or `100`).
+    pub const fn mbps(self) -> u16 {
+        match self {
+            Self::Mbps10 => 10,
+            Self::Mbps100 => 100,
+        }
+    }
+}
+
 /// Ethernet duplex mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Duplex {
@@ -177,6 +214,13 @@ pub enum Duplex {
     Half,
     /// Full-duplex.
     Full,
+}
+
+impl Duplex {
+    /// Returns `true` for [`Duplex::Full`].
+    pub const fn is_full(self) -> bool {
+        matches!(self, Self::Full)
+    }
 }
 
 /// Active resolved Ethernet speed and duplex pair.
@@ -197,6 +241,108 @@ pub struct LinkStatus {
     pub autoneg_complete: bool,
     /// Resolved speed and duplex when `up` is `true` and resolution succeeded.
     pub mode: Option<LinkMode>,
+}
+
+/// Decoded IC+ IP101G / IP101GR Page 16 Chip Specific Status Register (`CSSR`, `0x1E`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Ip101Page16Status {
+    /// Raw 16-bit `CSSR` (`0x1E`) register value.
+    pub raw: u16,
+    /// `true` when `CSSR.LINK_UP` (`bit 8`) is set.
+    pub link_up: bool,
+    /// `true` when `CSSR.FORCE_MDIX` (`bit 3`) is set.
+    pub force_mdix: bool,
+    /// Decoded speed and duplex from `CSSR.OP_MODE` (`[2:0]`) when valid.
+    pub mode: Option<LinkMode>,
+}
+
+impl Ip101Page16Status {
+    /// Decodes a raw Page 16 `CSSR` (`0x1E`) register word.
+    pub const fn decode(raw: u16) -> Self {
+        let link_up = (raw & cssr::LINK_UP) != 0;
+        let force_mdix = (raw & cssr::FORCE_MDIX) != 0;
+        let mode = match raw & cssr::OP_MODE_MASK {
+            cssr::OP_MODE_10M_HALF => Some(LinkMode {
+                speed: LinkSpeed::Mbps10,
+                duplex: Duplex::Half,
+            }),
+            cssr::OP_MODE_100M_HALF => Some(LinkMode {
+                speed: LinkSpeed::Mbps100,
+                duplex: Duplex::Half,
+            }),
+            cssr::OP_MODE_10M_FULL => Some(LinkMode {
+                speed: LinkSpeed::Mbps10,
+                duplex: Duplex::Full,
+            }),
+            cssr::OP_MODE_100M_FULL => Some(LinkMode {
+                speed: LinkSpeed::Mbps100,
+                duplex: Duplex::Full,
+            }),
+            _ => None,
+        };
+        Self {
+            raw,
+            link_up,
+            force_mdix,
+            mode,
+        }
+    }
+}
+
+/// Converts a Clause 22 [`LinkStatus`] into a board-agnostic [`NetLinkSnapshot`] for
+/// [`LinkTransport::EthernetRmii`].
+pub const fn link_status_to_snapshot(
+    id: &'static str,
+    status: LinkStatus,
+    mac: Option<[u8; 6]>,
+) -> NetLinkSnapshot {
+    let mut snap = NetLinkSnapshot::new(id, LinkTransport::EthernetRmii);
+    snap.mac = mac;
+    if status.up {
+        match status.mode {
+            Some(mode) => {
+                snap.state = LinkState::Up;
+                snap.speed_mbps = mode.speed.mbps();
+                snap.full_duplex = mode.duplex.is_full();
+            }
+            None => {
+                snap.state = if status.autoneg_complete {
+                    LinkState::Up
+                } else {
+                    LinkState::Negotiating
+                };
+            }
+        }
+    } else {
+        snap.state = LinkState::Down;
+    }
+    snap
+}
+
+/// Converts a Page 16 [`Ip101Page16Status`] (`CSSR`, `0x1E`) into a board-agnostic
+/// [`NetLinkSnapshot`] for [`LinkTransport::EthernetRmii`].
+pub const fn page16_status_to_snapshot(
+    id: &'static str,
+    status: Ip101Page16Status,
+    mac: Option<[u8; 6]>,
+) -> NetLinkSnapshot {
+    let mut snap = NetLinkSnapshot::new(id, LinkTransport::EthernetRmii);
+    snap.mac = mac;
+    if status.link_up {
+        match status.mode {
+            Some(mode) => {
+                snap.state = LinkState::Up;
+                snap.speed_mbps = mode.speed.mbps();
+                snap.full_duplex = mode.duplex.is_full();
+            }
+            None => {
+                snap.state = LinkState::Negotiating;
+            }
+        }
+    } else {
+        snap.state = LinkState::Down;
+    }
+    snap
 }
 
 /// Generic IC+ IP101G / IP101GR Ethernet PHY driver over any [`MdioBus`].
@@ -424,6 +570,43 @@ impl<B: MdioBus> Ip101<B> {
         })
     }
 
+    /// Reads the live carrier link-up bit (`BMSR.LSTATUS`) with the IEEE 802.3 double-read.
+    pub fn is_link_up(&mut self) -> Result<bool> {
+        let _latched = self.read_reg(reg::BMSR)?;
+        let bmsr = self.read_reg(reg::BMSR)?;
+        Ok((bmsr & bmsr::LSTATUS) != 0)
+    }
+
+    /// Selects [`DEFAULT_PAGE`] (`16`) and reads the IC+ IP101G / IP101GR Chip Specific Status
+    /// Register (`CSSR`, `0x1E`) for hardware-resolved carrier, speed, and duplex status.
+    pub fn read_page16_status(&mut self) -> Result<Ip101Page16Status> {
+        self.select_page(DEFAULT_PAGE)?;
+        let raw = self.read_reg(reg::CSSR)?;
+        Ok(Ip101Page16Status::decode(raw))
+    }
+
+    /// Polls Clause 22 [`link_status`](Self::link_status) and exports a [`NetLinkSnapshot`] for
+    /// [`LinkTransport::EthernetRmii`].
+    pub fn to_net_link_snapshot(
+        &mut self,
+        id: &'static str,
+        mac: Option<[u8; 6]>,
+    ) -> Result<NetLinkSnapshot> {
+        let status = self.link_status()?;
+        Ok(link_status_to_snapshot(id, status, mac))
+    }
+
+    /// Reads Page 16 `CSSR` (`0x1E`) via [`read_page16_status`](Self::read_page16_status) and
+    /// exports a [`NetLinkSnapshot`] for [`LinkTransport::EthernetRmii`].
+    pub fn page16_net_link_snapshot(
+        &mut self,
+        id: &'static str,
+        mac: Option<[u8; 6]>,
+    ) -> Result<NetLinkSnapshot> {
+        let status = self.read_page16_status()?;
+        Ok(page16_status_to_snapshot(id, status, mac))
+    }
+
     /// Reads one 16-bit Clause 22 register (`0..=31`).
     pub fn read_reg(&mut self, register: u8) -> Result<u16> {
         if register > MAX_REG_ADDR {
@@ -632,6 +815,40 @@ impl<B: lemnos_hal::AsyncMdioBus> Ip101<B> {
             autoneg_complete,
             mode,
         })
+    }
+
+    /// Async twin of [`is_link_up`](Self::is_link_up).
+    pub async fn is_link_up_async(&mut self) -> Result<bool> {
+        let _latched = self.read_reg_async(reg::BMSR).await?;
+        let bmsr = self.read_reg_async(reg::BMSR).await?;
+        Ok((bmsr & bmsr::LSTATUS) != 0)
+    }
+
+    /// Async twin of [`read_page16_status`](Self::read_page16_status).
+    pub async fn read_page16_status_async(&mut self) -> Result<Ip101Page16Status> {
+        self.select_page_async(DEFAULT_PAGE).await?;
+        let raw = self.read_reg_async(reg::CSSR).await?;
+        Ok(Ip101Page16Status::decode(raw))
+    }
+
+    /// Async twin of [`to_net_link_snapshot`](Self::to_net_link_snapshot).
+    pub async fn to_net_link_snapshot_async(
+        &mut self,
+        id: &'static str,
+        mac: Option<[u8; 6]>,
+    ) -> Result<NetLinkSnapshot> {
+        let status = self.link_status_async().await?;
+        Ok(link_status_to_snapshot(id, status, mac))
+    }
+
+    /// Async twin of [`page16_net_link_snapshot`](Self::page16_net_link_snapshot).
+    pub async fn page16_net_link_snapshot_async(
+        &mut self,
+        id: &'static str,
+        mac: Option<[u8; 6]>,
+    ) -> Result<NetLinkSnapshot> {
+        let status = self.read_page16_status_async().await?;
+        Ok(page16_status_to_snapshot(id, status, mac))
     }
 
     /// Async twin of [`read_reg`](Self::read_reg).

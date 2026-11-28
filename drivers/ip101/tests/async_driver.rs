@@ -1,8 +1,8 @@
 #![cfg(feature = "async")]
 
 use lemnos_driver_ip101::{
-    DEFAULT_ADDRESS, Duplex, Ip101, LinkMode, LinkSpeed, PHY_ID_IP101G, PHY_ID1, PHY_ID2_IP101G,
-    Status, advertise, bmcr, bmsr, reg,
+    DEFAULT_ADDRESS, DEFAULT_PAGE, Duplex, Ip101, LinkMode, LinkSpeed, LinkState, LinkTransport,
+    PHY_ID_IP101G, PHY_ID1, PHY_ID2_IP101G, Status, advertise, bmcr, bmsr, cssr, reg,
 };
 use lemnos_hal::ErrorKind;
 use lemnos_hal::mock::{MockDelay, MockMdioBus, block_on};
@@ -27,6 +27,8 @@ fn mock_ip101(addr: u8) -> MockMdioBus {
             advertise::CSMA | advertise::ALL_10_100,
         )
         .with_register(addr, reg::LPA, advertise::CSMA | advertise::FULL_100)
+        .with_register(addr, reg::PAGE_CTRL, DEFAULT_PAGE)
+        .with_register(addr, reg::CSSR, cssr::LINK_UP | cssr::OP_MODE_100M_FULL)
         .with_pending_polls(1)
 }
 
@@ -46,6 +48,29 @@ fn async_scan_init_and_link_status_match_sync() {
 
         let status = phy.link_status_async().await.unwrap();
         assert!(status.up && status.autoneg_complete);
+        assert_eq!(phy.is_link_up_async().await, Ok(true));
+        let p16 = phy.read_page16_status_async().await.unwrap();
+        assert!(p16.link_up);
+        assert_eq!(
+            p16.mode,
+            Some(LinkMode {
+                speed: LinkSpeed::Mbps100,
+                duplex: Duplex::Full,
+            })
+        );
+        let snap = phy
+            .to_net_link_snapshot_async("eth0", Some([0x02, 0x01, 0x02, 0x03, 0x04, 0x05]))
+            .await
+            .unwrap();
+        assert_eq!(snap.transport, LinkTransport::EthernetRmii);
+        assert_eq!(snap.state, LinkState::Up);
+        assert_eq!(snap.speed_mbps, 100);
+        assert!(snap.full_duplex);
+        let p16_snap = phy
+            .page16_net_link_snapshot_async("eth0", Some([0x02, 0x01, 0x02, 0x03, 0x04, 0x05]))
+            .await
+            .unwrap();
+        assert_eq!(p16_snap, snap);
         assert_eq!(
             status.mode,
             Some(LinkMode {

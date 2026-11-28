@@ -1,6 +1,10 @@
+use lemnos_contract_mcu_registry::{
+    DeviceClass, DeviceDescriptor, DeviceHealth, McuDeviceRegistry, MetricKey,
+};
 use lemnos_driver_ip101::{
-    DEFAULT_ADDRESS, DEFAULT_PAGE, Duplex, Ip101, LinkMode, LinkSpeed, LinkStatus, PHY_ID_IP101G,
-    PHY_ID1, PHY_ID2_IP101G, Status, advertise, bmcr, bmsr, reg,
+    DEFAULT_ADDRESS, DEFAULT_PAGE, Duplex, Ip101, Ip101Page16Status, LinkMode, LinkSpeed,
+    LinkState, LinkStatus, LinkTransport, PHY_ID_IP101G, PHY_ID1, PHY_ID2_IP101G, Status,
+    advertise, bmcr, bmsr, cssr, link_status_to_snapshot, page16_status_to_snapshot, reg,
 };
 use lemnos_hal::ErrorKind;
 use lemnos_hal::digital::{ErrorType as PinErrorType, OutputPin};
@@ -294,4 +298,141 @@ fn polymorphic_ethernet_phy_contract_works() {
     let mut phy = Ip101::new(bus.clone(), DEFAULT_ADDRESS).unwrap();
     check(&mut phy);
     assert_ne!(bus.register(DEFAULT_ADDRESS, reg::BMCR) & bmcr::PDOWN, 0);
+}
+
+#[test]
+fn page16_cssr_status_and_net_link_snapshot_export() {
+    let mac = Some([0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE]);
+    let bus = mock_ip101(DEFAULT_ADDRESS)
+        .with_register(
+            DEFAULT_ADDRESS,
+            reg::BMSR,
+            bmsr::ANEGCAPABLE | bmsr::ANEGCOMPLETE | bmsr::LSTATUS,
+        )
+        .with_register(
+            DEFAULT_ADDRESS,
+            reg::LPA,
+            advertise::CSMA | advertise::FULL_100,
+        )
+        .with_register(
+            DEFAULT_ADDRESS,
+            reg::CSSR,
+            cssr::LINK_UP | cssr::FORCE_MDIX | cssr::OP_MODE_100M_FULL,
+        );
+    let mut phy = Ip101::new(bus.clone(), DEFAULT_ADDRESS).unwrap();
+
+    assert_eq!(phy.is_link_up(), Ok(true));
+
+    // Page 16 CSSR readback selects page 16 and decodes link_up, force_mdix, and 100M Full.
+    let p16 = phy.read_page16_status().unwrap();
+    assert_eq!(bus.register(DEFAULT_ADDRESS, reg::PAGE_CTRL), DEFAULT_PAGE);
+    assert!(p16.link_up);
+    assert!(p16.force_mdix);
+    assert_eq!(
+        p16.mode,
+        Some(LinkMode {
+            speed: LinkSpeed::Mbps100,
+            duplex: Duplex::Full,
+        })
+    );
+
+    // Decode all 4 CSSR op_mode codes + unknown code.
+    assert_eq!(
+        Ip101Page16Status::decode(cssr::LINK_UP | cssr::OP_MODE_10M_HALF).mode,
+        Some(LinkMode {
+            speed: LinkSpeed::Mbps10,
+            duplex: Duplex::Half,
+        })
+    );
+    assert_eq!(
+        Ip101Page16Status::decode(cssr::LINK_UP | cssr::OP_MODE_100M_HALF).mode,
+        Some(LinkMode {
+            speed: LinkSpeed::Mbps100,
+            duplex: Duplex::Half,
+        })
+    );
+    assert_eq!(
+        Ip101Page16Status::decode(cssr::LINK_UP | cssr::OP_MODE_10M_FULL).mode,
+        Some(LinkMode {
+            speed: LinkSpeed::Mbps10,
+            duplex: Duplex::Full,
+        })
+    );
+    assert_eq!(Ip101Page16Status::decode(cssr::LINK_UP).mode, None);
+
+    // Export NetLinkSnapshot from both Clause 22 and Page 16 CSSR and sync into McuDeviceRegistry.
+    let snap = phy.to_net_link_snapshot("eth0", mac).unwrap();
+    assert_eq!(snap.id, "eth0");
+    assert_eq!(snap.transport, LinkTransport::EthernetRmii);
+    assert_eq!(snap.state, LinkState::Up);
+    assert_eq!(snap.speed_mbps, 100);
+    assert!(snap.full_duplex);
+    assert_eq!(snap.mac, mac);
+
+    let p16_snap = phy.page16_net_link_snapshot("eth0", mac).unwrap();
+    assert_eq!(p16_snap, snap);
+
+    let mut reg: McuDeviceRegistry<4> = McuDeviceRegistry::new();
+    reg.register(DeviceDescriptor::new(
+        "eth0",
+        DeviceClass::NetworkPhy,
+        "ip101",
+    ))
+    .unwrap();
+    snap.sync_to_registry(&mut reg).unwrap();
+    let entry = reg.get("eth0").unwrap();
+    assert_eq!(entry.health(), DeviceHealth::Healthy);
+    assert_eq!(entry.metric(MetricKey::LinkUp), Some(1));
+    assert_eq!(entry.metric(MetricKey::LinkSpeedMbps), Some(100));
+    assert_eq!(entry.metric(MetricKey::LinkFullDuplex), Some(1));
+
+    // Down & negotiating states map cleanly.
+    let down = link_status_to_snapshot(
+        "eth0",
+        LinkStatus {
+            up: false,
+            autoneg_complete: false,
+            mode: None,
+        },
+        None,
+    );
+    assert_eq!(down.state, LinkState::Down);
+    assert_eq!(down.speed_mbps, 0);
+
+    let neg = page16_status_to_snapshot("eth0", Ip101Page16Status::decode(cssr::LINK_UP), None);
+    assert_eq!(neg.state, LinkState::Negotiating);
+}
+
+#[test]
+fn steady_state_page16_and_snapshot_allocate_nothing() {
+    let bus = mock_ip101(DEFAULT_ADDRESS)
+        .with_register(
+            DEFAULT_ADDRESS,
+            reg::BMSR,
+            bmsr::ANEGCAPABLE | bmsr::ANEGCOMPLETE | bmsr::LSTATUS,
+        )
+        .with_register(
+            DEFAULT_ADDRESS,
+            reg::LPA,
+            advertise::CSMA | advertise::FULL_100,
+        )
+        .with_register(DEFAULT_ADDRESS, reg::PAGE_CTRL, DEFAULT_PAGE)
+        .with_register(
+            DEFAULT_ADDRESS,
+            reg::CSSR,
+            cssr::LINK_UP | cssr::OP_MODE_100M_FULL,
+        );
+    bus.set_logging(false);
+    let mut phy = Ip101::new(bus, DEFAULT_ADDRESS).unwrap();
+
+    let ((), allocs) = allocations(|| {
+        assert_eq!(phy.is_link_up(), Ok(true));
+        let p16 = phy.read_page16_status().unwrap();
+        assert!(p16.link_up);
+        let s1 = phy.to_net_link_snapshot("eth0", None).unwrap();
+        let s2 = phy.page16_net_link_snapshot("eth0", None).unwrap();
+        assert_eq!(s1.state, LinkState::Up);
+        assert_eq!(s2.speed_mbps, 100);
+    });
+    assert_eq!(allocs, 0);
 }
