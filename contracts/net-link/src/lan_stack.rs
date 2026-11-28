@@ -1,11 +1,12 @@
 //! Zero-allocation `#![no_std]` unified LAN service stack for MCU Ethernet or USB-NCM nodes.
 //!
-//! [`LanServiceStack`] combines [`AutoIpManager`], [`LanDiscoveryService`], and
-//! [`ArpNeighborCache`] behind a single Ethernet II frame interface. It synchronizes IPv4
-//! address changes automatically, learns ARP neighbors passively, avoids duplicate mDNS traffic,
-//! and exports [`NetStackDiagnostics`] snapshots without heap allocation, floating-point math,
-//! 64-bit division, or `unsafe` code.
+//! [`LanServiceStack`] combines [`AutoIpManager`], [`LanDiscoveryService`],
+//! [`ArpNeighborCache`], and an optional fail-closed [`NetAclFilter`] behind a single Ethernet II
+//! frame interface. It synchronizes IPv4 address changes automatically, learns ARP neighbors
+//! passively, avoids duplicate mDNS traffic, and exports [`NetStackDiagnostics`] snapshots without
+//! heap allocation, floating-point math, 64-bit division, or `unsafe` code.
 
+use crate::acl::{AclStats, NetAclFilter};
 use crate::arp_cache::{ArpNeighborCache, ArpNeighborEntry, DEFAULT_ARP_CACHE_MAX_ENTRIES};
 use crate::auto_ip::{AutoIpManager, AutoIpMode};
 use crate::diagnostics::NetStackDiagnostics;
@@ -51,13 +52,14 @@ pub enum LanStackAction {
 }
 
 /// Zero-allocation `#![no_std]` LAN service stack uniting automatic IPv4 configuration, mDNS
-/// service discovery, and ARP neighbor caching.
+/// service discovery, ARP neighbor caching, and optional fail-closed ACL filtering.
 ///
 /// [`AutoIpManager`] handles DHCPv4, RFC 3927 link-local fallback, ARP replies, ICMPv4 Echo,
 /// optional SNTPv4, and application UDP forwarding. [`LanDiscoveryService`] is the sole owner of
 /// mDNS announcements, goodbyes, browse queries, query replies, and peer caching so no duplicate
 /// mDNS packets are emitted. [`ArpNeighborCache`] passively learns peer IPv4-to-MAC mappings from
-/// incoming ARP traffic.
+/// incoming ARP traffic. When installed, [`NetAclFilter`] inspects every incoming Ethernet II
+/// frame fail-closed before ARP caching, discovery, or protocol dispatch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LanServiceStack<
     'a,
@@ -67,6 +69,7 @@ pub struct LanServiceStack<
     auto_ip: AutoIpManager<'a>,
     discovery: LanDiscoveryService<'a, MAX_PEERS>,
     arp_cache: ArpNeighborCache<MAX_ARP>,
+    acl: Option<NetAclFilter>,
 }
 
 impl<'a, const MAX_PEERS: usize, const MAX_ARP: usize> LanServiceStack<'a, MAX_PEERS, MAX_ARP> {
@@ -78,6 +81,7 @@ impl<'a, const MAX_PEERS: usize, const MAX_ARP: usize> LanServiceStack<'a, MAX_P
             auto_ip: AutoIpManager::new(mac),
             discovery: LanDiscoveryService::new(mac, service),
             arp_cache: ArpNeighborCache::new(),
+            acl: None,
         }
     }
 
@@ -125,6 +129,23 @@ impl<'a, const MAX_PEERS: usize, const MAX_ARP: usize> LanServiceStack<'a, MAX_P
     pub const fn with_unicast_queries(mut self, qu: bool) -> Self {
         self.discovery = self.discovery.with_unicast_queries(qu);
         self
+    }
+
+    /// Installs a fail-closed [`NetAclFilter`] evaluated on incoming Ethernet II frames before
+    /// ARP caching, discovery, or protocol dispatch.
+    pub const fn with_acl(mut self, acl: NetAclFilter) -> Self {
+        self.acl = Some(acl);
+        self
+    }
+
+    /// Replaces or clears the active [`NetAclFilter`].
+    pub fn set_acl(&mut self, acl: Option<NetAclFilter>) {
+        self.acl = acl;
+    }
+
+    /// Removes any active [`NetAclFilter`], restoring unfiltered frame pass-through.
+    pub fn clear_acl(&mut self) {
+        self.acl = None;
     }
 
     /// Replaces the advertised and browsed DNS-SD service type (for example `"_http._tcp"`).
@@ -216,11 +237,14 @@ impl<'a, const MAX_PEERS: usize, const MAX_ARP: usize> LanServiceStack<'a, MAX_P
     /// Processes an untrusted incoming Ethernet II frame and writes any immediate L2 reply into
     /// `out`.
     ///
-    /// Passively learns peer IPv4-to-MAC mappings from incoming ARP frames, dispatches DHCPv4,
-    /// ARP, ICMPv4 Echo, optional SNTPv4, and application UDP traffic through [`AutoIpManager`],
-    /// synchronizes any IPv4 address change to [`LanDiscoveryService`], and routes mDNS queries
-    /// and responses to [`LanDiscoveryService`] without forwarding port 5353 traffic to the
-    /// application.
+    /// Returns [`LanStackAction::None`] silently while the link is down. When an optional
+    /// [`NetAclFilter`] is installed, inspects the raw Ethernet II frame fail-closed before ARP
+    /// neighbor learning, discovery, or protocol parsing; denied frames return
+    /// [`LanStackAction::None`] without touching caches or protocol state. Otherwise passively
+    /// learns peer IPv4-to-MAC mappings from incoming ARP frames, dispatches DHCPv4, ARP, ICMPv4
+    /// Echo, optional SNTPv4, and application UDP traffic through [`AutoIpManager`], synchronizes
+    /// any IPv4 address change to [`LanDiscoveryService`], and routes mDNS queries and responses
+    /// to [`LanDiscoveryService`] without forwarding port 5353 traffic to the application.
     pub fn handle_ethernet_frame(
         &mut self,
         frame: &[u8],
@@ -229,6 +253,12 @@ impl<'a, const MAX_PEERS: usize, const MAX_ARP: usize> LanServiceStack<'a, MAX_P
         out: &mut [u8],
     ) -> LanStackAction {
         if !self.auto_ip.is_link_up() {
+            return LanStackAction::None;
+        }
+
+        if let Some(acl) = self.acl.as_mut()
+            && !acl.is_allowed(frame)
+        {
             return LanStackAction::None;
         }
 
@@ -445,6 +475,30 @@ impl<'a, const MAX_PEERS: usize, const MAX_ARP: usize> LanServiceStack<'a, MAX_P
         &mut self.arp_cache
     }
 
+    /// Returns a shared reference to the active [`NetAclFilter`], if installed.
+    pub const fn acl(&self) -> Option<&NetAclFilter> {
+        self.acl.as_ref()
+    }
+
+    /// Returns a mutable reference to the active [`NetAclFilter`], if installed.
+    pub fn acl_mut(&mut self) -> Option<&mut NetAclFilter> {
+        self.acl.as_mut()
+    }
+
+    /// Returns a snapshot of the active ACL inspection counters, or [`AclStats::zero`] when no
+    /// ACL is installed.
+    pub const fn acl_stats(&self) -> AclStats {
+        match &self.acl {
+            Some(acl) => acl.stats(),
+            None => AclStats::zero(),
+        }
+    }
+
+    /// Returns `true` when a [`NetAclFilter`] is currently installed.
+    pub const fn has_acl(&self) -> bool {
+        self.acl.is_some()
+    }
+
     /// Resolves `ip` to its cached Ethernet MAC address at `now_ms`, refreshing LRU recency.
     pub fn lookup_arp(&mut self, ip: Ipv4Addr, now_ms: u64) -> Option<MacAddr> {
         self.arp_cache.lookup(ip, now_ms as u32)
@@ -486,9 +540,9 @@ mod tests {
         METRIC_LINK_HEALTH_PERMILLE, NET_HEALTH_MAX_PERMILLE,
     };
     use crate::frame::{
-        ETH_IPV4_UDP_HEADER_LEN, ETHERNET_HEADER_LEN, IPV4_DEFAULT_TTL, Ipv4Header, UdpFrameParams,
-        build_eth_arp_frame, build_eth_ipv4_packet, build_eth_ipv4_udp, multicast_mac_for_ipv4,
-        parse_eth_ipv4_udp,
+        ETH_IPV4_UDP_HEADER_LEN, ETHERNET_HEADER_LEN, IPV4_DEFAULT_TTL, IPV4_MIN_HEADER_LEN,
+        Ipv4Header, UdpFrameParams, build_eth_arp_frame, build_eth_ipv4_packet, build_eth_ipv4_udp,
+        multicast_mac_for_ipv4, parse_eth_ipv4_udp,
     };
     use crate::icmp::{
         ICMPV4_HEADER_LEN, ICMPV4_TYPE_ECHO_REPLY, ICMPV4_TYPE_ECHO_REQUEST, IP_PROTO_ICMPV4,
@@ -1020,5 +1074,380 @@ mod tests {
         stack.shutdown(5_040);
         let shutdown_gb = stack.poll_tx(5_040, &mut tx_buf).unwrap().unwrap();
         assert!(shutdown_gb > ETH_IPV4_UDP_HEADER_LEN);
+    }
+
+    #[test]
+    fn acl_denies_untrusted_frames_fail_closed_before_state_updates() {
+        const SVC: MdnsServiceConfig<'static> =
+            MdnsServiceConfig::new("node-acl", "_http._tcp", 80, Ipv4Addr::UNSPECIFIED)
+                .with_ttl(60);
+        const ACL_STACK: LanServiceStack<'static> =
+            LanServiceStack::new(DEV_MAC, SVC).with_acl(NetAclFilter::lan_only());
+        const HAS_ACL: bool = ACL_STACK.has_acl();
+        const ACL_PRESENT: bool = ACL_STACK.acl().is_some();
+        const INIT_STATS: AclStats = ACL_STACK.acl_stats();
+
+        let has_acl = HAS_ACL;
+        let acl_present = ACL_PRESENT;
+        let init_stats = INIT_STATS;
+        assert!(has_acl);
+        assert!(acl_present);
+        assert_eq!(init_stats, AclStats::zero());
+
+        let mut bare_stack: LanServiceStack<'_, 4, 8> = LanServiceStack::new(DEV_MAC, SVC);
+        assert!(!bare_stack.has_acl());
+        assert_eq!(bare_stack.acl(), None);
+        assert_eq!(bare_stack.acl_mut(), None);
+        assert_eq!(bare_stack.acl_stats(), AclStats::zero());
+
+        let mut stack = ACL_STACK;
+        let server_cfg = server_offer_cfg(3_600);
+        let mut tx_buf = [0u8; 512];
+        let mut rx_buf = [0u8; 512];
+        let mut server_buf = [0u8; 512];
+
+        // While link is down, incoming frames are ignored before ACL inspection.
+        assert_eq!(
+            stack.handle_ethernet_frame(&[0u8; 8], 500, 0, &mut tx_buf),
+            LanStackAction::None
+        );
+        assert_eq!(stack.acl_stats(), AclStats::zero());
+
+        // Bring link up -> emits DHCPDISCOVER.
+        let discover_len = stack.on_link_change(true, 1_000, &mut tx_buf).unwrap();
+        let offer_len =
+            build_dhcp_server_frame(&server_cfg, &tx_buf[..discover_len], &mut server_buf);
+
+        // 1. DHCPOFFER (UDP 68) is blocked by bare lan_only() port allowlist -> DHCP stays
+        //    in DhcpDiscovering without advancing state.
+        assert_eq!(
+            stack.handle_ethernet_frame(&server_buf[..offer_len], 1_010, 0, &mut tx_buf),
+            LanStackAction::None
+        );
+        assert_eq!(stack.mode(), AutoIpMode::DhcpDiscovering);
+        assert_eq!(stack.active_ip(), None);
+
+        // 2-3. Allow UDP 68 via acl_mut() so the LAN DHCP handshake completes.
+        stack
+            .acl_mut()
+            .unwrap()
+            .allow_udp_port(DHCPV4_CLIENT_PORT)
+            .unwrap();
+        let LanStackAction::SendFrame(req_len) =
+            stack.handle_ethernet_frame(&server_buf[..offer_len], 1_020, 0, &mut tx_buf)
+        else {
+            panic!("expected DHCPREQUEST once UDP 68 is allowlisted");
+        };
+        let ack_len = build_dhcp_server_frame(&server_cfg, &tx_buf[..req_len], &mut server_buf);
+        assert_eq!(
+            stack.handle_ethernet_frame(&server_buf[..ack_len], 1_030, 0, &mut tx_buf),
+            LanStackAction::None
+        );
+        assert_eq!(stack.active_ip(), Some(OFFERED_IP));
+
+        // 4. Public-IP ICMPv4 Echo Request is denied (DenyIp), no Echo Reply emitted.
+        let pub_ip = Ipv4Addr::new(198, 51, 100, 9);
+        let pub_icmp_len =
+            build_icmp_echo_frame(PEER_MAC, DEV_MAC, pub_ip, OFFERED_IP, b"ext", &mut rx_buf);
+        assert_eq!(
+            stack.handle_ethernet_frame(&rx_buf[..pub_icmp_len], 1_050, 0, &mut tx_buf),
+            LanStackAction::None
+        );
+
+        // 5. Public-IP UDP to an allowlisted port (68) is still denied by private-LAN gate.
+        let pub_udp_params = UdpFrameParams::new(
+            PEER_MAC,
+            DEV_MAC,
+            Ipv4Addr::new(8, 8, 8, 8),
+            OFFERED_IP,
+            40_000,
+            DHCPV4_CLIENT_PORT,
+        );
+        let pub_udp_len = build_eth_ipv4_udp(&pub_udp_params, b"ext-udp", &mut rx_buf).unwrap();
+        assert_eq!(
+            stack.handle_ethernet_frame(&rx_buf[..pub_udp_len], 1_060, 0, &mut tx_buf),
+            LanStackAction::None
+        );
+
+        // 6. Public-IP mDNS announcement is denied (DenyIp) and never enters discovery cache.
+        let ext_peer_cfg = MdnsServiceConfig::new(
+            "ext-peer",
+            "_http._tcp",
+            8080,
+            Ipv4Addr::new(203, 0, 113, 77),
+        )
+        .with_ttl(60);
+        let ext_mdns_len = build_peer_mdns_announcement_frame(PEER_MAC, &ext_peer_cfg, &mut rx_buf);
+        assert_eq!(
+            stack.handle_ethernet_frame(&rx_buf[..ext_mdns_len], 1_070, 0, &mut tx_buf),
+            LanStackAction::None
+        );
+        assert!(stack.lookup_peer("ext-peer", 1_070).is_none());
+
+        // 7. LAN mDNS announcement is denied (DenyPort, UDP 5353 not allowlisted) and never
+        //    pollutes LanDiscoveryService peer cache.
+        let lan_peer_cfg =
+            MdnsServiceConfig::new("node-b", "_http._tcp", 8080, PEER_IP).with_ttl(60);
+        let lan_mdns_len = build_peer_mdns_announcement_frame(PEER_MAC, &lan_peer_cfg, &mut rx_buf);
+        assert_eq!(
+            stack.handle_ethernet_frame(&rx_buf[..lan_mdns_len], 1_080, 0, &mut tx_buf),
+            LanStackAction::None
+        );
+        assert!(stack.lookup_peer("node-b", 1_080).is_none());
+        assert_eq!(stack.discovery().peers().len(1_080), 0);
+
+        // 8. LAN application UDP to blocked port 9999 is denied (DenyPort), never forwarded.
+        let blocked_udp_params =
+            UdpFrameParams::new(PEER_MAC, DEV_MAC, PEER_IP, OFFERED_IP, 41_000, 9_999);
+        let blocked_udp_len =
+            build_eth_ipv4_udp(&blocked_udp_params, b"blocked", &mut rx_buf).unwrap();
+        assert_eq!(
+            stack.handle_ethernet_frame(&rx_buf[..blocked_udp_len], 1_090, 0, &mut tx_buf),
+            LanStackAction::None
+        );
+
+        // 9. Truncated Ethernet frame is denied (DenyMalformed).
+        assert_eq!(
+            stack.handle_ethernet_frame(&[0u8; 8], 1_100, 0, &mut tx_buf),
+            LanStackAction::None
+        );
+
+        // 10. Fragmented IPv4 frame with valid header checksum is denied (DenyMalformed).
+        let frag_params = UdpFrameParams::new(
+            PEER_MAC,
+            DEV_MAC,
+            PEER_IP,
+            OFFERED_IP,
+            41_001,
+            DHCPV4_CLIENT_PORT,
+        );
+        let frag_len = build_eth_ipv4_udp(&frag_params, b"frag", &mut rx_buf).unwrap();
+        rx_buf[ETHERNET_HEADER_LEN + 6..ETHERNET_HEADER_LEN + 8]
+            .copy_from_slice(&0x2000u16.to_be_bytes());
+        rx_buf[ETHERNET_HEADER_LEN + 10] = 0;
+        rx_buf[ETHERNET_HEADER_LEN + 11] = 0;
+        let frag_csum = internet_checksum(
+            &rx_buf[ETHERNET_HEADER_LEN..ETHERNET_HEADER_LEN + IPV4_MIN_HEADER_LEN],
+        )
+        .to_be_bytes();
+        rx_buf[ETHERNET_HEADER_LEN + 10] = frag_csum[0];
+        rx_buf[ETHERNET_HEADER_LEN + 11] = frag_csum[1];
+        assert_eq!(
+            stack.handle_ethernet_frame(&rx_buf[..frag_len], 1_110, 0, &mut tx_buf),
+            LanStackAction::None
+        );
+
+        assert_eq!(stack.arp_cache().len(), 0);
+        assert_eq!(stack.discovery().peers().len(1_110), 0);
+        assert_eq!(
+            stack.acl_stats(),
+            AclStats {
+                inspected: 10,
+                allowed: 2,
+                denied_ip: 3,
+                denied_port: 3,
+                denied_malformed: 2,
+            }
+        );
+
+        // When ARP is disabled in ACL, ARP frames are rejected BEFORE passive ArpNeighborCache
+        // learning and before ARP reply generation.
+        stack.set_acl(Some(NetAclFilter::lan_only().with_allow_arp(false)));
+        let arp_len = build_arp_request_frame(PEER_MAC, PEER_IP, OFFERED_IP, &mut rx_buf);
+        assert_eq!(
+            stack.handle_ethernet_frame(&rx_buf[..arp_len], 1_120, 0, &mut tx_buf),
+            LanStackAction::None
+        );
+        assert_eq!(stack.arp_cache().len(), 0);
+        assert_eq!(stack.lookup_arp(PEER_IP, 1_120), None);
+        assert_eq!(
+            stack.acl_stats(),
+            AclStats {
+                inspected: 1,
+                allowed: 0,
+                denied_ip: 1,
+                denied_port: 0,
+                denied_malformed: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn acl_allows_permitted_lan_traffic_and_clear_restores_passthrough() {
+        let svc = MdnsServiceConfig::new("node-a", "_http._tcp", 80, Ipv4Addr::UNSPECIFIED)
+            .with_txt(&["role=sensor"])
+            .with_ttl(60);
+        let mut acl = NetAclFilter::lan_only();
+        acl.allow_udp_port(DHCPV4_CLIENT_PORT).unwrap();
+        acl.allow_udp_port(MDNS_PORT).unwrap();
+        acl.allow_udp_port(5_800).unwrap();
+
+        let mut stack: LanServiceStack<'_, 4, 8> = LanServiceStack::new(DEV_MAC, svc).with_acl(acl);
+        let server_cfg = server_offer_cfg(3_600);
+        let mut tx_buf = [0u8; 512];
+        let mut rx_buf = [0u8; 512];
+
+        // 1-2. DHCP handshake (UDP 68 allowed).
+        let discover_len = stack.on_link_change(true, 1_000, &mut tx_buf).unwrap();
+        complete_dhcp_handshake(&mut stack, &server_cfg, 1_020, &tx_buf[..discover_len]);
+        assert_eq!(stack.active_ip(), Some(OFFERED_IP));
+
+        // 3. LAN ARP request allowed -> reply + passive ARP cache entry.
+        let arp_len = build_arp_request_frame(PEER_MAC, PEER_IP, OFFERED_IP, &mut rx_buf);
+        assert_eq!(
+            stack.handle_ethernet_frame(&rx_buf[..arp_len], 1_100, 0, &mut tx_buf),
+            LanStackAction::SendFrame(ETHERNET_HEADER_LEN + ARP_PACKET_LEN)
+        );
+        assert_eq!(stack.lookup_arp(PEER_IP, 1_100), Some(PEER_MAC));
+
+        // 4. LAN ICMPv4 Echo Request allowed -> Echo Reply.
+        let icmp_len =
+            build_icmp_echo_frame(PEER_MAC, DEV_MAC, PEER_IP, OFFERED_IP, b"ping", &mut rx_buf);
+        let LanStackAction::SendFrame(icmp_reply_len) =
+            stack.handle_ethernet_frame(&rx_buf[..icmp_len], 1_110, 0, &mut tx_buf)
+        else {
+            panic!("expected ICMP Echo Reply under LAN ACL");
+        };
+        let (_eth, ip_bytes) = EthernetHeader::parse(&tx_buf[..icmp_reply_len]).unwrap();
+        let (_ip, icmp_body) = Ipv4Header::parse(ip_bytes).unwrap();
+        assert_eq!(icmp_body[0], ICMPV4_TYPE_ECHO_REPLY);
+        assert!(verify_internet_checksum(icmp_body));
+
+        // 5. LAN mDNS peer announcement (UDP 5353 allowed) -> learned in peer cache.
+        let peer_cfg = MdnsServiceConfig::new("node-b", "_http._tcp", 8080, PEER_IP).with_ttl(60);
+        let peer_ann_len = build_peer_mdns_announcement_frame(PEER_MAC, &peer_cfg, &mut rx_buf);
+        assert_eq!(
+            stack.handle_ethernet_frame(&rx_buf[..peer_ann_len], 1_120, 0, &mut tx_buf),
+            LanStackAction::None
+        );
+        assert_eq!(stack.lookup_peer("node-b", 1_120).unwrap().ipv4, PEER_IP);
+
+        // 6. LAN mDNS A query (UDP 5353 allowed) -> mDNS query reply emitted.
+        let mdns_q_len = build_mdns_a_query_frame(PEER_MAC, PEER_IP, b"node-a", &mut rx_buf);
+        let LanStackAction::SendFrame(mdns_reply_len) =
+            stack.handle_ethernet_frame(&rx_buf[..mdns_q_len], 1_130, 0, &mut tx_buf)
+        else {
+            panic!("expected mDNS query reply under LAN ACL");
+        };
+        assert!(mdns_reply_len > ETH_IPV4_UDP_HEADER_LEN);
+
+        // 7. LAN app UDP frame to allowlisted port 5800 -> forwarded to application.
+        let allow_udp_params =
+            UdpFrameParams::new(PEER_MAC, DEV_MAC, PEER_IP, OFFERED_IP, 41_000, 5_800);
+        let allow_udp_len = build_eth_ipv4_udp(&allow_udp_params, b"app-msg", &mut rx_buf).unwrap();
+        assert_eq!(
+            stack.handle_ethernet_frame(&rx_buf[..allow_udp_len], 1_140, 0, &mut tx_buf),
+            LanStackAction::ForwardUdp {
+                src_ip: PEER_IP,
+                src_port: 41_000,
+                dst_port: 5_800,
+                payload_offset: ETH_IPV4_UDP_HEADER_LEN,
+                payload_len: 7,
+            }
+        );
+
+        // 8. LAN app UDP frame to non-allowlisted port 9999 -> denied (DenyPort).
+        let mut blocked_port_buf = [0u8; 128];
+        let blocked_port_params =
+            UdpFrameParams::new(PEER_MAC, DEV_MAC, PEER_IP, OFFERED_IP, 41_001, 9_999);
+        let blocked_port_len =
+            build_eth_ipv4_udp(&blocked_port_params, b"nope", &mut blocked_port_buf).unwrap();
+        assert_eq!(
+            stack.handle_ethernet_frame(
+                &blocked_port_buf[..blocked_port_len],
+                1_150,
+                0,
+                &mut tx_buf
+            ),
+            LanStackAction::None
+        );
+
+        // 9. Public-IP UDP frame to allowlisted port 5800 -> denied (DenyIp).
+        let pub_ip = Ipv4Addr::new(198, 51, 100, 10);
+        let mut pub_udp_buf = [0u8; 128];
+        let pub_udp_params =
+            UdpFrameParams::new(PEER_MAC, DEV_MAC, pub_ip, OFFERED_IP, 41_002, 5_800);
+        let pub_udp_len = build_eth_ipv4_udp(&pub_udp_params, b"pub!", &mut pub_udp_buf).unwrap();
+        assert_eq!(
+            stack.handle_ethernet_frame(&pub_udp_buf[..pub_udp_len], 1_160, 0, &mut tx_buf),
+            LanStackAction::None
+        );
+
+        assert_eq!(
+            stack.acl_stats(),
+            AclStats {
+                inspected: 9,
+                allowed: 7,
+                denied_ip: 1,
+                denied_port: 1,
+                denied_malformed: 0,
+            }
+        );
+
+        // clear_acl() removes the filter and restores unfiltered pass-through.
+        stack.clear_acl();
+        assert!(!stack.has_acl());
+        assert_eq!(stack.acl(), None);
+        assert_eq!(stack.acl_mut(), None);
+        assert_eq!(stack.acl_stats(), AclStats::zero());
+
+        assert_eq!(
+            stack.handle_ethernet_frame(
+                &blocked_port_buf[..blocked_port_len],
+                1_170,
+                0,
+                &mut tx_buf
+            ),
+            LanStackAction::ForwardUdp {
+                src_ip: PEER_IP,
+                src_port: 41_001,
+                dst_port: 9_999,
+                payload_offset: ETH_IPV4_UDP_HEADER_LEN,
+                payload_len: 4,
+            }
+        );
+        assert_eq!(
+            stack.handle_ethernet_frame(&pub_udp_buf[..pub_udp_len], 1_180, 0, &mut tx_buf),
+            LanStackAction::ForwardUdp {
+                src_ip: pub_ip,
+                src_port: 41_002,
+                dst_port: 5_800,
+                payload_offset: ETH_IPV4_UDP_HEADER_LEN,
+                payload_len: 4,
+            }
+        );
+
+        // set_acl(Some(...)) re-enables filtering; set_acl(None) restores pass-through again.
+        stack.set_acl(Some(acl));
+        assert!(stack.has_acl());
+        assert_eq!(
+            stack.handle_ethernet_frame(
+                &blocked_port_buf[..blocked_port_len],
+                1_190,
+                0,
+                &mut tx_buf
+            ),
+            LanStackAction::None
+        );
+        assert_eq!(stack.acl_stats().denied_port, 1);
+
+        stack.set_acl(None);
+        assert!(!stack.has_acl());
+        assert_eq!(stack.acl_stats(), AclStats::zero());
+        assert_eq!(
+            stack.handle_ethernet_frame(
+                &blocked_port_buf[..blocked_port_len],
+                1_200,
+                0,
+                &mut tx_buf
+            ),
+            LanStackAction::ForwardUdp {
+                src_ip: PEER_IP,
+                src_port: 41_001,
+                dst_port: 9_999,
+                payload_offset: ETH_IPV4_UDP_HEADER_LEN,
+                payload_len: 4,
+            }
+        );
     }
 }

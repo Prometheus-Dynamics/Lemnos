@@ -4425,3 +4425,267 @@ fn steady_state_net_acl_filter_allocates_nothing() {
     assert_eq!(out.stats.denied_malformed, 2);
     assert_eq!(out.stats.total_denied(), 5);
 }
+
+#[test]
+fn steady_state_lan_service_stack_with_acl_allocates_nothing() {
+    struct Outcome {
+        arp_action: LanStackAction,
+        peer_action: LanStackAction,
+        icmp_action: LanStackAction,
+        udp_allow_action: LanStackAction,
+        pub_deny_action: LanStackAction,
+        port_deny_action: LanStackAction,
+        malformed_deny_action: LanStackAction,
+        after_clear_action: LanStackAction,
+        arp_mac: Option<MacAddr>,
+        peer_ip: Option<Ipv4Addr>,
+        has_acl_before: bool,
+        has_acl_after: bool,
+        acl_stats: AclStats,
+        stats_after_clear: AclStats,
+    }
+
+    let dev_mac = MacAddr::new([0x02, 0x11, 0x22, 0x33, 0x44, 0x81]);
+    let server_mac = MacAddr::new([0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0x81]);
+    let peer_mac = MacAddr::new([0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0x82]);
+    let server_ip = Ipv4Addr::new(192, 168, 70, 1);
+    let offered_ip = Ipv4Addr::new(192, 168, 70, 42);
+    let peer_ip = Ipv4Addr::new(192, 168, 70, 77);
+    let pub_ip = Ipv4Addr::new(198, 51, 100, 20);
+    let subnet_mask = Ipv4Addr::new(255, 255, 255, 0);
+    let bcast_ip = Ipv4Addr::new(255, 255, 255, 255);
+    let mcast_mac = multicast_mac_for_ipv4(MDNS_MULTICAST_IPV4).unwrap();
+
+    let server_cfg =
+        Dhcpv4OfferConfig::new(server_ip, offered_ip, subnet_mask, Some(server_ip), 3_600);
+
+    // Pre-build incoming ARP request frame.
+    let arp_req = ArpPacket {
+        opcode: ArpOpcode::Request,
+        sender_mac: peer_mac,
+        sender_ip: peer_ip,
+        target_mac: MacAddr::ZERO,
+        target_ip: offered_ip,
+    };
+    let mut arp_frame = [0u8; 64];
+    let arp_in_len =
+        build_eth_arp_frame(peer_mac, MacAddr::BROADCAST, &arp_req, &mut arp_frame).unwrap();
+
+    // Pre-build incoming mDNS peer announcement frame.
+    let peer_mdns_cfg = MdnsServiceConfig::new("node-b", "_http._tcp", 8080, peer_ip).with_ttl(60);
+    let mut peer_dns = [0u8; 256];
+    let peer_dns_len = build_mdns_announcement(&peer_mdns_cfg, &mut peer_dns).unwrap();
+    let peer_mdns_params = UdpFrameParams::new(
+        peer_mac,
+        mcast_mac,
+        peer_ip,
+        MDNS_MULTICAST_IPV4,
+        MDNS_PORT,
+        MDNS_PORT,
+    );
+    let mut peer_frame = [0u8; 320];
+    let peer_in_len = build_eth_ipv4_udp(
+        &peer_mdns_params,
+        &peer_dns[..peer_dns_len],
+        &mut peer_frame,
+    )
+    .unwrap();
+
+    // Pre-build incoming LAN ICMPv4 Echo Request frame.
+    let mut icmp_req = [0u8; 32];
+    let icmp_req_len = ICMPV4_HEADER_LEN + 4;
+    icmp_req[0] = ICMPV4_TYPE_ECHO_REQUEST;
+    icmp_req[4..6].copy_from_slice(&0x2468u16.to_be_bytes());
+    icmp_req[6..8].copy_from_slice(&0x0001u16.to_be_bytes());
+    icmp_req[ICMPV4_HEADER_LEN..icmp_req_len].copy_from_slice(b"ping");
+    let icmp_csum = internet_checksum(&icmp_req[..icmp_req_len]).to_be_bytes();
+    icmp_req[2] = icmp_csum[0];
+    icmp_req[3] = icmp_csum[1];
+    let mut icmp_frame = [0u8; 128];
+    let icmp_in_len = build_eth_ipv4_packet(
+        peer_mac,
+        dev_mac,
+        peer_ip,
+        offered_ip,
+        IP_PROTO_ICMPV4,
+        IPV4_DEFAULT_TTL,
+        0x0012,
+        &icmp_req[..icmp_req_len],
+        &mut icmp_frame,
+    )
+    .unwrap();
+
+    // Pre-build allowed LAN app UDP frame (port 5800).
+    let mut app_allow_frame = [0u8; 128];
+    let app_allow_len = build_eth_ipv4_udp(
+        &UdpFrameParams::new(peer_mac, dev_mac, peer_ip, offered_ip, 41_000, 5_800),
+        b"app-msg",
+        &mut app_allow_frame,
+    )
+    .unwrap();
+
+    // Pre-build denied public-IP UDP frame (port 5800).
+    let mut pub_deny_frame = [0u8; 128];
+    let pub_deny_len = build_eth_ipv4_udp(
+        &UdpFrameParams::new(peer_mac, dev_mac, pub_ip, offered_ip, 41_001, 5_800),
+        b"ext-msg",
+        &mut pub_deny_frame,
+    )
+    .unwrap();
+
+    // Pre-build denied LAN blocked-port UDP frame (port 9999).
+    let mut port_deny_frame = [0u8; 128];
+    let port_deny_len = build_eth_ipv4_udp(
+        &UdpFrameParams::new(peer_mac, dev_mac, peer_ip, offered_ip, 41_002, 9_999),
+        b"bad-prt",
+        &mut port_deny_frame,
+    )
+    .unwrap();
+
+    let mut tx_buf = [0u8; 512];
+    let mut server_buf = [0u8; 512];
+    let mut dhcp_reply = [0u8; DHCPV4_MIN_REPLY_LEN];
+    let server_udp_params = UdpFrameParams::new(
+        server_mac,
+        MacAddr::BROADCAST,
+        server_ip,
+        bcast_ip,
+        DHCPV4_SERVER_PORT,
+        DHCPV4_CLIENT_PORT,
+    );
+
+    let (res, allocs) = allocations(|| -> Result<Outcome> {
+        let svc =
+            MdnsServiceConfig::new("node-a", "_http._tcp", 80, Ipv4Addr::UNSPECIFIED).with_ttl(60);
+        let mut acl = NetAclFilter::lan_only();
+        acl.allow_udp_port(DHCPV4_CLIENT_PORT)?;
+        acl.allow_udp_port(MDNS_PORT)?;
+        acl.allow_udp_port(5_800)?;
+
+        let mut stack: LanServiceStack<'_, 4, 8> = LanServiceStack::new(dev_mac, svc)
+            .with_arp_ttl_ms(10_000)
+            .with_acl(acl);
+
+        let discover_len = stack.on_link_change(true, 1_000, &mut tx_buf)?;
+        let discover_parsed = parse_eth_ipv4_udp(&tx_buf[..discover_len])?;
+        let offer_info =
+            handle_dhcpv4_request(&server_cfg, discover_parsed.payload, &mut dhcp_reply)?;
+        let offer_len = build_eth_ipv4_udp(
+            &server_udp_params,
+            &dhcp_reply[..offer_info.reply_len],
+            &mut server_buf,
+        )?;
+        let LanStackAction::SendFrame(req_len) =
+            stack.handle_ethernet_frame(&server_buf[..offer_len], 1_020, 0, &mut tx_buf)
+        else {
+            return Err(Status::INVALID_ARGUMENT);
+        };
+        let req_parsed = parse_eth_ipv4_udp(&tx_buf[..req_len])?;
+        let ack_info = handle_dhcpv4_request(&server_cfg, req_parsed.payload, &mut dhcp_reply)?;
+        let ack_len = build_eth_ipv4_udp(
+            &server_udp_params,
+            &dhcp_reply[..ack_info.reply_len],
+            &mut server_buf,
+        )?;
+        if stack.handle_ethernet_frame(&server_buf[..ack_len], 1_030, 0, &mut tx_buf)
+            != LanStackAction::None
+        {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+
+        let arp_action =
+            stack.handle_ethernet_frame(&arp_frame[..arp_in_len], 1_100, 0, &mut tx_buf);
+        let peer_action =
+            stack.handle_ethernet_frame(&peer_frame[..peer_in_len], 1_110, 0, &mut tx_buf);
+        let icmp_action =
+            stack.handle_ethernet_frame(&icmp_frame[..icmp_in_len], 1_120, 0, &mut tx_buf);
+        let udp_allow_action =
+            stack.handle_ethernet_frame(&app_allow_frame[..app_allow_len], 1_130, 0, &mut tx_buf);
+        let pub_deny_action =
+            stack.handle_ethernet_frame(&pub_deny_frame[..pub_deny_len], 1_140, 0, &mut tx_buf);
+        let port_deny_action =
+            stack.handle_ethernet_frame(&port_deny_frame[..port_deny_len], 1_150, 0, &mut tx_buf);
+        let malformed_deny_action = stack.handle_ethernet_frame(&[0u8; 8], 1_160, 0, &mut tx_buf);
+
+        let arp_mac = stack.lookup_arp(peer_ip, 1_170);
+        let peer_ip_found = stack.lookup_peer("node-b", 1_170).map(|p| p.ipv4);
+        let has_acl_before = stack.has_acl();
+        let acl_stats = stack.acl_stats();
+
+        stack.clear_acl();
+        let has_acl_after = stack.has_acl();
+        let stats_after_clear = stack.acl_stats();
+        let after_clear_action =
+            stack.handle_ethernet_frame(&port_deny_frame[..port_deny_len], 1_180, 0, &mut tx_buf);
+
+        Ok(Outcome {
+            arp_action,
+            peer_action,
+            icmp_action,
+            udp_allow_action,
+            pub_deny_action,
+            port_deny_action,
+            malformed_deny_action,
+            after_clear_action,
+            arp_mac,
+            peer_ip: peer_ip_found,
+            has_acl_before,
+            has_acl_after,
+            acl_stats,
+            stats_after_clear,
+        })
+    });
+
+    let out = res.unwrap();
+    assert_eq!(
+        allocs, 0,
+        "LanServiceStack with active NetAclFilter must allocate nothing"
+    );
+    assert_eq!(
+        out.arp_action,
+        LanStackAction::SendFrame(ETHERNET_HEADER_LEN + ARP_PACKET_LEN)
+    );
+    assert_eq!(out.peer_action, LanStackAction::None);
+    assert_eq!(
+        out.icmp_action,
+        LanStackAction::SendFrame(ETHERNET_HEADER_LEN + IPV4_MIN_HEADER_LEN + icmp_req_len)
+    );
+    assert_eq!(
+        out.udp_allow_action,
+        LanStackAction::ForwardUdp {
+            src_ip: peer_ip,
+            src_port: 41_000,
+            dst_port: 5_800,
+            payload_offset: ETH_IPV4_UDP_HEADER_LEN,
+            payload_len: 7,
+        }
+    );
+    assert_eq!(out.pub_deny_action, LanStackAction::None);
+    assert_eq!(out.port_deny_action, LanStackAction::None);
+    assert_eq!(out.malformed_deny_action, LanStackAction::None);
+    assert_eq!(
+        out.after_clear_action,
+        LanStackAction::ForwardUdp {
+            src_ip: peer_ip,
+            src_port: 41_002,
+            dst_port: 9_999,
+            payload_offset: ETH_IPV4_UDP_HEADER_LEN,
+            payload_len: 7,
+        }
+    );
+    assert_eq!(out.arp_mac, Some(peer_mac));
+    assert_eq!(out.peer_ip, Some(peer_ip));
+    assert!(out.has_acl_before);
+    assert!(!out.has_acl_after);
+    assert_eq!(
+        out.acl_stats,
+        AclStats {
+            inspected: 9,
+            allowed: 6,
+            denied_ip: 1,
+            denied_port: 1,
+            denied_malformed: 1,
+        }
+    );
+    assert_eq!(out.stats_after_clear, AclStats::zero());
+}
