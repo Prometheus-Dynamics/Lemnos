@@ -16,6 +16,12 @@ use crate::arp_cache::{ArpNeighborCache, ArpNeighborEntry, DEFAULT_ARP_CACHE_MAX
 use crate::auto_ip::{AutoIpManager, AutoIpMode};
 use crate::diagnostics::NetStackDiagnostics;
 use crate::frame::{ETHERNET_HEADER_LEN, EthernetHeader};
+use crate::health::{
+    LAN_SUBSYSTEM_ACD, LAN_SUBSYSTEM_ACL, LAN_SUBSYSTEM_ARP, LAN_SUBSYSTEM_AUTO_IP,
+    LAN_SUBSYSTEM_BEACON_RX, LAN_SUBSYSTEM_BEACON_TX, LAN_SUBSYSTEM_ICMP, LAN_SUBSYSTEM_IGMP,
+    LAN_SUBSYSTEM_LLDP_RX, LAN_SUBSYSTEM_LLDP_TX, LAN_SUBSYSTEM_MDNS, LAN_SUBSYSTEM_PTP,
+    LAN_SUBSYSTEM_SNTP, LAN_SUBSYSTEM_WOL, LanHealthSnapshot, LanHealthVerdict,
+};
 use crate::igmp::{IgmpRxEvent, IgmpStats, IgmpV2Client};
 use crate::lan_discovery::{DiscoveryRxEvent, LanDiscoveryService};
 use crate::link_local::{ArpPacket, ETHERTYPE_ARP};
@@ -893,6 +899,125 @@ impl<'a, const MAX_PEERS: usize, const MAX_ARP: usize> LanServiceStack<'a, MAX_P
         diag.capture_arp(&self.arp_cache, now_ms as u32);
         diag.capture_discovery(&self.discovery, now_ms);
         diag
+    }
+
+    /// Aggregates live state, counters, neighbor/peer gauges, and PTP lock telemetry from all
+    /// active L2/L3/L4 subsystems into a deterministic [`LanHealthSnapshot`] at `now_ms` without
+    /// mutating stack state or allocating on the heap.
+    pub fn health_snapshot(&self, now_ms: u64) -> LanHealthSnapshot {
+        let now_ms_u32 = now_ms as u32;
+
+        let mut active_subsystems =
+            LAN_SUBSYSTEM_AUTO_IP | LAN_SUBSYSTEM_ARP | LAN_SUBSYSTEM_ICMP | LAN_SUBSYSTEM_MDNS;
+        if self.auto_ip.is_sntp_enabled() {
+            active_subsystems |= LAN_SUBSYSTEM_SNTP;
+        }
+        if self.ptp.is_some() {
+            active_subsystems |= LAN_SUBSYSTEM_PTP;
+        }
+        if self.igmp.is_some() {
+            active_subsystems |= LAN_SUBSYSTEM_IGMP;
+        }
+        if self.lldp.is_some() {
+            active_subsystems |= LAN_SUBSYSTEM_LLDP_TX;
+        }
+        if self.lldp_neighbors.is_some() {
+            active_subsystems |= LAN_SUBSYSTEM_LLDP_RX;
+        }
+        if self.acd.is_some() {
+            active_subsystems |= LAN_SUBSYSTEM_ACD;
+        }
+        if self.acl.is_some() {
+            active_subsystems |= LAN_SUBSYSTEM_ACL;
+        }
+        if self.beacon_tx.is_some() {
+            active_subsystems |= LAN_SUBSYSTEM_BEACON_TX;
+        }
+        if self.beacon_rx.is_some() {
+            active_subsystems |= LAN_SUBSYSTEM_BEACON_RX;
+        }
+        if self.wol.is_some() {
+            active_subsystems |= LAN_SUBSYSTEM_WOL;
+        }
+
+        let arp_neighbors =
+            u16::try_from(self.arp_cache.active_len(now_ms_u32)).unwrap_or(u16::MAX);
+        let mdns_peers = u16::try_from(self.discovery.peers().len(now_ms)).unwrap_or(u16::MAX);
+        let lldp_neighbors = self.lldp_neighbors.as_ref().map_or(0, |table| {
+            u16::try_from(table.len(now_ms_u32)).unwrap_or(u16::MAX)
+        });
+        let igmp_groups = self.igmp.as_ref().map_or(0, |igmp| {
+            u16::try_from(igmp.group_count()).unwrap_or(u16::MAX)
+        });
+
+        let acd_state = self.acd.as_ref().map(AcdMonitor::state);
+        let acd_stats = self.acd_stats();
+        let acl_stats = self.acl_stats();
+        let ptp_stats = self.ptp_stats();
+        let igmp_stats = self.igmp_stats();
+        let lldp_rx_stats = self.lldp_neighbor_stats();
+        let beacon_tx_stats = self.beacon_tx_stats();
+        let beacon_rx_stats = self.beacon_rx_stats();
+        let wol_stats = self.wol_stats();
+        let resp_stats = self.auto_ip.responder_stats();
+
+        let malformed_frames = acl_stats
+            .denied_malformed
+            .saturating_add(ptp_stats.malformed_frames)
+            .saturating_add(igmp_stats.rejected_malformed)
+            .saturating_add(lldp_rx_stats.frames_rejected)
+            .saturating_add(beacon_rx_stats.rejected_malformed)
+            .saturating_add(wol_stats.rejected_malformed)
+            .saturating_add(resp_stats.malformed_frames);
+
+        let (ptp_locked, ptp_offset_ns, ptp_mean_path_delay_ns, ptp_smoothed_offset_ns) =
+            match &self.ptp {
+                Some(ptp) => {
+                    let locked = ptp.is_locked(now_ms_u32);
+                    match ptp.last_sample() {
+                        Some(sample) => (
+                            locked,
+                            Some(sample.offset_ns),
+                            Some(sample.mean_path_delay_ns),
+                            Some(sample.smoothed_offset_ns),
+                        ),
+                        None => (locked, None, None, None),
+                    }
+                }
+                None => (false, None, None, None),
+            };
+
+        let mut snap = LanHealthSnapshot {
+            captured_ms: now_ms,
+            verdict: LanHealthVerdict::Faulted,
+            active_subsystems,
+            link_up: self.auto_ip.is_link_up(),
+            shutting_down: self.shutting_down,
+            active_ip: self.auto_ip.active_ip(),
+            auto_ip_mode: self.auto_ip.mode(),
+            arp_neighbors,
+            mdns_peers,
+            lldp_neighbors,
+            igmp_groups,
+            acd_state,
+            acd_conflicts: acd_stats.conflicts_detected,
+            acd_retreats: acd_stats.retreats,
+            acl_denied: acl_stats.total_denied(),
+            malformed_frames,
+            arp_replies_sent: resp_stats.arp_replies_sent,
+            icmp_echo_replies_sent: resp_stats.icmp_echo_replies_sent,
+            sntp_replies_sent: resp_stats.sntp_replies_sent,
+            beacon_tx_frames: beacon_tx_stats.frames_sent,
+            beacon_rx_accepted: beacon_rx_stats.frames_accepted,
+            wol_wakes_matched: wol_stats.wakes_matched,
+            ptp_locked,
+            ptp_offset_ns,
+            ptp_mean_path_delay_ns,
+            ptp_smoothed_offset_ns,
+            ptp_clock_updates: ptp_stats.clock_updates,
+        };
+        snap.verdict = snap.classify_verdict();
+        snap
     }
 
     /// Captures [`Self::diagnostics`] at `now_ms` and writes health and stack metrics into the
@@ -3427,5 +3552,505 @@ mod tests {
         stack.clear_ptp();
         assert_eq!(stack.ptp(), None);
         assert_eq!(stack.ptp_stats(), PtpStats::zero());
+    }
+
+    #[test]
+    fn health_snapshot_subsystem_bitmask_toggles() {
+        use crate::udp_beacon::BeaconTarget;
+
+        const SVC: MdnsServiceConfig<'static> =
+            MdnsServiceConfig::new("node-health", "_http._tcp", 80, Ipv4Addr::UNSPECIFIED)
+                .with_ttl(60);
+
+        let mut stack: LanServiceStack<'static, 4, 8> = LanServiceStack::new(DEV_MAC, SVC);
+        let base_mask =
+            LAN_SUBSYSTEM_AUTO_IP | LAN_SUBSYSTEM_ARP | LAN_SUBSYSTEM_ICMP | LAN_SUBSYSTEM_MDNS;
+
+        let s0 = stack.health_snapshot(100);
+        assert_eq!(s0.captured_ms, 100);
+        assert_eq!(s0.active_subsystems, base_mask);
+        assert_eq!(s0.active_subsystem_count(), 4);
+        assert!(s0.has_subsystem(base_mask));
+        assert!(!s0.has_subsystem(LAN_SUBSYSTEM_SNTP));
+        assert!(!s0.has_subsystem(LAN_SUBSYSTEM_PTP));
+        assert!(!s0.has_subsystem(LAN_SUBSYSTEM_IGMP));
+        assert!(!s0.has_subsystem(LAN_SUBSYSTEM_LLDP_TX));
+        assert!(!s0.has_subsystem(LAN_SUBSYSTEM_LLDP_RX));
+        assert!(!s0.has_subsystem(LAN_SUBSYSTEM_ACD));
+        assert!(!s0.has_subsystem(LAN_SUBSYSTEM_ACL));
+        assert!(!s0.has_subsystem(LAN_SUBSYSTEM_BEACON_TX));
+        assert!(!s0.has_subsystem(LAN_SUBSYSTEM_BEACON_RX));
+        assert!(!s0.has_subsystem(LAN_SUBSYSTEM_WOL));
+
+        // Enable SNTP via builder.
+        stack = stack.with_sntp(2, *b"LOCL");
+        let s1 = stack.health_snapshot(200);
+        assert!(s1.has_subsystem(LAN_SUBSYSTEM_SNTP));
+        assert_eq!(s1.active_subsystem_count(), 5);
+
+        // Attach every optional subsystem one by one and check bitmask & count.
+        stack.set_ptp(Some(PtpV2Client::new(DEV_MAC)));
+        assert!(stack.health_snapshot(201).has_subsystem(LAN_SUBSYSTEM_PTP));
+        assert_eq!(stack.health_snapshot(201).active_subsystem_count(), 6);
+
+        stack.set_igmp(Some(IgmpV2Client::new()));
+        assert!(stack.health_snapshot(202).has_subsystem(LAN_SUBSYSTEM_IGMP));
+        assert_eq!(stack.health_snapshot(202).active_subsystem_count(), 7);
+
+        stack.set_lldp(Some(LldpAdvertiser::new(DEV_MAC)));
+        assert!(
+            stack
+                .health_snapshot(203)
+                .has_subsystem(LAN_SUBSYSTEM_LLDP_TX)
+        );
+        assert_eq!(stack.health_snapshot(203).active_subsystem_count(), 8);
+
+        stack.set_lldp_neighbors(Some(LldpNeighborTable::new()));
+        assert!(
+            stack
+                .health_snapshot(204)
+                .has_subsystem(LAN_SUBSYSTEM_LLDP_RX)
+        );
+        assert_eq!(stack.health_snapshot(204).active_subsystem_count(), 9);
+
+        stack.set_acd(Some(AcdMonitor::new(DEV_MAC)));
+        assert!(stack.health_snapshot(205).has_subsystem(LAN_SUBSYSTEM_ACD));
+        assert_eq!(stack.health_snapshot(205).active_subsystem_count(), 10);
+
+        stack.set_acl(Some(NetAclFilter::lan_only()));
+        assert!(stack.health_snapshot(206).has_subsystem(LAN_SUBSYSTEM_ACL));
+        assert_eq!(stack.health_snapshot(206).active_subsystem_count(), 11);
+
+        stack.set_beacon_tx(Some(UdpBroadcastBeacon::new(
+            DEV_MAC,
+            Ipv4Addr::UNSPECIFIED,
+            5_900,
+            5_900,
+            BeaconTarget::LimitedBroadcast,
+            1_000,
+        )));
+        assert!(
+            stack
+                .health_snapshot(207)
+                .has_subsystem(LAN_SUBSYSTEM_BEACON_TX)
+        );
+        assert_eq!(stack.health_snapshot(207).active_subsystem_count(), 12);
+
+        stack.set_beacon_rx(Some(UdpBroadcastBeaconRx::new(5_901)));
+        assert!(
+            stack
+                .health_snapshot(208)
+                .has_subsystem(LAN_SUBSYSTEM_BEACON_RX)
+        );
+        assert_eq!(stack.health_snapshot(208).active_subsystem_count(), 13);
+
+        stack.set_wol(Some(WolDetector::new(DEV_MAC)));
+        let full = stack.health_snapshot(209);
+        assert!(full.has_subsystem(LAN_SUBSYSTEM_WOL));
+        assert_eq!(full.active_subsystem_count(), 14);
+        assert_eq!(full.active_subsystems, (1u16 << 14) - 1);
+
+        // Clear all optional runtime subsystems and confirm only base + SNTP remain.
+        stack.clear_ptp();
+        stack.clear_igmp();
+        stack.clear_lldp();
+        stack.clear_lldp_neighbors();
+        stack.clear_acd();
+        stack.clear_acl();
+        stack.clear_beacon_tx();
+        stack.clear_beacon_rx();
+        stack.clear_wol();
+        let cleared = stack.health_snapshot(210);
+        assert_eq!(cleared.active_subsystems, base_mask | LAN_SUBSYSTEM_SNTP);
+        assert_eq!(cleared.active_subsystem_count(), 5);
+    }
+
+    #[test]
+    fn health_snapshot_verdict_transitions() {
+        use crate::acd::{ACD_DEFEND_INTERVAL_MS, AcdState, build_acd_announcement_frame};
+        use crate::ptp::{
+            PTP_DEFAULT_SYNC_TIMEOUT_MS, PTP_FLAG_TWO_STEP, PTP_L2_MULTICAST_MAC, PtpHeader,
+            PtpMessage, PtpMessageType, PtpPortIdentity, PtpTimestamp, build_ptp_l2_frame,
+        };
+
+        let svc = MdnsServiceConfig::new("node-verdict", "_http._tcp", 80, Ipv4Addr::UNSPECIFIED)
+            .with_ttl(60);
+        let server_cfg = server_offer_cfg(3_600);
+        let mut tx_buf = [0u8; 512];
+        let mut rx_buf = [0u8; 512];
+
+        // 1. Link-down -> Faulted; DHCP discovering (no IP) -> Faulted; DHCP bound -> Ready.
+        let mut stack: LanServiceStack<'_, 4, 8> = LanServiceStack::new(DEV_MAC, svc);
+        let s_down = stack.health_snapshot(500);
+        assert_eq!(s_down.verdict, LanHealthVerdict::Faulted);
+        assert_eq!(s_down.verdict.to_device_health(), DeviceHealth::Faulted);
+        assert!(!s_down.link_up);
+        assert_eq!(s_down.active_ip, None);
+
+        let discover_len = stack.on_link_change(true, 1_000, &mut tx_buf).unwrap();
+        let s_disc = stack.health_snapshot(1_000);
+        assert_eq!(s_disc.verdict, LanHealthVerdict::Faulted);
+        assert!(s_disc.link_up);
+        assert_eq!(s_disc.active_ip, None);
+        assert_eq!(s_disc.auto_ip_mode, AutoIpMode::DhcpDiscovering);
+
+        complete_dhcp_handshake(&mut stack, &server_cfg, 1_020, &tx_buf[..discover_len]);
+        let s_ready = stack.health_snapshot(1_050);
+        assert_eq!(s_ready.verdict, LanHealthVerdict::Ready);
+        assert!(s_ready.is_ready());
+        assert_eq!(s_ready.verdict.to_device_health(), DeviceHealth::Healthy);
+        assert_eq!(s_ready.active_ip, Some(OFFERED_IP));
+
+        // 2. Link-local fallback -> Degraded.
+        let mut ll_stack: LanServiceStack<'_, 4, 8> = LanServiceStack::new(DEV_MAC, svc);
+        let _ = ll_stack.on_link_change(true, 1_000, &mut tx_buf).unwrap();
+        let mut now_ms = ll_stack.next_action_ms();
+        for _ in 0..48 {
+            let _ = ll_stack.poll_tx(now_ms, &mut tx_buf).unwrap();
+            if ll_stack.auto_ip().link_local().is_active() {
+                break;
+            }
+            now_ms = ll_stack.next_action_ms();
+        }
+        assert!(ll_stack.auto_ip().link_local().is_active());
+        let s_ll = ll_stack.health_snapshot(now_ms);
+        assert_eq!(s_ll.verdict, LanHealthVerdict::Degraded);
+        assert!(s_ll.is_degraded());
+        assert_eq!(s_ll.verdict.to_device_health(), DeviceHealth::Degraded);
+        assert!(matches!(s_ll.auto_ip_mode, AutoIpMode::LinkLocalActive(_)));
+
+        // 3. PTP installed unlocked -> Degraded; locked via Sync+Follow_Up -> Ready; timeout -> Degraded.
+        stack.set_ptp(Some(PtpV2Client::new(DEV_MAC).with_filter_shift(0)));
+        let s_ptp_unlocked = stack.health_snapshot(1_060);
+        assert_eq!(s_ptp_unlocked.verdict, LanHealthVerdict::Degraded);
+        assert!(!s_ptp_unlocked.ptp_locked);
+
+        let master_port = PtpPortIdentity::from_mac(SERVER_MAC, 1);
+        let mut sync_hdr = PtpHeader::new(PtpMessageType::Sync, 0, master_port, 1);
+        sync_hdr.flags = PTP_FLAG_TWO_STEP;
+        let sync_msg = PtpMessage::Sync {
+            header: sync_hdr,
+            origin_timestamp: PtpTimestamp::ZERO,
+        };
+        let fup_msg = PtpMessage::FollowUp {
+            header: PtpHeader::new(PtpMessageType::FollowUp, 0, master_port, 1),
+            precise_origin_timestamp: PtpTimestamp::from_total_ns(2_000_000_000),
+        };
+        let sync_len =
+            build_ptp_l2_frame(SERVER_MAC, PTP_L2_MULTICAST_MAC, &sync_msg, &mut rx_buf).unwrap();
+        let _ = stack.handle_ethernet_frame(&rx_buf[..sync_len], 1_100, 2_000_050, &mut tx_buf);
+        let fup_len =
+            build_ptp_l2_frame(SERVER_MAC, PTP_L2_MULTICAST_MAC, &fup_msg, &mut rx_buf).unwrap();
+        assert!(matches!(
+            stack.handle_ethernet_frame(&rx_buf[..fup_len], 1_100, 2_000_055, &mut tx_buf),
+            LanStackAction::PtpUpdated(_)
+        ));
+        let s_ptp_locked = stack.health_snapshot(1_105);
+        assert_eq!(s_ptp_locked.verdict, LanHealthVerdict::Ready);
+        assert!(s_ptp_locked.ptp_locked);
+        assert_eq!(s_ptp_locked.ptp_offset_ns, Some(50_000));
+
+        let timeout_ms = 1_100 + u64::from(PTP_DEFAULT_SYNC_TIMEOUT_MS) + 1;
+        let s_ptp_stale = stack.health_snapshot(timeout_ms);
+        assert_eq!(s_ptp_stale.verdict, LanHealthVerdict::Degraded);
+        assert!(!s_ptp_stale.ptp_locked);
+
+        // Remove PTP to test ACL drop, malformed frame, ACD conflict/retreat, and shutdown cleanly.
+        stack.clear_ptp();
+        assert_eq!(
+            stack.health_snapshot(1_200).verdict,
+            LanHealthVerdict::Ready
+        );
+
+        // 4. ACL drop -> Degraded.
+        let mut acl_stack: LanServiceStack<'_, 4, 8> = LanServiceStack::new(DEV_MAC, svc);
+        let d = acl_stack.on_link_change(true, 1_000, &mut tx_buf).unwrap();
+        complete_dhcp_handshake(&mut acl_stack, &server_cfg, 1_020, &tx_buf[..d]);
+        acl_stack.set_acl(Some(NetAclFilter::lan_only()));
+        assert_eq!(
+            acl_stack.health_snapshot(1_050).verdict,
+            LanHealthVerdict::Ready
+        );
+        let ext_icmp_len = build_icmp_echo_frame(
+            PEER_MAC,
+            DEV_MAC,
+            Ipv4Addr::new(198, 51, 100, 9),
+            OFFERED_IP,
+            b"drop",
+            &mut rx_buf,
+        );
+        assert_eq!(
+            acl_stack.handle_ethernet_frame(&rx_buf[..ext_icmp_len], 1_060, 0, &mut tx_buf),
+            LanStackAction::None
+        );
+        let s_acl = acl_stack.health_snapshot(1_060);
+        assert_eq!(s_acl.verdict, LanHealthVerdict::Degraded);
+        assert_eq!(s_acl.acl_denied, 1);
+        assert_eq!(s_acl.malformed_frames, 0);
+
+        // 5. Malformed frame (no ACL) -> Degraded.
+        let mut mal_stack: LanServiceStack<'_, 4, 8> = LanServiceStack::new(DEV_MAC, svc);
+        let d = mal_stack.on_link_change(true, 1_000, &mut tx_buf).unwrap();
+        complete_dhcp_handshake(&mut mal_stack, &server_cfg, 1_020, &tx_buf[..d]);
+        assert_eq!(
+            mal_stack.health_snapshot(1_050).verdict,
+            LanHealthVerdict::Ready
+        );
+        assert_eq!(
+            mal_stack.handle_ethernet_frame(&[0u8; 6], 1_060, 0, &mut tx_buf),
+            LanStackAction::None
+        );
+        let s_mal = mal_stack.health_snapshot(1_060);
+        assert_eq!(s_mal.verdict, LanHealthVerdict::Degraded);
+        assert_eq!(s_mal.malformed_frames, 1);
+
+        // 6. ACD active conflict defense -> Degraded; second conflict within DEFEND_INTERVAL -> Faulted.
+        let mut acd_stack: LanServiceStack<'_, 4, 8> =
+            LanServiceStack::new(DEV_MAC, svc).with_acd(AcdMonitor::new(DEV_MAC));
+        let d = acd_stack.on_link_change(true, 1_000, &mut tx_buf).unwrap();
+        complete_dhcp_handshake(&mut acd_stack, &server_cfg, 1_020, &tx_buf[..d]);
+        assert_eq!(
+            acd_stack.health_snapshot(1_050).verdict,
+            LanHealthVerdict::Ready
+        );
+
+        let conflict_len = build_acd_announcement_frame(PEER_MAC, OFFERED_IP, &mut rx_buf).unwrap();
+        assert!(matches!(
+            acd_stack.handle_ethernet_frame(&rx_buf[..conflict_len], 2_000, 0, &mut tx_buf),
+            LanStackAction::SendFrame(_)
+        ));
+        let s_defended = acd_stack.health_snapshot(2_000);
+        assert_eq!(s_defended.verdict, LanHealthVerdict::Degraded);
+        assert_eq!(s_defended.acd_state, Some(AcdState::Active));
+        assert_eq!(s_defended.acd_conflicts, 1);
+        assert_eq!(s_defended.acd_retreats, 0);
+
+        let within_defend = 2_000 + u64::from(ACD_DEFEND_INTERVAL_MS) - 1_000;
+        assert_eq!(
+            acd_stack.handle_ethernet_frame(&rx_buf[..conflict_len], within_defend, 0, &mut tx_buf),
+            LanStackAction::AddressConflict {
+                conflict_ip: OFFERED_IP,
+                peer_mac: PEER_MAC,
+            }
+        );
+        let s_retreated = acd_stack.health_snapshot(within_defend);
+        assert_eq!(s_retreated.verdict, LanHealthVerdict::Faulted);
+        assert_eq!(
+            s_retreated.acd_state,
+            Some(AcdState::Conflicted { peer_mac: PEER_MAC })
+        );
+        assert_eq!(s_retreated.acd_conflicts, 2);
+        assert_eq!(s_retreated.acd_retreats, 1);
+
+        // 7. Graceful shutdown on a Ready stack -> Faulted.
+        assert_eq!(
+            stack.health_snapshot(1_250).verdict,
+            LanHealthVerdict::Ready
+        );
+        stack.shutdown(1_300);
+        let s_shutdown = stack.health_snapshot(1_300);
+        assert_eq!(s_shutdown.verdict, LanHealthVerdict::Faulted);
+        assert!(s_shutdown.shutting_down);
+        assert!(s_shutdown.link_up);
+    }
+
+    #[test]
+    fn health_snapshot_live_traffic_aggregation() {
+        use crate::lldp::build_lldp_frame;
+        use crate::ptp::{
+            PTP_FLAG_TWO_STEP, PTP_L2_EVENT_FRAME_LEN, PTP_L2_MULTICAST_MAC, PtpHeader, PtpMessage,
+            PtpMessageType, PtpPortIdentity, PtpTimestamp, build_ptp_l2_frame,
+        };
+        use crate::sntp::{NtpTimestamp, SNTP_PACKET_LEN, SNTP_PORT, SntpPacket};
+        use crate::udp_beacon::{BeaconTarget, build_udp_beacon_frame};
+        use crate::wol::{WolPassword, build_wol_l2_frame};
+
+        let svc = MdnsServiceConfig::new("node-agg", "_http._tcp", 80, Ipv4Addr::UNSPECIFIED)
+            .with_ttl(60);
+        let mut bcn_tx =
+            UdpBroadcastBeacon::broadcast(DEV_MAC, Ipv4Addr::UNSPECIFIED, 5_900, 1_000);
+        bcn_tx.set_payload(b"BCN1alive").unwrap();
+
+        let mut stack: LanServiceStack<'_, 4, 8> = LanServiceStack::new(DEV_MAC, svc)
+            .with_sntp(2, *b"LOCL")
+            .with_ptp(PtpV2Client::new(DEV_MAC).with_filter_shift(0))
+            .with_igmp(IgmpV2Client::new())
+            .with_lldp(LldpAdvertiser::new(DEV_MAC).with_system_name("node-agg"))
+            .with_lldp_neighbors(LldpNeighborTable::new())
+            .with_acd(AcdMonitor::new(DEV_MAC))
+            .with_beacon_tx(bcn_tx)
+            .with_beacon_rx(UdpBroadcastBeaconRx::new(5_901).with_magic_prefix(*b"RXOK"))
+            .with_wol(WolDetector::new(DEV_MAC));
+
+        let server_cfg = server_offer_cfg(3_600);
+        let mut tx_buf = [0u8; 512];
+        let mut rx_buf = [0u8; 512];
+
+        // Link up + DHCP bind + IGMP group joins + drain scheduled TX (including Beacon TX & LLDP TX).
+        let discover_len = stack.on_link_change(true, 1_000, &mut tx_buf).unwrap();
+        complete_dhcp_handshake(&mut stack, &server_cfg, 1_020, &tx_buf[..discover_len]);
+        stack
+            .join_multicast_group(Ipv4Addr::new(239, 10, 0, 1), 1_030)
+            .unwrap();
+        stack
+            .join_multicast_group(Ipv4Addr::new(239, 10, 0, 2), 1_030)
+            .unwrap();
+        for _ in 0..10 {
+            if stack.poll_tx(1_050, &mut tx_buf).unwrap().is_none() {
+                break;
+            }
+        }
+
+        // 1. ARP request -> ARP reply + neighbor learned.
+        let arp_len = build_arp_request_frame(PEER_MAC, PEER_IP, OFFERED_IP, &mut rx_buf);
+        assert!(matches!(
+            stack.handle_ethernet_frame(&rx_buf[..arp_len], 1_100, 0, &mut tx_buf),
+            LanStackAction::SendFrame(_)
+        ));
+
+        // 2. ICMPv4 Echo Request -> Echo Reply.
+        let icmp_len =
+            build_icmp_echo_frame(PEER_MAC, DEV_MAC, PEER_IP, OFFERED_IP, b"hi", &mut rx_buf);
+        assert!(matches!(
+            stack.handle_ethernet_frame(&rx_buf[..icmp_len], 1_110, 0, &mut tx_buf),
+            LanStackAction::SendFrame(_)
+        ));
+
+        // 3. SNTPv4 client request -> SNTP reply.
+        let t1 = NtpTimestamp::from_unix_us(1_764_315_142_000_000).unwrap();
+        let mut sntp_req = [0u8; SNTP_PACKET_LEN];
+        SntpPacket::client_request(t1).encode(&mut sntp_req);
+        let sntp_params =
+            UdpFrameParams::new(PEER_MAC, DEV_MAC, PEER_IP, OFFERED_IP, 51_234, SNTP_PORT);
+        let sntp_len = build_eth_ipv4_udp(&sntp_params, &sntp_req, &mut rx_buf).unwrap();
+        assert!(matches!(
+            stack.handle_ethernet_frame(
+                &rx_buf[..sntp_len],
+                1_120,
+                1_764_315_142_002_500,
+                &mut tx_buf
+            ),
+            LanStackAction::SendFrame(_)
+        ));
+
+        // 4. mDNS peer announcement -> 1 active mDNS peer.
+        let peer_cfg =
+            MdnsServiceConfig::new("node-peer", "_http._tcp", 8080, PEER_IP).with_ttl(60);
+        let mdns_len = build_peer_mdns_announcement_frame(PEER_MAC, &peer_cfg, &mut rx_buf);
+        assert_eq!(
+            stack.handle_ethernet_frame(&rx_buf[..mdns_len], 1_130, 0, &mut tx_buf),
+            LanStackAction::None
+        );
+
+        // 5. LLDP neighbor frame -> 1 active LLDP neighbor.
+        let lldp_len = build_lldp_frame(
+            PEER_MAC,
+            Some("eth1"),
+            120,
+            Some("switch-a"),
+            None,
+            Some(PEER_IP),
+            1,
+            &mut rx_buf,
+        )
+        .unwrap();
+        assert_eq!(
+            stack.handle_ethernet_frame(&rx_buf[..lldp_len], 1_140, 0, &mut tx_buf),
+            LanStackAction::None
+        );
+
+        // 6. UDP beacon RX -> 1 accepted beacon.
+        let bcn_rx_len = build_udp_beacon_frame(
+            PEER_MAC,
+            PEER_IP,
+            5_901,
+            5_901,
+            BeaconTarget::LimitedBroadcast,
+            1,
+            0x0010,
+            b"RXOKbody",
+            &mut rx_buf,
+        )
+        .unwrap();
+        assert!(matches!(
+            stack.handle_ethernet_frame(&rx_buf[..bcn_rx_len], 1_150, 0, &mut tx_buf),
+            LanStackAction::ReceivedBeacon { .. }
+        ));
+
+        // 7. Wake-on-LAN magic packet -> 1 matched wake.
+        let wol_len =
+            build_wol_l2_frame(PEER_MAC, DEV_MAC, WolPassword::None, &mut rx_buf).unwrap();
+        assert!(matches!(
+            stack.handle_ethernet_frame(&rx_buf[..wol_len], 1_160, 0, &mut tx_buf),
+            LanStackAction::WakeOnLan { .. }
+        ));
+
+        // 8. PTPv2 two-step Sync + Follow_Up + Delay_Req + Delay_Resp -> locked with offset 40_000 ns, delay 10_000 ns.
+        let master_port = PtpPortIdentity::from_mac(SERVER_MAC, 1);
+        let slave_port = PtpPortIdentity::from_mac(DEV_MAC, 1);
+        let mut sync_hdr = PtpHeader::new(PtpMessageType::Sync, 0, master_port, 1);
+        sync_hdr.flags = PTP_FLAG_TWO_STEP;
+        let sync_msg = PtpMessage::Sync {
+            header: sync_hdr,
+            origin_timestamp: PtpTimestamp::ZERO,
+        };
+        let fup_msg = PtpMessage::FollowUp {
+            header: PtpHeader::new(PtpMessageType::FollowUp, 0, master_port, 1),
+            precise_origin_timestamp: PtpTimestamp::from_total_ns(2_000_000_000),
+        };
+        let resp_msg = PtpMessage::DelayResp {
+            header: PtpHeader::new(PtpMessageType::DelayResp, 0, master_port, 0),
+            receive_timestamp: PtpTimestamp::from_total_ns(2_000_970_000),
+            requesting_port_identity: slave_port,
+        };
+        let sync_len =
+            build_ptp_l2_frame(SERVER_MAC, PTP_L2_MULTICAST_MAC, &sync_msg, &mut rx_buf).unwrap();
+        let _ = stack.handle_ethernet_frame(&rx_buf[..sync_len], 1_200, 2_000_050, &mut tx_buf);
+        let fup_len =
+            build_ptp_l2_frame(SERVER_MAC, PTP_L2_MULTICAST_MAC, &fup_msg, &mut rx_buf).unwrap();
+        assert!(matches!(
+            stack.handle_ethernet_frame(&rx_buf[..fup_len], 1_200, 2_000_055, &mut tx_buf),
+            LanStackAction::PtpUpdated(_)
+        ));
+        assert_eq!(
+            stack.poll_ptp_tx(1_200, 2_001_000_000, &mut tx_buf),
+            Ok(Some(PTP_L2_EVENT_FRAME_LEN))
+        );
+        let resp_len =
+            build_ptp_l2_frame(SERVER_MAC, PTP_L2_MULTICAST_MAC, &resp_msg, &mut rx_buf).unwrap();
+        assert!(matches!(
+            stack.handle_ethernet_frame(&rx_buf[..resp_len], 1_205, 2_001_050, &mut tx_buf),
+            LanStackAction::PtpUpdated(_)
+        ));
+
+        let snap = stack.health_snapshot(1_210);
+        assert_eq!(snap.captured_ms, 1_210);
+        assert_eq!(snap.verdict, LanHealthVerdict::Ready);
+        assert!(snap.is_ready());
+        assert_eq!(snap.active_subsystem_count(), 13); // All except ACL
+        assert!(!snap.has_subsystem(LAN_SUBSYSTEM_ACL));
+        assert!(snap.link_up);
+        assert!(!snap.shutting_down);
+        assert_eq!(snap.active_ip, Some(OFFERED_IP));
+        assert_eq!(snap.arp_neighbors, 1);
+        assert_eq!(snap.mdns_peers, 1);
+        assert_eq!(snap.lldp_neighbors, 1);
+        assert_eq!(snap.igmp_groups, 2);
+        assert_eq!(snap.acd_state, Some(crate::acd::AcdState::Active));
+        assert_eq!(snap.acd_conflicts, 0);
+        assert_eq!(snap.acd_retreats, 0);
+        assert_eq!(snap.acl_denied, 0);
+        assert_eq!(snap.malformed_frames, 0);
+        assert_eq!(snap.arp_replies_sent, 1);
+        assert_eq!(snap.icmp_echo_replies_sent, 1);
+        assert_eq!(snap.sntp_replies_sent, 1);
+        assert_eq!(snap.beacon_tx_frames, 1);
+        assert_eq!(snap.beacon_rx_accepted, 1);
+        assert_eq!(snap.wol_wakes_matched, 1);
+        assert!(snap.ptp_locked);
+        assert_eq!(snap.ptp_offset_ns, Some(40_000));
+        assert_eq!(snap.ptp_mean_path_delay_ns, Some(10_000));
+        assert_eq!(snap.ptp_smoothed_offset_ns, Some(40_000));
+        assert_eq!(snap.ptp_clock_updates, 2);
     }
 }

@@ -13,7 +13,7 @@ use crate::link_local::{
     detect_link_local_conflict,
 };
 use crate::mdns::{MdnsAnnouncePhase, MdnsAnnounceScheduler, MdnsServiceConfig};
-use crate::responder::{ResponderAction, StaticLinkResponder};
+use crate::responder::{ResponderAction, ResponderStats, StaticLinkResponder};
 use crate::{
     DHCPV4_CLIENT_PORT, DHCPV4_SERVER_PORT, Ipv4Addr, Ipv4Config, LinkFlapStats, LinkState,
     LinkTransport, MacAddr, NetLinkSnapshot,
@@ -218,6 +218,16 @@ impl<'a> AutoIpManager<'a> {
     /// Returns a mutable reference to the embedded L2 Ethernet link responder.
     pub fn responder_mut(&mut self) -> &mut StaticLinkResponder<'a> {
         &mut self.responder
+    }
+
+    /// Returns `true` when the SNTPv4 server is enabled on the embedded responder.
+    pub const fn is_sntp_enabled(&self) -> bool {
+        self.responder.is_sntp_enabled()
+    }
+
+    /// Returns cumulative saturating reply and error counters from the embedded responder.
+    pub const fn responder_stats(&self) -> ResponderStats {
+        self.responder.stats()
     }
 
     /// Returns a shared reference to the embedded mDNS announcement scheduler when mDNS is
@@ -478,6 +488,7 @@ impl<'a> AutoIpManager<'a> {
         reply_buf: &mut [u8],
     ) -> ResponderAction {
         let Ok((eth, eth_payload)) = EthernetHeader::parse(incoming) else {
+            self.responder.record_malformed();
             return ResponderAction::Ignored;
         };
         if eth.src_mac == self.mac {

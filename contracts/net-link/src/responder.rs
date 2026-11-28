@@ -64,6 +64,31 @@ pub enum ResponderAction {
     },
 }
 
+/// Saturating reply and malformed-frame counters maintained by [`StaticLinkResponder`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct ResponderStats {
+    /// Total ARP reply frames emitted.
+    pub arp_replies_sent: u32,
+    /// Total ICMPv4 Echo Reply frames emitted.
+    pub icmp_echo_replies_sent: u32,
+    /// Total SNTPv4 server reply frames emitted.
+    pub sntp_replies_sent: u32,
+    /// Total malformed Ethernet, ARP, IPv4, ICMPv4, or UDP frames rejected.
+    pub malformed_frames: u32,
+}
+
+impl ResponderStats {
+    /// Returns zeroed counters usable in `const` and `static` contexts.
+    pub const fn zero() -> Self {
+        Self {
+            arp_replies_sent: 0,
+            icmp_echo_replies_sent: 0,
+            sntp_replies_sent: 0,
+            malformed_frames: 0,
+        }
+    }
+}
+
 /// Zero-allocation L2 Ethernet II protocol responder for a static-IPv4 network link.
 ///
 /// Handles ARP (including address conflict detection), ICMPv4 Echo, optional single-client
@@ -84,6 +109,7 @@ pub struct StaticLinkResponder<'a> {
     /// Four-octet SNTPv4 reference clock identifier (defaults to `*b"LOCL"`).
     pub sntp_ref_id: [u8; 4],
     next_ip_id: u16,
+    stats: ResponderStats,
 }
 
 struct IpPacketContext<'p> {
@@ -114,6 +140,7 @@ impl<'a> StaticLinkResponder<'a> {
             sntp_stratum: None,
             sntp_ref_id: *b"LOCL",
             next_ip_id: 1,
+            stats: ResponderStats::zero(),
         }
     }
 
@@ -128,6 +155,7 @@ impl<'a> StaticLinkResponder<'a> {
             sntp_stratum: None,
             sntp_ref_id: *b"LOCL",
             next_ip_id: 1,
+            stats: ResponderStats::zero(),
         }
     }
 
@@ -150,6 +178,25 @@ impl<'a> StaticLinkResponder<'a> {
         self
     }
 
+    /// Returns `true` when the SNTPv4 server responder is enabled.
+    pub const fn is_sntp_enabled(&self) -> bool {
+        self.sntp_stratum.is_some()
+    }
+
+    /// Returns a snapshot of cumulative saturating responder counters.
+    pub const fn stats(&self) -> ResponderStats {
+        self.stats
+    }
+
+    /// Resets cumulative responder counters to zero without altering configuration.
+    pub fn reset_stats(&mut self) {
+        self.stats = ResponderStats::zero();
+    }
+
+    pub(crate) fn record_malformed(&mut self) {
+        self.stats.malformed_frames = self.stats.malformed_frames.saturating_add(1);
+    }
+
     /// Processes an untrusted incoming Ethernet II frame and writes any L2 reply into `reply_buf`.
     ///
     /// Ignores malformed frames, own-MAC echoes, frames targeting unrelated unicast MAC or IPv4
@@ -161,6 +208,7 @@ impl<'a> StaticLinkResponder<'a> {
         reply_buf: &mut [u8],
     ) -> ResponderAction {
         let Ok((eth, eth_payload)) = EthernetHeader::parse(incoming) else {
+            self.record_malformed();
             return ResponderAction::Ignored;
         };
         if eth.src_mac == self.mac {
@@ -232,7 +280,7 @@ impl<'a> StaticLinkResponder<'a> {
     }
 
     fn handle_arp(
-        &self,
+        &mut self,
         peer_eth_mac: MacAddr,
         eth_payload: &[u8],
         reply_buf: &mut [u8],
@@ -242,11 +290,18 @@ impl<'a> StaticLinkResponder<'a> {
             Ok(ArpAction::Conflict { peer_mac }) => ResponderAction::Conflict { peer_mac },
             Ok(ArpAction::Reply(pkt)) => {
                 match build_eth_arp_frame(self.mac, peer_eth_mac, &pkt, reply_buf) {
-                    Ok(n) => ResponderAction::Reply(n),
+                    Ok(n) => {
+                        self.stats.arp_replies_sent = self.stats.arp_replies_sent.saturating_add(1);
+                        ResponderAction::Reply(n)
+                    }
                     Err(_) => ResponderAction::Ignored,
                 }
             }
-            Ok(ArpAction::Ignore) | Err(_) => ResponderAction::Ignored,
+            Ok(ArpAction::Ignore) => ResponderAction::Ignored,
+            Err(_) => {
+                self.record_malformed();
+                ResponderAction::Ignored
+            }
         }
     }
 
@@ -259,6 +314,7 @@ impl<'a> StaticLinkResponder<'a> {
         reply_buf: &mut [u8],
     ) -> ResponderAction {
         let Ok((ipv4, ipv4_payload)) = Ipv4Header::parse(eth_payload) else {
+            self.record_malformed();
             return ResponderAction::Ignored;
         };
         match ipv4.protocol {
@@ -293,8 +349,13 @@ impl<'a> StaticLinkResponder<'a> {
         if reply_buf.len() < needed {
             return ResponderAction::Ignored;
         }
-        let Ok(info) = handle_icmpv4_echo_request(ipv4_payload, &mut reply_buf[ip_end..]) else {
-            return ResponderAction::Ignored;
+        let info = match handle_icmpv4_echo_request(ipv4_payload, &mut reply_buf[ip_end..]) {
+            Ok(info) => info,
+            Err(Status::INVALID_ARGUMENT) => {
+                self.record_malformed();
+                return ResponderAction::Ignored;
+            }
+            Err(_) => return ResponderAction::Ignored,
         };
         let Ok(payload_len_u16) = u16::try_from(info.packet_len) else {
             return ResponderAction::Ignored;
@@ -322,6 +383,7 @@ impl<'a> StaticLinkResponder<'a> {
         {
             return ResponderAction::Ignored;
         }
+        self.stats.icmp_echo_replies_sent = self.stats.icmp_echo_replies_sent.saturating_add(1);
         ResponderAction::Reply(frame_len)
     }
 
@@ -333,6 +395,7 @@ impl<'a> StaticLinkResponder<'a> {
     ) -> ResponderAction {
         let Ok((udp, udp_payload)) = parse_udp_ipv4(ctx.ipv4.src_ip, ctx.ipv4.dst_ip, ctx.payload)
         else {
+            self.record_malformed();
             return ResponderAction::Ignored;
         };
         let Some(ipv4_payload_offset) = ETHERNET_HEADER_LEN.checked_add(ctx.ipv4.header_len) else {
@@ -504,7 +567,10 @@ impl<'a> StaticLinkResponder<'a> {
         );
         params.identification = self.alloc_ip_id();
         match build_eth_ipv4_udp(&params, &sntp_buf, reply_buf) {
-            Ok(len) => ResponderAction::Reply(len),
+            Ok(len) => {
+                self.stats.sntp_replies_sent = self.stats.sntp_replies_sent.saturating_add(1);
+                ResponderAction::Reply(len)
+            }
             Err(_) => ResponderAction::Ignored,
         }
     }
@@ -606,12 +672,15 @@ mod tests {
         assert_eq!(base.dhcp, None);
         assert_eq!(base.mdns, None);
         assert_eq!(base.sntp_stratum, None);
+        assert!(!base.is_sntp_enabled());
         assert_eq!(base.sntp_ref_id, *b"LOCL");
+        assert_eq!(base.stats(), ResponderStats::zero());
 
         let full = FULL;
         assert_eq!(full.dhcp, Some(DHCP_CFG));
         assert_eq!(full.mdns, Some(MDNS_CFG));
         assert_eq!(full.sntp_stratum, Some(2));
+        assert!(full.is_sntp_enabled());
         assert_eq!(full.sntp_ref_id, *b"GPS\0");
 
         let from_usb = FROM_USB;

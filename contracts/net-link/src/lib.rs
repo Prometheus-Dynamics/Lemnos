@@ -16,6 +16,7 @@ pub mod dhcpv4_client;
 pub mod diagnostics;
 pub mod dns_client;
 pub mod frame;
+pub mod health;
 pub mod icmp;
 pub mod icmp_ping;
 pub mod igmp;
@@ -76,6 +77,12 @@ pub use frame::{
     IPV4_DEFAULT_TTL, IPV4_MIN_HEADER_LEN, Ipv4Header, ParsedUdpFrame, UDP_HEADER_LEN,
     UdpFrameParams, UdpHeader, build_eth_arp_frame, build_eth_ipv4_packet, build_eth_ipv4_udp,
     encode_udp_ipv4, ipv4_udp_checksum, multicast_mac_for_ipv4, parse_eth_ipv4_udp, parse_udp_ipv4,
+};
+pub use health::{
+    LAN_SUBSYSTEM_ACD, LAN_SUBSYSTEM_ACL, LAN_SUBSYSTEM_ARP, LAN_SUBSYSTEM_AUTO_IP,
+    LAN_SUBSYSTEM_BEACON_RX, LAN_SUBSYSTEM_BEACON_TX, LAN_SUBSYSTEM_ICMP, LAN_SUBSYSTEM_IGMP,
+    LAN_SUBSYSTEM_LLDP_RX, LAN_SUBSYSTEM_LLDP_TX, LAN_SUBSYSTEM_MDNS, LAN_SUBSYSTEM_PTP,
+    LAN_SUBSYSTEM_SNTP, LAN_SUBSYSTEM_WOL, LanHealthSnapshot, LanHealthVerdict,
 };
 pub use icmp::{
     ICMPV4_HEADER_LEN, ICMPV4_TYPE_ECHO_REPLY, ICMPV4_TYPE_ECHO_REQUEST, IP_PROTO_ICMPV4,
@@ -141,7 +148,7 @@ pub use ptp::{
     build_ptp_l2_frame, build_ptp_udp_frame, encode_ptp_message, parse_ptp_ethernet_frame,
     parse_ptp_message,
 };
-pub use responder::{ResponderAction, StaticLinkResponder};
+pub use responder::{ResponderAction, ResponderStats, StaticLinkResponder};
 pub use sntp::{
     NTP_UNIX_EPOCH_OFFSET_SECS, NTP_VERSION_4, NtpMode, NtpTimestamp, SNTP_PACKET_LEN, SNTP_PORT,
     SntpPacket, SntpSample, handle_sntp_client_request, parse_sntp_server_reply,
