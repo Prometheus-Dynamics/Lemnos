@@ -18,6 +18,7 @@
 //! Datasheet (AND9456 / AR0144CS-D) and Linux v6.12 `drivers/media/i2c/ar0144.c`.
 
 #![no_std]
+#![forbid(unsafe_code)]
 
 use lemnos_core::status_of;
 use lemnos_hal::ErrorKind;
@@ -107,6 +108,10 @@ pub mod reg {
     pub const RESET_BIT: u16 = 1 << 0;
     /// `RESET_REGISTER` bit 2: streaming enable.
     pub const STREAM_BIT: u16 = 1 << 2;
+    /// `RESET_REGISTER` bit 8: enable GPI input pins (including external `TRIGGER`).
+    pub const RESET_GPI_EN: u16 = 1 << 8;
+    /// `RESET_REGISTER` bit 11: keep PLL locked during standby for immediate trigger response.
+    pub const RESET_FORCED_PLL_ON: u16 = 1 << 11;
     /// Standard `RESET_REGISTER` standby base (`RESTART_BAD | MASK_BAD | LOCK_REG`).
     pub const RESET_STANDBY_BASE: u16 = 0x0058;
     /// `READ_MODE` bit 15: vertical flip.
@@ -308,6 +313,18 @@ impl ModeInfo {
     }
 }
 
+/// Frame capture trigger mode (`reg::RESET_REGISTER`, `0x301A`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum TriggerMode {
+    /// Free-running continuous readout controlled by [`Ar0144::stream_on`] / [`Ar0144::stream_off`].
+    #[default]
+    FreeRun,
+    /// Hardware external-trigger standby (`GPI_EN | FORCED_PLL_ON`, `STREAM_BIT = 0`).
+    ///
+    /// A rising edge on the sensor `TRIGGER` pin captures one global-shutter frame.
+    ExternalTrigger,
+}
+
 /// Built-in test patterns (`reg::TEST_PATTERN_MODE`, `0x3070`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 #[repr(u16)]
@@ -428,6 +445,7 @@ pub struct Ar0144<I> {
     hflip: bool,
     vflip: bool,
     streaming: bool,
+    trigger_mode: TriggerMode,
     test_pattern: TestPattern,
 }
 
@@ -453,6 +471,7 @@ impl<I> Ar0144<I> {
             hflip: config.hflip,
             vflip: config.vflip,
             streaming: false,
+            trigger_mode: TriggerMode::FreeRun,
             test_pattern: TestPattern::Disabled,
         })
     }
@@ -476,6 +495,7 @@ impl<I> Ar0144<I> {
             hflip: false,
             vflip: false,
             streaming: false,
+            trigger_mode: TriggerMode::FreeRun,
             test_pattern: TestPattern::Disabled,
         }
     }
@@ -508,6 +528,11 @@ impl<I> Ar0144<I> {
     /// Returns whether MIPI streaming is active.
     pub const fn is_streaming(&self) -> bool {
         self.streaming
+    }
+
+    /// Returns the active [`TriggerMode`].
+    pub const fn trigger_mode(&self) -> TriggerMode {
+        self.trigger_mode
     }
 
     /// Returns the active [`TestPattern`].
@@ -570,6 +595,7 @@ impl<I: I2c> Ar0144<I> {
     pub fn soft_reset<D: DelayNs>(&mut self, delay: &mut D) -> Result<()> {
         self.write_u16(reg::RESET_REGISTER, reg::RESET_BIT)?;
         self.streaming = false;
+        self.trigger_mode = TriggerMode::FreeRun;
         delay.delay_ms(SOFT_RESET_WAIT_MS);
         Ok(())
     }
@@ -626,20 +652,40 @@ impl<I: I2c> Ar0144<I> {
         Ok(())
     }
 
-    /// Starts MIPI-CSI streaming (`RESET_REGISTER |= STREAM_BIT`).
+    /// Starts MIPI-CSI free-running streaming (`RESET_REGISTER = RESET_STANDBY_BASE | STREAM_BIT`).
     pub fn stream_on(&mut self) -> Result<()> {
         self.write_u16(
             reg::RESET_REGISTER,
             reg::RESET_STANDBY_BASE | reg::STREAM_BIT,
         )?;
         self.streaming = true;
+        self.trigger_mode = TriggerMode::FreeRun;
         Ok(())
     }
 
-    /// Stops MIPI-CSI streaming (`RESET_REGISTER &= !STREAM_BIT`).
+    /// Stops MIPI-CSI streaming and enters standby (`RESET_REGISTER = RESET_STANDBY_BASE`).
     pub fn stream_off(&mut self) -> Result<()> {
         self.write_u16(reg::RESET_REGISTER, reg::RESET_STANDBY_BASE)?;
         self.streaming = false;
+        self.trigger_mode = TriggerMode::FreeRun;
+        Ok(())
+    }
+
+    /// Selects free-run vs external hardware trigger mode (`RESET_REGISTER`, `0x301A`).
+    ///
+    /// [`TriggerMode::ExternalTrigger`] sets `GPI_EN | FORCED_PLL_ON` with `STREAM_BIT` cleared so
+    /// the sensor waits in PLL-locked standby for a rising edge on the `TRIGGER` pin.
+    /// [`TriggerMode::FreeRun`] clears `GPI_EN | FORCED_PLL_ON` and returns to standby.
+    pub fn set_trigger_mode(&mut self, mode: TriggerMode) -> Result<()> {
+        let word = match mode {
+            TriggerMode::FreeRun => reg::RESET_STANDBY_BASE,
+            TriggerMode::ExternalTrigger => {
+                reg::RESET_STANDBY_BASE | reg::RESET_GPI_EN | reg::RESET_FORCED_PLL_ON
+            }
+        };
+        self.write_u16(reg::RESET_REGISTER, word)?;
+        self.streaming = false;
+        self.trigger_mode = mode;
         Ok(())
     }
 
@@ -802,6 +848,7 @@ impl<I: lemnos_hal::asynch::i2c::I2c> Ar0144<I> {
         self.write_u16_async(reg::RESET_REGISTER, reg::RESET_BIT)
             .await?;
         self.streaming = false;
+        self.trigger_mode = TriggerMode::FreeRun;
         delay.delay_ms(SOFT_RESET_WAIT_MS).await;
         Ok(())
     }
@@ -879,6 +926,7 @@ impl<I: lemnos_hal::asynch::i2c::I2c> Ar0144<I> {
         )
         .await?;
         self.streaming = true;
+        self.trigger_mode = TriggerMode::FreeRun;
         Ok(())
     }
 
@@ -887,6 +935,21 @@ impl<I: lemnos_hal::asynch::i2c::I2c> Ar0144<I> {
         self.write_u16_async(reg::RESET_REGISTER, reg::RESET_STANDBY_BASE)
             .await?;
         self.streaming = false;
+        self.trigger_mode = TriggerMode::FreeRun;
+        Ok(())
+    }
+
+    /// Async twin of [`set_trigger_mode`](Self::set_trigger_mode).
+    pub async fn set_trigger_mode_async(&mut self, mode: TriggerMode) -> Result<()> {
+        let word = match mode {
+            TriggerMode::FreeRun => reg::RESET_STANDBY_BASE,
+            TriggerMode::ExternalTrigger => {
+                reg::RESET_STANDBY_BASE | reg::RESET_GPI_EN | reg::RESET_FORCED_PLL_ON
+            }
+        };
+        self.write_u16_async(reg::RESET_REGISTER, word).await?;
+        self.streaming = false;
+        self.trigger_mode = mode;
         Ok(())
     }
 

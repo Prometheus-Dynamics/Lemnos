@@ -6,7 +6,8 @@ use std::pin::pin;
 use std::task::{Context, Poll, Waker};
 
 use lemnos_driver_ar0144::{
-    Ar0144, AsyncCameraControl, CHIP_ID, DEFAULT_ADDRESS, Mode, Status, TestPattern, reg,
+    Ar0144, AsyncCameraControl, CHIP_ID, DEFAULT_ADDRESS, Mode, Status, TestPattern, TriggerMode,
+    reg,
 };
 use lemnos_hal::asynch::i2c::{Error, ErrorKind, ErrorType, I2c as AsyncI2c, Operation};
 use lemnos_hal::mock::MockDelay;
@@ -123,6 +124,19 @@ fn async_lifecycle_and_camera_control_work() {
             .await
             .unwrap();
         assert_eq!(cam.bus().regs.get(&reg::TEST_PATTERN_MODE), Some(&2));
+
+        cam.set_trigger_mode_async(TriggerMode::ExternalTrigger)
+            .await
+            .unwrap();
+        assert_eq!(cam.trigger_mode(), TriggerMode::ExternalTrigger);
+        assert_eq!(
+            cam.bus().regs.get(&reg::RESET_REGISTER),
+            Some(&(reg::RESET_STANDBY_BASE | reg::RESET_GPI_EN | reg::RESET_FORCED_PLL_ON))
+        );
+        cam.set_trigger_mode_async(TriggerMode::FreeRun)
+            .await
+            .unwrap();
+        assert_eq!(cam.trigger_mode(), TriggerMode::FreeRun);
 
         let grouped = cam
             .set_exposure_and_gain_grouped_async(250, 0x0020)

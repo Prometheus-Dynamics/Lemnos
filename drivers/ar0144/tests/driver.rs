@@ -2,7 +2,8 @@ use std::collections::{BTreeMap, VecDeque};
 
 use lemnos_driver_ar0144::{
     AGAIN_MAX, AGAIN_MIN, ALT_ADDRESS, Ar0144, CHIP_ID, CameraControl, DEFAULT_ADDRESS,
-    EXPOSURE_MARGIN, Mode, PixelDepth, RegVal16, SensorConfig, Status, TestPattern, reg,
+    EXPOSURE_MARGIN, Mode, PixelDepth, RegVal16, SensorConfig, Status, TestPattern, TriggerMode,
+    reg,
 };
 use lemnos_hal::i2c::{Error, ErrorKind, ErrorType, I2c, Operation};
 use lemnos_hal::mock::MockDelay;
@@ -171,6 +172,18 @@ fn configure_modes_grouped_updates_flips_and_test_pattern() {
     cam.set_test_pattern(TestPattern::WalkingOnes).unwrap();
     assert_eq!(cam.test_pattern(), TestPattern::WalkingOnes);
     assert_eq!(cam.bus().reg(reg::TEST_PATTERN_MODE), 256);
+
+    assert_eq!(cam.trigger_mode(), TriggerMode::FreeRun);
+    cam.set_trigger_mode(TriggerMode::ExternalTrigger).unwrap();
+    assert_eq!(cam.trigger_mode(), TriggerMode::ExternalTrigger);
+    assert!(!cam.is_streaming());
+    assert_eq!(
+        cam.bus().reg(reg::RESET_REGISTER),
+        reg::RESET_STANDBY_BASE | reg::RESET_GPI_EN | reg::RESET_FORCED_PLL_ON
+    );
+    cam.set_trigger_mode(TriggerMode::FreeRun).unwrap();
+    assert_eq!(cam.trigger_mode(), TriggerMode::FreeRun);
+    assert_eq!(cam.bus().reg(reg::RESET_REGISTER), reg::RESET_STANDBY_BASE);
 
     let custom = [RegVal16::new(0x302A, 0x0005)];
     cam.init_with_table(&custom, Mode::Full1280x800Fps120.info(), &mut delay)
