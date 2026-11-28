@@ -1,7 +1,7 @@
-//! Zero-allocation `#![no_std]` IEEE 802.1AB Link Layer Discovery Protocol (LLDP) advertiser and
-//! frame codec.
+//! Zero-allocation `#![no_std]` IEEE 802.1AB Link Layer Discovery Protocol (LLDP) advertiser,
+//! frame codec, and neighbor table.
 //!
-//! Encodes and parses raw Ethernet II LLDP frames (`EtherType 0x88CC`, destination
+//! Encodes, parses, and tracks raw Ethernet II LLDP frames (`EtherType 0x88CC`, destination
 //! `01:80:c2:00:00:0e`) with Chassis ID, Port ID, Time To Live, optional System Name, optional
 //! System Description, optional IPv4 Management Address, and End Of LLDPDU TLVs without heap
 //! allocation, floating-point math, 64-bit division, or `unsafe` code.
@@ -55,8 +55,12 @@ pub const LLDP_IANA_ADDR_FAMILY_IPV4: u8 = 1;
 /// Management Address interface numbering subtype for `ifIndex` (`2`, IEEE 802.1AB §8.5.9).
 pub const LLDP_IF_NUMBERING_IF_INDEX: u8 = 2;
 
-/// Maximum inline byte length for string fields stored in [`LldpAdvertiser`] (`64`).
+/// Maximum inline byte length for string and ID fields stored in [`LldpAdvertiser`] and
+/// [`LldpNeighbor`] (`64`).
 pub const LLDP_MAX_STR_LEN: usize = 64;
+
+/// Default inline neighbor capacity for [`LldpNeighborTable`] (`8`).
+pub const DEFAULT_LLDP_MAX_NEIGHBORS: usize = 8;
 
 /// Default periodic LLDP transmit interval in milliseconds (`30_000` ms, IEEE 802.1AB
 /// `msgTxInterval = 30 s`).
@@ -88,8 +92,7 @@ const fn is_time_due(now_ms: u32, due_ms: u32) -> bool {
     now_ms.wrapping_sub(due_ms) < WRAP_HALF_MS
 }
 
-const fn copy_str_const(s: &str) -> ([u8; LLDP_MAX_STR_LEN], u8) {
-    let bytes = s.as_bytes();
+const fn truncated_utf8_len(bytes: &[u8]) -> usize {
     let mut len = if bytes.len() > LLDP_MAX_STR_LEN {
         LLDP_MAX_STR_LEN
     } else {
@@ -101,6 +104,12 @@ const fn copy_str_const(s: &str) -> ([u8; LLDP_MAX_STR_LEN], u8) {
             len -= 1;
         }
     }
+    len
+}
+
+const fn copy_str_const(s: &str) -> ([u8; LLDP_MAX_STR_LEN], u8) {
+    let bytes = s.as_bytes();
+    let len = truncated_utf8_len(bytes);
     let mut buf = [0u8; LLDP_MAX_STR_LEN];
     let mut i = 0;
     while i < len {
@@ -108,6 +117,42 @@ const fn copy_str_const(s: &str) -> ([u8; LLDP_MAX_STR_LEN], u8) {
         i += 1;
     }
     (buf, len as u8)
+}
+
+const fn copy_bytes_const(src: &[u8]) -> ([u8; LLDP_MAX_STR_LEN], u8) {
+    let len = if src.len() > LLDP_MAX_STR_LEN {
+        LLDP_MAX_STR_LEN
+    } else {
+        src.len()
+    };
+    let mut buf = [0u8; LLDP_MAX_STR_LEN];
+    let mut i = 0;
+    while i < len {
+        buf[i] = src[i];
+        i += 1;
+    }
+    (buf, len as u8)
+}
+
+fn copy_utf8_bytes(src: &[u8]) -> ([u8; LLDP_MAX_STR_LEN], u8) {
+    if let Ok(s) = core::str::from_utf8(src) {
+        copy_str_const(s)
+    } else {
+        ([0u8; LLDP_MAX_STR_LEN], 0)
+    }
+}
+
+fn truncated_chassis_id(bytes: &[u8]) -> &[u8] {
+    &bytes[..bytes.len().min(LLDP_MAX_STR_LEN)]
+}
+
+fn truncated_port_id(subtype: u8, bytes: &[u8]) -> &[u8] {
+    if subtype == LLDP_PORT_SUBTYPE_IF_NAME
+        && let Ok(s) = core::str::from_utf8(bytes)
+    {
+        return &bytes[..truncated_utf8_len(s.as_bytes())];
+    }
+    &bytes[..bytes.len().min(LLDP_MAX_STR_LEN)]
 }
 
 fn write_tlv_header(tlv_type: u8, value_len: usize, out: &mut [u8], pos: &mut usize) -> Result<()> {
@@ -924,6 +969,563 @@ impl LldpAdvertiser {
     }
 }
 
+/// Snapshot of one active IEEE 802.1AB LLDP neighbor learned by [`LldpNeighborTable`].
+///
+/// Stores Chassis ID, Port ID, System Name, and System Description inline in fixed
+/// [`LLDP_MAX_STR_LEN`]-byte arrays so entries are `Copy` and require no heap allocation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LldpNeighbor {
+    src_mac: MacAddr,
+    chassis_id_subtype: u8,
+    chassis_id: [u8; LLDP_MAX_STR_LEN],
+    chassis_id_len: u8,
+    port_id_subtype: u8,
+    port_id: [u8; LLDP_MAX_STR_LEN],
+    port_id_len: u8,
+    system_name: [u8; LLDP_MAX_STR_LEN],
+    system_name_len: u8,
+    system_desc: [u8; LLDP_MAX_STR_LEN],
+    system_desc_len: u8,
+    mgmt_ipv4: Option<Ipv4Addr>,
+    mgmt_if_index: Option<u32>,
+    ttl_secs: u16,
+    last_seen_ms: u32,
+    expires_at_ms: u32,
+}
+
+impl LldpNeighbor {
+    /// Empty neighbor sentinel for stack-allocated [`LldpNeighborTable::snapshot`] buffers.
+    pub const EMPTY: Self = Self {
+        src_mac: MacAddr::ZERO,
+        chassis_id_subtype: 0,
+        chassis_id: [0u8; LLDP_MAX_STR_LEN],
+        chassis_id_len: 0,
+        port_id_subtype: 0,
+        port_id: [0u8; LLDP_MAX_STR_LEN],
+        port_id_len: 0,
+        system_name: [0u8; LLDP_MAX_STR_LEN],
+        system_name_len: 0,
+        system_desc: [0u8; LLDP_MAX_STR_LEN],
+        system_desc_len: 0,
+        mgmt_ipv4: None,
+        mgmt_if_index: None,
+        ttl_secs: 0,
+        last_seen_ms: 0,
+        expires_at_ms: 0,
+    };
+
+    fn from_parsed(
+        parsed: &LldpFrameRef<'_>,
+        chassis_bytes: &[u8],
+        port_bytes: &[u8],
+        now_ms: u32,
+    ) -> Self {
+        let (chassis_id, chassis_id_len) = copy_bytes_const(chassis_bytes);
+        let (port_id, port_id_len) = copy_bytes_const(port_bytes);
+        let (system_name, system_name_len) = match parsed.system_name {
+            Some(b) => copy_utf8_bytes(b),
+            None => ([0u8; LLDP_MAX_STR_LEN], 0),
+        };
+        let (system_desc, system_desc_len) = match parsed.system_desc {
+            Some(b) => copy_utf8_bytes(b),
+            None => ([0u8; LLDP_MAX_STR_LEN], 0),
+        };
+        // Max u16 TTL is 65_535 s -> 65_535_000 ms, well below WRAP_HALF_MS (2^31 ms).
+        let ttl_ms = (parsed.ttl_secs as u32).saturating_mul(1_000);
+        Self {
+            src_mac: parsed.src_mac,
+            chassis_id_subtype: parsed.chassis_id_subtype,
+            chassis_id,
+            chassis_id_len,
+            port_id_subtype: parsed.port_id_subtype,
+            port_id,
+            port_id_len,
+            system_name,
+            system_name_len,
+            system_desc,
+            system_desc_len,
+            mgmt_ipv4: parsed.mgmt_ipv4,
+            mgmt_if_index: parsed.mgmt_if_index,
+            ttl_secs: parsed.ttl_secs,
+            last_seen_ms: now_ms,
+            expires_at_ms: now_ms.wrapping_add(ttl_ms),
+        }
+    }
+
+    /// Returns the source Ethernet MAC address from the neighbor's LLDP frame.
+    pub const fn src_mac(&self) -> MacAddr {
+        self.src_mac
+    }
+
+    /// Returns the Chassis ID subtype octet.
+    pub const fn chassis_id_subtype(&self) -> u8 {
+        self.chassis_id_subtype
+    }
+
+    /// Returns the stored Chassis ID bytes (excluding the subtype octet).
+    pub fn chassis_id(&self) -> &[u8] {
+        &self.chassis_id[..self.chassis_id_len as usize]
+    }
+
+    /// Returns the Chassis ID as a [`MacAddr`] when subtype is [`LLDP_CHASSIS_SUBTYPE_MAC`] and
+    /// length is `6`.
+    pub const fn chassis_mac(&self) -> Option<MacAddr> {
+        if self.chassis_id_subtype == LLDP_CHASSIS_SUBTYPE_MAC && self.chassis_id_len == 6 {
+            Some(MacAddr::new([
+                self.chassis_id[0],
+                self.chassis_id[1],
+                self.chassis_id[2],
+                self.chassis_id[3],
+                self.chassis_id[4],
+                self.chassis_id[5],
+            ]))
+        } else {
+            None
+        }
+    }
+
+    /// Returns the Port ID subtype octet.
+    pub const fn port_id_subtype(&self) -> u8 {
+        self.port_id_subtype
+    }
+
+    /// Returns the stored Port ID bytes (excluding the subtype octet).
+    pub fn port_id(&self) -> &[u8] {
+        &self.port_id[..self.port_id_len as usize]
+    }
+
+    /// Returns the Port ID as a [`MacAddr`] when subtype is [`LLDP_PORT_SUBTYPE_MAC`] and length
+    /// is `6`.
+    pub const fn port_mac(&self) -> Option<MacAddr> {
+        if self.port_id_subtype == LLDP_PORT_SUBTYPE_MAC && self.port_id_len == 6 {
+            Some(MacAddr::new([
+                self.port_id[0],
+                self.port_id[1],
+                self.port_id[2],
+                self.port_id[3],
+                self.port_id[4],
+                self.port_id[5],
+            ]))
+        } else {
+            None
+        }
+    }
+
+    /// Returns the Port ID as UTF-8 when subtype is [`LLDP_PORT_SUBTYPE_IF_NAME`].
+    pub fn port_id_str(&self) -> Option<&str> {
+        if self.port_id_subtype == LLDP_PORT_SUBTYPE_IF_NAME && self.port_id_len > 0 {
+            core::str::from_utf8(self.port_id()).ok()
+        } else {
+            None
+        }
+    }
+
+    /// Returns the optional System Name string, if present and valid UTF-8.
+    pub fn system_name(&self) -> Option<&str> {
+        if self.system_name_len == 0 {
+            None
+        } else {
+            core::str::from_utf8(&self.system_name[..self.system_name_len as usize]).ok()
+        }
+    }
+
+    /// Returns the optional System Description string, if present and valid UTF-8.
+    pub fn system_desc(&self) -> Option<&str> {
+        if self.system_desc_len == 0 {
+            None
+        } else {
+            core::str::from_utf8(&self.system_desc[..self.system_desc_len as usize]).ok()
+        }
+    }
+
+    /// Returns the optional IPv4 Management Address advertised by this neighbor.
+    pub const fn mgmt_ipv4(&self) -> Option<Ipv4Addr> {
+        self.mgmt_ipv4
+    }
+
+    /// Returns the optional `ifIndex` accompanying [`Self::mgmt_ipv4`].
+    pub const fn mgmt_if_index(&self) -> Option<u32> {
+        self.mgmt_if_index
+    }
+
+    /// Returns the advertised Time To Live in seconds.
+    pub const fn ttl_secs(&self) -> u16 {
+        self.ttl_secs
+    }
+
+    /// Returns the monotonic millisecond timestamp when this neighbor was last heard.
+    pub const fn last_seen_ms(&self) -> u32 {
+        self.last_seen_ms
+    }
+
+    /// Returns the wrap-safe 32-bit monotonic millisecond deadline when this entry expires.
+    pub const fn expires_at_ms(&self) -> u32 {
+        self.expires_at_ms
+    }
+
+    /// Returns `true` when this neighbor entry has expired at wrap-safe monotonic time `now_ms`.
+    pub const fn is_expired(&self, now_ms: u32) -> bool {
+        is_time_due(now_ms, self.expires_at_ms)
+    }
+
+    /// Returns the remaining lifetime in milliseconds at `now_ms`, or `0` if expired.
+    pub const fn remaining_ttl_ms(&self, now_ms: u32) -> u32 {
+        if self.is_expired(now_ms) {
+            0
+        } else {
+            self.expires_at_ms.wrapping_sub(now_ms)
+        }
+    }
+}
+
+/// Outcome of processing an incoming LLDP frame in [`LldpNeighborTable`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LldpNeighborEvent {
+    /// Inserted a new neighbor into the given slot index.
+    Added(usize),
+    /// Refreshed an existing neighbor at the given slot index.
+    Updated(usize),
+    /// Removed an existing neighbor at the given slot index on a `TTL = 0` shutdown LLDPDU.
+    Evicted(usize),
+    /// Frame was non-LLDP, own-MAC echo, malformed, shutdown for an unknown peer, or table has
+    /// zero capacity.
+    Ignored,
+}
+
+/// Saturating receive statistics and live occupancy gauge for [`LldpNeighborTable`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct LldpNeighborStats {
+    /// Total valid LLDP frames accepted (including shutdown LLDPDUs).
+    pub frames_accepted: u32,
+    /// Total Ethernet frames carrying [`ETHERTYPE_LLDP`] rejected as malformed.
+    pub frames_rejected: u32,
+    /// Total new neighbors inserted into the table.
+    pub neighbors_added: u32,
+    /// Total existing neighbors refreshed in place.
+    pub neighbors_updated: u32,
+    /// Total neighbors removed by a `TTL = 0` shutdown LLDPDU.
+    pub neighbors_evicted_shutdown: u32,
+    /// Total live neighbors evicted when the table was full.
+    pub neighbors_evicted_capacity: u32,
+    /// Total neighbors removed after their TTL elapsed.
+    pub neighbors_expired: u32,
+    /// Current number of occupied neighbor slots.
+    pub active_neighbors: u16,
+}
+
+impl LldpNeighborStats {
+    /// Returns zeroed neighbor table statistics usable in `const` and `static` contexts.
+    pub const fn zero() -> Self {
+        Self {
+            frames_accepted: 0,
+            frames_rejected: 0,
+            neighbors_added: 0,
+            neighbors_updated: 0,
+            neighbors_evicted_shutdown: 0,
+            neighbors_evicted_capacity: 0,
+            neighbors_expired: 0,
+            active_neighbors: 0,
+        }
+    }
+}
+
+/// Fixed-capacity zero-allocation IEEE 802.1AB LLDP neighbor table.
+///
+/// Tracks up to `MAX_NEIGHBORS` active link-layer neighbors inline, keyed by IEEE 802.1AB
+/// §9.2.5.12 MSAP identifier `(chassis_id_subtype, chassis_id, port_id_subtype, port_id)`.
+/// Ages entries using wrap-safe 32-bit millisecond deadlines, evicts immediately on `TTL = 0`
+/// shutdown frames, and evicts the oldest entry deterministically when full.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LldpNeighborTable<const MAX_NEIGHBORS: usize = DEFAULT_LLDP_MAX_NEIGHBORS> {
+    slots: [Option<LldpNeighbor>; MAX_NEIGHBORS],
+    stats: LldpNeighborStats,
+}
+
+impl<const MAX_NEIGHBORS: usize> LldpNeighborTable<MAX_NEIGHBORS> {
+    /// Creates an empty LLDP neighbor table usable in `const` and `static` contexts.
+    pub const fn new() -> Self {
+        Self {
+            slots: [None; MAX_NEIGHBORS],
+            stats: LldpNeighborStats::zero(),
+        }
+    }
+
+    /// Returns the fixed maximum number of neighbor slots (`MAX_NEIGHBORS`).
+    pub const fn capacity(&self) -> usize {
+        MAX_NEIGHBORS
+    }
+
+    /// Ingests a pre-validated [`LldpFrameRef`] at wrap-safe monotonic timestamp `now_ms`.
+    ///
+    /// Ignores frames whose `src_mac` matches `local_mac`. Prunes expired entries before lookup
+    /// and insertion. A `TTL = 0` shutdown frame evicts a matching neighbor immediately. When
+    /// full, evicts the entry with the largest wrap-safe elapsed age since `last_seen_ms`
+    /// (breaking ties by lowest slot index).
+    pub fn ingest_parsed(
+        &mut self,
+        parsed: &LldpFrameRef<'_>,
+        local_mac: Option<MacAddr>,
+        now_ms: u32,
+    ) -> LldpNeighborEvent {
+        if local_mac == Some(parsed.src_mac) {
+            return LldpNeighborEvent::Ignored;
+        }
+
+        let _ = self.prune_expired(now_ms);
+
+        let chassis_bytes = truncated_chassis_id(parsed.chassis_id);
+        let port_bytes = truncated_port_id(parsed.port_id_subtype, parsed.port_id);
+
+        let existing_idx = self.find_slot(
+            parsed.chassis_id_subtype,
+            chassis_bytes,
+            parsed.port_id_subtype,
+            port_bytes,
+        );
+
+        if parsed.ttl_secs == 0 {
+            self.stats.frames_accepted = self.stats.frames_accepted.saturating_add(1);
+            if let Some(idx) = existing_idx {
+                self.slots[idx] = None;
+                self.stats.neighbors_evicted_shutdown =
+                    self.stats.neighbors_evicted_shutdown.saturating_add(1);
+                self.recompute_active_neighbors();
+                return LldpNeighborEvent::Evicted(idx);
+            }
+            return LldpNeighborEvent::Ignored;
+        }
+
+        if MAX_NEIGHBORS == 0 {
+            return LldpNeighborEvent::Ignored;
+        }
+
+        self.stats.frames_accepted = self.stats.frames_accepted.saturating_add(1);
+        let entry = LldpNeighbor::from_parsed(parsed, chassis_bytes, port_bytes, now_ms);
+
+        if let Some(idx) = existing_idx {
+            self.slots[idx] = Some(entry);
+            self.stats.neighbors_updated = self.stats.neighbors_updated.saturating_add(1);
+            return LldpNeighborEvent::Updated(idx);
+        }
+
+        let mut free_idx: Option<usize> = None;
+        for (i, slot) in self.slots.iter().enumerate() {
+            if slot.is_none() {
+                free_idx = Some(i);
+                break;
+            }
+        }
+
+        let target_idx = if let Some(idx) = free_idx {
+            idx
+        } else {
+            let mut oldest_idx = 0usize;
+            let mut oldest_age = 0u32;
+            for (i, slot) in self.slots.iter().enumerate() {
+                if let Some(existing) = slot {
+                    let age = now_ms.wrapping_sub(existing.last_seen_ms);
+                    if i == 0 || age > oldest_age {
+                        oldest_idx = i;
+                        oldest_age = age;
+                    }
+                }
+            }
+            self.stats.neighbors_evicted_capacity =
+                self.stats.neighbors_evicted_capacity.saturating_add(1);
+            oldest_idx
+        };
+
+        self.slots[target_idx] = Some(entry);
+        self.stats.neighbors_added = self.stats.neighbors_added.saturating_add(1);
+        self.recompute_active_neighbors();
+        LldpNeighborEvent::Added(target_idx)
+    }
+
+    /// Inspects an untrusted incoming Ethernet II frame and updates the neighbor table.
+    ///
+    /// Frames shorter than [`ETHERNET_HEADER_LEN`] or carrying an EtherType other than
+    /// [`ETHERTYPE_LLDP`] return [`LldpNeighborEvent::Ignored`] without modifying statistics.
+    /// Malformed LLDP frames increment [`LldpNeighborStats::frames_rejected`] and return
+    /// [`LldpNeighborEvent::Ignored`].
+    pub fn handle_ethernet_frame(
+        &mut self,
+        frame: &[u8],
+        local_mac: Option<MacAddr>,
+        now_ms: u32,
+    ) -> LldpNeighborEvent {
+        if frame.len() < ETHERNET_HEADER_LEN {
+            return LldpNeighborEvent::Ignored;
+        }
+        let ethertype = u16::from_be_bytes([frame[12], frame[13]]);
+        if ethertype != ETHERTYPE_LLDP {
+            return LldpNeighborEvent::Ignored;
+        }
+        match parse_lldp_frame(frame) {
+            Ok(parsed) => self.ingest_parsed(&parsed, local_mac, now_ms),
+            Err(_) => {
+                self.stats.frames_rejected = self.stats.frames_rejected.saturating_add(1);
+                LldpNeighborEvent::Ignored
+            }
+        }
+    }
+
+    /// Removes all entries whose TTL has expired at `now_ms` and returns the number pruned.
+    pub fn prune_expired(&mut self, now_ms: u32) -> usize {
+        let mut removed = 0usize;
+        for slot in &mut self.slots {
+            if let Some(entry) = slot
+                && entry.is_expired(now_ms)
+            {
+                *slot = None;
+                removed += 1;
+            }
+        }
+        if removed > 0 {
+            let delta = u32::try_from(removed).unwrap_or(u32::MAX);
+            self.stats.neighbors_expired = self.stats.neighbors_expired.saturating_add(delta);
+            self.recompute_active_neighbors();
+        }
+        removed
+    }
+
+    /// Removes all stored neighbors and zeroes [`LldpNeighborStats::active_neighbors`] while
+    /// preserving cumulative counters.
+    pub fn clear(&mut self) {
+        self.slots = [None; MAX_NEIGHBORS];
+        self.stats.active_neighbors = 0;
+    }
+
+    /// Resets cumulative statistics to zero while preserving the live `active_neighbors` count.
+    pub fn reset_stats(&mut self) {
+        self.stats = LldpNeighborStats::zero();
+        self.recompute_active_neighbors();
+    }
+
+    /// Returns the number of non-expired neighbors at wrap-safe monotonic time `now_ms`.
+    pub fn len(&self, now_ms: u32) -> usize {
+        let mut count = 0usize;
+        for slot in &self.slots {
+            if let Some(entry) = slot
+                && !entry.is_expired(now_ms)
+            {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    /// Returns `true` when no non-expired neighbors exist at `now_ms`.
+    pub fn is_empty(&self, now_ms: u32) -> bool {
+        self.len(now_ms) == 0
+    }
+
+    /// Copies up to `out.len()` non-expired neighbors at `now_ms` into `out` and returns the
+    /// number of entries written.
+    pub fn snapshot(&self, now_ms: u32, out: &mut [LldpNeighbor]) -> usize {
+        let mut written = 0usize;
+        for slot in &self.slots {
+            if written >= out.len() {
+                break;
+            }
+            if let Some(entry) = slot
+                && !entry.is_expired(now_ms)
+            {
+                out[written] = *entry;
+                written += 1;
+            }
+        }
+        written
+    }
+
+    /// Finds the first non-expired neighbor at `now_ms` whose Chassis ID MAC matches `mac`.
+    pub fn find_by_chassis_mac(&self, mac: MacAddr, now_ms: u32) -> Option<&LldpNeighbor> {
+        for slot in &self.slots {
+            if let Some(entry) = slot
+                && !entry.is_expired(now_ms)
+                && entry.chassis_mac() == Some(mac)
+            {
+                return Some(entry);
+            }
+        }
+        None
+    }
+
+    /// Finds the first non-expired neighbor at `now_ms` whose Management IPv4 matches `ip`.
+    pub fn find_by_mgmt_ipv4(&self, ip: Ipv4Addr, now_ms: u32) -> Option<&LldpNeighbor> {
+        for slot in &self.slots {
+            if let Some(entry) = slot
+                && !entry.is_expired(now_ms)
+                && entry.mgmt_ipv4() == Some(ip)
+            {
+                return Some(entry);
+            }
+        }
+        None
+    }
+
+    /// Finds the first non-expired neighbor at `now_ms` whose System Name equals `name`.
+    pub fn find_by_system_name(&self, name: &str, now_ms: u32) -> Option<&LldpNeighbor> {
+        for slot in &self.slots {
+            if let Some(entry) = slot
+                && !entry.is_expired(now_ms)
+                && entry.system_name() == Some(name)
+            {
+                return Some(entry);
+            }
+        }
+        None
+    }
+
+    /// Iterates over all non-expired neighbors at `now_ms`.
+    pub fn iter(&self, now_ms: u32) -> impl Iterator<Item = &LldpNeighbor> {
+        self.slots
+            .iter()
+            .flatten()
+            .filter(move |entry| !entry.is_expired(now_ms))
+    }
+
+    /// Returns a copy of cumulative receive statistics and live occupancy.
+    pub const fn stats(&self) -> LldpNeighborStats {
+        self.stats
+    }
+
+    fn find_slot(
+        &self,
+        chassis_id_subtype: u8,
+        chassis_id: &[u8],
+        port_id_subtype: u8,
+        port_id: &[u8],
+    ) -> Option<usize> {
+        for (i, slot) in self.slots.iter().enumerate() {
+            if let Some(entry) = slot
+                && entry.chassis_id_subtype == chassis_id_subtype
+                && entry.chassis_id() == chassis_id
+                && entry.port_id_subtype == port_id_subtype
+                && entry.port_id() == port_id
+            {
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    fn recompute_active_neighbors(&mut self) {
+        let mut count = 0usize;
+        for slot in &self.slots {
+            if slot.is_some() {
+                count += 1;
+            }
+        }
+        self.stats.active_neighbors = u16::try_from(count).unwrap_or(u16::MAX);
+    }
+}
+
+impl<const MAX_NEIGHBORS: usize> Default for LldpNeighborTable<MAX_NEIGHBORS> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1292,5 +1894,349 @@ mod tests {
         let stored = adv.system_desc().unwrap();
         assert_eq!(stored.len(), 63);
         assert!(stored.bytes().all(|b| b == b'a'));
+    }
+
+    #[test]
+    fn neighbor_table_const_init_add_update_lookup_and_shutdown() {
+        const EMPTY_TABLE: LldpNeighborTable = LldpNeighborTable::new();
+        const EMPTY_STATS: LldpNeighborStats = EMPTY_TABLE.stats();
+        const EMPTY_ENTRY: LldpNeighbor = LldpNeighbor::EMPTY;
+        const SW_MAC: MacAddr = MacAddr::new([0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0x01]);
+        const SW_IP: Ipv4Addr = Ipv4Addr::new(192, 168, 50, 1);
+        const SW_IP_V2: Ipv4Addr = Ipv4Addr::new(192, 168, 50, 2);
+
+        let empty_stats = EMPTY_STATS;
+        assert_eq!(empty_stats, LldpNeighborStats::zero());
+        assert_eq!(EMPTY_TABLE.capacity(), DEFAULT_LLDP_MAX_NEIGHBORS);
+        assert_eq!(EMPTY_ENTRY.src_mac(), MacAddr::ZERO);
+        assert_eq!(EMPTY_ENTRY.chassis_mac(), None);
+        assert_eq!(EMPTY_ENTRY.port_mac(), None);
+        assert_eq!(EMPTY_ENTRY.port_id_str(), None);
+        assert_eq!(EMPTY_ENTRY.system_name(), None);
+        assert_eq!(EMPTY_ENTRY.system_desc(), None);
+        assert_eq!(EMPTY_ENTRY.mgmt_ipv4(), None);
+        assert_eq!(EMPTY_ENTRY.mgmt_if_index(), None);
+
+        let mut table: LldpNeighborTable<4> = LldpNeighborTable::default();
+        assert!(table.is_empty(1_000));
+        assert_eq!(table.len(1_000), 0);
+
+        let mut buf = [0u8; 256];
+        let len1 = build_lldp_frame(
+            SW_MAC,
+            Some("Gi0/1"),
+            120,
+            Some("sw-poe-01"),
+            Some("managed-poe-switch"),
+            Some(SW_IP),
+            7,
+            &mut buf,
+        )
+        .unwrap();
+
+        // 1. Add neighbor.
+        assert_eq!(
+            table.handle_ethernet_frame(&buf[..len1], Some(SRC_MAC), 1_000),
+            LldpNeighborEvent::Added(0)
+        );
+        assert_eq!(table.len(1_000), 1);
+        assert!(!table.is_empty(1_000));
+        let n = table.find_by_chassis_mac(SW_MAC, 1_000).unwrap();
+        assert_eq!(n.src_mac(), SW_MAC);
+        assert_eq!(n.chassis_id_subtype(), LLDP_CHASSIS_SUBTYPE_MAC);
+        assert_eq!(n.chassis_id(), &SW_MAC.octets());
+        assert_eq!(n.chassis_mac(), Some(SW_MAC));
+        assert_eq!(n.port_id_subtype(), LLDP_PORT_SUBTYPE_IF_NAME);
+        assert_eq!(n.port_id(), b"Gi0/1");
+        assert_eq!(n.port_mac(), None);
+        assert_eq!(n.port_id_str(), Some("Gi0/1"));
+        assert_eq!(n.system_name(), Some("sw-poe-01"));
+        assert_eq!(n.system_desc(), Some("managed-poe-switch"));
+        assert_eq!(n.mgmt_ipv4(), Some(SW_IP));
+        assert_eq!(n.mgmt_if_index(), Some(7));
+        assert_eq!(n.ttl_secs(), 120);
+        assert_eq!(n.last_seen_ms(), 1_000);
+        assert_eq!(n.expires_at_ms(), 121_000);
+        assert!(!n.is_expired(120_999));
+        assert_eq!(n.remaining_ttl_ms(11_000), 110_000);
+        assert!(n.is_expired(121_000));
+        assert_eq!(n.remaining_ttl_ms(121_000), 0);
+
+        assert_eq!(
+            table.find_by_mgmt_ipv4(SW_IP, 1_000).unwrap().system_name(),
+            Some("sw-poe-01")
+        );
+        assert_eq!(
+            table
+                .find_by_system_name("sw-poe-01", 1_000)
+                .unwrap()
+                .mgmt_ipv4(),
+            Some(SW_IP)
+        );
+
+        // 2. Refresh same MSAP key (chassis + port) updates in place without adding a second slot.
+        let len2 = build_lldp_frame(
+            SW_MAC,
+            Some("Gi0/1"),
+            60,
+            Some("sw-poe-01"),
+            Some("managed-poe-switch-v2"),
+            Some(SW_IP_V2),
+            8,
+            &mut buf,
+        )
+        .unwrap();
+        assert_eq!(
+            table.handle_ethernet_frame(&buf[..len2], Some(SRC_MAC), 5_000),
+            LldpNeighborEvent::Updated(0)
+        );
+        assert_eq!(table.len(5_000), 1);
+        let updated = table.find_by_mgmt_ipv4(SW_IP_V2, 5_000).unwrap();
+        assert_eq!(updated.system_desc(), Some("managed-poe-switch-v2"));
+        assert_eq!(updated.ttl_secs(), 60);
+        assert_eq!(updated.expires_at_ms(), 65_000);
+
+        // 3. Same chassis MAC with a different port ID (MAC subtype) takes a separate MSAP slot.
+        let len3 = build_lldp_frame(
+            SW_MAC,
+            None,
+            30,
+            Some("sw-poe-01-alt"),
+            None,
+            None,
+            1,
+            &mut buf,
+        )
+        .unwrap();
+        assert_eq!(
+            table.handle_ethernet_frame(&buf[..len3], Some(SRC_MAC), 6_000),
+            LldpNeighborEvent::Added(1)
+        );
+        assert_eq!(table.len(6_000), 2);
+        let mut snap = [LldpNeighbor::EMPTY; 4];
+        assert_eq!(table.snapshot(6_000, &mut snap), 2);
+        assert_eq!(snap[1].port_mac(), Some(SW_MAC));
+        assert_eq!(table.iter(6_000).count(), 2);
+
+        // 4. Own-MAC echo, non-LLDP frame, and malformed LLDP frame.
+        let own_len = build_lldp_frame(
+            SRC_MAC,
+            Some("eth0"),
+            120,
+            Some("node-01"),
+            None,
+            None,
+            1,
+            &mut buf,
+        )
+        .unwrap();
+        assert_eq!(
+            table.handle_ethernet_frame(&buf[..own_len], Some(SRC_MAC), 6_500),
+            LldpNeighborEvent::Ignored
+        );
+        assert_eq!(table.stats().frames_accepted, 3);
+        assert_eq!(table.stats().frames_rejected, 0);
+
+        let mut non_lldp = [0u8; 64];
+        non_lldp[12..14].copy_from_slice(&ETHERTYPE_IPV4.to_be_bytes());
+        assert_eq!(
+            table.handle_ethernet_frame(&non_lldp, Some(SRC_MAC), 6_500),
+            LldpNeighborEvent::Ignored
+        );
+        assert_eq!(
+            table.handle_ethernet_frame(&[0u8; 8], Some(SRC_MAC), 6_500),
+            LldpNeighborEvent::Ignored
+        );
+        assert_eq!(table.stats().frames_rejected, 0);
+
+        let mut malformed_lldp = [0u8; 32];
+        malformed_lldp[12..14].copy_from_slice(&ETHERTYPE_LLDP.to_be_bytes());
+        assert_eq!(
+            table.handle_ethernet_frame(&malformed_lldp, Some(SRC_MAC), 6_500),
+            LldpNeighborEvent::Ignored
+        );
+        assert_eq!(table.stats().frames_rejected, 1);
+
+        // 5. TTL=0 shutdown frame evicts known neighbor; unknown shutdown returns Ignored.
+        let sd_len =
+            build_lldp_frame(SW_MAC, Some("Gi0/1"), 0, None, None, None, 1, &mut buf).unwrap();
+        assert_eq!(
+            table.handle_ethernet_frame(&buf[..sd_len], Some(SRC_MAC), 7_000),
+            LldpNeighborEvent::Evicted(0)
+        );
+        assert_eq!(table.len(7_000), 1);
+        assert_eq!(table.stats().active_neighbors, 1);
+        assert_eq!(table.stats().neighbors_evicted_shutdown, 1);
+        assert_eq!(
+            table.handle_ethernet_frame(&buf[..sd_len], Some(SRC_MAC), 7_010),
+            LldpNeighborEvent::Ignored
+        );
+        assert_eq!(table.stats().frames_accepted, 5);
+
+        // 6. reset_stats preserves active_neighbors; clear preserves cumulative counters.
+        table.reset_stats();
+        assert_eq!(table.stats().frames_accepted, 0);
+        assert_eq!(table.stats().active_neighbors, 1);
+        table.clear();
+        assert_eq!(table.stats().active_neighbors, 0);
+        assert!(table.is_empty(7_010));
+    }
+
+    #[test]
+    fn neighbor_table_expiry_wraparound_capacity_eviction_and_zero_cap() {
+        let mut table: LldpNeighborTable<2> = LldpNeighborTable::new();
+        let mut buf = [0u8; 256];
+
+        let mac_a = MacAddr::new([0x02, 0x10, 0x00, 0x00, 0x00, 0x01]);
+        let mac_b = MacAddr::new([0x02, 0x10, 0x00, 0x00, 0x00, 0x02]);
+        let mac_c = MacAddr::new([0x02, 0x10, 0x00, 0x00, 0x00, 0x03]);
+        let mac_d = MacAddr::new([0x02, 0x10, 0x00, 0x00, 0x00, 0x04]);
+
+        // Insert across u32::MAX wraparound.
+        let t0 = u32::MAX - 2_000;
+        let la = build_lldp_frame(
+            mac_a,
+            Some("Gi0/1"),
+            10,
+            Some("sw-a"),
+            None,
+            None,
+            1,
+            &mut buf,
+        )
+        .unwrap();
+        assert_eq!(
+            table.handle_ethernet_frame(&buf[..la], None, t0),
+            LldpNeighborEvent::Added(0)
+        );
+        let lb = build_lldp_frame(
+            mac_b,
+            Some("Gi0/2"),
+            20,
+            Some("sw-b"),
+            None,
+            None,
+            1,
+            &mut buf,
+        )
+        .unwrap();
+        assert_eq!(
+            table.handle_ethernet_frame(&buf[..lb], None, t0.wrapping_add(1_000)),
+            LldpNeighborEvent::Added(1)
+        );
+
+        // At t = 5_000 (7_001 ms after t0), both are still live; A is older than B.
+        let t_mid = 5_000u32;
+        assert_eq!(table.len(t_mid), 2);
+        let lc = build_lldp_frame(
+            mac_c,
+            Some("Gi0/3"),
+            30,
+            Some("sw-c"),
+            None,
+            None,
+            1,
+            &mut buf,
+        )
+        .unwrap();
+        // Full table evicts oldest entry (slot 0 = mac_a).
+        assert_eq!(
+            table.handle_ethernet_frame(&buf[..lc], None, t_mid),
+            LldpNeighborEvent::Added(0)
+        );
+        assert_eq!(table.find_by_chassis_mac(mac_a, t_mid), None);
+        assert!(table.find_by_chassis_mac(mac_b, t_mid).is_some());
+        assert!(table.find_by_chassis_mac(mac_c, t_mid).is_some());
+        assert_eq!(table.stats().neighbors_evicted_capacity, 1);
+
+        // Tie-break on identical last_seen_ms chooses lowest slot index (slot 0).
+        let lb2 = build_lldp_frame(
+            mac_b,
+            Some("Gi0/2"),
+            20,
+            Some("sw-b"),
+            None,
+            None,
+            1,
+            &mut buf,
+        )
+        .unwrap();
+        assert_eq!(
+            table.handle_ethernet_frame(&buf[..lb2], None, 6_000),
+            LldpNeighborEvent::Updated(1)
+        );
+        let lc2 = build_lldp_frame(
+            mac_c,
+            Some("Gi0/3"),
+            30,
+            Some("sw-c"),
+            None,
+            None,
+            1,
+            &mut buf,
+        )
+        .unwrap();
+        assert_eq!(
+            table.handle_ethernet_frame(&buf[..lc2], None, 6_000),
+            LldpNeighborEvent::Updated(0)
+        );
+        let ld = build_lldp_frame(
+            mac_d,
+            Some("Gi0/4"),
+            15,
+            Some("sw-d"),
+            None,
+            None,
+            1,
+            &mut buf,
+        )
+        .unwrap();
+        assert_eq!(
+            table.handle_ethernet_frame(&buf[..ld], None, 7_000),
+            LldpNeighborEvent::Added(0)
+        );
+        assert_eq!(table.stats().neighbors_evicted_capacity, 2);
+
+        // Expire slot 0 (7_000 + 15_000 = 22_000) while slot 1 (6_000 + 20_000 = 26_000) lives.
+        assert_eq!(table.len(22_000), 1);
+        assert_eq!(table.find_by_chassis_mac(mac_d, 22_000), None);
+        assert_eq!(table.prune_expired(22_000), 1);
+        assert_eq!(table.stats().neighbors_expired, 1);
+        assert_eq!(table.stats().active_neighbors, 1);
+
+        // Zero-capacity table ignores inserts safely without panicking.
+        let mut zero: LldpNeighborTable<0> = LldpNeighborTable::new();
+        assert_eq!(
+            zero.handle_ethernet_frame(&buf[..ld], None, 22_000),
+            LldpNeighborEvent::Ignored
+        );
+        assert_eq!(zero.len(22_000), 0);
+
+        // Oversized UTF-8 port ID (> 64 bytes) truncates cleanly on char boundary and matches.
+        let long_port = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa€";
+        let lp = build_lldp_frame(
+            mac_a,
+            Some(long_port),
+            60,
+            Some(long_port),
+            Some(long_port),
+            None,
+            1,
+            &mut buf,
+        )
+        .unwrap();
+        let mut trunc_tbl: LldpNeighborTable<2> = LldpNeighborTable::new();
+        assert_eq!(
+            trunc_tbl.handle_ethernet_frame(&buf[..lp], None, 100),
+            LldpNeighborEvent::Added(0)
+        );
+        assert_eq!(
+            trunc_tbl.handle_ethernet_frame(&buf[..lp], None, 200),
+            LldpNeighborEvent::Updated(0)
+        );
+        let entry = trunc_tbl.find_by_chassis_mac(mac_a, 200).unwrap();
+        assert_eq!(entry.port_id_str().unwrap().len(), 63);
+        assert_eq!(entry.system_name().unwrap().len(), 63);
+        assert_eq!(entry.system_desc().unwrap().len(), 63);
     }
 }

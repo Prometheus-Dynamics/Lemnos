@@ -2,21 +2,23 @@
 //!
 //! [`LanServiceStack`] combines [`AutoIpManager`], [`LanDiscoveryService`],
 //! [`ArpNeighborCache`], an optional fail-closed [`NetAclFilter`], an optional RFC 2236
-//! [`IgmpV2Client`], optional [`UdpBroadcastBeacon`] / [`UdpBroadcastBeaconRx`] endpoints, and an
-//! optional IEEE 802.1AB [`LldpAdvertiser`] behind a single Ethernet II frame interface. It
-//! synchronizes IPv4 address changes automatically, learns ARP neighbors passively, avoids
-//! duplicate mDNS traffic, and exports [`NetStackDiagnostics`] snapshots without heap allocation,
-//! floating-point math, 64-bit division, or `unsafe` code.
+//! [`IgmpV2Client`], optional [`UdpBroadcastBeacon`] / [`UdpBroadcastBeaconRx`] endpoints, an
+//! optional IEEE 802.1AB [`LldpAdvertiser`], and an optional [`LldpNeighborTable`] behind a single
+//! Ethernet II frame interface. It synchronizes IPv4 address changes automatically, learns ARP
+//! neighbors passively, avoids duplicate mDNS traffic, and exports [`NetStackDiagnostics`]
+//! snapshots without heap allocation, floating-point math, 64-bit division, or `unsafe` code.
 
 use crate::acl::{AclStats, NetAclFilter};
 use crate::arp_cache::{ArpNeighborCache, ArpNeighborEntry, DEFAULT_ARP_CACHE_MAX_ENTRIES};
 use crate::auto_ip::{AutoIpManager, AutoIpMode};
 use crate::diagnostics::NetStackDiagnostics;
-use crate::frame::EthernetHeader;
+use crate::frame::{ETHERNET_HEADER_LEN, EthernetHeader};
 use crate::igmp::{IgmpRxEvent, IgmpStats, IgmpV2Client};
 use crate::lan_discovery::{DiscoveryRxEvent, LanDiscoveryService};
 use crate::link_local::{ArpPacket, ETHERTYPE_ARP};
-use crate::lldp::{LldpAdvertiser, LldpStats};
+use crate::lldp::{
+    ETHERTYPE_LLDP, LldpAdvertiser, LldpNeighbor, LldpNeighborStats, LldpNeighborTable, LldpStats,
+};
 use crate::mdns::{MDNS_PORT, MdnsAnnouncePhase, MdnsServiceConfig};
 use crate::mdns_peers::MdnsPeer;
 use crate::responder::ResponderAction;
@@ -73,14 +75,15 @@ pub enum LanStackAction {
 /// Zero-allocation `#![no_std]` LAN service stack uniting automatic IPv4 configuration, mDNS
 /// service discovery, ARP neighbor caching, optional fail-closed ACL filtering, optional RFC 2236
 /// IGMPv2 group management, optional UDP broadcast/multicast beacon TX/RX, and optional IEEE
-/// 802.1AB LLDP advertising.
+/// 802.1AB LLDP advertising and neighbor tracking.
 ///
 /// [`AutoIpManager`] handles DHCPv4, RFC 3927 link-local fallback, ARP replies, ICMPv4 Echo,
 /// optional SNTPv4, and application UDP forwarding. [`LanDiscoveryService`] is the sole owner of
 /// mDNS announcements, goodbyes, browse queries, query replies, and peer caching so no duplicate
 /// mDNS packets are emitted. [`ArpNeighborCache`] passively learns peer IPv4-to-MAC mappings from
 /// incoming ARP traffic. When installed, [`NetAclFilter`] inspects every incoming Ethernet II
-/// frame fail-closed before IGMPv2, beacon RX, ARP caching, discovery, or protocol dispatch.
+/// frame fail-closed before LLDP RX, IGMPv2, beacon RX, ARP caching, discovery, or protocol
+/// dispatch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LanServiceStack<
     'a,
@@ -95,6 +98,7 @@ pub struct LanServiceStack<
     beacon_tx: Option<UdpBroadcastBeacon>,
     beacon_rx: Option<UdpBroadcastBeaconRx>,
     lldp: Option<LldpAdvertiser>,
+    lldp_neighbors: Option<LldpNeighborTable>,
     shutting_down: bool,
 }
 
@@ -112,6 +116,7 @@ impl<'a, const MAX_PEERS: usize, const MAX_ARP: usize> LanServiceStack<'a, MAX_P
             beacon_tx: None,
             beacon_rx: None,
             lldp: None,
+            lldp_neighbors: None,
             shutting_down: false,
         }
     }
@@ -287,6 +292,23 @@ impl<'a, const MAX_PEERS: usize, const MAX_ARP: usize> LanServiceStack<'a, MAX_P
         }
     }
 
+    /// Installs an IEEE 802.1AB [`LldpNeighborTable`] updated from incoming LLDP frames after
+    /// any active [`NetAclFilter`].
+    pub const fn with_lldp_neighbors(mut self, table: LldpNeighborTable) -> Self {
+        self.lldp_neighbors = Some(table);
+        self
+    }
+
+    /// Replaces or clears the active [`LldpNeighborTable`].
+    pub fn set_lldp_neighbors(&mut self, table: Option<LldpNeighborTable>) {
+        self.lldp_neighbors = table;
+    }
+
+    /// Removes any active [`LldpNeighborTable`].
+    pub fn clear_lldp_neighbors(&mut self) {
+        self.lldp_neighbors = None;
+    }
+
     /// Replaces the advertised and browsed DNS-SD service type (for example `"_http._tcp"`).
     ///
     /// Clears cached peers from the previous service type and re-arms announcements and browse
@@ -319,6 +341,9 @@ impl<'a, const MAX_PEERS: usize, const MAX_ARP: usize> LanServiceStack<'a, MAX_P
             }
             if let Some(lldp) = self.lldp.as_mut() {
                 lldp.on_link_down();
+            }
+            if let Some(table) = self.lldp_neighbors.as_mut() {
+                table.clear();
             }
             self.shutting_down = false;
             return;
@@ -419,6 +444,14 @@ impl<'a, const MAX_PEERS: usize, const MAX_ARP: usize> LanServiceStack<'a, MAX_P
         if let Some(acl) = self.acl.as_mut()
             && !acl.is_allowed(frame)
         {
+            return LanStackAction::None;
+        }
+
+        if let Some(table) = self.lldp_neighbors.as_mut()
+            && frame.len() >= ETHERNET_HEADER_LEN
+            && u16::from_be_bytes([frame[12], frame[13]]) == ETHERTYPE_LLDP
+        {
+            let _ = table.handle_ethernet_frame(frame, Some(self.auto_ip.mac()), now_ms as u32);
             return LanStackAction::None;
         }
 
@@ -831,6 +864,43 @@ impl<'a, const MAX_PEERS: usize, const MAX_ARP: usize> LanServiceStack<'a, MAX_P
         }
     }
 
+    /// Returns a shared reference to the active [`LldpNeighborTable`], if installed.
+    pub const fn lldp_neighbors(&self) -> Option<&LldpNeighborTable> {
+        self.lldp_neighbors.as_ref()
+    }
+
+    /// Returns a mutable reference to the active [`LldpNeighborTable`], if installed.
+    pub fn lldp_neighbors_mut(&mut self) -> Option<&mut LldpNeighborTable> {
+        self.lldp_neighbors.as_mut()
+    }
+
+    /// Returns cumulative receive statistics for the active LLDP neighbor table, or
+    /// [`LldpNeighborStats::zero`] when none is installed.
+    pub const fn lldp_neighbor_stats(&self) -> LldpNeighborStats {
+        match &self.lldp_neighbors {
+            Some(table) => table.stats(),
+            None => LldpNeighborStats::zero(),
+        }
+    }
+
+    /// Copies up to `out.len()` active LLDP neighbors at `now_ms` into `out`, returning the
+    /// number of entries written (or `0` when no [`LldpNeighborTable`] is installed).
+    pub fn snapshot_lldp_neighbors(&self, now_ms: u64, out: &mut [LldpNeighbor]) -> usize {
+        match &self.lldp_neighbors {
+            Some(table) => table.snapshot(now_ms as u32, out),
+            None => 0,
+        }
+    }
+
+    /// Removes expired entries from the active [`LldpNeighborTable`] at `now_ms`, returning the
+    /// number of entries pruned (or `0` when none is installed).
+    pub fn prune_lldp_neighbors(&mut self, now_ms: u64) -> usize {
+        match self.lldp_neighbors.as_mut() {
+            Some(table) => table.prune_expired(now_ms as u32),
+            None => 0,
+        }
+    }
+
     /// Resolves `ip` to its cached Ethernet MAC address at `now_ms`, refreshing LRU recency.
     pub fn lookup_arp(&mut self, ip: Ipv4Addr, now_ms: u64) -> Option<MacAddr> {
         self.arp_cache.lookup(ip, now_ms as u32)
@@ -886,9 +956,9 @@ mod tests {
         METRIC_LINK_HEALTH_PERMILLE, NET_HEALTH_MAX_PERMILLE,
     };
     use crate::frame::{
-        ETH_IPV4_UDP_HEADER_LEN, ETHERNET_HEADER_LEN, IPV4_DEFAULT_TTL, IPV4_MIN_HEADER_LEN,
-        Ipv4Header, UdpFrameParams, build_eth_arp_frame, build_eth_ipv4_packet, build_eth_ipv4_udp,
-        multicast_mac_for_ipv4, parse_eth_ipv4_udp,
+        ETH_IPV4_UDP_HEADER_LEN, IPV4_DEFAULT_TTL, IPV4_MIN_HEADER_LEN, Ipv4Header, UdpFrameParams,
+        build_eth_arp_frame, build_eth_ipv4_packet, build_eth_ipv4_udp, multicast_mac_for_ipv4,
+        parse_eth_ipv4_udp,
     };
     use crate::icmp::{
         ICMPV4_HEADER_LEN, ICMPV4_TYPE_ECHO_REPLY, ICMPV4_TYPE_ECHO_REQUEST, IP_PROTO_ICMPV4,
@@ -2315,5 +2385,167 @@ mod tests {
         stack.clear_lldp();
         assert_eq!(stack.lldp(), None);
         assert_eq!(stack.lldp_stats(), LldpStats::zero());
+    }
+
+    #[test]
+    fn lldp_rx_neighbor_table_acl_shutdown_and_link_down_clear() {
+        use crate::lldp::{LLDP_MIN_FRAME_LEN, build_lldp_frame};
+
+        const SW_MAC: MacAddr = MacAddr::new([0x02, 0xCC, 0xDD, 0xEE, 0x00, 0x01]);
+        const SW_IP: Ipv4Addr = Ipv4Addr::new(192, 168, 50, 254);
+        const SVC: MdnsServiceConfig<'static> =
+            MdnsServiceConfig::new("node-lldp-rx", "_http._tcp", 80, Ipv4Addr::UNSPECIFIED)
+                .with_ttl(60);
+        const CONST_STACK: LanServiceStack<'static> = LanServiceStack::new(DEV_MAC, SVC)
+            .with_acl(NetAclFilter::lan_only())
+            .with_lldp_neighbors(LldpNeighborTable::new());
+        const HAS_TBL: bool = CONST_STACK.lldp_neighbors().is_some();
+        const INIT_STATS: LldpNeighborStats = CONST_STACK.lldp_neighbor_stats();
+
+        let has_tbl = HAS_TBL;
+        let init_stats = INIT_STATS;
+        assert!(has_tbl);
+        assert_eq!(init_stats, LldpNeighborStats::zero());
+
+        // Bare stack without LLDP neighbor table returns zero stats and 0 snapshot/prune counts.
+        let mut bare: LanServiceStack<'_, 4, 8> = LanServiceStack::new(DEV_MAC, SVC);
+        let mut snap = [LldpNeighbor::EMPTY; 4];
+        assert_eq!(bare.lldp_neighbors(), None);
+        assert_eq!(bare.lldp_neighbors_mut(), None);
+        assert_eq!(bare.lldp_neighbor_stats(), LldpNeighborStats::zero());
+        assert_eq!(bare.snapshot_lldp_neighbors(1_000, &mut snap), 0);
+        assert_eq!(bare.prune_lldp_neighbors(1_000), 0);
+
+        let mut stack = CONST_STACK;
+        let mut rx_buf = [0u8; 256];
+        let mut tx_buf = [0u8; 512];
+        stack.set_link_up(true, 1_000);
+
+        // 1. Valid PoE switch LLDP frame traverses NetAclFilter::lan_only() into LldpNeighborTable.
+        let sw_len = build_lldp_frame(
+            SW_MAC,
+            Some("Gi0/1"),
+            120,
+            Some("sw-poe-01"),
+            Some("managed-poe-switch"),
+            Some(SW_IP),
+            5,
+            &mut rx_buf,
+        )
+        .unwrap();
+        assert_eq!(
+            stack.handle_ethernet_frame(&rx_buf[..sw_len], 1_100, 0, &mut tx_buf),
+            LanStackAction::None
+        );
+        assert_eq!(stack.acl_stats().allowed, 1);
+        assert_eq!(stack.lldp_neighbor_stats().frames_accepted, 1);
+        assert_eq!(stack.lldp_neighbor_stats().neighbors_added, 1);
+        assert_eq!(stack.lldp_neighbor_stats().active_neighbors, 1);
+
+        assert_eq!(stack.snapshot_lldp_neighbors(1_100, &mut snap), 1);
+        assert_eq!(snap[0].chassis_mac(), Some(SW_MAC));
+        assert_eq!(snap[0].port_id_str(), Some("Gi0/1"));
+        assert_eq!(snap[0].system_name(), Some("sw-poe-01"));
+        assert_eq!(snap[0].mgmt_ipv4(), Some(SW_IP));
+        assert_eq!(snap[0].mgmt_if_index(), Some(5));
+        assert_eq!(snap[0].ttl_secs(), 120);
+
+        // 2. Own-MAC LLDP echo is ignored without modifying neighbor table stats.
+        let echo_len = build_lldp_frame(
+            DEV_MAC,
+            Some("eth0"),
+            120,
+            Some("node-lldp-rx"),
+            None,
+            None,
+            1,
+            &mut rx_buf,
+        )
+        .unwrap();
+        assert_eq!(
+            stack.handle_ethernet_frame(&rx_buf[..echo_len], 1_200, 0, &mut tx_buf),
+            LanStackAction::None
+        );
+        assert_eq!(stack.lldp_neighbor_stats().frames_accepted, 1);
+        assert_eq!(stack.lldp_neighbor_stats().active_neighbors, 1);
+
+        // 3. Truncated LLDP frame (< LLDP_MIN_FRAME_LEN) is denied by ACL (denied_malformed).
+        let mut trunc_lldp = [0u8; LLDP_MIN_FRAME_LEN - 1];
+        trunc_lldp[12..14].copy_from_slice(&ETHERTYPE_LLDP.to_be_bytes());
+        assert_eq!(
+            stack.handle_ethernet_frame(&trunc_lldp, 1_300, 0, &mut tx_buf),
+            LanStackAction::None
+        );
+        assert_eq!(stack.acl_stats().denied_malformed, 1);
+        assert_eq!(stack.lldp_neighbor_stats().frames_rejected, 0);
+
+        // 4. With ACL disabled, malformed LLDP frame (>= 14 bytes) increments frames_rejected.
+        stack.clear_acl();
+        let mut bad_lldp = [0u8; 32];
+        bad_lldp[12..14].copy_from_slice(&ETHERTYPE_LLDP.to_be_bytes());
+        assert_eq!(
+            stack.handle_ethernet_frame(&bad_lldp, 1_350, 0, &mut tx_buf),
+            LanStackAction::None
+        );
+        assert_eq!(stack.lldp_neighbor_stats().frames_rejected, 1);
+
+        // 5. Switch TTL = 0 shutdown frame immediately evicts the neighbor.
+        stack.set_acl(Some(NetAclFilter::lan_only()));
+        let sd_len =
+            build_lldp_frame(SW_MAC, Some("Gi0/1"), 0, None, None, None, 1, &mut rx_buf).unwrap();
+        assert_eq!(
+            stack.handle_ethernet_frame(&rx_buf[..sd_len], 1_400, 0, &mut tx_buf),
+            LanStackAction::None
+        );
+        assert_eq!(stack.lldp_neighbor_stats().neighbors_evicted_shutdown, 1);
+        assert_eq!(stack.lldp_neighbor_stats().active_neighbors, 0);
+        assert_eq!(stack.snapshot_lldp_neighbors(1_400, &mut snap), 0);
+
+        // 6. Re-add neighbor, then verify link-down clears the table.
+        let sw_len2 = build_lldp_frame(
+            SW_MAC,
+            Some("Gi0/1"),
+            60,
+            Some("sw-poe-01"),
+            None,
+            Some(SW_IP),
+            5,
+            &mut rx_buf,
+        )
+        .unwrap();
+        assert_eq!(
+            stack.handle_ethernet_frame(&rx_buf[..sw_len2], 2_000, 0, &mut tx_buf),
+            LanStackAction::None
+        );
+        assert_eq!(stack.lldp_neighbor_stats().active_neighbors, 1);
+        stack.set_link_up(false, 2_500);
+        assert_eq!(stack.lldp_neighbor_stats().active_neighbors, 0);
+        assert_eq!(stack.snapshot_lldp_neighbors(2_500, &mut snap), 0);
+
+        // 7. with_allow_lldp(false) blocks LLDP at ACL before touching LldpNeighborTable.
+        stack.set_acl(Some(NetAclFilter::lan_only().with_allow_lldp(false)));
+        stack.set_link_up(true, 3_000);
+        let prev_accepted = stack.lldp_neighbor_stats().frames_accepted;
+        assert_eq!(
+            stack.handle_ethernet_frame(&rx_buf[..sw_len2], 3_100, 0, &mut tx_buf),
+            LanStackAction::None
+        );
+        assert_eq!(stack.acl_stats().denied_ip, 1);
+        assert_eq!(stack.lldp_neighbor_stats().frames_accepted, prev_accepted);
+        assert_eq!(stack.lldp_neighbor_stats().active_neighbors, 0);
+
+        // Runtime set_lldp_neighbors / lldp_neighbors_mut / prune_lldp_neighbors / clear_lldp_neighbors.
+        stack.set_acl(Some(NetAclFilter::lan_only()));
+        stack.set_lldp_neighbors(Some(LldpNeighborTable::new()));
+        assert!(stack.lldp_neighbors_mut().is_some());
+        assert_eq!(
+            stack.handle_ethernet_frame(&rx_buf[..sw_len2], 4_000, 0, &mut tx_buf),
+            LanStackAction::None
+        );
+        assert_eq!(stack.prune_lldp_neighbors(64_000), 1);
+        assert_eq!(stack.lldp_neighbor_stats().neighbors_expired, 1);
+        stack.clear_lldp_neighbors();
+        assert_eq!(stack.lldp_neighbors(), None);
+        assert_eq!(stack.lldp_neighbor_stats(), LldpNeighborStats::zero());
     }
 }

@@ -9,30 +9,32 @@ use lemnos_contract_net_link::{
     DEFAULT_BEACON_INTERVAL_MS, DEFAULT_BEACON_TTL, DEFAULT_DNS_CACHE_MAX_ENTRIES,
     DEFAULT_DNS_CLIENT_PORT, DEFAULT_DNS_TIMEOUT_MS, DEFAULT_HOSTNAME_PREFIX,
     DEFAULT_IGMP_MAX_GROUPS, DEFAULT_IGMP_UNSOLICITED_DELAY_MS, DEFAULT_LAN_STACK_MAX_PEERS,
-    DEFAULT_LLDP_TTL_SECS, DEFAULT_LLDP_TX_INTERVAL_MS, DEFAULT_PING_MAX_INFLIGHT,
-    DEFAULT_PING_PAYLOAD_LEN, DEFAULT_PING_TIMEOUT_US, DEFAULT_SNTP_CLIENT_PORT,
-    DEFAULT_SNTP_TIMEOUT_US, DEFAULT_SYSLOG_BURST, DEFAULT_SYSLOG_REFILL_INTERVAL_MS,
-    DEFAULT_SYSLOG_SRC_PORT, DEFAULT_TELEMETRY_BURST, DEFAULT_TELEMETRY_REFILL_INTERVAL_MS,
-    DEFAULT_TELEMETRY_RX_MAX_STREAMS, DHCPV4_CLIENT_MAX_DISCOVER_ATTEMPTS, DHCPV4_CLIENT_PORT,
-    DHCPV4_HEADER_LEN, DHCPV4_MAGIC_COOKIE, DHCPV4_MIN_REPLY_LEN, DHCPV4_SERVER_PORT,
-    DNS_CACHE_MAX_HOST_LEN, DNS_CACHE_MAX_TTL_SECS, DNS_CLASS_IN, DNS_HEADER_LEN,
-    DNS_MAX_QUERY_FRAME_LEN, DNS_TYPE_A, DNS_TYPE_PTR, DNS_UDP_PORT, Dhcpv4ClientState,
-    Dhcpv4ClientStateMachine, Dhcpv4Lease, Dhcpv4MessageType, Dhcpv4OfferConfig, Dhcpv4ReplyInfo,
-    DiscoveryRxEvent, DiscoveryTxKind, DnsAQueryClient, DnsARecord, DnsCache, DnsCacheEntry,
-    DnsCacheStats, DnsClientStats, ETH_IPV4_UDP_HEADER_LEN, ETHERNET_HEADER_LEN, ETHERTYPE_ARP,
-    ETHERTYPE_IPV4, ETHERTYPE_LLDP, EthernetHeader, HostLeaseState, ICMPV4_HEADER_LEN,
-    ICMPV4_TYPE_ECHO_REPLY, ICMPV4_TYPE_ECHO_REQUEST, IGMP_ALL_ROUTERS_GROUP,
-    IGMP_ALL_SYSTEMS_GROUP, IGMP_FRAME_LEN, IGMP_IPV4_HEADER_LEN, IGMP_MSG_LEAVE, IGMP_MSG_QUERY,
-    IGMP_MSG_V2_REPORT, IGMP_PACKET_LEN, IP_PROTO_ICMPV4, IP_PROTO_IGMP, IP_PROTO_TCP,
-    IP_PROTO_UDP, IPV4_DEFAULT_TTL, IPV4_MIN_HEADER_LEN, IPV4_ROUTER_ALERT_OPTION, IcmpPingClient,
-    Icmpv4EchoInfo, IgmpRxEvent, IgmpStats, IgmpV2Client, IgmpV2Message, Ipv4Addr, Ipv4Cidr,
-    Ipv4Config, Ipv4Header, LLDP_CHASSIS_SUBTYPE_MAC, LLDP_MAX_STR_LEN, LLDP_MIN_FRAME_LEN,
-    LLDP_NEAREST_BRIDGE_MAC, LLDP_PORT_SUBTYPE_IF_NAME, LanDiscoveryService, LanServiceStack,
-    LanStackAction, LinkFlapStats, LinkLocalFallback, LinkLocalState, LinkLocalStateMachine,
-    LinkState, LinkTransport, LldpAdvertiser, LldpStats, MDNS_ANNOUNCE_BURST_INTERVALS_MS,
-    MDNS_ANNOUNCE_INITIAL_DELAY_MS, MDNS_CLASS_QU_BIT, MDNS_DEFAULT_REFRESH_INTERVAL_MS,
-    MDNS_DEFAULT_TTL_SECS, MDNS_HEADER_LEN, MDNS_MAX_KNOWN_ANSWERS, MDNS_MULTICAST_IPV4,
-    MDNS_PEER_MAX_HOST_LEN, MDNS_PEER_MAX_TXT_SUMMARY_LEN, MDNS_PORT, MDNS_QUERY_BASE_INTERVAL_MS,
+    DEFAULT_LLDP_MAX_NEIGHBORS, DEFAULT_LLDP_TTL_SECS, DEFAULT_LLDP_TX_INTERVAL_MS,
+    DEFAULT_PING_MAX_INFLIGHT, DEFAULT_PING_PAYLOAD_LEN, DEFAULT_PING_TIMEOUT_US,
+    DEFAULT_SNTP_CLIENT_PORT, DEFAULT_SNTP_TIMEOUT_US, DEFAULT_SYSLOG_BURST,
+    DEFAULT_SYSLOG_REFILL_INTERVAL_MS, DEFAULT_SYSLOG_SRC_PORT, DEFAULT_TELEMETRY_BURST,
+    DEFAULT_TELEMETRY_REFILL_INTERVAL_MS, DEFAULT_TELEMETRY_RX_MAX_STREAMS,
+    DHCPV4_CLIENT_MAX_DISCOVER_ATTEMPTS, DHCPV4_CLIENT_PORT, DHCPV4_HEADER_LEN,
+    DHCPV4_MAGIC_COOKIE, DHCPV4_MIN_REPLY_LEN, DHCPV4_SERVER_PORT, DNS_CACHE_MAX_HOST_LEN,
+    DNS_CACHE_MAX_TTL_SECS, DNS_CLASS_IN, DNS_HEADER_LEN, DNS_MAX_QUERY_FRAME_LEN, DNS_TYPE_A,
+    DNS_TYPE_PTR, DNS_UDP_PORT, Dhcpv4ClientState, Dhcpv4ClientStateMachine, Dhcpv4Lease,
+    Dhcpv4MessageType, Dhcpv4OfferConfig, Dhcpv4ReplyInfo, DiscoveryRxEvent, DiscoveryTxKind,
+    DnsAQueryClient, DnsARecord, DnsCache, DnsCacheEntry, DnsCacheStats, DnsClientStats,
+    ETH_IPV4_UDP_HEADER_LEN, ETHERNET_HEADER_LEN, ETHERTYPE_ARP, ETHERTYPE_IPV4, ETHERTYPE_LLDP,
+    EthernetHeader, HostLeaseState, ICMPV4_HEADER_LEN, ICMPV4_TYPE_ECHO_REPLY,
+    ICMPV4_TYPE_ECHO_REQUEST, IGMP_ALL_ROUTERS_GROUP, IGMP_ALL_SYSTEMS_GROUP, IGMP_FRAME_LEN,
+    IGMP_IPV4_HEADER_LEN, IGMP_MSG_LEAVE, IGMP_MSG_QUERY, IGMP_MSG_V2_REPORT, IGMP_PACKET_LEN,
+    IP_PROTO_ICMPV4, IP_PROTO_IGMP, IP_PROTO_TCP, IP_PROTO_UDP, IPV4_DEFAULT_TTL,
+    IPV4_MIN_HEADER_LEN, IPV4_ROUTER_ALERT_OPTION, IcmpPingClient, Icmpv4EchoInfo, IgmpRxEvent,
+    IgmpStats, IgmpV2Client, IgmpV2Message, Ipv4Addr, Ipv4Cidr, Ipv4Config, Ipv4Header,
+    LLDP_CHASSIS_SUBTYPE_MAC, LLDP_MAX_STR_LEN, LLDP_MIN_FRAME_LEN, LLDP_NEAREST_BRIDGE_MAC,
+    LLDP_PORT_SUBTYPE_IF_NAME, LanDiscoveryService, LanServiceStack, LanStackAction, LinkFlapStats,
+    LinkLocalFallback, LinkLocalState, LinkLocalStateMachine, LinkState, LinkTransport,
+    LldpAdvertiser, LldpNeighbor, LldpNeighborEvent, LldpNeighborStats, LldpNeighborTable,
+    LldpStats, MDNS_ANNOUNCE_BURST_INTERVALS_MS, MDNS_ANNOUNCE_INITIAL_DELAY_MS, MDNS_CLASS_QU_BIT,
+    MDNS_DEFAULT_REFRESH_INTERVAL_MS, MDNS_DEFAULT_TTL_SECS, MDNS_HEADER_LEN,
+    MDNS_MAX_KNOWN_ANSWERS, MDNS_MULTICAST_IPV4, MDNS_PEER_MAX_HOST_LEN,
+    MDNS_PEER_MAX_TXT_SUMMARY_LEN, MDNS_PORT, MDNS_QUERY_BASE_INTERVAL_MS,
     MDNS_QUERY_MAX_INTERVAL_MS, METRIC_ARP_NEIGHBORS, METRIC_DISCOVERY_PEERS, METRIC_LINK_FLAPS,
     METRIC_LINK_HEALTH_PERMILLE, MIN_LLDP_TX_INTERVAL_MS, MacAddr, MdnsAnnouncePhase,
     MdnsAnnounceScheduler, MdnsPeer, MdnsPeerCache, MdnsQueryScheduler, MdnsServiceConfig,
@@ -5512,4 +5514,184 @@ fn steady_state_lldp_and_lan_stack_allocate_nothing() {
     assert_eq!(out.adv_stats.shutdown_frames_sent, 1);
     assert_eq!(out.stack_stats.frames_sent, 3);
     assert_eq!(out.stack_stats.shutdown_frames_sent, 1);
+}
+
+#[test]
+fn steady_state_lldp_neighbor_table_and_lan_stack_allocate_nothing() {
+    let dev_mac = MacAddr::new([0x02, 0x11, 0x22, 0x33, 0x44, 0x55]);
+    let sw1_mac = MacAddr::new([0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0x01]);
+    let sw2_mac = MacAddr::new([0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0x02]);
+    let sw3_mac = MacAddr::new([0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0x03]);
+    let sw1_ip = Ipv4Addr::new(192, 168, 50, 1);
+    let sw2_ip = Ipv4Addr::new(192, 168, 50, 2);
+
+    let mut sw1_buf = [0u8; 256];
+    let mut sw2_buf = [0u8; 256];
+    let mut sw3_buf = [0u8; 256];
+    let mut sd_buf = [0u8; 256];
+    let mut echo_buf = [0u8; 256];
+    let mut tx_buf = [0u8; 512];
+
+    let mut bad_lldp = [0u8; 32];
+    bad_lldp[12..14].copy_from_slice(&ETHERTYPE_LLDP.to_be_bytes());
+
+    struct Outcome {
+        table_stats: LldpNeighborStats,
+        table_snap_count: usize,
+        stack_stats: LldpNeighborStats,
+        stack_snap_count: usize,
+        acl_stats: AclStats,
+        default_cap: usize,
+    }
+
+    let (res, allocs) = allocations(|| -> Result<Outcome> {
+        let sw1_len = build_lldp_frame(
+            sw1_mac,
+            Some("Gi0/1"),
+            60,
+            Some("sw-poe-01"),
+            Some("managed-poe-switch"),
+            Some(sw1_ip),
+            5,
+            &mut sw1_buf,
+        )?;
+        let sw2_len = build_lldp_frame(
+            sw2_mac,
+            Some("Gi0/2"),
+            60,
+            Some("sw-poe-02"),
+            None,
+            Some(sw2_ip),
+            6,
+            &mut sw2_buf,
+        )?;
+        let sw3_len = build_lldp_frame(
+            sw3_mac,
+            Some("Gi0/3"),
+            60,
+            Some("sw-poe-03"),
+            None,
+            None,
+            1,
+            &mut sw3_buf,
+        )?;
+        let sd_len = build_lldp_frame(sw1_mac, Some("Gi0/1"), 0, None, None, None, 1, &mut sd_buf)?;
+        let echo_len = build_lldp_frame(
+            dev_mac,
+            Some("eth0"),
+            120,
+            Some("node-01"),
+            None,
+            None,
+            1,
+            &mut echo_buf,
+        )?;
+
+        // 1. Standalone LldpNeighborTable add, update, lookup, snapshot, iter, eviction, and expiry.
+        let default_tbl: LldpNeighborTable = LldpNeighborTable::new();
+        let default_cap = default_tbl.capacity();
+        let mut tbl: LldpNeighborTable<2> = LldpNeighborTable::new();
+        if tbl.handle_ethernet_frame(&sw1_buf[..sw1_len], Some(dev_mac), 1_000)
+            != LldpNeighborEvent::Added(0)
+        {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+        if tbl.handle_ethernet_frame(&sw1_buf[..sw1_len], Some(dev_mac), 2_000)
+            != LldpNeighborEvent::Updated(0)
+        {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+        if tbl.handle_ethernet_frame(&echo_buf[..echo_len], Some(dev_mac), 2_100)
+            != LldpNeighborEvent::Ignored
+        {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+        if tbl.handle_ethernet_frame(&bad_lldp, Some(dev_mac), 2_200) != LldpNeighborEvent::Ignored
+        {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+        if tbl.handle_ethernet_frame(&sw2_buf[..sw2_len], Some(dev_mac), 3_000)
+            != LldpNeighborEvent::Added(1)
+        {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+        if tbl.find_by_chassis_mac(sw1_mac, 3_000).is_none()
+            || tbl.find_by_mgmt_ipv4(sw2_ip, 3_000).is_none()
+            || tbl.find_by_system_name("sw-poe-01", 3_000).is_none()
+        {
+            return Err(Status::NOT_FOUND);
+        }
+        if tbl.iter(3_000).count() != 2 {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+        // Capacity eviction replaces oldest (slot 0 = sw1 at t=2_000).
+        if tbl.handle_ethernet_frame(&sw3_buf[..sw3_len], Some(dev_mac), 4_000)
+            != LldpNeighborEvent::Added(0)
+        {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+        let mut snap = [LldpNeighbor::EMPTY; 4];
+        let table_snap_count = tbl.snapshot(4_000, &mut snap);
+        let _ = tbl.prune_expired(70_000);
+
+        // 2. LanServiceStack end-to-end with NetAclFilter::lan_only() + LldpNeighborTable.
+        let svc =
+            MdnsServiceConfig::new("node-01", "_http._tcp", 80, Ipv4Addr::UNSPECIFIED).with_ttl(60);
+        let mut stack: LanServiceStack<'_, 4, 8> = LanServiceStack::new(dev_mac, svc)
+            .with_acl(NetAclFilter::lan_only())
+            .with_lldp_neighbors(LldpNeighborTable::new());
+        stack.set_link_up(true, 1_000);
+
+        if stack.handle_ethernet_frame(&sw1_buf[..sw1_len], 1_100, 0, &mut tx_buf)
+            != LanStackAction::None
+        {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+        if stack.handle_ethernet_frame(&echo_buf[..echo_len], 1_150, 0, &mut tx_buf)
+            != LanStackAction::None
+        {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+        let stack_snap_count = stack.snapshot_lldp_neighbors(1_200, &mut snap);
+        if stack_snap_count != 1 || snap[0].system_name() != Some("sw-poe-01") {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+        if stack.handle_ethernet_frame(&sd_buf[..sd_len], 1_300, 0, &mut tx_buf)
+            != LanStackAction::None
+        {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+        let _ = stack.prune_lldp_neighbors(1_400);
+        stack.set_link_up(false, 1_500);
+
+        Ok(Outcome {
+            table_stats: tbl.stats(),
+            table_snap_count,
+            stack_stats: stack.lldp_neighbor_stats(),
+            stack_snap_count,
+            acl_stats: stack.acl_stats(),
+            default_cap,
+        })
+    });
+
+    let out = res.unwrap();
+    assert_eq!(
+        allocs, 0,
+        "LLDP neighbor table and LanServiceStack LLDP RX paths must allocate nothing"
+    );
+    assert_eq!(out.default_cap, DEFAULT_LLDP_MAX_NEIGHBORS);
+    assert_eq!(out.table_snap_count, 2);
+    assert_eq!(out.table_stats.frames_accepted, 4);
+    assert_eq!(out.table_stats.frames_rejected, 1);
+    assert_eq!(out.table_stats.neighbors_added, 3);
+    assert_eq!(out.table_stats.neighbors_updated, 1);
+    assert_eq!(out.table_stats.neighbors_evicted_capacity, 1);
+    assert_eq!(out.table_stats.neighbors_expired, 2);
+    assert_eq!(out.table_stats.active_neighbors, 0);
+    assert_eq!(out.stack_snap_count, 1);
+    assert_eq!(out.stack_stats.frames_accepted, 2);
+    assert_eq!(out.stack_stats.neighbors_added, 1);
+    assert_eq!(out.stack_stats.neighbors_evicted_shutdown, 1);
+    assert_eq!(out.stack_stats.active_neighbors, 0);
+    assert_eq!(out.acl_stats.allowed, 3);
 }

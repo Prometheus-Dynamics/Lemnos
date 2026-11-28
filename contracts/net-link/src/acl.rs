@@ -1,9 +1,9 @@
 //! Zero-allocation `#![no_std]` fail-closed network access control filter.
 //!
-//! Evaluates raw Ethernet II, ARP, and IPv4 (ICMPv4, TCP, UDP) frames against ordered source
-//! CIDR rules, built-in private-LAN predicates (RFC 1918, RFC 3927, RFC 1122), and an optional
-//! TCP/UDP destination port allowlist without heap allocation, floating-point math, 64-bit
-//! division, or `unsafe` code.
+//! Evaluates raw Ethernet II, ARP, LLDP, and IPv4 (ICMPv4, IGMP, TCP, UDP) frames against ordered
+//! source CIDR rules, built-in private-LAN predicates (RFC 1918, RFC 3927, RFC 1122), and an
+//! optional TCP/UDP destination port allowlist without heap allocation, floating-point math,
+//! 64-bit division, or `unsafe` code.
 
 use crate::Ipv4Addr;
 use crate::frame::{
@@ -12,6 +12,7 @@ use crate::frame::{
 use crate::icmp::{ICMPV4_HEADER_LEN, IP_PROTO_ICMPV4, verify_internet_checksum};
 use crate::igmp::{IGMP_PACKET_LEN, IP_PROTO_IGMP};
 use crate::link_local::{ARP_PACKET_LEN, ETHERTYPE_ARP};
+use crate::lldp::{ETHERTYPE_LLDP, LLDP_MIN_FRAME_LEN};
 use lemnos_core::{Result, Status};
 
 /// Default inline rule capacity for [`NetAclFilter`].
@@ -280,11 +281,12 @@ pub struct NetAclFilter<const MAX_RULES: usize = DEFAULT_ACL_MAX_RULES> {
     allow_arp: bool,
     allow_icmp: bool,
     allow_igmp: bool,
+    allow_lldp: bool,
     stats: AclStats,
 }
 
 impl<const MAX_RULES: usize> NetAclFilter<MAX_RULES> {
-    /// Creates a fail-closed filter with default deny, ARP allowed, and ICMP/IGMP disabled.
+    /// Creates a fail-closed filter with default deny, ARP allowed, and ICMP/IGMP/LLDP disabled.
     ///
     /// No explicit rules or port allowlist entries are installed, and the private-LAN gate is
     /// disabled until enabled via [`Self::with_private_lan_only`].
@@ -300,13 +302,14 @@ impl<const MAX_RULES: usize> NetAclFilter<MAX_RULES> {
             allow_arp: true,
             allow_icmp: false,
             allow_igmp: false,
+            allow_lldp: false,
             stats: AclStats::zero(),
         }
     }
 
     /// Creates a fail-closed private-LAN filter.
     ///
-    /// Permits ARP and private-LAN ICMPv4/IGMP, denies non-private/non-link-local/non-loopback
+    /// Permits ARP, LLDP, and private-LAN ICMPv4/IGMP, denies non-private/non-link-local/non-loopback
     /// source IPv4 addresses with [`AclDecision::DenyIp`], enforces the TCP/UDP port allowlist
     /// (denying all TCP/UDP ports with [`AclDecision::DenyPort`] until explicitly allowed via
     /// [`Self::allow_udp_port`] or [`Self::allow_tcp_port`]), and denies other IPv4 protocols
@@ -323,6 +326,7 @@ impl<const MAX_RULES: usize> NetAclFilter<MAX_RULES> {
             allow_arp: true,
             allow_icmp: true,
             allow_igmp: true,
+            allow_lldp: true,
             stats: AclStats::zero(),
         }
     }
@@ -354,6 +358,12 @@ impl<const MAX_RULES: usize> NetAclFilter<MAX_RULES> {
     /// Sets whether IGMP packets passing earlier checks are permitted.
     pub const fn with_allow_igmp(mut self, allow: bool) -> Self {
         self.allow_igmp = allow;
+        self
+    }
+
+    /// Sets whether valid Ethernet LLDP frames are permitted.
+    pub const fn with_allow_lldp(mut self, allow: bool) -> Self {
+        self.allow_lldp = allow;
         self
     }
 
@@ -547,6 +557,17 @@ impl<const MAX_RULES: usize> NetAclFilter<MAX_RULES> {
                     return self.record(AclDecision::DenyMalformed);
                 }
                 let decision = if self.allow_arp {
+                    AclDecision::Allow
+                } else {
+                    AclDecision::DenyIp
+                };
+                self.record(decision)
+            }
+            ETHERTYPE_LLDP => {
+                if frame.len() < LLDP_MIN_FRAME_LEN {
+                    return self.record(AclDecision::DenyMalformed);
+                }
+                let decision = if self.allow_lldp {
                     AclDecision::Allow
                 } else {
                     AclDecision::DenyIp
@@ -1377,6 +1398,50 @@ mod tests {
         .unwrap();
         assert_eq!(
             igmp_lan.evaluate_ethernet_frame(&trunc_igmp[..trunc_len]),
+            AclDecision::DenyMalformed
+        );
+
+        // LLDP policy: new() denies LLDP fail-closed, lan_only() permits LLDP,
+        // with_allow_lldp toggles both, and frames shorter than LLDP_MIN_FRAME_LEN fail closed.
+        let mut lldp_buf = [0u8; 128];
+        let lldp_len = crate::lldp::build_lldp_frame(
+            SRC_MAC,
+            Some("Gi0/1"),
+            120,
+            Some("sw-poe-01"),
+            None,
+            Some(lan),
+            1,
+            &mut lldp_buf,
+        )
+        .unwrap();
+
+        let mut f_new: NetAclFilter = NetAclFilter::new();
+        assert_eq!(
+            f_new.evaluate_ethernet_frame(&lldp_buf[..lldp_len]),
+            AclDecision::DenyIp
+        );
+        let mut f_new_lldp: NetAclFilter = NetAclFilter::new().with_allow_lldp(true);
+        assert_eq!(
+            f_new_lldp.evaluate_ethernet_frame(&lldp_buf[..lldp_len]),
+            AclDecision::Allow
+        );
+        let mut f_lan: NetAclFilter = NetAclFilter::lan_only();
+        assert_eq!(
+            f_lan.evaluate_ethernet_frame(&lldp_buf[..lldp_len]),
+            AclDecision::Allow
+        );
+        let mut f_lan_no_lldp: NetAclFilter = NetAclFilter::lan_only().with_allow_lldp(false);
+        assert_eq!(
+            f_lan_no_lldp.evaluate_ethernet_frame(&lldp_buf[..lldp_len]),
+            AclDecision::DenyIp
+        );
+        assert_eq!(
+            f_lan.evaluate_ethernet_frame(&lldp_buf[..LLDP_MIN_FRAME_LEN - 1]),
+            AclDecision::DenyMalformed
+        );
+        assert_eq!(
+            f_lan_no_lldp.evaluate_ethernet_frame(&lldp_buf[..LLDP_MIN_FRAME_LEN - 1]),
             AclDecision::DenyMalformed
         );
     }
