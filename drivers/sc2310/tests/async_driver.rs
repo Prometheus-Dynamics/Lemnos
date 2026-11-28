@@ -84,6 +84,8 @@ fn async_steady_state_allocates_nothing() {
         block_on(async {
             cam.stream_on_async().await?;
             cam.set_exposure_us_async(4_000).await?;
+            cam.set_budget_capped_exposure_us_async(50_000, 2_000)
+                .await?;
             cam.set_gain_q8_async(1_024).await?;
             cam.set_frame_rate_hz_x10_async(150).await?;
             cam.set_exposure_and_gain_grouped_async(200, AnalogGain::new(0x07, 0x50))
@@ -93,4 +95,25 @@ fn async_steady_state_allocates_nothing() {
     });
     res.unwrap();
     assert_eq!(allocs, 0);
+}
+
+#[test]
+fn async_budget_capped_exposure_respects_vblank_guard() {
+    let mut cam = Sc2310::with_alt_address(sc2310_bus(ALT_ADDRESS));
+    let mut delay = MockDelay::new();
+    block_on(async {
+        cam.configure_mode_async(Mode::Fhd1920x1080Fps60, &mut delay)
+            .await
+            .unwrap();
+        assert_eq!(cam.frame_period_us(), 16_667);
+        let max_guarded = cam.max_exposure_us(1_500);
+        assert!(max_guarded <= 15_167);
+
+        let lines = cam
+            .set_budget_capped_exposure_us_async(40_000, 1_500)
+            .await
+            .unwrap();
+        assert_eq!(cam.exposure_lines(), lines);
+        assert_eq!(cam.mode_info().lines_to_exposure_us(lines), max_guarded);
+    });
 }
