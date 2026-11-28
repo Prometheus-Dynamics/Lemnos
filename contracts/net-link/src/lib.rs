@@ -8,6 +8,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod auto_ip;
 pub mod dhcpv4_client;
 pub mod frame;
 pub mod icmp;
@@ -16,6 +17,9 @@ pub mod mdns;
 pub mod responder;
 pub mod sntp;
 
+pub use auto_ip::{
+    AUTO_IP_DHCP_RETRY_INTERVAL_MS, AUTO_IP_MIN_DHCP_RETRY_INTERVAL_MS, AutoIpManager, AutoIpMode,
+};
 pub use dhcpv4_client::{
     DHCPV4_CLIENT_MAX_DISCOVER_ATTEMPTS, DHCPV4_CLIENT_MAX_REQUEST_ATTEMPTS,
     DHCPV4_CLIENT_RETRY_BASE_MS, DHCPV4_CLIENT_RETRY_MAX_MS, Dhcpv4ClientState,

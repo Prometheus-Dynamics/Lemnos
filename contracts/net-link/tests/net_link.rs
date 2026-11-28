@@ -2,7 +2,8 @@ use lemnos_contract_mcu_registry::{
     DeviceClass, DeviceDescriptor, DeviceHealth, McuDeviceRegistry, MetricKey,
 };
 use lemnos_contract_net_link::{
-    ARP_PACKET_LEN, ArpAction, ArpOpcode, ArpPacket, DEFAULT_HOSTNAME_PREFIX, DHCPV4_CLIENT_PORT,
+    ARP_PACKET_LEN, ArpAction, ArpOpcode, ArpPacket, AutoIpManager, AutoIpMode,
+    DEFAULT_HOSTNAME_PREFIX, DHCPV4_CLIENT_MAX_DISCOVER_ATTEMPTS, DHCPV4_CLIENT_PORT,
     DHCPV4_HEADER_LEN, DHCPV4_MAGIC_COOKIE, DHCPV4_MIN_REPLY_LEN, DHCPV4_SERVER_PORT, DNS_CLASS_IN,
     DNS_TYPE_A, DNS_TYPE_PTR, Dhcpv4ClientState, Dhcpv4ClientStateMachine, Dhcpv4Lease,
     Dhcpv4MessageType, Dhcpv4OfferConfig, Dhcpv4ReplyInfo, ETH_IPV4_UDP_HEADER_LEN,
@@ -964,4 +965,222 @@ fn steady_state_dhcpv4_client_allocates_nothing() {
     assert_eq!(out.renewed_lease.obtained_ms, 31_075);
     assert_eq!(out.renewed_lease.t1_renew_ms, 61_075);
     assert_eq!(out.final_state, Dhcpv4ClientState::Bound(out.renewed_lease));
+}
+
+#[test]
+fn steady_state_auto_ip_manager_allocates_nothing() {
+    struct Outcome {
+        ll_ip: Ipv4Addr,
+        ll_arp_reply_len: usize,
+        ll_icmp_reply_len: usize,
+        bg_disc_len: usize,
+        bg_req_len: usize,
+        dhcp_arp_reply_len: usize,
+        lease: Dhcpv4Lease,
+        resp_ip: Ipv4Addr,
+        mdns_ip: Ipv4Addr,
+        snap: NetLinkSnapshot,
+    }
+
+    let dev_mac = MacAddr::new([0x02, 0x11, 0x22, 0x33, 0x44, 0x55]);
+    let peer_mac = MacAddr::new([0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE]);
+    let server_mac = MacAddr::new([0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0x01]);
+    let server_ip = Ipv4Addr::new(192, 168, 50, 1);
+    let offered_ip = Ipv4Addr::new(192, 168, 50, 42);
+    let subnet_mask = Ipv4Addr::new(255, 255, 255, 0);
+    let dns_ip = Ipv4Addr::new(192, 168, 50, 2);
+    let server_cfg =
+        Dhcpv4OfferConfig::new(server_ip, offered_ip, subnet_mask, Some(server_ip), 120)
+            .with_dns(dns_ip);
+
+    let mut tx_buf = [0u8; 512];
+    let mut rx_buf = [0u8; 512];
+    let mut req_buf = [0u8; 512];
+    let mut dhcp_reply = [0u8; DHCPV4_MIN_REPLY_LEN];
+    let mut arp_in = [0u8; 64];
+    let mut icmp_payload = [0u8; 16];
+    let icmp_len = ICMPV4_HEADER_LEN + 4;
+    icmp_payload[0] = ICMPV4_TYPE_ECHO_REQUEST;
+    icmp_payload[4..6].copy_from_slice(&0x4321u16.to_be_bytes());
+    icmp_payload[6..8].copy_from_slice(&0x0001u16.to_be_bytes());
+    icmp_payload[ICMPV4_HEADER_LEN..icmp_len].copy_from_slice(b"auto");
+    let icmp_csum = internet_checksum(&icmp_payload[..icmp_len]).to_be_bytes();
+    icmp_payload[2] = icmp_csum[0];
+    icmp_payload[3] = icmp_csum[1];
+    let mut icmp_in = [0u8; 128];
+
+    let (res, allocs) = allocations(|| -> Result<Outcome> {
+        let mdns_cfg =
+            MdnsServiceConfig::new("node-334455", "_http._tcp", 80, Ipv4Addr::UNSPECIFIED);
+        let mut mgr = AutoIpManager::new(dev_mac)
+            .with_mdns(mdns_cfg)
+            .with_dhcp_retry_interval_ms(15_000);
+        mgr.set_link_up(true, 1_000);
+
+        // Exhaust initial DHCP discovery attempts -> activate Link-Local fallback.
+        let mut t = mgr.next_action_ms();
+        for _ in 0..DHCPV4_CLIENT_MAX_DISCOVER_ATTEMPTS {
+            let _ = mgr
+                .poll_tx(t, &mut tx_buf)
+                .ok_or(Status::FAILED_PRECONDITION)?;
+            t = mgr.next_action_ms();
+        }
+        // Final timeout activates LinkLocalProbing and emits ARP Probe #1.
+        let _ = mgr
+            .poll_tx(t, &mut tx_buf)
+            .ok_or(Status::FAILED_PRECONDITION)?;
+
+        // Drive Link-Local probing & announcing to LinkLocalActive.
+        for _ in 0..8 {
+            t = mgr.next_action_ms();
+            let _ = mgr.poll_tx(t, &mut tx_buf);
+            if mgr.link_local().is_active() {
+                break;
+            }
+        }
+        let ll_ip = mgr.active_ip().ok_or(Status::FAILED_PRECONDITION)?;
+        let peer_ll = if ll_ip == Ipv4Addr::new(169, 254, 1, 2) {
+            Ipv4Addr::new(169, 254, 1, 3)
+        } else {
+            Ipv4Addr::new(169, 254, 1, 2)
+        };
+
+        // ARP and ICMPv4 Echo replies while LinkLocalActive.
+        let ll_arp_req = ArpPacket {
+            opcode: ArpOpcode::Request,
+            sender_mac: peer_mac,
+            sender_ip: peer_ll,
+            target_mac: MacAddr::ZERO,
+            target_ip: ll_ip,
+        };
+        let arp_in_len =
+            build_eth_arp_frame(peer_mac, MacAddr::BROADCAST, &ll_arp_req, &mut arp_in)?;
+        let ResponderAction::Reply(ll_arp_reply_len) =
+            mgr.handle_ethernet_frame(&arp_in[..arp_in_len], 0, t + 10, &mut tx_buf)
+        else {
+            return Err(Status::FAILED_PRECONDITION);
+        };
+
+        let icmp_in_len = build_eth_ipv4_packet(
+            peer_mac,
+            dev_mac,
+            peer_ll,
+            ll_ip,
+            IP_PROTO_ICMPV4,
+            IPV4_DEFAULT_TTL,
+            0x0020,
+            &icmp_payload[..icmp_len],
+            &mut icmp_in,
+        )?;
+        let ResponderAction::Reply(ll_icmp_reply_len) =
+            mgr.handle_ethernet_frame(&icmp_in[..icmp_in_len], 0, t + 20, &mut tx_buf)
+        else {
+            return Err(Status::FAILED_PRECONDITION);
+        };
+
+        // Background DHCPv4 retry upgrades atomically to DhcpBound.
+        let bg_t = mgr.next_action_ms();
+        let bg_disc_len = mgr
+            .poll_tx(bg_t, &mut tx_buf)
+            .ok_or(Status::FAILED_PRECONDITION)?;
+        let disc_parsed = parse_eth_ipv4_udp(&tx_buf[..bg_disc_len])?;
+        let offer_info = handle_dhcpv4_request(&server_cfg, disc_parsed.payload, &mut dhcp_reply)?;
+        let offer_params = UdpFrameParams::new(
+            server_mac,
+            MacAddr::BROADCAST,
+            server_ip,
+            Ipv4Addr::new(255, 255, 255, 255),
+            DHCPV4_SERVER_PORT,
+            DHCPV4_CLIENT_PORT,
+        );
+        let offer_len = build_eth_ipv4_udp(
+            &offer_params,
+            &dhcp_reply[..offer_info.reply_len],
+            &mut rx_buf,
+        )?;
+        let ResponderAction::Reply(bg_req_len) =
+            mgr.handle_ethernet_frame(&rx_buf[..offer_len], 0, bg_t + 20, &mut req_buf)
+        else {
+            return Err(Status::FAILED_PRECONDITION);
+        };
+
+        let req_parsed = parse_eth_ipv4_udp(&req_buf[..bg_req_len])?;
+        let ack_info = handle_dhcpv4_request(&server_cfg, req_parsed.payload, &mut dhcp_reply)?;
+        let ack_len = build_eth_ipv4_udp(
+            &offer_params,
+            &dhcp_reply[..ack_info.reply_len],
+            &mut rx_buf,
+        )?;
+        if mgr.handle_ethernet_frame(&rx_buf[..ack_len], 0, bg_t + 40, &mut tx_buf)
+            != ResponderAction::Ignored
+        {
+            return Err(Status::FAILED_PRECONDITION);
+        }
+
+        let AutoIpMode::DhcpBound(lease) = mgr.mode() else {
+            return Err(Status::FAILED_PRECONDITION);
+        };
+
+        // ARP reply on newly bound DHCP IP.
+        let dhcp_arp_req = ArpPacket {
+            opcode: ArpOpcode::Request,
+            sender_mac: peer_mac,
+            sender_ip: Ipv4Addr::new(192, 168, 50, 99),
+            target_mac: MacAddr::ZERO,
+            target_ip: offered_ip,
+        };
+        let dhcp_arp_in_len =
+            build_eth_arp_frame(peer_mac, MacAddr::BROADCAST, &dhcp_arp_req, &mut arp_in)?;
+        let ResponderAction::Reply(dhcp_arp_reply_len) =
+            mgr.handle_ethernet_frame(&arp_in[..dhcp_arp_in_len], 0, bg_t + 50, &mut tx_buf)
+        else {
+            return Err(Status::FAILED_PRECONDITION);
+        };
+
+        let mdns_ip = mgr.responder().mdns.ok_or(Status::NOT_FOUND)?.ipv4;
+        let snap = mgr.to_net_link_snapshot("eth0", LinkTransport::EthernetRmii, 100, true);
+
+        Ok(Outcome {
+            ll_ip,
+            ll_arp_reply_len,
+            ll_icmp_reply_len,
+            bg_disc_len,
+            bg_req_len,
+            dhcp_arp_reply_len,
+            lease,
+            resp_ip: mgr.responder().ipv4,
+            mdns_ip,
+            snap,
+        })
+    });
+
+    let out = res.unwrap();
+    assert_eq!(
+        allocs, 0,
+        "AutoIpManager steady-state paths must allocate nothing"
+    );
+    assert!(is_ipv4_link_local(out.ll_ip));
+    assert_eq!(out.ll_arp_reply_len, ETHERNET_HEADER_LEN + ARP_PACKET_LEN);
+    assert_eq!(
+        out.ll_icmp_reply_len,
+        ETHERNET_HEADER_LEN + IPV4_MIN_HEADER_LEN + icmp_len
+    );
+    assert_eq!(
+        out.bg_disc_len,
+        ETH_IPV4_UDP_HEADER_LEN + DHCPV4_MIN_REPLY_LEN
+    );
+    assert_eq!(
+        out.bg_req_len,
+        ETH_IPV4_UDP_HEADER_LEN + DHCPV4_MIN_REPLY_LEN
+    );
+    assert_eq!(out.dhcp_arp_reply_len, ETHERNET_HEADER_LEN + ARP_PACKET_LEN);
+    assert_eq!(out.lease.assigned_ip, offered_ip);
+    assert_eq!(out.lease.prefix_len(), 24);
+    assert_eq!(out.resp_ip, offered_ip);
+    assert_eq!(out.mdns_ip, offered_ip);
+    assert_eq!(out.snap.state, LinkState::Up);
+    assert_eq!(out.snap.ipv4, Some(offered_ip));
+    assert_eq!(out.snap.prefix_len, 24);
+    assert_eq!(out.snap.gateway, Some(server_ip));
+    assert_eq!(out.snap.config, out.lease.ipv4_config());
 }
