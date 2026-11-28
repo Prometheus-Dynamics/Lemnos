@@ -105,8 +105,8 @@
 
 pub mod chip;
 #[cfg(feature = "async")]
-pub use lemnos_contract_camera_sensor::AsyncCameraControl;
-pub use lemnos_contract_camera_sensor::CameraControl;
+pub use lemnos_contract_camera_sensor::{AsyncBudgetCappedExposure, AsyncCameraControl};
+pub use lemnos_contract_camera_sensor::{BudgetCappedExposure, CameraControl};
 
 #[cfg(test)]
 mod tests;

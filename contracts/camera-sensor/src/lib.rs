@@ -70,12 +70,13 @@
 //! usable.
 
 #![no_std]
+#![forbid(unsafe_code)]
 
 pub mod control;
 
 #[cfg(feature = "async")]
-pub use control::AsyncCameraControl;
-pub use control::CameraControl;
+pub use control::{AsyncBudgetCappedExposure, AsyncCameraControl};
+pub use control::{BudgetCappedExposure, CameraControl};
 
 use lemnos_core::{Decode, Encode, Field, Reader, Result, Shape, Status, Writer, contract};
 

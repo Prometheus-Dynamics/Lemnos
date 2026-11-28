@@ -207,3 +207,43 @@ fn async_budget_capped_exposure_protects_vts_and_allocates_nothing() {
     });
     assert_eq!(allocs, 0);
 }
+
+#[test]
+fn generic_async_budget_capped_exposure_trait_clamps_and_allocates_nothing() {
+    use lemnos_driver_ov9281::{AsyncBudgetCappedExposure, EXPOSURE_MARGIN};
+
+    async fn clamp_ae_async<C: AsyncCameraControl + AsyncBudgetCappedExposure>(
+        cam: &mut C,
+        desired_us: u32,
+        guard_us: u32,
+    ) -> (u32, u32, u32) {
+        let frame_us = cam.frame_period_us().unwrap();
+        let max_us = cam.max_exposure_us(guard_us).unwrap();
+        let lines = cam
+            .set_budget_capped_exposure_us_async(desired_us, guard_us)
+            .await
+            .unwrap();
+        (frame_us, max_us, lines)
+    }
+
+    let mut cam = Ov9281::with_default_address(mock_ov9281(DEFAULT_ADDRESS));
+    let mut delay = MockDelay::new();
+    block_on(async {
+        cam.configure_mode_async(Mode::Binned640x400, &mut delay)
+            .await
+            .unwrap();
+        let vts = cam.vts();
+        let (frame_us, max_us, lines) = clamp_ae_async(&mut cam, 40_000, 400).await;
+        assert!(max_us <= frame_us - 400);
+        assert!(lines <= u32::from(vts - EXPOSURE_MARGIN));
+        assert_eq!(cam.vts(), vts);
+    });
+    cam.bus_mut().set_logging(false);
+
+    let (_, allocs) = allocations(|| {
+        block_on(async {
+            let _ = clamp_ae_async(&mut cam, 40_000, 400).await;
+        });
+    });
+    assert_eq!(allocs, 0);
+}

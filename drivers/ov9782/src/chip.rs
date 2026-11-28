@@ -7,10 +7,10 @@
 //! says so at the row concerned.
 
 #[cfg(feature = "async")]
-use lemnos_contract_camera_sensor::AsyncCameraControl;
+use lemnos_contract_camera_sensor::{AsyncBudgetCappedExposure, AsyncCameraControl};
 use lemnos_contract_camera_sensor::{
-    BayerOrder, CameraControl, EmbeddedData, GainLaw, GainRange, LinkConfig, Mode, Rect,
-    SensorInfo, fps_milli_of,
+    BayerOrder, BudgetCappedExposure, CameraControl, EmbeddedData, GainLaw, GainRange, LinkConfig,
+    Mode, Rect, SensorInfo, fps_milli_of,
 };
 use lemnos_core::{Result, Status, status_of};
 use lemnos_hal::ErrorKind;
@@ -1408,6 +1408,24 @@ impl<B: I2c> CameraControl for Ov9782I2c<B> {
     }
 }
 
+impl<B: I2c> BudgetCappedExposure for Ov9782I2c<B> {
+    fn frame_period_us(&self) -> Option<u32> {
+        Ov9782I2c::frame_period_us(self)
+    }
+
+    fn max_exposure_us(&self, vblank_guard_us: u32) -> Option<u32> {
+        Ov9782I2c::max_exposure_us(self, vblank_guard_us)
+    }
+
+    fn set_budget_capped_exposure_us(
+        &mut self,
+        desired_us: u32,
+        vblank_guard_us: u32,
+    ) -> Result<u32> {
+        Ov9782I2c::set_budget_capped_exposure_us(self, desired_us, vblank_guard_us)
+    }
+}
+
 #[cfg(feature = "async")]
 impl<B: lemnos_hal::asynch::i2c::I2c> AsyncCameraControl for Ov9782I2c<B> {
     async fn stream_on_async(&mut self) -> Result<()> {
@@ -1438,5 +1456,24 @@ impl<B: lemnos_hal::asynch::i2c::I2c> AsyncCameraControl for Ov9782I2c<B> {
 
     async fn set_vflip_async(&mut self, flip: bool) -> Result<()> {
         Ov9782I2c::set_vflip_async(self, flip).await
+    }
+}
+
+#[cfg(feature = "async")]
+impl<B: lemnos_hal::asynch::i2c::I2c> AsyncBudgetCappedExposure for Ov9782I2c<B> {
+    fn frame_period_us(&self) -> Option<u32> {
+        Ov9782I2c::frame_period_us(self)
+    }
+
+    fn max_exposure_us(&self, vblank_guard_us: u32) -> Option<u32> {
+        Ov9782I2c::max_exposure_us(self, vblank_guard_us)
+    }
+
+    async fn set_budget_capped_exposure_us_async(
+        &mut self,
+        desired_us: u32,
+        vblank_guard_us: u32,
+    ) -> Result<u32> {
+        Ov9782I2c::set_budget_capped_exposure_us_async(self, desired_us, vblank_guard_us).await
     }
 }

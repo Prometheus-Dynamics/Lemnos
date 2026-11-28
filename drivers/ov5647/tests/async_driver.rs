@@ -158,3 +158,46 @@ fn async_hd720p_budget_capped_exposure_preserves_vts_and_allocates_nothing() {
     });
     assert_eq!(allocs, 0);
 }
+
+#[test]
+fn generic_async_budget_capped_exposure_trait_clamps_and_allocates_nothing() {
+    use lemnos_driver_ov5647::{
+        AsyncBudgetCappedExposure, AsyncCameraControl, VBLANK_MIN, VTS_720P_50HZ,
+    };
+
+    async fn clamp_ae_async<C: AsyncCameraControl + AsyncBudgetCappedExposure>(
+        cam: &mut C,
+        desired_us: u32,
+        guard_us: u32,
+    ) -> (u32, u32, u32) {
+        let frame_us = cam.frame_period_us().unwrap();
+        let max_us = cam.max_exposure_us(guard_us).unwrap();
+        let lines = cam
+            .set_budget_capped_exposure_us_async(desired_us, guard_us)
+            .await
+            .unwrap();
+        (frame_us, max_us, lines)
+    }
+
+    let bus = mock_ov5647();
+    let mut cam = Ov5647::new(bus.clone(), SensorConfig::default()).unwrap();
+    let mut delay = MockDelay::new();
+    block_on(async {
+        cam.configure_mode_async(Mode::Hd720pRaw8, &mut delay)
+            .await
+            .unwrap();
+        cam.set_vts_async(VTS_720P_50HZ).await.unwrap();
+        let (frame_us, max_us, lines) = clamp_ae_async(&mut cam, 100_000, 1_000).await;
+        assert!(max_us <= frame_us - 1_000);
+        assert!(lines <= u32::from(VTS_720P_50HZ - VBLANK_MIN));
+        assert_eq!(cam.vts(), VTS_720P_50HZ);
+    });
+    bus.set_logging(false);
+
+    let (_, allocs) = allocations(|| {
+        block_on(async {
+            let _ = clamp_ae_async(&mut cam, 100_000, 1_000).await;
+        });
+    });
+    assert_eq!(allocs, 0);
+}

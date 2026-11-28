@@ -10,7 +10,7 @@ workspace = true
 
 [features]
 default = []
-# Async camera control trait (`AsyncCameraControl`).
+# Async camera control traits (`AsyncCameraControl`, `AsyncBudgetCappedExposure`).
 async = []
 
 [dependencies]

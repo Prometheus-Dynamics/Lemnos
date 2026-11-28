@@ -271,3 +271,90 @@ fn async_budget_capped_exposure_enforces_headroom_and_allocates_nothing() {
         "async OV9782 set_budget_capped_exposure_us_async allocated"
     );
 }
+
+#[test]
+fn generic_budget_capped_exposure_trait_clamps_and_allocates_nothing() {
+    use lemnos_driver_ov9782::chip::exposure_max;
+    use lemnos_driver_ov9782::{BudgetCappedExposure, CameraControl};
+
+    fn clamp_ae<C: CameraControl + BudgetCappedExposure>(
+        cam: &mut C,
+        desired_us: u32,
+        guard_us: u32,
+    ) -> (u32, u32, u32) {
+        let frame_us = cam.frame_period_us().unwrap();
+        let max_us = cam.max_exposure_us(guard_us).unwrap();
+        let raw = cam
+            .set_budget_capped_exposure_us(desired_us, guard_us)
+            .unwrap();
+        (frame_us, max_us, raw)
+    }
+
+    let bus = mock_ov9782();
+    let mut cam = Ov9782I2c::new(bus.clone(), DEFAULT_ADDRESS, true).unwrap();
+    assert_eq!(BudgetCappedExposure::frame_period_us(&cam), None);
+    assert_eq!(BudgetCappedExposure::max_exposure_us(&cam, 500), None);
+    assert_eq!(
+        BudgetCappedExposure::set_budget_capped_exposure_us(&mut cam, 5_000, 500),
+        Err(Status::FAILED_PRECONDITION)
+    );
+
+    let mode = cam.configure_mode(0).unwrap();
+    let min_vts = mode.frame_length_min();
+    cam.set_frame_length(min_vts).unwrap();
+
+    let (frame_us, max_us, raw) = clamp_ae(&mut cam, 50_000, 500);
+    assert!(max_us <= frame_us - 500);
+    assert!(raw <= exposure_max(min_vts));
+    assert!(mode.raw_to_exposure_us(raw, true) <= frame_us - 500);
+
+    bus.set_logging(false);
+    let (_, allocs) = allocations(|| {
+        let _ = clamp_ae(&mut cam, 50_000, 500);
+    });
+    assert_eq!(allocs, 0);
+}
+
+#[cfg(feature = "async")]
+#[test]
+fn generic_async_budget_capped_exposure_trait_clamps_and_allocates_nothing() {
+    use lemnos_driver_ov9782::chip::exposure_max;
+    use lemnos_driver_ov9782::{AsyncBudgetCappedExposure, AsyncCameraControl};
+    use lemnos_hal::mock::block_on;
+
+    async fn clamp_ae_async<C: AsyncCameraControl + AsyncBudgetCappedExposure>(
+        cam: &mut C,
+        desired_us: u32,
+        guard_us: u32,
+    ) -> (u32, u32, u32) {
+        let frame_us = cam.frame_period_us().unwrap();
+        let max_us = cam.max_exposure_us(guard_us).unwrap();
+        let raw = cam
+            .set_budget_capped_exposure_us_async(desired_us, guard_us)
+            .await
+            .unwrap();
+        (frame_us, max_us, raw)
+    }
+
+    let bus = mock_ov9782().with_pending_polls(1);
+    let mut cam = Ov9782I2c::new(bus.clone(), DEFAULT_ADDRESS, false).unwrap();
+
+    block_on(async {
+        let mode = cam.configure_mode_async(4).await.unwrap();
+        let min_vts = mode.frame_length_min();
+        cam.set_frame_length_async(min_vts).await.unwrap();
+
+        let (frame_us, max_us, raw) = clamp_ae_async(&mut cam, 50_000, 400).await;
+        assert!(max_us <= frame_us - 400);
+        assert!(raw <= exposure_max(min_vts));
+        assert!(mode.raw_to_exposure_us(raw, false) <= frame_us - 400);
+    });
+
+    bus.set_logging(false);
+    let (_, allocs) = allocations(|| {
+        block_on(async {
+            let _ = clamp_ae_async(&mut cam, 50_000, 400).await;
+        });
+    });
+    assert_eq!(allocs, 0);
+}

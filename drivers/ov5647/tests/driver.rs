@@ -544,3 +544,44 @@ fn hd720p_vts_presets_and_budget_capped_exposure_protect_fps() {
     });
     assert_eq!(allocs, 0);
 }
+
+#[test]
+fn generic_budget_capped_exposure_trait_clamps_and_allocates_nothing() {
+    use lemnos_driver_ov5647::{BudgetCappedExposure, CameraControl, VBLANK_MIN, VTS_720P_50HZ};
+
+    fn clamp_ae<C: CameraControl + BudgetCappedExposure>(
+        cam: &mut C,
+        desired_us: u32,
+        guard_us: u32,
+    ) -> (u32, u32, u32) {
+        let frame_us = cam.frame_period_us().unwrap();
+        let max_us = cam.max_exposure_us(guard_us).unwrap();
+        let lines = cam
+            .set_budget_capped_exposure_us(desired_us, guard_us)
+            .unwrap();
+        (frame_us, max_us, lines)
+    }
+
+    let bus = mock_sensor(DEFAULT_ADDRESS);
+    let mut cam = Ov5647::new(bus.clone(), SensorConfig::default()).unwrap();
+    let mut delay = MockDelay::new();
+    assert_eq!(BudgetCappedExposure::frame_period_us(&cam), None);
+    assert_eq!(BudgetCappedExposure::max_exposure_us(&cam, 1_000), None);
+    assert_eq!(
+        BudgetCappedExposure::set_budget_capped_exposure_us(&mut cam, 10_000, 1_000),
+        Err(Status::INVALID_ARGUMENT)
+    );
+
+    cam.configure_mode(Mode::Hd720pRaw8, &mut delay).unwrap();
+    cam.set_vts(VTS_720P_50HZ).unwrap();
+    let (frame_us, max_us, lines) = clamp_ae(&mut cam, 100_000, 1_000);
+    assert!(max_us <= frame_us - 1_000);
+    assert!(lines <= u32::from(VTS_720P_50HZ - VBLANK_MIN));
+    assert_eq!(cam.vts(), VTS_720P_50HZ);
+
+    bus.set_logging(false);
+    let (_, allocs) = allocations(|| {
+        let _ = clamp_ae(&mut cam, 100_000, 1_000);
+    });
+    assert_eq!(allocs, 0);
+}
