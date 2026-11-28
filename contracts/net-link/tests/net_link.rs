@@ -21,22 +21,25 @@ use lemnos_contract_net_link::{
     MDNS_DEFAULT_REFRESH_INTERVAL_MS, MDNS_DEFAULT_TTL_SECS, MDNS_HEADER_LEN,
     MDNS_MAX_KNOWN_ANSWERS, MDNS_MULTICAST_IPV4, MDNS_PEER_MAX_HOST_LEN,
     MDNS_PEER_MAX_TXT_SUMMARY_LEN, MDNS_PORT, MDNS_QUERY_BASE_INTERVAL_MS,
-    MDNS_QUERY_MAX_INTERVAL_MS, MacAddr, MdnsAnnouncePhase, MdnsAnnounceScheduler, MdnsPeer,
-    MdnsPeerCache, MdnsQueryScheduler, MdnsServiceConfig, MdnsTxKind, NetLink, NetLinkSnapshot,
-    NtpTimestamp, PING_ECHO_FRAME_LEN, PeerCacheEvent, PingInflightEntry, PingReply, PingStats,
-    ResponderAction, Result, SNTP_FRAME_LEN, SNTP_MAX_STRATUM, SNTP_MIN_STRATUM, SNTP_PACKET_LEN,
-    SNTP_PORT, SYSLOG_MAX_FRAME_LEN, SYSLOG_MAX_PAYLOAD_LEN, SYSLOG_UDP_PORT, SntpClientStats,
-    SntpClockClient, SntpClockSample, SntpPacket, SntpPendingRequest, SntpSample,
-    StaticLinkResponder, Status, SyslogEmitterStats, SyslogFacility, SyslogFormat,
-    SyslogRateLimiter, SyslogSeverity, TELEMETRY_SEQ_HEADER_LEN, TELEMETRY_SEQ_VERSION,
-    TELEMETRY_UDP_MAX_FRAME_LEN, TELEMETRY_UDP_MAX_PAYLOAD_LEN, TelemetryRateLimiter,
-    TelemetryRxPacket, TelemetryRxStats, TelemetrySeqOrder, TelemetryStreamState, UdpFrameParams,
-    UdpSyslogEmitter, UdpTelemetryEmitter, UdpTelemetryHeader, UdpTelemetryReceiver,
-    UdpTelemetrySeq, UdpTelemetryStats, UsbNcmAutoLink, UsbNcmIdentity, build_arp_request_frame,
-    build_eth_arp_frame, build_eth_ipv4_packet, build_eth_ipv4_udp, build_mdns_announcement,
-    build_mdns_goodbye, build_mdns_ptr_query, build_syslog_frame, build_syslog_frame_with_format,
-    build_udp_datagram_frame, build_udp_datagram_frame_with_id, crc32c, crc32c_update,
-    encode_syslog_payload, handle_arp_for_ipv4, handle_dhcpv4_request, handle_icmpv4_echo_request,
+    MDNS_QUERY_MAX_INTERVAL_MS, METRIC_ARP_NEIGHBORS, METRIC_DISCOVERY_PEERS, METRIC_LINK_FLAPS,
+    METRIC_LINK_HEALTH_PERMILLE, MacAddr, MdnsAnnouncePhase, MdnsAnnounceScheduler, MdnsPeer,
+    MdnsPeerCache, MdnsQueryScheduler, MdnsServiceConfig, MdnsTxKind,
+    NET_HEALTH_DEGRADED_THRESHOLD_PERMILLE, NET_HEALTH_MAX_PERMILLE, NetLink, NetLinkSnapshot,
+    NetStackDiagnostics, NtpTimestamp, PING_ECHO_FRAME_LEN, PeerCacheEvent, PingInflightEntry,
+    PingReply, PingStats, ResponderAction, Result, SNTP_FRAME_LEN, SNTP_MAX_STRATUM,
+    SNTP_MIN_STRATUM, SNTP_PACKET_LEN, SNTP_PORT, SYSLOG_MAX_FRAME_LEN, SYSLOG_MAX_PAYLOAD_LEN,
+    SYSLOG_UDP_PORT, SntpClientStats, SntpClockClient, SntpClockSample, SntpPacket,
+    SntpPendingRequest, SntpSample, StaticLinkResponder, Status, SyslogEmitterStats,
+    SyslogFacility, SyslogFormat, SyslogRateLimiter, SyslogSeverity, TELEMETRY_SEQ_HEADER_LEN,
+    TELEMETRY_SEQ_VERSION, TELEMETRY_UDP_MAX_FRAME_LEN, TELEMETRY_UDP_MAX_PAYLOAD_LEN,
+    TelemetryRateLimiter, TelemetryRxPacket, TelemetryRxStats, TelemetrySeqOrder,
+    TelemetryStreamState, UdpFrameParams, UdpSyslogEmitter, UdpTelemetryEmitter,
+    UdpTelemetryHeader, UdpTelemetryReceiver, UdpTelemetrySeq, UdpTelemetryStats, UsbNcmAutoLink,
+    UsbNcmIdentity, build_arp_request_frame, build_eth_arp_frame, build_eth_ipv4_packet,
+    build_eth_ipv4_udp, build_mdns_announcement, build_mdns_goodbye, build_mdns_ptr_query,
+    build_syslog_frame, build_syslog_frame_with_format, build_udp_datagram_frame,
+    build_udp_datagram_frame_with_id, crc32c, crc32c_update, encode_syslog_payload,
+    handle_arp_for_ipv4, handle_dhcpv4_request, handle_icmpv4_echo_request,
     handle_icmpv4_echo_request_in_place, handle_mdns_query, handle_sntp_client_request,
     internet_checksum, is_ipv4_link_local, multicast_mac_for_ipv4, parse_eth_ipv4_udp,
     parse_sntp_server_reply, verify_internet_checksum,
@@ -3449,4 +3452,155 @@ fn steady_state_udp_telemetry_receiver_allocates_nothing() {
             max_body_len: b"sample-1-longer".len() as u16,
         }
     );
+}
+
+#[test]
+fn steady_state_net_stack_diagnostics_allocates_nothing() {
+    struct Outcome {
+        diag: NetStackDiagnostics,
+        total_errors: u32,
+        health_permille: u16,
+        device_health: DeviceHealth,
+    }
+
+    let mac_a = MacAddr::new([0x02, 0x11, 0x22, 0x33, 0x44, 0x31]);
+    let mac_b = MacAddr::new([0x02, 0x11, 0x22, 0x33, 0x44, 0x32]);
+    let ip_a = Ipv4Addr::new(10, 42, 15, 1);
+    let ip_b = Ipv4Addr::new(10, 42, 15, 2);
+
+    let mut reg: McuDeviceRegistry<4> = McuDeviceRegistry::new();
+    let mut mdns_buf = [0u8; 512];
+    let mut mdns_reply = [0u8; 512];
+    let mut sntp_req = [0u8; SNTP_FRAME_LEN];
+    let mut sntp_reply = [0u8; SNTP_FRAME_LEN];
+    let mut t_buf0 = [0u8; TELEMETRY_UDP_MAX_FRAME_LEN];
+    let mut t_buf2 = [0u8; TELEMETRY_UDP_MAX_FRAME_LEN];
+    let mut t_scratch = [0u8; TELEMETRY_UDP_MAX_FRAME_LEN];
+    let mut syslog_buf = [0u8; SYSLOG_MAX_FRAME_LEN];
+
+    let (res, allocs) = allocations(|| -> Result<Outcome> {
+        reg.register(
+            DeviceDescriptor::new("eth0", DeviceClass::NetworkPhy, "ip101").with_bus_label("rmii0"),
+        )?;
+
+        let mut link = LinkFlapStats::new();
+        link.record_state(true, 100);
+        link.record_state(false, 200);
+        link.record_state(true, 300);
+        link.record_tx(128);
+        link.record_rx(64);
+        link.record_rx_error();
+
+        let mut arp: ArpNeighborCache<4> = ArpNeighborCache::with_ttl_ms(10_000);
+        let _ = arp.upsert(ip_b, mac_b, 300, false);
+
+        let cfg_a =
+            MdnsServiceConfig::new("node-a", "_http._tcp", 80, Ipv4Addr::UNSPECIFIED).with_ttl(60);
+        let cfg_b = MdnsServiceConfig::new("node-b", "_http._tcp", 8080, Ipv4Addr::UNSPECIFIED)
+            .with_ttl(60);
+        let mut node_a = LanDiscoveryService::<4>::new(mac_a, cfg_a);
+        let mut node_b = LanDiscoveryService::<4>::new(mac_b, cfg_b);
+        node_a.on_ipv4_ready(ip_a, 300);
+        node_b.on_ipv4_ready(ip_b, 300);
+        let Some((DiscoveryTxKind::Announcement, mdns_len)) = node_b.poll_tx(300, &mut mdns_buf)
+        else {
+            return Err(Status::INVALID_ARGUMENT);
+        };
+        let _ = node_a.handle_ethernet_frame(&mdns_buf[..mdns_len], 300, &mut mdns_reply);
+
+        let mut sntp = SntpClockClient::new();
+        let mut responder = StaticLinkResponder::new(mac_b, ip_b).with_sntp(2, *b"LOCL");
+        let t1 = 1_764_315_142_000_000u64;
+        let req_len =
+            sntp.build_sntp_request_frame(mac_a, mac_b, ip_a, ip_b, t1, 1_000, &mut sntp_req)?;
+        let ResponderAction::Reply(reply_len) =
+            responder.handle_ethernet_frame(&sntp_req[..req_len], t1 + 1_200, &mut sntp_reply)
+        else {
+            return Err(Status::INVALID_ARGUMENT);
+        };
+        let _ = sntp
+            .ingest_ethernet_frame(&sntp_reply[..reply_len], t1 + 400, 1_400)
+            .ok_or(Status::INVALID_ARGUMENT)?;
+
+        let mut telem_tx = UdpTelemetryEmitter::new(mac_a, mac_b, ip_a, ip_b, 49_200, 5_900)
+            .with_seq(2)
+            .with_rate_limiter(TelemetryRateLimiter::new(2, 100));
+        let mut telem_rx: UdpTelemetryReceiver<4> =
+            UdpTelemetryReceiver::new(5_900).with_local_ip(ip_b);
+        let n0 = telem_tx.emit(10_000, b"a", 100, &mut t_buf0)?;
+        let _ = telem_tx.emit(20_000, b"drop-1", 100, &mut t_scratch)?;
+        let _ = telem_tx.emit(25_000, b"busy", 100, &mut t_scratch);
+        let n2 = telem_tx.emit(30_000, b"c", 200, &mut t_buf2)?;
+        let _ = telem_rx
+            .ingest_ethernet_frame(&t_buf0[..n0])
+            .ok_or(Status::INVALID_ARGUMENT)?;
+        let _ = telem_rx
+            .ingest_ethernet_frame(&t_buf2[..n2])
+            .ok_or(Status::INVALID_ARGUMENT)?;
+
+        let mut syslog = UdpSyslogEmitter::new(mac_a, mac_b, ip_a, ip_b, "node-a", "net")
+            .with_rate_limiter(SyslogRateLimiter::new(1, 250));
+        let _ = syslog
+            .emit(SyslogSeverity::Informational, "ready", 100, &mut syslog_buf)
+            .ok_or(Status::INVALID_ARGUMENT)?;
+        let _ = syslog.emit(
+            SyslogSeverity::Warning,
+            "rate-limited",
+            100,
+            &mut syslog_buf,
+        );
+
+        let mut diag = NetStackDiagnostics::zero().with_link(link);
+        diag.capture_arp(&arp, 350);
+        diag.capture_discovery(&node_a, 350);
+        diag.capture_sntp(&sntp);
+        diag.capture_telemetry_tx(&telem_tx);
+        diag.capture_telemetry_rx(&telem_rx);
+        diag.capture_syslog(&syslog);
+
+        let total_errors = diag.total_error_events();
+        let health_permille = diag.link_health_permille();
+        let device_health = diag.device_health();
+        diag.sync_to_registry("eth0", &mut reg)?;
+
+        Ok(Outcome {
+            diag,
+            total_errors,
+            health_permille,
+            device_health,
+        })
+    });
+
+    let out = res.unwrap();
+    assert_eq!(
+        allocs, 0,
+        "NetStackDiagnostics steady-state paths must allocate nothing"
+    );
+    assert!(out.diag.link.link_up);
+    assert_eq!(out.diag.link.up_transitions, 2);
+    assert_eq!(out.diag.link.down_transitions, 1);
+    assert_eq!(out.diag.arp_neighbors, 1);
+    assert_eq!(out.diag.discovery_peers, 1);
+    assert_eq!(out.diag.sntp.sent, 1);
+    assert_eq!(out.diag.sntp.received, 1);
+    assert_eq!(out.diag.telemetry_tx.emitted, 3);
+    assert_eq!(out.diag.telemetry_tx.rate_limited, 1);
+    assert_eq!(out.diag.telemetry_rx.received, 2);
+    assert_eq!(out.diag.telemetry_rx.lost_packets, 1);
+    assert_eq!(out.diag.syslog.emitted, 1);
+    assert_eq!(out.diag.syslog.rate_limited, 1);
+    assert_eq!(out.total_errors, 4);
+    assert_eq!(out.health_permille, 764);
+    assert!(out.health_permille <= NET_HEALTH_MAX_PERMILLE);
+    assert!(out.health_permille >= NET_HEALTH_DEGRADED_THRESHOLD_PERMILLE);
+    assert_eq!(out.device_health, DeviceHealth::Healthy);
+
+    let entry = reg.get("eth0").unwrap();
+    assert_eq!(entry.health(), DeviceHealth::Healthy);
+    assert_eq!(entry.metric(MetricKey::LinkUp), Some(1));
+    assert_eq!(entry.metric(MetricKey::ErrorCount), Some(4));
+    assert_eq!(entry.metric(METRIC_LINK_HEALTH_PERMILLE), Some(764));
+    assert_eq!(entry.metric(METRIC_LINK_FLAPS), Some(3));
+    assert_eq!(entry.metric(METRIC_ARP_NEIGHBORS), Some(1));
+    assert_eq!(entry.metric(METRIC_DISCOVERY_PEERS), Some(1));
 }

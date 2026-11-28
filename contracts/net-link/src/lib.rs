@@ -11,6 +11,7 @@
 pub mod arp_cache;
 pub mod auto_ip;
 pub mod dhcpv4_client;
+pub mod diagnostics;
 pub mod frame;
 pub mod icmp;
 pub mod icmp_ping;
@@ -37,6 +38,10 @@ pub use dhcpv4_client::{
     DHCPV4_CLIENT_MAX_DISCOVER_ATTEMPTS, DHCPV4_CLIENT_MAX_REQUEST_ATTEMPTS,
     DHCPV4_CLIENT_RETRY_BASE_MS, DHCPV4_CLIENT_RETRY_MAX_MS, Dhcpv4ClientState,
     Dhcpv4ClientStateMachine, Dhcpv4Lease,
+};
+pub use diagnostics::{
+    METRIC_ARP_NEIGHBORS, METRIC_DISCOVERY_PEERS, METRIC_LINK_FLAPS, METRIC_LINK_HEALTH_PERMILLE,
+    NET_HEALTH_DEGRADED_THRESHOLD_PERMILLE, NET_HEALTH_MAX_PERMILLE, NetStackDiagnostics,
 };
 pub use frame::{
     ETH_IPV4_UDP_HEADER_LEN, ETHERNET_HEADER_LEN, ETHERTYPE_IPV4, EthernetHeader, IP_PROTO_UDP,
