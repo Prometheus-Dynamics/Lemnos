@@ -4,14 +4,17 @@ use lemnos_contract_mcu_registry::{
 use lemnos_contract_net_link::{
     ARP_PACKET_LEN, ArpAction, ArpOpcode, ArpPacket, DEFAULT_HOSTNAME_PREFIX, DHCPV4_HEADER_LEN,
     DHCPV4_MAGIC_COOKIE, DHCPV4_MIN_REPLY_LEN, DNS_CLASS_IN, DNS_TYPE_A, DNS_TYPE_PTR,
-    Dhcpv4MessageType, Dhcpv4OfferConfig, Dhcpv4ReplyInfo, ICMPV4_HEADER_LEN,
-    ICMPV4_TYPE_ECHO_REPLY, ICMPV4_TYPE_ECHO_REQUEST, Icmpv4EchoInfo, Ipv4Addr, Ipv4Config,
+    Dhcpv4MessageType, Dhcpv4OfferConfig, Dhcpv4ReplyInfo, ETH_IPV4_UDP_HEADER_LEN,
+    ETHERNET_HEADER_LEN, ETHERTYPE_ARP, ETHERTYPE_IPV4, EthernetHeader, ICMPV4_HEADER_LEN,
+    ICMPV4_TYPE_ECHO_REPLY, ICMPV4_TYPE_ECHO_REQUEST, IP_PROTO_ICMPV4, IP_PROTO_UDP,
+    IPV4_DEFAULT_TTL, IPV4_MIN_HEADER_LEN, Icmpv4EchoInfo, Ipv4Addr, Ipv4Config, Ipv4Header,
     LinkLocalFallback, LinkState, LinkTransport, MacAddr, MdnsServiceConfig, NetLink,
     NetLinkSnapshot, NtpTimestamp, Result, SNTP_PACKET_LEN, SntpPacket, SntpSample, Status,
-    UsbNcmIdentity, build_mdns_announcement, handle_arp_for_ipv4, handle_dhcpv4_request,
+    UdpFrameParams, UsbNcmIdentity, build_eth_arp_frame, build_eth_ipv4_packet, build_eth_ipv4_udp,
+    build_mdns_announcement, handle_arp_for_ipv4, handle_dhcpv4_request,
     handle_icmpv4_echo_request, handle_icmpv4_echo_request_in_place, handle_mdns_query,
-    handle_sntp_client_request, internet_checksum, is_ipv4_link_local, parse_sntp_server_reply,
-    verify_internet_checksum,
+    handle_sntp_client_request, internet_checksum, is_ipv4_link_local, multicast_mac_for_ipv4,
+    parse_eth_ipv4_udp, parse_sntp_server_reply, verify_internet_checksum,
 };
 use lemnos_measure::test_alloc::{Counting, allocations};
 
@@ -418,4 +421,94 @@ fn steady_state_sntp_and_icmp_allocate_nothing() {
     assert_eq!(icmp_reply_buf[0], ICMPV4_TYPE_ECHO_REPLY);
     assert_eq!(&icmp_reply_buf[..icmp_len], &icmp_in_place_buf[..icmp_len]);
     assert_eq!(&icmp_reply_buf[ICMPV4_HEADER_LEN..icmp_len], b"ping!");
+}
+
+#[test]
+fn steady_state_raw_eth_ipv4_udp_framing_allocates_nothing() {
+    let src_mac = MacAddr::new([0x02, 0x11, 0x22, 0x33, 0x44, 0x55]);
+    let dst_mac = MacAddr::new([0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE]);
+    let src_ip = Ipv4Addr::new(10, 42, 7, 1);
+    let dst_ip = Ipv4Addr::new(10, 42, 7, 2);
+    let mcast_ip = Ipv4Addr::new(224, 0, 0, 251);
+
+    let mut udp_frame = [0u8; 128];
+    let mut arp_frame = [0u8; 64];
+    let mut icmp_payload = [0u8; 16];
+    let icmp_len = ICMPV4_HEADER_LEN + 4;
+    icmp_payload[0] = ICMPV4_TYPE_ECHO_REQUEST;
+    icmp_payload[4..6].copy_from_slice(&0x2468u16.to_be_bytes());
+    icmp_payload[6..8].copy_from_slice(&0x0003u16.to_be_bytes());
+    icmp_payload[ICMPV4_HEADER_LEN..icmp_len].copy_from_slice(b"echo");
+    let icmp_csum = internet_checksum(&icmp_payload[..icmp_len]).to_be_bytes();
+    icmp_payload[2] = icmp_csum[0];
+    icmp_payload[3] = icmp_csum[1];
+    let mut icmp_frame = [0u8; 128];
+
+    let (res, allocs) = allocations(|| -> Result<(usize, usize, usize, usize, MacAddr)> {
+        let mut params = UdpFrameParams::new(src_mac, dst_mac, src_ip, dst_ip, 5353, 5353);
+        params.identification = 0x1234;
+        let udp_frame_len = build_eth_ipv4_udp(&params, b"hello-udp", &mut udp_frame)?;
+        let parsed = parse_eth_ipv4_udp(&udp_frame[..udp_frame_len])?;
+        if parsed.eth.ethertype != ETHERTYPE_IPV4
+            || parsed.ipv4.protocol != IP_PROTO_UDP
+            || parsed.payload != b"hello-udp"
+        {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+        let parsed_payload_len = parsed.payload.len();
+
+        let arp = ArpPacket::probe(src_mac, src_ip);
+        let arp_frame_len = build_eth_arp_frame(src_mac, MacAddr::BROADCAST, &arp, &mut arp_frame)?;
+        let (arp_eth, arp_body) = EthernetHeader::parse(&arp_frame[..arp_frame_len])?;
+        if arp_eth.ethertype != ETHERTYPE_ARP || ArpPacket::parse(arp_body)? != arp {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+
+        let icmp_frame_len = build_eth_ipv4_packet(
+            src_mac,
+            dst_mac,
+            src_ip,
+            dst_ip,
+            IP_PROTO_ICMPV4,
+            IPV4_DEFAULT_TTL,
+            0x5678,
+            &icmp_payload[..icmp_len],
+            &mut icmp_frame,
+        )?;
+        let (icmp_eth, icmp_ip_bytes) = EthernetHeader::parse(&icmp_frame[..icmp_frame_len])?;
+        let (icmp_ipv4, icmp_inner) = Ipv4Header::parse(icmp_ip_bytes)?;
+        if icmp_eth.ethertype != ETHERTYPE_IPV4
+            || icmp_ipv4.protocol != IP_PROTO_ICMPV4
+            || icmp_inner != &icmp_payload[..icmp_len]
+        {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+
+        let mcast_mac = multicast_mac_for_ipv4(mcast_ip).ok_or(Status::INVALID_ARGUMENT)?;
+        Ok((
+            udp_frame_len,
+            parsed_payload_len,
+            arp_frame_len,
+            icmp_frame_len,
+            mcast_mac,
+        ))
+    });
+
+    let (udp_frame_len, parsed_payload_len, arp_frame_len, icmp_frame_len, mcast_mac) =
+        res.unwrap();
+    assert_eq!(
+        allocs, 0,
+        "raw Ethernet/IPv4/UDP/ARP framing steady-state paths must allocate nothing"
+    );
+    assert_eq!(udp_frame_len, ETH_IPV4_UDP_HEADER_LEN + 9);
+    assert_eq!(parsed_payload_len, 9);
+    assert_eq!(arp_frame_len, ETHERNET_HEADER_LEN + ARP_PACKET_LEN);
+    assert_eq!(
+        icmp_frame_len,
+        ETHERNET_HEADER_LEN + IPV4_MIN_HEADER_LEN + icmp_len
+    );
+    assert_eq!(
+        mcast_mac,
+        MacAddr::new([0x01, 0x00, 0x5E, 0x00, 0x00, 0xFB])
+    );
 }

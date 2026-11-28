@@ -8,11 +8,18 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod frame;
 pub mod icmp;
 pub mod link_local;
 pub mod mdns;
 pub mod sntp;
 
+pub use frame::{
+    ETH_IPV4_UDP_HEADER_LEN, ETHERNET_HEADER_LEN, ETHERTYPE_IPV4, EthernetHeader, IP_PROTO_UDP,
+    IPV4_DEFAULT_TTL, IPV4_MIN_HEADER_LEN, Ipv4Header, ParsedUdpFrame, UDP_HEADER_LEN,
+    UdpFrameParams, UdpHeader, build_eth_arp_frame, build_eth_ipv4_packet, build_eth_ipv4_udp,
+    encode_udp_ipv4, ipv4_udp_checksum, multicast_mac_for_ipv4, parse_eth_ipv4_udp, parse_udp_ipv4,
+};
 pub use icmp::{
     ICMPV4_HEADER_LEN, ICMPV4_TYPE_ECHO_REPLY, ICMPV4_TYPE_ECHO_REQUEST, IP_PROTO_ICMPV4,
     Icmpv4EchoInfo, handle_icmpv4_echo_request, handle_icmpv4_echo_request_in_place,
