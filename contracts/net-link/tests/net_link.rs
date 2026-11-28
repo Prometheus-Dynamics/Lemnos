@@ -2,37 +2,39 @@ use lemnos_contract_mcu_registry::{
     DeviceClass, DeviceDescriptor, DeviceHealth, McuDeviceRegistry, MetricKey,
 };
 use lemnos_contract_net_link::{
-    ARP_FRAME_LEN, ARP_PACKET_LEN, AclAction, AclDecision, AclProto, AclRule, AclStats, ArpAction,
-    ArpCacheEvent, ArpNeighborCache, ArpNeighborEntry, ArpOpcode, ArpPacket, AutoIpManager,
-    AutoIpMode, BeaconRxStats, BeaconTarget, BeaconTxStats, DEFAULT_ACL_MAX_ALLOWED_PORTS,
-    DEFAULT_ACL_MAX_RULES, DEFAULT_ARP_CACHE_MAX_ENTRIES, DEFAULT_ARP_CACHE_TTL_MS,
-    DEFAULT_BEACON_INTERVAL_MS, DEFAULT_BEACON_TTL, DEFAULT_DNS_CACHE_MAX_ENTRIES,
-    DEFAULT_DNS_CLIENT_PORT, DEFAULT_DNS_TIMEOUT_MS, DEFAULT_HOSTNAME_PREFIX,
-    DEFAULT_IGMP_MAX_GROUPS, DEFAULT_IGMP_UNSOLICITED_DELAY_MS, DEFAULT_LAN_STACK_MAX_PEERS,
-    DEFAULT_LLDP_MAX_NEIGHBORS, DEFAULT_LLDP_TTL_SECS, DEFAULT_LLDP_TX_INTERVAL_MS,
-    DEFAULT_PING_MAX_INFLIGHT, DEFAULT_PING_PAYLOAD_LEN, DEFAULT_PING_TIMEOUT_US,
-    DEFAULT_SNTP_CLIENT_PORT, DEFAULT_SNTP_TIMEOUT_US, DEFAULT_SYSLOG_BURST,
-    DEFAULT_SYSLOG_REFILL_INTERVAL_MS, DEFAULT_SYSLOG_SRC_PORT, DEFAULT_TELEMETRY_BURST,
-    DEFAULT_TELEMETRY_REFILL_INTERVAL_MS, DEFAULT_TELEMETRY_RX_MAX_STREAMS,
-    DHCPV4_CLIENT_MAX_DISCOVER_ATTEMPTS, DHCPV4_CLIENT_PORT, DHCPV4_HEADER_LEN,
-    DHCPV4_MAGIC_COOKIE, DHCPV4_MIN_REPLY_LEN, DHCPV4_SERVER_PORT, DNS_CACHE_MAX_HOST_LEN,
-    DNS_CACHE_MAX_TTL_SECS, DNS_CLASS_IN, DNS_HEADER_LEN, DNS_MAX_QUERY_FRAME_LEN, DNS_TYPE_A,
-    DNS_TYPE_PTR, DNS_UDP_PORT, Dhcpv4ClientState, Dhcpv4ClientStateMachine, Dhcpv4Lease,
-    Dhcpv4MessageType, Dhcpv4OfferConfig, Dhcpv4ReplyInfo, DiscoveryRxEvent, DiscoveryTxKind,
-    DnsAQueryClient, DnsARecord, DnsCache, DnsCacheEntry, DnsCacheStats, DnsClientStats,
-    ETH_IPV4_UDP_HEADER_LEN, ETHERNET_HEADER_LEN, ETHERTYPE_ARP, ETHERTYPE_IPV4, ETHERTYPE_LLDP,
-    ETHERTYPE_WOL, EthernetHeader, HostLeaseState, ICMPV4_HEADER_LEN, ICMPV4_TYPE_ECHO_REPLY,
-    ICMPV4_TYPE_ECHO_REQUEST, IGMP_ALL_ROUTERS_GROUP, IGMP_ALL_SYSTEMS_GROUP, IGMP_FRAME_LEN,
-    IGMP_IPV4_HEADER_LEN, IGMP_MSG_LEAVE, IGMP_MSG_QUERY, IGMP_MSG_V2_REPORT, IGMP_PACKET_LEN,
-    IP_PROTO_ICMPV4, IP_PROTO_IGMP, IP_PROTO_TCP, IP_PROTO_UDP, IPV4_DEFAULT_TTL,
-    IPV4_MIN_HEADER_LEN, IPV4_ROUTER_ALERT_OPTION, IcmpPingClient, Icmpv4EchoInfo, IgmpRxEvent,
-    IgmpStats, IgmpV2Client, IgmpV2Message, Ipv4Addr, Ipv4Cidr, Ipv4Config, Ipv4Header,
-    LLDP_CHASSIS_SUBTYPE_MAC, LLDP_MAX_STR_LEN, LLDP_MIN_FRAME_LEN, LLDP_NEAREST_BRIDGE_MAC,
-    LLDP_PORT_SUBTYPE_IF_NAME, LanDiscoveryService, LanServiceStack, LanStackAction, LinkFlapStats,
-    LinkLocalFallback, LinkLocalState, LinkLocalStateMachine, LinkState, LinkTransport,
-    LldpAdvertiser, LldpNeighbor, LldpNeighborEvent, LldpNeighborStats, LldpNeighborTable,
-    LldpStats, MDNS_ANNOUNCE_BURST_INTERVALS_MS, MDNS_ANNOUNCE_INITIAL_DELAY_MS, MDNS_CLASS_QU_BIT,
-    MDNS_DEFAULT_REFRESH_INTERVAL_MS, MDNS_DEFAULT_TTL_SECS, MDNS_HEADER_LEN,
+    ACD_ANNOUNCE_INTERVAL_MS, ACD_ANNOUNCE_NUM, ACD_ANNOUNCE_WAIT_MS, ACD_DEFEND_INTERVAL_MS,
+    ACD_FRAME_LEN, ACD_PROBE_INTERVAL_MS, ACD_PROBE_NUM, ACD_PROBE_WAIT_MS, ARP_FRAME_LEN,
+    ARP_PACKET_LEN, AcdDefensePolicy, AcdMonitor, AcdRxEvent, AcdState, AcdStats, AclAction,
+    AclDecision, AclProto, AclRule, AclStats, ArpAction, ArpCacheEvent, ArpNeighborCache,
+    ArpNeighborEntry, ArpOpcode, ArpPacket, AutoIpManager, AutoIpMode, BeaconRxStats, BeaconTarget,
+    BeaconTxStats, DEFAULT_ACL_MAX_ALLOWED_PORTS, DEFAULT_ACL_MAX_RULES,
+    DEFAULT_ARP_CACHE_MAX_ENTRIES, DEFAULT_ARP_CACHE_TTL_MS, DEFAULT_BEACON_INTERVAL_MS,
+    DEFAULT_BEACON_TTL, DEFAULT_DNS_CACHE_MAX_ENTRIES, DEFAULT_DNS_CLIENT_PORT,
+    DEFAULT_DNS_TIMEOUT_MS, DEFAULT_HOSTNAME_PREFIX, DEFAULT_IGMP_MAX_GROUPS,
+    DEFAULT_IGMP_UNSOLICITED_DELAY_MS, DEFAULT_LAN_STACK_MAX_PEERS, DEFAULT_LLDP_MAX_NEIGHBORS,
+    DEFAULT_LLDP_TTL_SECS, DEFAULT_LLDP_TX_INTERVAL_MS, DEFAULT_PING_MAX_INFLIGHT,
+    DEFAULT_PING_PAYLOAD_LEN, DEFAULT_PING_TIMEOUT_US, DEFAULT_SNTP_CLIENT_PORT,
+    DEFAULT_SNTP_TIMEOUT_US, DEFAULT_SYSLOG_BURST, DEFAULT_SYSLOG_REFILL_INTERVAL_MS,
+    DEFAULT_SYSLOG_SRC_PORT, DEFAULT_TELEMETRY_BURST, DEFAULT_TELEMETRY_REFILL_INTERVAL_MS,
+    DEFAULT_TELEMETRY_RX_MAX_STREAMS, DHCPV4_CLIENT_MAX_DISCOVER_ATTEMPTS, DHCPV4_CLIENT_PORT,
+    DHCPV4_HEADER_LEN, DHCPV4_MAGIC_COOKIE, DHCPV4_MIN_REPLY_LEN, DHCPV4_SERVER_PORT,
+    DNS_CACHE_MAX_HOST_LEN, DNS_CACHE_MAX_TTL_SECS, DNS_CLASS_IN, DNS_HEADER_LEN,
+    DNS_MAX_QUERY_FRAME_LEN, DNS_TYPE_A, DNS_TYPE_PTR, DNS_UDP_PORT, Dhcpv4ClientState,
+    Dhcpv4ClientStateMachine, Dhcpv4Lease, Dhcpv4MessageType, Dhcpv4OfferConfig, Dhcpv4ReplyInfo,
+    DiscoveryRxEvent, DiscoveryTxKind, DnsAQueryClient, DnsARecord, DnsCache, DnsCacheEntry,
+    DnsCacheStats, DnsClientStats, ETH_IPV4_UDP_HEADER_LEN, ETHERNET_HEADER_LEN, ETHERTYPE_ARP,
+    ETHERTYPE_IPV4, ETHERTYPE_LLDP, ETHERTYPE_WOL, EthernetHeader, HostLeaseState,
+    ICMPV4_HEADER_LEN, ICMPV4_TYPE_ECHO_REPLY, ICMPV4_TYPE_ECHO_REQUEST, IGMP_ALL_ROUTERS_GROUP,
+    IGMP_ALL_SYSTEMS_GROUP, IGMP_FRAME_LEN, IGMP_IPV4_HEADER_LEN, IGMP_MSG_LEAVE, IGMP_MSG_QUERY,
+    IGMP_MSG_V2_REPORT, IGMP_PACKET_LEN, IP_PROTO_ICMPV4, IP_PROTO_IGMP, IP_PROTO_TCP,
+    IP_PROTO_UDP, IPV4_DEFAULT_TTL, IPV4_MIN_HEADER_LEN, IPV4_ROUTER_ALERT_OPTION, IcmpPingClient,
+    Icmpv4EchoInfo, IgmpRxEvent, IgmpStats, IgmpV2Client, IgmpV2Message, Ipv4Addr, Ipv4Cidr,
+    Ipv4Config, Ipv4Header, LLDP_CHASSIS_SUBTYPE_MAC, LLDP_MAX_STR_LEN, LLDP_MIN_FRAME_LEN,
+    LLDP_NEAREST_BRIDGE_MAC, LLDP_PORT_SUBTYPE_IF_NAME, LanDiscoveryService, LanServiceStack,
+    LanStackAction, LinkFlapStats, LinkLocalFallback, LinkLocalState, LinkLocalStateMachine,
+    LinkState, LinkTransport, LldpAdvertiser, LldpNeighbor, LldpNeighborEvent, LldpNeighborStats,
+    LldpNeighborTable, LldpStats, MDNS_ANNOUNCE_BURST_INTERVALS_MS, MDNS_ANNOUNCE_INITIAL_DELAY_MS,
+    MDNS_CLASS_QU_BIT, MDNS_DEFAULT_REFRESH_INTERVAL_MS, MDNS_DEFAULT_TTL_SECS, MDNS_HEADER_LEN,
     MDNS_MAX_KNOWN_ANSWERS, MDNS_MULTICAST_IPV4, MDNS_PEER_MAX_HOST_LEN,
     MDNS_PEER_MAX_TXT_SUMMARY_LEN, MDNS_PORT, MDNS_QUERY_BASE_INTERVAL_MS,
     MDNS_QUERY_MAX_INTERVAL_MS, METRIC_ARP_NEIGHBORS, METRIC_DISCOVERY_PEERS, METRIC_LINK_FLAPS,
@@ -54,13 +56,13 @@ use lemnos_contract_net_link::{
     WOL_L2_FRAME_LEN, WOL_L2_MAX_FRAME_LEN, WOL_MAC_REPETITIONS, WOL_MAGIC_LEN, WOL_SECUREON_LEN_4,
     WOL_SECUREON_LEN_6, WOL_SYNC_LEN, WOL_UDP_FRAME_LEN, WOL_UDP_MAX_FRAME_LEN, WOL_UDP_PORT,
     WolDetector, WolMagicPacket, WolPassword, WolStats, WolTransport, build_a_query_frame,
-    build_arp_request_frame, build_eth_arp_frame, build_eth_ipv4_packet, build_eth_ipv4_udp,
-    build_igmpv2_leave_frame, build_igmpv2_query_frame, build_igmpv2_report_frame,
-    build_lldp_frame, build_mdns_announcement, build_mdns_goodbye, build_mdns_ptr_query,
-    build_syslog_frame, build_syslog_frame_with_format, build_udp_beacon_frame,
-    build_udp_datagram_frame, build_udp_datagram_frame_with_id, build_wol_l2_frame,
-    build_wol_magic_payload, build_wol_udp_frame, crc32c, crc32c_update, encode_syslog_payload,
-    handle_arp_for_ipv4, handle_dhcpv4_request, handle_icmpv4_echo_request,
+    build_acd_announcement_frame, build_acd_probe_frame, build_arp_request_frame,
+    build_eth_arp_frame, build_eth_ipv4_packet, build_eth_ipv4_udp, build_igmpv2_leave_frame,
+    build_igmpv2_query_frame, build_igmpv2_report_frame, build_lldp_frame, build_mdns_announcement,
+    build_mdns_goodbye, build_mdns_ptr_query, build_syslog_frame, build_syslog_frame_with_format,
+    build_udp_beacon_frame, build_udp_datagram_frame, build_udp_datagram_frame_with_id,
+    build_wol_l2_frame, build_wol_magic_payload, build_wol_udp_frame, crc32c, crc32c_update,
+    encode_syslog_payload, handle_arp_for_ipv4, handle_dhcpv4_request, handle_icmpv4_echo_request,
     handle_icmpv4_echo_request_in_place, handle_mdns_query, handle_sntp_client_request,
     internet_checksum, ipv4_multicast_mac, is_ipv4_link_local, is_ipv4_multicast,
     is_joinable_multicast_group, is_link_local_ipv4, is_loopback_ipv4, is_private_or_link_local,
@@ -5961,4 +5963,224 @@ fn steady_state_wol_and_lan_stack_allocate_nothing() {
     );
     assert_eq!(out.stack_acl_stats.allowed, 3);
     assert_eq!(out.stack_acl_stats.denied_ip, 1);
+}
+
+#[test]
+fn steady_state_acd_and_lan_stack_allocate_nothing() {
+    let dev_mac = MacAddr::new([0x02, 0x11, 0x22, 0x33, 0x44, 0x55]);
+    let server_mac = MacAddr::new([0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0x01]);
+    let peer_mac = MacAddr::new([0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0x02]);
+    let server_ip = Ipv4Addr::new(192, 168, 50, 1);
+    let offered_ip = Ipv4Addr::new(192, 168, 50, 42);
+    let mask = Ipv4Addr::new(255, 255, 255, 0);
+
+    let mut probe_buf = [0u8; ACD_FRAME_LEN];
+    let mut ann_buf = [0u8; ACD_FRAME_LEN];
+    let mut conflict_buf = [0u8; ACD_FRAME_LEN];
+    let mut out_buf = [0u8; 512];
+    let mut dhcp_reply = [0u8; DHCPV4_MIN_REPLY_LEN];
+    let mut server_frame = [0u8; 512];
+    let mut req_frame = [0u8; 512];
+
+    struct Outcome {
+        probe_len: usize,
+        ann_len: usize,
+        standalone_stats: AcdStats,
+        standalone_state: AcdState,
+        always_stats: AcdStats,
+        stack_defend1: LanStackAction,
+        stack_defend2: LanStackAction,
+        stack_retreat: LanStackAction,
+        stack_stats: AcdStats,
+        stack_post_down_state: AcdState,
+    }
+
+    let (res, allocs) = allocations(|| -> Result<Outcome> {
+        // 1. Direct RFC 5227 probe and announcement wire builders.
+        let probe_len = build_acd_probe_frame(dev_mac, offered_ip, &mut probe_buf)?;
+        let ann_len = build_acd_announcement_frame(dev_mac, offered_ip, &mut ann_buf)?;
+        let conflict_len = build_acd_announcement_frame(peer_mac, offered_ip, &mut conflict_buf)?;
+        if probe_len != ACD_FRAME_LEN || ann_len != ACD_FRAME_LEN || conflict_len != ACD_FRAME_LEN {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+
+        // 2. Standalone AcdMonitor: full probing -> announcing -> active -> defend -> retreat.
+        let mut mon = AcdMonitor::new(dev_mac);
+        let mut now = ACD_PROBE_WAIT_MS;
+        mon.start_probing(offered_ip, now)?;
+        for i in 0..ACD_PROBE_NUM {
+            if mon.poll_tx(now, &mut out_buf)? != Some(ACD_FRAME_LEN) {
+                return Err(Status::INVALID_ARGUMENT);
+            }
+            if i + 1 < ACD_PROBE_NUM {
+                now = now.wrapping_add(ACD_PROBE_INTERVAL_MS);
+            } else {
+                now = now.wrapping_add(ACD_ANNOUNCE_WAIT_MS);
+            }
+        }
+        for i in 0..ACD_ANNOUNCE_NUM {
+            if mon.poll_tx(now, &mut out_buf)? != Some(ACD_FRAME_LEN) {
+                return Err(Status::INVALID_ARGUMENT);
+            }
+            if i + 1 < ACD_ANNOUNCE_NUM {
+                now = now.wrapping_add(ACD_ANNOUNCE_INTERVAL_MS);
+            }
+        }
+        if mon.state() != AcdState::Active {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+        if mon.handle_ethernet_frame(&conflict_buf[..conflict_len], now, &mut out_buf)?
+            != AcdRxEvent::Defend(ACD_FRAME_LEN)
+        {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+        if mon.handle_ethernet_frame(
+            &conflict_buf[..conflict_len],
+            now.wrapping_add(1_000),
+            &mut out_buf,
+        )? != (AcdRxEvent::Retreat {
+            conflict_ip: offered_ip,
+            peer_mac,
+        }) {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+
+        // 3. Standalone AcdMonitor under DefendAlways suppresses repeat defenses inside interval.
+        let mut always = AcdMonitor::new(dev_mac).with_policy(AcdDefensePolicy::DefendAlways);
+        always.start_active(offered_ip, 1_000)?;
+        if always.handle_ethernet_frame(&conflict_buf[..conflict_len], 1_000, &mut out_buf)?
+            != AcdRxEvent::Defend(ACD_FRAME_LEN)
+        {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+        if always.handle_ethernet_frame(&conflict_buf[..conflict_len], 2_000, &mut out_buf)?
+            != AcdRxEvent::DefenseSuppressed
+        {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+
+        // 4. LanServiceStack end-to-end with NetAclFilter::lan_only() + AcdMonitor.
+        let svc = MdnsServiceConfig::new("node-acd", "_http._tcp", 80, Ipv4Addr::UNSPECIFIED)
+            .with_ttl(60);
+        let mut acl = NetAclFilter::lan_only();
+        acl.allow_udp_port(DHCPV4_CLIENT_PORT)?;
+        let mut stack: LanServiceStack<'_, 4, 8> = LanServiceStack::new(dev_mac, svc)
+            .with_acl(acl)
+            .with_acd(AcdMonitor::new(dev_mac));
+        let server_cfg = Dhcpv4OfferConfig::new(server_ip, offered_ip, mask, Some(server_ip), 3600);
+
+        let discover_len = stack.on_link_change(true, 1_000, &mut out_buf)?;
+        let parsed_disc = parse_eth_ipv4_udp(&out_buf[..discover_len])?;
+        let offer_info = handle_dhcpv4_request(&server_cfg, parsed_disc.payload, &mut dhcp_reply)?;
+        let srv_params = UdpFrameParams::new(
+            server_mac,
+            MacAddr::BROADCAST,
+            server_ip,
+            Ipv4Addr::BROADCAST,
+            DHCPV4_SERVER_PORT,
+            DHCPV4_CLIENT_PORT,
+        );
+        let offer_len = build_eth_ipv4_udp(
+            &srv_params,
+            &dhcp_reply[..offer_info.reply_len],
+            &mut server_frame,
+        )?;
+        let LanStackAction::SendFrame(req_len) =
+            stack.handle_ethernet_frame(&server_frame[..offer_len], 1_020, 0, &mut req_frame)
+        else {
+            return Err(Status::INVALID_ARGUMENT);
+        };
+        let parsed_req = parse_eth_ipv4_udp(&req_frame[..req_len])?;
+        let ack_info = handle_dhcpv4_request(&server_cfg, parsed_req.payload, &mut dhcp_reply)?;
+        let ack_len = build_eth_ipv4_udp(
+            &srv_params,
+            &dhcp_reply[..ack_info.reply_len],
+            &mut server_frame,
+        )?;
+        if stack.handle_ethernet_frame(&server_frame[..ack_len], 1_030, 0, &mut out_buf)
+            != LanStackAction::None
+        {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+
+        let stack_defend1 =
+            stack.handle_ethernet_frame(&conflict_buf[..conflict_len], 2_000, 0, &mut out_buf);
+        let after_ms = 2_000 + u64::from(ACD_DEFEND_INTERVAL_MS);
+        let stack_defend2 =
+            stack.handle_ethernet_frame(&conflict_buf[..conflict_len], after_ms, 0, &mut out_buf);
+        let stack_retreat = stack.handle_ethernet_frame(
+            &conflict_buf[..conflict_len],
+            after_ms + 1_000,
+            0,
+            &mut out_buf,
+        );
+        let stack_stats = stack.acd_stats();
+        stack.set_link_up(false, after_ms + 2_000);
+        let stack_post_down_state = match stack.acd() {
+            Some(acd) => acd.state(),
+            None => return Err(Status::NOT_FOUND),
+        };
+
+        Ok(Outcome {
+            probe_len,
+            ann_len,
+            standalone_stats: mon.stats(),
+            standalone_state: mon.state(),
+            always_stats: always.stats(),
+            stack_defend1,
+            stack_defend2,
+            stack_retreat,
+            stack_stats,
+            stack_post_down_state,
+        })
+    });
+
+    let out = res.unwrap();
+    assert_eq!(
+        allocs, 0,
+        "RFC 5227 ACD and LanServiceStack ACD paths must allocate nothing"
+    );
+    assert_eq!(out.probe_len, ACD_FRAME_LEN);
+    assert_eq!(out.ann_len, ACD_FRAME_LEN);
+    assert_eq!(out.standalone_state, AcdState::Conflicted { peer_mac });
+    assert_eq!(
+        out.standalone_stats,
+        AcdStats {
+            probes_sent: 3,
+            announcements_sent: 3,
+            conflicts_detected: 2,
+            defenses_sent: 1,
+            retreats: 1,
+        }
+    );
+    assert_eq!(
+        out.always_stats,
+        AcdStats {
+            probes_sent: 0,
+            announcements_sent: 1,
+            conflicts_detected: 2,
+            defenses_sent: 1,
+            retreats: 0,
+        }
+    );
+    assert_eq!(out.stack_defend1, LanStackAction::SendFrame(ACD_FRAME_LEN));
+    assert_eq!(out.stack_defend2, LanStackAction::SendFrame(ACD_FRAME_LEN));
+    assert_eq!(
+        out.stack_retreat,
+        LanStackAction::AddressConflict {
+            conflict_ip: offered_ip,
+            peer_mac,
+        }
+    );
+    assert_eq!(
+        out.stack_stats,
+        AcdStats {
+            probes_sent: 0,
+            announcements_sent: 2,
+            conflicts_detected: 3,
+            defenses_sent: 2,
+            retreats: 1,
+        }
+    );
+    assert_eq!(out.stack_post_down_state, AcdState::Idle);
 }

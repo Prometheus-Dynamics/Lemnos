@@ -8,6 +8,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod acd;
 pub mod acl;
 pub mod arp_cache;
 pub mod auto_ip;
@@ -34,6 +35,12 @@ pub mod udp_beacon;
 pub mod usb_ncm_link;
 pub mod wol;
 
+pub use acd::{
+    ACD_ANNOUNCE_INTERVAL_MS, ACD_ANNOUNCE_NUM, ACD_ANNOUNCE_WAIT_MS, ACD_DEFEND_INTERVAL_MS,
+    ACD_FRAME_LEN, ACD_PROBE_INTERVAL_MS, ACD_PROBE_NUM, ACD_PROBE_WAIT_MS, AcdDefensePolicy,
+    AcdMonitor, AcdRxEvent, AcdState, AcdStats, build_acd_announcement_frame,
+    build_acd_probe_frame,
+};
 pub use acl::{
     AclAction, AclDecision, AclProto, AclRule, AclStats, DEFAULT_ACL_MAX_ALLOWED_PORTS,
     DEFAULT_ACL_MAX_RULES, IP_PROTO_TCP, Ipv4Cidr, NetAclFilter, PortAllowEntry,

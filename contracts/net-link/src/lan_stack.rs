@@ -3,12 +3,13 @@
 //! [`LanServiceStack`] combines [`AutoIpManager`], [`LanDiscoveryService`],
 //! [`ArpNeighborCache`], an optional fail-closed [`NetAclFilter`], an optional RFC 2236
 //! [`IgmpV2Client`], optional [`UdpBroadcastBeacon`] / [`UdpBroadcastBeaconRx`] endpoints, an
-//! optional IEEE 802.1AB [`LldpAdvertiser`], an optional [`LldpNeighborTable`], and an optional
-//! [`WolDetector`] behind a single Ethernet II frame interface. It synchronizes IPv4 address
-//! changes automatically, learns ARP neighbors passively, avoids duplicate mDNS traffic, and
-//! exports [`NetStackDiagnostics`] snapshots without heap allocation, floating-point math, 64-bit
-//! division, or `unsafe` code.
+//! optional IEEE 802.1AB [`LldpAdvertiser`], an optional [`LldpNeighborTable`], an optional
+//! [`WolDetector`], and an optional RFC 5227 [`AcdMonitor`] behind a single Ethernet II frame
+//! interface. It synchronizes IPv4 address changes automatically, learns ARP neighbors passively,
+//! avoids duplicate mDNS traffic, and exports [`NetStackDiagnostics`] snapshots without heap
+//! allocation, floating-point math, 64-bit division, or `unsafe` code.
 
+use crate::acd::{AcdMonitor, AcdRxEvent, AcdStats};
 use crate::acl::{AclStats, NetAclFilter};
 use crate::arp_cache::{ArpNeighborCache, ArpNeighborEntry, DEFAULT_ARP_CACHE_MAX_ENTRIES};
 use crate::auto_ip::{AutoIpManager, AutoIpMode};
@@ -81,20 +82,28 @@ pub enum LanStackAction {
         /// Transport (`EtherType 0x0842` or `UDP`).
         transport: WolTransport,
     },
+    /// RFC 5227 address conflict detected requiring retreat from `conflict_ip`.
+    AddressConflict {
+        /// Local IPv4 address claimed by another host on the link.
+        conflict_ip: Ipv4Addr,
+        /// Ethernet MAC address of the conflicting peer.
+        peer_mac: MacAddr,
+    },
 }
 
 /// Zero-allocation `#![no_std]` LAN service stack uniting automatic IPv4 configuration, mDNS
 /// service discovery, ARP neighbor caching, optional fail-closed ACL filtering, optional RFC 2236
 /// IGMPv2 group management, optional UDP broadcast/multicast beacon TX/RX, optional IEEE 802.1AB
-/// LLDP advertising and neighbor tracking, and optional Wake-on-LAN RX detection.
+/// LLDP advertising and neighbor tracking, optional Wake-on-LAN RX detection, and optional
+/// RFC 5227 IPv4 Address Conflict Detection.
 ///
 /// [`AutoIpManager`] handles DHCPv4, RFC 3927 link-local fallback, ARP replies, ICMPv4 Echo,
 /// optional SNTPv4, and application UDP forwarding. [`LanDiscoveryService`] is the sole owner of
 /// mDNS announcements, goodbyes, browse queries, query replies, and peer caching so no duplicate
 /// mDNS packets are emitted. [`ArpNeighborCache`] passively learns peer IPv4-to-MAC mappings from
 /// incoming ARP traffic. When installed, [`NetAclFilter`] inspects every incoming Ethernet II
-/// frame fail-closed before LLDP RX, IGMPv2, Wake-on-LAN RX, beacon RX, ARP caching, discovery, or
-/// protocol dispatch.
+/// frame fail-closed before LLDP RX, IGMPv2, Wake-on-LAN RX, ACD, beacon RX, ARP caching,
+/// discovery, or protocol dispatch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LanServiceStack<
     'a,
@@ -111,6 +120,7 @@ pub struct LanServiceStack<
     lldp: Option<LldpAdvertiser>,
     lldp_neighbors: Option<LldpNeighborTable>,
     wol: Option<WolDetector>,
+    acd: Option<AcdMonitor>,
     shutting_down: bool,
 }
 
@@ -130,6 +140,7 @@ impl<'a, const MAX_PEERS: usize, const MAX_ARP: usize> LanServiceStack<'a, MAX_P
             lldp: None,
             lldp_neighbors: None,
             wol: None,
+            acd: None,
             shutting_down: false,
         }
     }
@@ -339,6 +350,31 @@ impl<'a, const MAX_PEERS: usize, const MAX_ARP: usize> LanServiceStack<'a, MAX_P
         self.wol = None;
     }
 
+    /// Installs an RFC 5227 [`AcdMonitor`] evaluated on incoming ARP frames before ARP neighbor
+    /// caching and polled during [`Self::poll_tx`] for probes and announcements.
+    pub const fn with_acd(mut self, acd: AcdMonitor) -> Self {
+        self.acd = Some(acd);
+        self
+    }
+
+    /// Replaces or clears the active [`AcdMonitor`].
+    ///
+    /// Arms active conflict monitoring for the current IPv4 address immediately when one is
+    /// already held and the monitor is not already tracking that address.
+    pub fn set_acd(&mut self, mut acd: Option<AcdMonitor>) {
+        if let (Some(monitor), Some(ip)) = (acd.as_mut(), self.auto_ip.active_ip())
+            && monitor.candidate_ip() != Some(ip)
+        {
+            let _ = monitor.start_active(ip, 0);
+        }
+        self.acd = acd;
+    }
+
+    /// Removes any active [`AcdMonitor`].
+    pub fn clear_acd(&mut self) {
+        self.acd = None;
+    }
+
     /// Replaces the advertised and browsed DNS-SD service type (for example `"_http._tcp"`).
     ///
     /// Clears cached peers from the previous service type and re-arms announcements and browse
@@ -374,6 +410,9 @@ impl<'a, const MAX_PEERS: usize, const MAX_ARP: usize> LanServiceStack<'a, MAX_P
             }
             if let Some(table) = self.lldp_neighbors.as_mut() {
                 table.clear();
+            }
+            if let Some(acd) = self.acd.as_mut() {
+                acd.reset();
             }
             self.shutting_down = false;
             return;
@@ -518,6 +557,23 @@ impl<'a, const MAX_PEERS: usize, const MAX_ARP: usize> LanServiceStack<'a, MAX_P
             }
         }
 
+        if let Some(acd) = self.acd.as_mut() {
+            match acd.handle_ethernet_frame(frame, now_ms as u32, out) {
+                Ok(AcdRxEvent::Defend(len)) => return LanStackAction::SendFrame(len),
+                Ok(AcdRxEvent::Retreat {
+                    conflict_ip,
+                    peer_mac,
+                }) => {
+                    return LanStackAction::AddressConflict {
+                        conflict_ip,
+                        peer_mac,
+                    };
+                }
+                Ok(AcdRxEvent::DefenseSuppressed) => return LanStackAction::None,
+                Ok(AcdRxEvent::Ignored) | Err(_) => {}
+            }
+        }
+
         if let Some(rx) = self.beacon_rx.as_mut() {
             let prev_rejected_magic = rx.stats().rejected_magic;
             if let Some(beacon) = rx.ingest_ethernet_frame(frame, now_ms as u32) {
@@ -593,7 +649,8 @@ impl<'a, const MAX_PEERS: usize, const MAX_ARP: usize> LanServiceStack<'a, MAX_P
     /// Transmission priority:
     /// 1. Pending RFC 6762 §10.1 `TTL = 0` mDNS goodbye frame (drained even when link is down) and
     ///    pending IEEE 802.1AB `TTL = 0` LLDP shutdown frame (when link is up).
-    /// 2. [`AutoIpManager`] DHCPv4 and RFC 3927 link-local ARP frames (when link is up).
+    /// 2. [`AutoIpManager`] DHCPv4 and RFC 3927 link-local ARP frames, followed by optional
+    ///    RFC 5227 [`AcdMonitor`] ARP probes and announcements (when link is up).
     /// 3. [`LanDiscoveryService`] mDNS startup announcements, steady refreshes, and `PTR` browse
     ///    queries (when link is up and an active IPv4 address is held).
     /// 4. Optional [`IgmpV2Client`] Leave Group and Membership Report frames (when link is up and
@@ -640,6 +697,13 @@ impl<'a, const MAX_PEERS: usize, const MAX_ARP: usize> LanServiceStack<'a, MAX_P
         }
         if now_ms < u64::MAX && self.auto_ip.next_action_ms() <= now_ms {
             return Err(Status::BUFFER_TOO_SMALL);
+        }
+
+        // Priority 2b: Optional RFC 5227 ACD probes and announcements.
+        if let Some(acd) = self.acd.as_mut()
+            && let Some(len) = acd.poll_tx(now_ms as u32, out)?
+        {
+            return Ok(Some(len));
         }
 
         // Priority 3: mDNS announcements, goodbyes queued by a transition above, and browse
@@ -720,9 +784,16 @@ impl<'a, const MAX_PEERS: usize, const MAX_ARP: usize> LanServiceStack<'a, MAX_P
             },
             None => u64::MAX,
         };
+        let acd_next = match self.acd.as_ref() {
+            Some(acd) => match acd.next_action_ms() {
+                Some(due) => due as u64,
+                None => u64::MAX,
+            },
+            None => u64::MAX,
+        };
         earliest_ms(
             earliest_ms(
-                self.auto_ip.next_action_ms(),
+                earliest_ms(self.auto_ip.next_action_ms(), acd_next),
                 self.discovery.next_action_ms(),
             ),
             earliest_ms(earliest_ms(igmp_next, beacon_next), lldp_next),
@@ -973,6 +1044,25 @@ impl<'a, const MAX_PEERS: usize, const MAX_ARP: usize> LanServiceStack<'a, MAX_P
         }
     }
 
+    /// Returns a shared reference to the active RFC 5227 [`AcdMonitor`], if installed.
+    pub const fn acd(&self) -> Option<&AcdMonitor> {
+        self.acd.as_ref()
+    }
+
+    /// Returns a mutable reference to the active RFC 5227 [`AcdMonitor`], if installed.
+    pub fn acd_mut(&mut self) -> Option<&mut AcdMonitor> {
+        self.acd.as_mut()
+    }
+
+    /// Returns cumulative RFC 5227 Address Conflict Detection statistics, or [`AcdStats::zero`]
+    /// when no [`AcdMonitor`] is installed.
+    pub const fn acd_stats(&self) -> AcdStats {
+        match &self.acd {
+            Some(acd) => acd.stats(),
+            None => AcdStats::zero(),
+        }
+    }
+
     /// Resolves `ip` to its cached Ethernet MAC address at `now_ms`, refreshing LRU recency.
     pub fn lookup_arp(&mut self, ip: Ipv4Addr, now_ms: u64) -> Option<MacAddr> {
         self.arp_cache.lookup(ip, now_ms as u32)
@@ -1013,8 +1103,18 @@ impl<'a, const MAX_PEERS: usize, const MAX_ARP: usize> LanServiceStack<'a, MAX_P
                 if let Some(igmp) = self.igmp.as_mut() {
                     igmp.schedule_rejoin_all(now_ms as u32);
                 }
+                if let Some(acd) = self.acd.as_mut()
+                    && acd.candidate_ip() != Some(ip)
+                {
+                    let _ = acd.start_active(ip, now_ms as u32);
+                }
             }
-            None => self.discovery.on_link_down(now_ms),
+            None => {
+                self.discovery.on_link_down(now_ms);
+                if let Some(acd) = self.acd.as_mut() {
+                    acd.reset();
+                }
+            }
         }
     }
 }
@@ -2829,5 +2929,194 @@ mod tests {
         stack.clear_wol();
         assert_eq!(stack.wol(), None);
         assert_eq!(stack.wol_stats(), WolStats::zero());
+    }
+
+    #[test]
+    fn acd_dhcp_conflict_defense_retreat_and_standalone_probing() {
+        use crate::acd::{
+            ACD_DEFEND_INTERVAL_MS, ACD_FRAME_LEN, AcdMonitor, AcdState, AcdStats,
+            build_acd_announcement_frame,
+        };
+
+        const CANDIDATE_IP: Ipv4Addr = Ipv4Addr::new(192, 168, 50, 99);
+        const SVC: MdnsServiceConfig<'static> =
+            MdnsServiceConfig::new("node-acd", "_http._tcp", 80, Ipv4Addr::UNSPECIFIED)
+                .with_ttl(60);
+        const CONST_STACK: LanServiceStack<'static> =
+            LanServiceStack::new(DEV_MAC, SVC).with_acd(AcdMonitor::new(DEV_MAC));
+        const HAS_ACD: bool = CONST_STACK.acd().is_some();
+        const INIT_ACD_STATS: AcdStats = CONST_STACK.acd_stats();
+
+        let has_acd = HAS_ACD;
+        let init_acd_stats = INIT_ACD_STATS;
+        assert!(has_acd);
+        assert_eq!(init_acd_stats, AcdStats::zero());
+
+        // Bare stack without ACD reports None and zero stats.
+        let mut bare: LanServiceStack<'_, 4, 8> = LanServiceStack::new(DEV_MAC, SVC);
+        assert_eq!(bare.acd(), None);
+        assert_eq!(bare.acd_mut(), None);
+        assert_eq!(bare.acd_stats(), AcdStats::zero());
+
+        let mut stack = CONST_STACK;
+        let server_cfg = server_offer_cfg(3_600);
+        let mut tx_buf = [0u8; 512];
+        let mut rx_buf = [0u8; 128];
+        let mut conflict_buf = [0u8; ACD_FRAME_LEN];
+        let conflict_len =
+            build_acd_announcement_frame(PEER_MAC, OFFERED_IP, &mut conflict_buf).unwrap();
+
+        // While link is down, conflicting ARP frames are ignored.
+        assert_eq!(
+            stack.handle_ethernet_frame(&conflict_buf[..conflict_len], 500, 0, &mut tx_buf),
+            LanStackAction::None
+        );
+        assert_eq!(stack.acd_stats(), AcdStats::zero());
+
+        // Link up + DHCP handshake automatically arms AcdMonitor in Active for OFFERED_IP.
+        let discover_len = stack.on_link_change(true, 1_000, &mut tx_buf).unwrap();
+        complete_dhcp_handshake(&mut stack, &server_cfg, 1_020, &tx_buf[..discover_len]);
+        assert_eq!(stack.active_ip(), Some(OFFERED_IP));
+        assert_eq!(stack.acd().unwrap().state(), AcdState::Active);
+        assert_eq!(stack.acd().unwrap().candidate_ip(), Some(OFFERED_IP));
+
+        // Drain initial mDNS announcement + PTR browse query at t = 1_050 so next_action_ms = 2_050.
+        let _ = stack.poll_tx(1_050, &mut tx_buf).unwrap().unwrap();
+        let _ = stack.poll_tx(1_050, &mut tx_buf).unwrap().unwrap();
+        assert_eq!(stack.next_action_ms(), 2_050);
+
+        // Normal ARP request from PEER_IP targeting OFFERED_IP is answered normally (not a conflict).
+        let normal_arp_len = build_arp_request_frame(PEER_MAC, PEER_IP, OFFERED_IP, &mut rx_buf);
+        let LanStackAction::SendFrame(reply_len) =
+            stack.handle_ethernet_frame(&rx_buf[..normal_arp_len], 1_080, 0, &mut tx_buf)
+        else {
+            panic!("expected normal ARP reply");
+        };
+        assert_eq!(reply_len, ACD_FRAME_LEN);
+        let (_, reply_payload) = EthernetHeader::parse(&tx_buf[..reply_len]).unwrap();
+        assert_eq!(
+            ArpPacket::parse(reply_payload).unwrap().opcode,
+            ArpOpcode::Reply
+        );
+        assert_eq!(stack.lookup_arp(PEER_IP, 1_080), Some(PEER_MAC));
+        assert_eq!(stack.acd_stats().conflicts_detected, 0);
+
+        // 1. Conflicting peer ARP claiming OFFERED_IP triggers immediate ARP defense announcement.
+        let LanStackAction::SendFrame(def1_len) =
+            stack.handle_ethernet_frame(&conflict_buf[..conflict_len], 2_000, 0, &mut tx_buf)
+        else {
+            panic!("expected RFC 5227 ARP defense announcement");
+        };
+        assert_eq!(def1_len, ACD_FRAME_LEN);
+        let (def1_eth, def1_payload) = EthernetHeader::parse(&tx_buf[..def1_len]).unwrap();
+        assert_eq!(def1_eth.dst_mac, MacAddr::BROADCAST);
+        assert_eq!(def1_eth.src_mac, DEV_MAC);
+        let def1_arp = ArpPacket::parse(def1_payload).unwrap();
+        assert!(def1_arp.is_announcement());
+        assert_eq!(def1_arp.sender_mac, DEV_MAC);
+        assert_eq!(def1_arp.sender_ip, OFFERED_IP);
+        assert!(stack.acd().unwrap().is_active());
+        assert_eq!(stack.lookup_arp(OFFERED_IP, 2_000), None);
+
+        // 2. Conflict AFTER DEFEND_INTERVAL (> 10 s) defends again instead of retreating.
+        let after_defend_ms = 2_000 + u64::from(ACD_DEFEND_INTERVAL_MS) + 1;
+        let LanStackAction::SendFrame(def2_len) = stack.handle_ethernet_frame(
+            &conflict_buf[..conflict_len],
+            after_defend_ms,
+            0,
+            &mut tx_buf,
+        ) else {
+            panic!("expected second RFC 5227 ARP defense after DEFEND_INTERVAL");
+        };
+        assert_eq!(def2_len, ACD_FRAME_LEN);
+        assert!(stack.acd().unwrap().is_active());
+
+        // 3. Second conflict WITHIN DEFEND_INTERVAL triggers LanStackAction::AddressConflict retreat.
+        let within_defend_ms = after_defend_ms + 5_000;
+        assert_eq!(
+            stack.handle_ethernet_frame(
+                &conflict_buf[..conflict_len],
+                within_defend_ms,
+                0,
+                &mut tx_buf
+            ),
+            LanStackAction::AddressConflict {
+                conflict_ip: OFFERED_IP,
+                peer_mac: PEER_MAC,
+            }
+        );
+        assert_eq!(
+            stack.acd().unwrap().state(),
+            AcdState::Conflicted { peer_mac: PEER_MAC }
+        );
+        assert_eq!(
+            stack.acd_stats(),
+            AcdStats {
+                probes_sent: 0,
+                announcements_sent: 2,
+                conflicts_detected: 3,
+                defenses_sent: 2,
+                retreats: 1,
+            }
+        );
+
+        // 4. Runtime set_acd syncs active IP immediately; standalone start_probing drives
+        //    3 probes + 2 announcements via poll_tx -> Active.
+        let mut stack2: LanServiceStack<'_, 4, 8> = LanServiceStack::new(DEV_MAC, SVC);
+        let d2 = stack2.on_link_change(true, 1_000, &mut tx_buf).unwrap();
+        complete_dhcp_handshake(&mut stack2, &server_cfg, 1_020, &tx_buf[..d2]);
+        let _ = stack2.poll_tx(1_050, &mut tx_buf).unwrap().unwrap();
+        let _ = stack2.poll_tx(1_050, &mut tx_buf).unwrap().unwrap();
+        assert_eq!(stack2.next_action_ms(), 2_050);
+
+        stack2.set_acd(Some(
+            AcdMonitor::new(DEV_MAC)
+                .with_probe_interval_ms(100)
+                .with_announce_wait_ms(200)
+                .with_announce_interval_ms(100),
+        ));
+        assert_eq!(stack2.acd().unwrap().state(), AcdState::Active);
+        assert_eq!(stack2.acd().unwrap().candidate_ip(), Some(OFFERED_IP));
+
+        stack2
+            .acd_mut()
+            .unwrap()
+            .start_probing(CANDIDATE_IP, 1_100)
+            .unwrap();
+        for (ts, expect_probe) in [
+            (1_100u64, true),
+            (1_200, true),
+            (1_300, true),
+            (1_500, false),
+            (1_600, false),
+        ] {
+            assert_eq!(stack2.next_action_ms(), ts);
+            let len = stack2.poll_tx(ts, &mut tx_buf).unwrap().unwrap();
+            assert_eq!(len, ACD_FRAME_LEN);
+            let (_, payload) = EthernetHeader::parse(&tx_buf[..len]).unwrap();
+            let arp = ArpPacket::parse(payload).unwrap();
+            if expect_probe {
+                assert!(arp.is_probe());
+                assert_eq!(arp.target_ip, CANDIDATE_IP);
+            } else {
+                assert!(arp.is_announcement());
+                assert_eq!(arp.sender_ip, CANDIDATE_IP);
+            }
+        }
+        assert_eq!(stack2.acd().unwrap().state(), AcdState::Active);
+        assert_eq!(stack2.acd().unwrap().next_action_ms(), None);
+        assert_eq!(stack2.next_action_ms(), 2_050);
+        assert_eq!(stack2.acd_stats().probes_sent, 3);
+        assert_eq!(stack2.acd_stats().announcements_sent, 2);
+
+        // Link-down resets ACD to Idle while preserving stats; clear_acd removes the monitor.
+        stack2.set_link_up(false, 1_700);
+        assert_eq!(stack2.acd().unwrap().state(), AcdState::Idle);
+        assert_eq!(stack2.acd().unwrap().candidate_ip(), None);
+        assert_eq!(stack2.acd_stats().probes_sent, 3);
+
+        stack2.clear_acd();
+        assert_eq!(stack2.acd(), None);
+        assert_eq!(stack2.acd_stats(), AcdStats::zero());
     }
 }
