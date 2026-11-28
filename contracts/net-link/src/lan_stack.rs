@@ -37,10 +37,11 @@ use crate::mdns::{MDNS_PORT, MdnsAnnouncePhase, MdnsServiceConfig};
 use crate::mdns_peers::MdnsPeer;
 use crate::ptp::{PtpClockSample, PtpRxEvent, PtpStats, PtpV2Client, is_ptp_candidate_frame};
 use crate::responder::ResponderAction;
+use crate::sntp_client::SntpClockSample;
 use crate::udp_beacon::{BeaconRxStats, BeaconTxStats, UdpBroadcastBeacon, UdpBroadcastBeaconRx};
 use crate::udp_diag::{
-    LanLldpSummarySnapshot, LanStackCountersSnapshot, UdpDiagResponder, UdpDiagRxEvent,
-    UdpDiagStats,
+    LanLldpSummarySnapshot, LanStackCountersSnapshot, LanTimeSyncSummarySnapshot, UdpDiagContext,
+    UdpDiagResponder, UdpDiagRxEvent, UdpDiagStats,
 };
 use crate::wol::{ETHERTYPE_WOL, WolDetector, WolStats, WolTransport};
 use crate::{Ipv4Addr, LinkTransport, MacAddr, NetLinkSnapshot};
@@ -143,6 +144,7 @@ pub struct LanServiceStack<
     wol: Option<WolDetector>,
     acd: Option<AcdMonitor>,
     ptp: Option<PtpV2Client>,
+    sntp_last_sync: Option<(SntpClockSample, u32)>,
     udp_diag: Option<UdpDiagResponder>,
     shutting_down: bool,
 }
@@ -166,6 +168,7 @@ impl<'a, const MAX_PEERS: usize, const MAX_ARP: usize> LanServiceStack<'a, MAX_P
             wol: None,
             acd: None,
             ptp: None,
+            sntp_last_sync: None,
             udp_diag: None,
             shutting_down: false,
         }
@@ -441,6 +444,21 @@ impl<'a, const MAX_PEERS: usize, const MAX_ARP: usize> LanServiceStack<'a, MAX_P
         self.ptp = None;
     }
 
+    /// Records the latest validated SNTPv4 client sync sample and monotonic timestamp.
+    pub fn record_sntp_sync(&mut self, sample: SntpClockSample, now_ms: u64) {
+        self.sntp_last_sync = Some((sample, now_ms as u32));
+    }
+
+    /// Clears the recorded SNTPv4 client sync sample.
+    pub fn clear_sntp_sync(&mut self) {
+        self.sntp_last_sync = None;
+    }
+
+    /// Returns the most recent recorded SNTPv4 client sync sample and its monotonic timestamp.
+    pub const fn last_sntp_sync(&self) -> Option<(SntpClockSample, u32)> {
+        self.sntp_last_sync
+    }
+
     /// Installs a [`UdpDiagResponder`] evaluated on incoming Ethernet II frames after any active
     /// [`NetAclFilter`] and beacon receiver when an active IPv4 address is held.
     pub const fn with_udp_diag(mut self, diag: UdpDiagResponder) -> Self {
@@ -505,6 +523,7 @@ impl<'a, const MAX_PEERS: usize, const MAX_ARP: usize> LanServiceStack<'a, MAX_P
                 ptp.reset();
                 ptp.set_local_ip(None);
             }
+            self.sntp_last_sync = None;
             self.shutting_down = false;
             return;
         }
@@ -718,17 +737,22 @@ impl<'a, const MAX_PEERS: usize, const MAX_ARP: usize> LanServiceStack<'a, MAX_P
                 .map(|table| table.fleet_summary(now_ms as u32));
             let counters = self.stack_counters_snapshot(now_ms);
             let lldp_sum = self.lldp_summary_snapshot(now_ms);
+            let time_sync = self.time_sync_summary_snapshot(now_ms);
             let local_mac = self.auto_ip.mac();
+            let ctx = UdpDiagContext {
+                health: &health,
+                fleet: fleet.as_ref(),
+                counters: Some(&counters),
+                lldp: Some(&lldp_sum),
+                time_sync: Some(&time_sync),
+            };
             if let Some(diag) = self.udp_diag.as_mut() {
-                match diag.handle_ethernet_frame_full(
+                match diag.handle_ethernet_frame_with_diag_context(
                     frame,
                     local_mac,
                     local_ip,
                     now_ms as u32,
-                    &health,
-                    fleet.as_ref(),
-                    Some(&counters),
-                    Some(&lldp_sum),
+                    &ctx,
                     out,
                 ) {
                     Ok(
@@ -736,7 +760,8 @@ impl<'a, const MAX_PEERS: usize, const MAX_ARP: usize> LanServiceStack<'a, MAX_P
                         | UdpDiagRxEvent::HealthReply(len)
                         | UdpDiagRxEvent::PeerReply(len)
                         | UdpDiagRxEvent::StatReply(len)
-                        | UdpDiagRxEvent::LldpReply(len),
+                        | UdpDiagRxEvent::LldpReply(len)
+                        | UdpDiagRxEvent::TimeReply(len),
                     ) => {
                         return LanStackAction::SendFrame(len);
                     }
@@ -1246,6 +1271,24 @@ impl<'a, const MAX_PEERS: usize, const MAX_ARP: usize> LanServiceStack<'a, MAX_P
                 ..LanLldpSummarySnapshot::zero()
             },
         }
+    }
+
+    /// Captures a deterministic [`LanTimeSyncSummarySnapshot`] from the installed
+    /// [`PtpV2Client`], SNTPv4 server configuration, and recorded SNTPv4 client sync sample at
+    /// `now_ms`.
+    pub fn time_sync_summary_snapshot(&self, now_ms: u64) -> LanTimeSyncSummarySnapshot {
+        let sntp_sample = self
+            .sntp_last_sync
+            .as_ref()
+            .map(|(sample, sync_ms)| (sample, *sync_ms));
+        LanTimeSyncSummarySnapshot::from_sources(
+            self.ptp.as_ref(),
+            0,
+            self.auto_ip.responder().sntp_stratum,
+            sntp_sample,
+            self.auto_ip.responder_stats().sntp_replies_sent,
+            now_ms as u32,
+        )
     }
 
     /// Captures [`Self::health_snapshot`] at `now_ms`, encodes the 64-byte `"NLH1"` health beacon
@@ -5828,5 +5871,220 @@ mod tests {
         assert!(!decoded_uninstalled.has_latest);
         assert_eq!(stack.udp_diag_stats().lldp_replies_sent, 2);
         assert_eq!(stack.udp_diag_stats().total_replies_sent(), 2);
+    }
+
+    #[test]
+    fn udp_diag_time_sync_summary_over_lan_stack_acl_and_link_down() {
+        use crate::ptp::{
+            PTP_FLAG_TWO_STEP, PTP_L2_MULTICAST_MAC, PTP_UDP_EVENT_FRAME_LEN, PtpHeader,
+            PtpMessage, PtpMessageType, PtpPortIdentity, PtpTimestamp, PtpTransport,
+            build_ptp_l2_frame,
+        };
+        use crate::sntp::{NtpTimestamp, SNTP_PACKET_LEN, SNTP_PORT, SntpPacket};
+        use crate::udp_diag::{
+            DEFAULT_UDP_DIAG_PORT, LAN_TIME_SYNC_SUMMARY_MAGIC, LAN_TIME_SYNC_SUMMARY_WIRE_LEN,
+            PtpSyncState, UDP_DIAG_CMD_TIME, UDP_DIAG_TIME_REPLY_FRAME_LEN,
+            decode_lan_time_sync_summary,
+        };
+
+        let svc = MdnsServiceConfig::new("node-diag-time", "_http._tcp", 80, Ipv4Addr::UNSPECIFIED)
+            .with_ttl(60);
+        let mut stack: LanServiceStack<'_, 4, 8> = LanServiceStack::new(DEV_MAC, svc)
+            .with_sntp(2, *b"LOCL")
+            .with_ptp(
+                PtpV2Client::new(DEV_MAC)
+                    .with_domain(7)
+                    .with_transport(PtpTransport::UdpIpv4)
+                    .with_sync_timeout_ms(5_000),
+            )
+            .with_udp_diag(UdpDiagResponder::with_default_port());
+
+        assert_eq!(stack.last_sntp_sync(), None);
+
+        let server_cfg = server_offer_cfg(3_600);
+        let mut tx_buf = [0u8; 512];
+        let mut rx_buf = [0u8; 512];
+
+        let disc_len = stack.on_link_change(true, 1_000, &mut tx_buf).unwrap();
+        complete_dhcp_handshake(&mut stack, &server_cfg, 1_020, &tx_buf[..disc_len]);
+
+        // 1. Before PTP sync and SNTP client sync -> Listening + SNTP server stratum 2.
+        let time_req_params = UdpFrameParams::new(
+            PEER_MAC,
+            DEV_MAC,
+            PEER_IP,
+            OFFERED_IP,
+            49_501,
+            DEFAULT_UDP_DIAG_PORT,
+        );
+        let time_req_len =
+            build_eth_ipv4_udp(&time_req_params, &UDP_DIAG_CMD_TIME, &mut rx_buf).unwrap();
+        assert_eq!(
+            stack.handle_ethernet_frame(&rx_buf[..time_req_len], 1_100, 0, &mut tx_buf),
+            LanStackAction::SendFrame(UDP_DIAG_TIME_REPLY_FRAME_LEN)
+        );
+        let parsed = parse_eth_ipv4_udp(&tx_buf[..UDP_DIAG_TIME_REPLY_FRAME_LEN]).unwrap();
+        assert_eq!(parsed.payload.len(), LAN_TIME_SYNC_SUMMARY_WIRE_LEN);
+        assert_eq!(&parsed.payload[..4], &LAN_TIME_SYNC_SUMMARY_MAGIC);
+        let decoded = decode_lan_time_sync_summary(parsed.payload).unwrap();
+        assert_eq!(decoded, stack.time_sync_summary_snapshot(1_100));
+        assert!(decoded.ptp_enabled);
+        assert!(!decoded.ptp_locked);
+        assert!(!decoded.ptp_has_sample);
+        assert_eq!(decoded.ptp_transport, PtpTransport::UdpIpv4);
+        assert_eq!(decoded.ptp_state, PtpSyncState::Listening);
+        assert_eq!(decoded.ptp_domain, 7);
+        assert!(decoded.sntp_server_enabled);
+        assert!(!decoded.sntp_synced);
+        assert_eq!(decoded.sntp_stratum, 2);
+        assert_eq!(decoded.sntp_replies_sent, 0);
+
+        // 2. Serve one SNTPv4 client request -> sntp_replies_sent == 1.
+        let t1 = NtpTimestamp::from_unix_us(1_764_315_142_000_000).unwrap();
+        let mut sntp_req = [0u8; SNTP_PACKET_LEN];
+        SntpPacket::client_request(t1).encode(&mut sntp_req);
+        let sntp_params =
+            UdpFrameParams::new(PEER_MAC, DEV_MAC, PEER_IP, OFFERED_IP, 51_234, SNTP_PORT);
+        let sntp_len = build_eth_ipv4_udp(&sntp_params, &sntp_req, &mut rx_buf).unwrap();
+        assert!(matches!(
+            stack.handle_ethernet_frame(
+                &rx_buf[..sntp_len],
+                1_150,
+                1_764_315_142_002_000,
+                &mut tx_buf
+            ),
+            LanStackAction::SendFrame(_)
+        ));
+
+        // 3. Complete PTPv2 Sync + Follow_Up + Delay_Req + Delay_Resp -> Locked.
+        let master_port = PtpPortIdentity::from_mac(SERVER_MAC, 3);
+        let slave_port = PtpPortIdentity::from_mac(DEV_MAC, 1);
+        let mut sync_hdr = PtpHeader::new(PtpMessageType::Sync, 7, master_port, 1);
+        sync_hdr.flags = PTP_FLAG_TWO_STEP;
+        let sync_msg = PtpMessage::Sync {
+            header: sync_hdr,
+            origin_timestamp: PtpTimestamp::ZERO,
+        };
+        let fup_msg = PtpMessage::FollowUp {
+            header: PtpHeader::new(PtpMessageType::FollowUp, 7, master_port, 1),
+            precise_origin_timestamp: PtpTimestamp::from_total_ns(2_000_000_000),
+        };
+        let dresp_msg = PtpMessage::DelayResp {
+            header: PtpHeader::new(PtpMessageType::DelayResp, 7, master_port, 0),
+            receive_timestamp: PtpTimestamp::from_total_ns(2_000_970_000),
+            requesting_port_identity: slave_port,
+        };
+        let sync_len =
+            build_ptp_l2_frame(SERVER_MAC, PTP_L2_MULTICAST_MAC, &sync_msg, &mut rx_buf).unwrap();
+        let _ = stack.handle_ethernet_frame(&rx_buf[..sync_len], 1_200, 2_000_050, &mut tx_buf);
+        let fup_len =
+            build_ptp_l2_frame(SERVER_MAC, PTP_L2_MULTICAST_MAC, &fup_msg, &mut rx_buf).unwrap();
+        assert!(matches!(
+            stack.handle_ethernet_frame(&rx_buf[..fup_len], 1_200, 2_000_055, &mut tx_buf),
+            LanStackAction::PtpUpdated(_)
+        ));
+        assert_eq!(
+            stack.poll_ptp_tx(1_200, 2_001_000_000, &mut tx_buf),
+            Ok(Some(PTP_UDP_EVENT_FRAME_LEN))
+        );
+        let dresp_len =
+            build_ptp_l2_frame(SERVER_MAC, PTP_L2_MULTICAST_MAC, &dresp_msg, &mut rx_buf).unwrap();
+        assert!(matches!(
+            stack.handle_ethernet_frame(&rx_buf[..dresp_len], 1_205, 2_001_050, &mut tx_buf),
+            LanStackAction::PtpUpdated(_)
+        ));
+
+        // 4. Record an SNTP client sync sample.
+        let sntp_sample = SntpClockSample {
+            server_ip: SERVER_IP,
+            stratum: 1,
+            reference_id: *b"GPS\0",
+            offset_us: -1_750,
+            rtt_us: 480,
+            server_tx_ts: t1,
+        };
+        stack.record_sntp_sync(sntp_sample, 1_300);
+        assert_eq!(stack.last_sntp_sync(), Some((sntp_sample, 1_300)));
+
+        // 5. Query TIME at t=1_350 -> Locked + SNTP synced.
+        let time_req_len =
+            build_eth_ipv4_udp(&time_req_params, &UDP_DIAG_CMD_TIME, &mut rx_buf).unwrap();
+        assert_eq!(
+            stack.handle_ethernet_frame(&rx_buf[..time_req_len], 1_350, 0, &mut tx_buf),
+            LanStackAction::SendFrame(UDP_DIAG_TIME_REPLY_FRAME_LEN)
+        );
+        let parsed_locked = parse_eth_ipv4_udp(&tx_buf[..UDP_DIAG_TIME_REPLY_FRAME_LEN]).unwrap();
+        let decoded_locked = decode_lan_time_sync_summary(parsed_locked.payload).unwrap();
+        assert_eq!(decoded_locked, stack.time_sync_summary_snapshot(1_350));
+        assert!(decoded_locked.ptp_enabled);
+        assert!(decoded_locked.ptp_locked);
+        assert!(decoded_locked.ptp_has_sample);
+        assert_eq!(decoded_locked.ptp_state, PtpSyncState::Locked);
+        assert_eq!(decoded_locked.ptp_gm_clock_id, master_port.clock_id);
+        assert_eq!(decoded_locked.ptp_gm_port_number, 3);
+        assert_eq!(decoded_locked.ptp_clock_updates, 2);
+        assert_eq!(decoded_locked.ptp_last_update_ms, 1_205);
+        assert!(decoded_locked.sntp_server_enabled);
+        assert!(decoded_locked.sntp_synced);
+        assert_eq!(decoded_locked.sntp_stratum, 1);
+        assert_eq!(decoded_locked.sntp_last_sync_ms, 1_300);
+        assert_eq!(decoded_locked.sntp_offset_us, -1_750);
+        assert_eq!(decoded_locked.sntp_rtt_us, 480);
+        assert_eq!(decoded_locked.sntp_replies_sent, 1);
+        assert_eq!(decoded_locked.sntp_server_ip, SERVER_IP);
+
+        // 6. Query TIME after sync timeout -> Holdover.
+        assert_eq!(
+            stack.handle_ethernet_frame(&rx_buf[..time_req_len], 10_000, 0, &mut tx_buf),
+            LanStackAction::SendFrame(UDP_DIAG_TIME_REPLY_FRAME_LEN)
+        );
+        let parsed_ho = parse_eth_ipv4_udp(&tx_buf[..UDP_DIAG_TIME_REPLY_FRAME_LEN]).unwrap();
+        let decoded_ho = decode_lan_time_sync_summary(parsed_ho.payload).unwrap();
+        assert_eq!(decoded_ho.ptp_state, PtpSyncState::Holdover);
+        assert!(!decoded_ho.ptp_locked);
+        assert!(decoded_ho.ptp_has_sample);
+
+        // 7. Fail-closed ACL blocks external TIME probes.
+        let mut acl = NetAclFilter::lan_only();
+        acl.allow_udp_port(DEFAULT_UDP_DIAG_PORT).unwrap();
+        stack.set_acl(Some(acl));
+        let ext_params = UdpFrameParams::new(
+            PEER_MAC,
+            DEV_MAC,
+            Ipv4Addr::new(198, 51, 100, 42),
+            OFFERED_IP,
+            49_502,
+            DEFAULT_UDP_DIAG_PORT,
+        );
+        let ext_len = build_eth_ipv4_udp(&ext_params, &UDP_DIAG_CMD_TIME, &mut rx_buf).unwrap();
+        assert_eq!(
+            stack.handle_ethernet_frame(&rx_buf[..ext_len], 10_100, 0, &mut tx_buf),
+            LanStackAction::None
+        );
+        assert_eq!(stack.acl_stats().total_denied(), 1);
+        assert_eq!(stack.udp_diag_stats().time_replies_sent, 3);
+        assert_eq!(stack.udp_diag_stats().total_replies_sent(), 3);
+
+        // 8. clear_sntp_sync clears recorded SNTP sample; link down clears both SNTP and PTP state.
+        stack.clear_sntp_sync();
+        assert_eq!(stack.last_sntp_sync(), None);
+        let after_clear = stack.time_sync_summary_snapshot(10_200);
+        assert!(!after_clear.sntp_synced);
+        assert_eq!(after_clear.sntp_stratum, 2);
+
+        stack.record_sntp_sync(sntp_sample, 10_300);
+        assert!(stack.last_sntp_sync().is_some());
+        stack.set_link_up(false, 11_000);
+        assert_eq!(stack.last_sntp_sync(), None);
+        let after_down = stack.time_sync_summary_snapshot(11_000);
+        assert!(!after_down.sntp_synced);
+        assert_eq!(after_down.ptp_state, PtpSyncState::Listening);
+        assert!(!after_down.ptp_has_sample);
+
+        // 9. Clearing PTP transitions snapshot to Disabled.
+        stack.clear_ptp();
+        let disabled = stack.time_sync_summary_snapshot(11_100);
+        assert!(!disabled.ptp_enabled);
+        assert_eq!(disabled.ptp_state, PtpSyncState::Disabled);
     }
 }
