@@ -169,6 +169,8 @@ fn async_steady_state_allocates_nothing() {
         block_on(async {
             cam.stream_on_async().await?;
             cam.set_exposure_us_async(10_000).await?;
+            cam.set_budget_capped_exposure_us_async(60_000, 2_000)
+                .await?;
             cam.set_gain_q8_async(512).await?;
             cam.set_frame_rate_hz_x10_async(150).await?;
             cam.set_colorbar_async(true).await?;
@@ -178,4 +180,25 @@ fn async_steady_state_allocates_nothing() {
     });
     res.unwrap();
     assert_eq!(allocs, 0);
+}
+
+#[test]
+fn async_budget_capped_exposure_respects_vblank_guard() {
+    let mut cam = Gc032a::with_default_address(MockAsyncGc032aBus::new(DEFAULT_ADDRESS));
+    let mut delay = MockDelay::new();
+    block_on(async {
+        cam.configure_mode_async(Mode::Vga640x480, &mut delay)
+            .await
+            .unwrap();
+        assert_eq!(cam.frame_period_us(), 33_333);
+        let max_guarded = cam.max_exposure_us(2_500);
+        assert!(max_guarded <= 30_833);
+
+        let lines = cam
+            .set_budget_capped_exposure_us_async(80_000, 2_500)
+            .await
+            .unwrap();
+        assert_eq!(cam.exposure_lines(), lines);
+        assert_eq!(cam.mode_info().lines_to_exposure_us(lines), max_guarded);
+    });
 }

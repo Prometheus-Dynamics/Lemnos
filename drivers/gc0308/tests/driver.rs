@@ -206,6 +206,7 @@ fn steady_state_controls_allocate_nothing() {
     let ((), allocs) = allocations(|| {
         CameraControl::stream_on(&mut cam).unwrap();
         let _ = CameraControl::set_exposure_us(&mut cam, 8_000).unwrap();
+        let _ = cam.set_budget_capped_exposure_us(50_000, 2_000).unwrap();
         let _ = CameraControl::set_gain_q8(&mut cam, 384).unwrap();
         let _ = CameraControl::set_frame_rate_hz_x10(&mut cam, 200).unwrap();
         CameraControl::set_hflip(&mut cam, true).unwrap();
@@ -216,4 +217,30 @@ fn steady_state_controls_allocate_nothing() {
         CameraControl::stream_off(&mut cam).unwrap();
     });
     assert_eq!(allocs, 0);
+}
+
+#[test]
+fn budget_capped_exposure_tracks_mode_and_fps_changes() {
+    let mut cam = Gc0308::with_default_address(MockGc0308I2c::new());
+    let mut delay = NoopDelay;
+    cam.init(&SensorConfig::new(), &mut delay).unwrap();
+
+    assert_eq!(cam.vts(), Mode::Vga640x480.info().vts_default);
+    assert_eq!(cam.frame_period_us(), 33_317);
+    let max_guarded = cam.max_exposure_us(2_000);
+    assert!(max_guarded <= 31_317);
+
+    let lines = cam.set_budget_capped_exposure_us(60_000, 2_000).unwrap();
+    assert_eq!(cam.read_exposure_lines().unwrap(), lines);
+    assert_eq!(cam.read_exposure_us().unwrap(), max_guarded);
+
+    // Dropping to 15 fps doubles VTS and expands the exposure budget.
+    let _ = CameraControl::set_frame_rate_hz_x10(&mut cam, 150).unwrap();
+    let period_15 = cam.frame_period_us();
+    assert!(period_15 > 65_000);
+    let lines_15 = cam.set_budget_capped_exposure_us(50_000, 2_000).unwrap();
+    assert_eq!(cam.read_exposure_lines().unwrap(), lines_15);
+    let actual_15 = cam.read_exposure_us().unwrap();
+    assert!(actual_15 <= period_15 - 2_000);
+    assert!((49_800..=50_200).contains(&actual_15));
 }

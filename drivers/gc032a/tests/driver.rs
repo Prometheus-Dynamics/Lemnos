@@ -225,6 +225,7 @@ fn steady_state_operations_allocate_nothing() {
     let (res, allocs) = allocations(|| {
         CameraControl::stream_on(&mut cam)?;
         CameraControl::set_exposure_us(&mut cam, 10_000)?;
+        cam.set_budget_capped_exposure_us(60_000, 2_000)?;
         CameraControl::set_gain_q8(&mut cam, 512)?;
         CameraControl::set_frame_rate_hz_x10(&mut cam, 150)?;
         CameraControl::set_hflip(&mut cam, true)?;
@@ -235,4 +236,28 @@ fn steady_state_operations_allocate_nothing() {
     });
     res.unwrap();
     assert_eq!(allocs, 0);
+}
+
+#[test]
+fn budget_capped_exposure_tracks_vblank_and_fps() {
+    let mut cam = Gc032a::with_default_address(MockGc032aBus::new(DEFAULT_ADDRESS, CHIP_ID));
+    let mut delay = MockDelay::new();
+    cam.configure_mode(Mode::Vga640x480, &mut delay).unwrap();
+
+    assert_eq!(cam.frame_period_us(), 33_333);
+    let max_guarded = cam.max_exposure_us(2_000);
+    assert!(max_guarded <= 31_333);
+
+    let lines = cam.set_budget_capped_exposure_us(80_000, 2_000).unwrap();
+    assert_eq!(cam.exposure_lines(), lines);
+    assert_eq!(cam.mode_info().lines_to_exposure_us(lines), max_guarded);
+
+    // Dropping to 15 fps doubles VTS (1000 lines) and frame period (66_667 us).
+    assert_eq!(cam.set_frame_rate_hz_x10(150), Ok(150));
+    assert_eq!(cam.frame_period_us(), 66_667);
+    let lines_15 = cam.set_budget_capped_exposure_us(50_000, 2_000).unwrap();
+    assert_eq!(cam.exposure_lines(), lines_15);
+    let actual_15 = cam.mode_info().lines_to_exposure_us(lines_15);
+    assert!(actual_15 <= 64_667);
+    assert!((49_900..=50_100).contains(&actual_15));
 }
