@@ -1,5 +1,5 @@
-//! Zero-allocation `#![no_std]` UDP diagnostic responder for `"PING"`, `"HLTH"`, `"PEER"`, and
-//! `"STAT"` probes.
+//! Zero-allocation `#![no_std]` UDP diagnostic responder for `"PING"`, `"HLTH"`, `"PEER"`,
+//! `"STAT"`, and `"LLDP"` probes.
 //!
 //! [`UdpDiagResponder`] inspects incoming Ethernet II + IPv4 + UDP frames addressed to a
 //! configured diagnostic port (default [`DEFAULT_UDP_DIAG_PORT`], `5811`) and writes unicast
@@ -12,6 +12,8 @@
 //!   [`LanHealthFleetSummary`].
 //! - `"STAT"` (`4` bytes) -> 88-byte `"NLS1"` [`LanStackCountersSnapshot`] encoded from live
 //!   stack counters (or fallback counters derived from [`LanHealthSnapshot`]).
+//! - `"LLDP"` (`4` bytes) -> 128-byte `"NLL1"` [`LanLldpSummarySnapshot`] encoded from an
+//!   optional LLDP neighbor-table summary.
 //!
 //! Uses no heap allocation, `core::fmt`, floating-point math, 64-bit division, variable 64-bit
 //! shifts, or `unsafe` code.
@@ -21,6 +23,7 @@ use crate::frame::{
 };
 use crate::health::{LAN_HEALTH_BEACON_LEN, LanHealthSnapshot, encode_lan_health_beacon};
 use crate::health_peers::LanHealthFleetSummary;
+use crate::lldp::{LldpNeighbor, LldpNeighborTable};
 use crate::telemetry_udp::crc32c;
 use crate::udp_beacon::is_ipv4_multicast;
 use crate::{Ipv4Addr, MacAddr};
@@ -44,6 +47,10 @@ pub const UDP_DIAG_CMD_PEER: [u8; 4] = *b"PEER";
 /// Four-byte ASCII command payload requesting an 88-byte `"NLS1"` LAN-stack counter snapshot reply.
 pub const UDP_DIAG_CMD_STAT: [u8; 4] = *b"STAT";
 
+/// Four-byte ASCII command payload requesting a 128-byte `"NLL1"` LLDP neighbor-table summary
+/// reply.
+pub const UDP_DIAG_CMD_LLDP: [u8; 4] = *b"LLDP";
+
 /// Four-byte magic prefix for compact binary LAN fleet-peer summary payloads (`"NLP1"`).
 pub const LAN_FLEET_PEERS_MAGIC: [u8; 4] = *b"NLP1";
 
@@ -65,6 +72,33 @@ pub const LAN_STACK_COUNTERS_VERSION: u8 = 1;
 /// Fixed wire length in bytes of an `"NLS1"` LAN-stack counter snapshot payload (`88`).
 pub const LAN_STACK_COUNTERS_WIRE_LEN: usize = 88;
 
+/// Four-byte magic prefix for compact binary LLDP neighbor-table summary payloads (`"NLL1"`).
+pub const LAN_LLDP_SUMMARY_MAGIC: [u8; 4] = *b"NLL1";
+
+/// Wire format version for `"NLL1"` LLDP neighbor-table summary payloads (`1`).
+pub const LAN_LLDP_SUMMARY_VERSION: u8 = 1;
+
+/// Fixed wire length in bytes of an `"NLL1"` LLDP neighbor-table summary payload (`128`).
+pub const LAN_LLDP_SUMMARY_WIRE_LEN: usize = 128;
+
+/// Maximum inline byte length for Chassis ID and Port ID fields in [`LanLldpSummarySnapshot`]
+/// (`32`).
+pub const LAN_LLDP_SUMMARY_ID_MAX_LEN: usize = 32;
+
+/// Flag bit indicating that an [`LldpNeighborTable`] is installed on the sender.
+pub const LAN_LLDP_SUMMARY_FLAG_TABLE_ENABLED: u8 = 1 << 0;
+
+/// Flag bit indicating that at least one active LLDP neighbor is populated in `latest_*` fields.
+pub const LAN_LLDP_SUMMARY_FLAG_HAS_LATEST: u8 = 1 << 1;
+
+/// Flag bit indicating that `latest_mgmt_ipv4` is present (`Some`).
+pub const LAN_LLDP_SUMMARY_FLAG_HAS_MGMT_IPV4: u8 = 1 << 2;
+
+/// Bitmask of all defined `"NLL1"` flag bits.
+const LAN_LLDP_SUMMARY_VALID_FLAGS: u8 = LAN_LLDP_SUMMARY_FLAG_TABLE_ENABLED
+    | LAN_LLDP_SUMMARY_FLAG_HAS_LATEST
+    | LAN_LLDP_SUMMARY_FLAG_HAS_MGMT_IPV4;
+
 /// Fixed wire length in bytes of an Ethernet II + IPv4 + UDP `"PONG"` reply frame (`46`).
 pub const UDP_DIAG_PING_REPLY_FRAME_LEN: usize = ETH_IPV4_UDP_HEADER_LEN + 4;
 
@@ -79,6 +113,11 @@ pub const UDP_DIAG_PEER_REPLY_FRAME_LEN: usize = ETH_IPV4_UDP_HEADER_LEN + LAN_F
 /// frame (`130`).
 pub const UDP_DIAG_STAT_REPLY_FRAME_LEN: usize =
     ETH_IPV4_UDP_HEADER_LEN + LAN_STACK_COUNTERS_WIRE_LEN;
+
+/// Fixed wire length in bytes of an Ethernet II + IPv4 + UDP `"NLL1"` LLDP neighbor-table summary
+/// reply frame (`170`).
+pub const UDP_DIAG_LLDP_REPLY_FRAME_LEN: usize =
+    ETH_IPV4_UDP_HEADER_LEN + LAN_LLDP_SUMMARY_WIRE_LEN;
 
 /// Mask covering the IPv4 More Fragments (MF) bit and 13-bit fragment offset field.
 const IPV4_FRAG_MASK: u16 = 0x3FFF;
@@ -346,6 +385,289 @@ pub fn decode_lan_stack_counters(data: &[u8]) -> Result<LanStackCountersSnapshot
     })
 }
 
+/// Point-in-time `Copy` summary of IEEE 802.1AB LLDP neighbor table state and the most recently
+/// heard active neighbor, serialized into the fixed 128-byte `"NLL1"` wire payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct LanLldpSummarySnapshot {
+    /// `true` when an [`LldpNeighborTable`] is installed on the sender.
+    pub table_enabled: bool,
+    /// `true` when at least one non-expired neighbor is present and populated in `latest_*`.
+    pub has_latest: bool,
+    /// Count of non-expired neighbors at [`Self::now_ms`].
+    pub active_neighbors: u16,
+    /// Fixed slot capacity of the sender's [`LldpNeighborTable`].
+    pub table_capacity: u16,
+    /// Advertised TTL in seconds of the most recently heard active neighbor (`0` if none).
+    pub latest_ttl_secs: u16,
+    /// Sender-side monotonic timestamp in milliseconds when this summary was captured.
+    pub now_ms: u32,
+    /// Total valid LLDP frames accepted by the neighbor table.
+    pub frames_accepted: u32,
+    /// Total malformed LLDP frames rejected by the neighbor table.
+    pub frames_rejected: u32,
+    /// Total new neighbors inserted into the neighbor table.
+    pub neighbors_added: u32,
+    /// Total neighbors removed after TTL expiration.
+    pub neighbors_expired: u32,
+    /// Total neighbors evicted due to table capacity or `TTL = 0` shutdown LLDPDUs.
+    pub neighbors_evicted: u32,
+    /// Remaining TTL in milliseconds of the most recently heard active neighbor (`0` if none).
+    pub latest_remaining_ttl_ms: u32,
+    /// Monotonic millisecond timestamp when the most recently heard active neighbor was seen.
+    pub latest_last_seen_ms: u32,
+    /// Source Ethernet MAC address of the most recently heard active neighbor.
+    pub latest_src_mac: MacAddr,
+    /// Optional IPv4 management address advertised by the most recently heard active neighbor.
+    pub latest_mgmt_ipv4: Option<Ipv4Addr>,
+    /// Chassis ID subtype of the most recently heard active neighbor.
+    pub latest_chassis_subtype: u8,
+    /// Chassis ID bytes of the most recently heard active neighbor, zero-padded to 32 bytes.
+    pub latest_chassis_id: [u8; LAN_LLDP_SUMMARY_ID_MAX_LEN],
+    /// Valid prefix length in bytes of [`Self::latest_chassis_id`] (`0..=32`).
+    pub latest_chassis_len: u8,
+    /// Port ID subtype of the most recently heard active neighbor.
+    pub latest_port_subtype: u8,
+    /// Port ID bytes of the most recently heard active neighbor, zero-padded to 32 bytes.
+    pub latest_port_id: [u8; LAN_LLDP_SUMMARY_ID_MAX_LEN],
+    /// Valid prefix length in bytes of [`Self::latest_port_id`] (`0..=32`).
+    pub latest_port_len: u8,
+}
+
+impl LanLldpSummarySnapshot {
+    /// Returns a zeroed LLDP neighbor-table summary usable in `const` and `static` contexts.
+    pub const fn zero() -> Self {
+        Self {
+            table_enabled: false,
+            has_latest: false,
+            active_neighbors: 0,
+            table_capacity: 0,
+            latest_ttl_secs: 0,
+            now_ms: 0,
+            frames_accepted: 0,
+            frames_rejected: 0,
+            neighbors_added: 0,
+            neighbors_expired: 0,
+            neighbors_evicted: 0,
+            latest_remaining_ttl_ms: 0,
+            latest_last_seen_ms: 0,
+            latest_src_mac: MacAddr::ZERO,
+            latest_mgmt_ipv4: None,
+            latest_chassis_subtype: 0,
+            latest_chassis_id: [0u8; LAN_LLDP_SUMMARY_ID_MAX_LEN],
+            latest_chassis_len: 0,
+            latest_port_subtype: 0,
+            latest_port_id: [0u8; LAN_LLDP_SUMMARY_ID_MAX_LEN],
+            latest_port_len: 0,
+        }
+    }
+
+    /// Captures a deterministic summary of `table` at wrap-safe monotonic time `now_ms` without
+    /// allocating.
+    ///
+    /// Selects the non-expired neighbor with the smallest `now_ms.wrapping_sub(last_seen_ms)`
+    /// (breaking ties by iteration order) and copies up to [`LAN_LLDP_SUMMARY_ID_MAX_LEN`] (`32`)
+    /// bytes of its Chassis ID and Port ID, zero-padded.
+    pub fn from_table<const MAX_NEIGHBORS: usize>(
+        table: &LldpNeighborTable<MAX_NEIGHBORS>,
+        now_ms: u32,
+    ) -> Self {
+        let stats = table.stats();
+        let mut snap = Self {
+            table_enabled: true,
+            table_capacity: u16::try_from(table.capacity()).unwrap_or(u16::MAX),
+            now_ms,
+            frames_accepted: stats.frames_accepted,
+            frames_rejected: stats.frames_rejected,
+            neighbors_added: stats.neighbors_added,
+            neighbors_expired: stats.neighbors_expired,
+            neighbors_evicted: stats
+                .neighbors_evicted_capacity
+                .saturating_add(stats.neighbors_evicted_shutdown),
+            ..Self::zero()
+        };
+
+        let mut active_count = 0usize;
+        let mut latest: Option<(&LldpNeighbor, u32)> = None;
+        for neighbor in table.iter(now_ms) {
+            active_count += 1;
+            let age_ms = now_ms.wrapping_sub(neighbor.last_seen_ms());
+            match latest {
+                None => latest = Some((neighbor, age_ms)),
+                Some((_, best_age)) if age_ms < best_age => latest = Some((neighbor, age_ms)),
+                _ => {}
+            }
+        }
+        snap.active_neighbors = u16::try_from(active_count).unwrap_or(u16::MAX);
+
+        if let Some((neighbor, _)) = latest {
+            snap.has_latest = true;
+            snap.latest_ttl_secs = neighbor.ttl_secs();
+            snap.latest_remaining_ttl_ms = neighbor.remaining_ttl_ms(now_ms);
+            snap.latest_last_seen_ms = neighbor.last_seen_ms();
+            snap.latest_src_mac = neighbor.src_mac();
+            snap.latest_mgmt_ipv4 = neighbor.mgmt_ipv4();
+            snap.latest_chassis_subtype = neighbor.chassis_id_subtype();
+
+            let src_chassis = neighbor.chassis_id();
+            let chassis_len = src_chassis.len().min(LAN_LLDP_SUMMARY_ID_MAX_LEN);
+            snap.latest_chassis_id[..chassis_len].copy_from_slice(&src_chassis[..chassis_len]);
+            snap.latest_chassis_len = chassis_len as u8;
+
+            snap.latest_port_subtype = neighbor.port_id_subtype();
+            let src_port = neighbor.port_id();
+            let port_len = src_port.len().min(LAN_LLDP_SUMMARY_ID_MAX_LEN);
+            snap.latest_port_id[..port_len].copy_from_slice(&src_port[..port_len]);
+            snap.latest_port_len = port_len as u8;
+        }
+
+        snap
+    }
+
+    /// Returns the valid prefix slice of [`Self::latest_chassis_id`], clamped to
+    /// [`LAN_LLDP_SUMMARY_ID_MAX_LEN`].
+    pub fn latest_chassis_id_bytes(&self) -> &[u8] {
+        let len = (self.latest_chassis_len as usize).min(LAN_LLDP_SUMMARY_ID_MAX_LEN);
+        &self.latest_chassis_id[..len]
+    }
+
+    /// Returns the valid prefix slice of [`Self::latest_port_id`], clamped to
+    /// [`LAN_LLDP_SUMMARY_ID_MAX_LEN`].
+    pub fn latest_port_id_bytes(&self) -> &[u8] {
+        let len = (self.latest_port_len as usize).min(LAN_LLDP_SUMMARY_ID_MAX_LEN);
+        &self.latest_port_id[..len]
+    }
+}
+
+/// Encodes `summary` into a fixed 128-byte little-endian `"NLL1"` LLDP neighbor-table summary
+/// payload with a trailing Castagnoli CRC-32C checksum over `out[0..124]`.
+///
+/// Returns `Err(Status::BUFFER_TOO_SMALL)` when `out.len() < LAN_LLDP_SUMMARY_WIRE_LEN`, or
+/// `Ok(LAN_LLDP_SUMMARY_WIRE_LEN)` on success.
+pub fn encode_lan_lldp_summary(summary: &LanLldpSummarySnapshot, out: &mut [u8]) -> Result<usize> {
+    if out.len() < LAN_LLDP_SUMMARY_WIRE_LEN {
+        return Err(Status::BUFFER_TOO_SMALL);
+    }
+
+    let mut flags = 0u8;
+    if summary.table_enabled {
+        flags |= LAN_LLDP_SUMMARY_FLAG_TABLE_ENABLED;
+    }
+    if summary.has_latest {
+        flags |= LAN_LLDP_SUMMARY_FLAG_HAS_LATEST;
+    }
+    let mgmt_octets = match summary.latest_mgmt_ipv4 {
+        Some(ip) => {
+            flags |= LAN_LLDP_SUMMARY_FLAG_HAS_MGMT_IPV4;
+            ip.octets()
+        }
+        None => [0u8; 4],
+    };
+
+    let chassis_len = (summary.latest_chassis_len as usize).min(LAN_LLDP_SUMMARY_ID_MAX_LEN);
+    let port_len = (summary.latest_port_len as usize).min(LAN_LLDP_SUMMARY_ID_MAX_LEN);
+
+    out[0..4].copy_from_slice(&LAN_LLDP_SUMMARY_MAGIC);
+    out[4] = LAN_LLDP_SUMMARY_VERSION;
+    out[5] = flags;
+    out[6..8].copy_from_slice(&summary.active_neighbors.to_le_bytes());
+    out[8..10].copy_from_slice(&summary.table_capacity.to_le_bytes());
+    out[10..12].copy_from_slice(&summary.latest_ttl_secs.to_le_bytes());
+    out[12..16].copy_from_slice(&summary.now_ms.to_le_bytes());
+    out[16..20].copy_from_slice(&summary.frames_accepted.to_le_bytes());
+    out[20..24].copy_from_slice(&summary.frames_rejected.to_le_bytes());
+    out[24..28].copy_from_slice(&summary.neighbors_expired.to_le_bytes());
+    out[28..32].copy_from_slice(&summary.neighbors_evicted.to_le_bytes());
+    out[32..36].copy_from_slice(&summary.latest_remaining_ttl_ms.to_le_bytes());
+    out[36..42].copy_from_slice(&summary.latest_src_mac.octets());
+    out[42] = summary.latest_chassis_subtype;
+    out[43] = chassis_len as u8;
+    out[44] = summary.latest_port_subtype;
+    out[45] = port_len as u8;
+    out[46] = 0;
+    out[47] = 0;
+    out[48..52].copy_from_slice(&mgmt_octets);
+    out[52..52 + chassis_len].copy_from_slice(&summary.latest_chassis_id[..chassis_len]);
+    out[52 + chassis_len..84].fill(0);
+    out[84..84 + port_len].copy_from_slice(&summary.latest_port_id[..port_len]);
+    out[84 + port_len..116].fill(0);
+    out[116..120].copy_from_slice(&summary.latest_last_seen_ms.to_le_bytes());
+    out[120..124].copy_from_slice(&summary.neighbors_added.to_le_bytes());
+
+    let checksum = crc32c(&out[..124]);
+    out[124..128].copy_from_slice(&checksum.to_le_bytes());
+    Ok(LAN_LLDP_SUMMARY_WIRE_LEN)
+}
+
+/// Decodes and validates an untrusted 128-byte `"NLL1"` LLDP neighbor-table summary payload
+/// fail-closed.
+///
+/// Rejects wrong lengths, unknown magic or version, non-zero reserved flag bits, non-zero reserved
+/// bytes `[46..48]`, ID lengths exceeding [`LAN_LLDP_SUMMARY_ID_MAX_LEN`] (`32`), or Castagnoli
+/// CRC-32C mismatches with `Err(Status::INVALID_ARGUMENT)`.
+pub fn decode_lan_lldp_summary(data: &[u8]) -> Result<LanLldpSummarySnapshot> {
+    if data.len() != LAN_LLDP_SUMMARY_WIRE_LEN {
+        return Err(Status::INVALID_ARGUMENT);
+    }
+    if data[0..4] != LAN_LLDP_SUMMARY_MAGIC || data[4] != LAN_LLDP_SUMMARY_VERSION {
+        return Err(Status::INVALID_ARGUMENT);
+    }
+
+    let flags = data[5];
+    if (flags & !LAN_LLDP_SUMMARY_VALID_FLAGS) != 0 {
+        return Err(Status::INVALID_ARGUMENT);
+    }
+    if data[46] != 0 || data[47] != 0 {
+        return Err(Status::INVALID_ARGUMENT);
+    }
+
+    let chassis_len = data[43] as usize;
+    let port_len = data[45] as usize;
+    if chassis_len > LAN_LLDP_SUMMARY_ID_MAX_LEN || port_len > LAN_LLDP_SUMMARY_ID_MAX_LEN {
+        return Err(Status::INVALID_ARGUMENT);
+    }
+
+    let expected_crc = u32::from_le_bytes([data[124], data[125], data[126], data[127]]);
+    if crc32c(&data[..124]) != expected_crc {
+        return Err(Status::INVALID_ARGUMENT);
+    }
+
+    let latest_mgmt_ipv4 = if (flags & LAN_LLDP_SUMMARY_FLAG_HAS_MGMT_IPV4) != 0 {
+        Some(Ipv4Addr::new(data[48], data[49], data[50], data[51]))
+    } else {
+        None
+    };
+
+    let mut latest_chassis_id = [0u8; LAN_LLDP_SUMMARY_ID_MAX_LEN];
+    latest_chassis_id[..chassis_len].copy_from_slice(&data[52..52 + chassis_len]);
+
+    let mut latest_port_id = [0u8; LAN_LLDP_SUMMARY_ID_MAX_LEN];
+    latest_port_id[..port_len].copy_from_slice(&data[84..84 + port_len]);
+
+    Ok(LanLldpSummarySnapshot {
+        table_enabled: (flags & LAN_LLDP_SUMMARY_FLAG_TABLE_ENABLED) != 0,
+        has_latest: (flags & LAN_LLDP_SUMMARY_FLAG_HAS_LATEST) != 0,
+        active_neighbors: u16::from_le_bytes([data[6], data[7]]),
+        table_capacity: u16::from_le_bytes([data[8], data[9]]),
+        latest_ttl_secs: u16::from_le_bytes([data[10], data[11]]),
+        now_ms: u32::from_le_bytes([data[12], data[13], data[14], data[15]]),
+        frames_accepted: u32::from_le_bytes([data[16], data[17], data[18], data[19]]),
+        frames_rejected: u32::from_le_bytes([data[20], data[21], data[22], data[23]]),
+        neighbors_added: u32::from_le_bytes([data[120], data[121], data[122], data[123]]),
+        neighbors_expired: u32::from_le_bytes([data[24], data[25], data[26], data[27]]),
+        neighbors_evicted: u32::from_le_bytes([data[28], data[29], data[30], data[31]]),
+        latest_remaining_ttl_ms: u32::from_le_bytes([data[32], data[33], data[34], data[35]]),
+        latest_last_seen_ms: u32::from_le_bytes([data[116], data[117], data[118], data[119]]),
+        latest_src_mac: MacAddr::new([data[36], data[37], data[38], data[39], data[40], data[41]]),
+        latest_mgmt_ipv4,
+        latest_chassis_subtype: data[42],
+        latest_chassis_id,
+        latest_chassis_len: chassis_len as u8,
+        latest_port_subtype: data[44],
+        latest_port_id,
+        latest_port_len: port_len as u8,
+    })
+}
+
 /// Saturating counters recorded by [`UdpDiagResponder`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct UdpDiagStats {
@@ -358,6 +680,9 @@ pub struct UdpDiagStats {
     /// Total `"NLS1"` LAN-stack counter snapshot reply frames emitted in response to `"STAT"`
     /// probes.
     pub stat_replies_sent: u32,
+    /// Total `"NLL1"` LLDP neighbor-table summary reply frames emitted in response to `"LLDP"`
+    /// probes.
+    pub lldp_replies_sent: u32,
     /// Total 4-byte requests carrying an unrecognized diagnostic command.
     pub unknown_commands: u32,
     /// Total requests rejected due to invalid headers, addresses, ports, or payload lengths.
@@ -374,6 +699,7 @@ impl UdpDiagStats {
             health_replies_sent: 0,
             peer_replies_sent: 0,
             stat_replies_sent: 0,
+            lldp_replies_sent: 0,
             unknown_commands: 0,
             malformed_requests: 0,
             buffer_too_small: 0,
@@ -381,19 +707,21 @@ impl UdpDiagStats {
     }
 
     /// Returns the saturating sum of [`Self::ping_replies_sent`], [`Self::health_replies_sent`],
-    /// [`Self::peer_replies_sent`], and [`Self::stat_replies_sent`].
+    /// [`Self::peer_replies_sent`], [`Self::stat_replies_sent`], and [`Self::lldp_replies_sent`].
     pub const fn total_replies_sent(&self) -> u32 {
         self.ping_replies_sent
             .saturating_add(self.health_replies_sent)
             .saturating_add(self.peer_replies_sent)
             .saturating_add(self.stat_replies_sent)
+            .saturating_add(self.lldp_replies_sent)
     }
 }
 
 /// Outcome of processing an incoming Ethernet II frame in
 /// [`UdpDiagResponder::handle_ethernet_frame`],
-/// [`UdpDiagResponder::handle_ethernet_frame_with_peers`], or
-/// [`UdpDiagResponder::handle_ethernet_frame_with_context`].
+/// [`UdpDiagResponder::handle_ethernet_frame_with_peers`],
+/// [`UdpDiagResponder::handle_ethernet_frame_with_context`], or
+/// [`UdpDiagResponder::handle_ethernet_frame_full`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum UdpDiagRxEvent {
     /// Frame was not addressed to this responder, was self-originated, or the responder is disabled.
@@ -407,6 +735,9 @@ pub enum UdpDiagRxEvent {
     /// Encoded a unicast `"NLS1"` LAN-stack counter snapshot reply frame of `len` bytes into
     /// `out[..len]`.
     StatReply(usize),
+    /// Encoded a unicast `"NLL1"` LLDP neighbor-table summary reply frame of `len` bytes into
+    /// `out[..len]`.
+    LldpReply(usize),
     /// Received a valid 4-byte request carrying an unknown command.
     UnknownCommand,
     /// Received a request on this responder's port with invalid IPv4/UDP fields or payload length.
@@ -414,7 +745,7 @@ pub enum UdpDiagRxEvent {
 }
 
 /// Zero-allocation `#![no_std]` UDP diagnostic responder answering `"PING"`, `"HLTH"`, `"PEER"`,
-/// and `"STAT"` requests.
+/// `"STAT"`, and `"LLDP"` requests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UdpDiagResponder {
     port: u16,
@@ -482,8 +813,8 @@ impl UdpDiagResponder {
 
     /// Processes an untrusted incoming Ethernet II frame and writes any unicast reply into `out`.
     ///
-    /// Delegates to [`Self::handle_ethernet_frame_with_context`] with
-    /// `now_ms = health.captured_ms as u32`, `fleet = None`, and `counters = None`.
+    /// Delegates to [`Self::handle_ethernet_frame_full`] with
+    /// `now_ms = health.captured_ms as u32`, `fleet = None`, `counters = None`, and `lldp = None`.
     pub fn handle_ethernet_frame(
         &mut self,
         frame: &[u8],
@@ -492,12 +823,13 @@ impl UdpDiagResponder {
         health: &LanHealthSnapshot,
         out: &mut [u8],
     ) -> Result<UdpDiagRxEvent> {
-        self.handle_ethernet_frame_with_context(
+        self.handle_ethernet_frame_full(
             frame,
             local_mac,
             local_ip,
             health.captured_ms as u32,
             health,
+            None,
             None,
             None,
             out,
@@ -507,7 +839,7 @@ impl UdpDiagResponder {
     /// Processes an untrusted incoming Ethernet II frame with an optional fleet-peer health
     /// summary and writes any unicast reply into `out`.
     ///
-    /// Delegates to [`Self::handle_ethernet_frame_with_context`] with `counters = None`.
+    /// Delegates to [`Self::handle_ethernet_frame_full`] with `counters = None` and `lldp = None`.
     #[allow(clippy::too_many_arguments)]
     pub fn handle_ethernet_frame_with_peers(
         &mut self,
@@ -519,13 +851,35 @@ impl UdpDiagResponder {
         fleet: Option<&LanHealthFleetSummary>,
         out: &mut [u8],
     ) -> Result<UdpDiagRxEvent> {
-        self.handle_ethernet_frame_with_context(
-            frame, local_mac, local_ip, now_ms, health, fleet, None, out,
+        self.handle_ethernet_frame_full(
+            frame, local_mac, local_ip, now_ms, health, fleet, None, None, out,
         )
     }
 
     /// Processes an untrusted incoming Ethernet II frame with optional fleet-peer health summary
     /// and LAN-stack counter snapshot context, writing any unicast reply into `out`.
+    ///
+    /// Delegates to [`Self::handle_ethernet_frame_full`] with `lldp = None`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn handle_ethernet_frame_with_context(
+        &mut self,
+        frame: &[u8],
+        local_mac: MacAddr,
+        local_ip: Ipv4Addr,
+        now_ms: u32,
+        health: &LanHealthSnapshot,
+        fleet: Option<&LanHealthFleetSummary>,
+        counters: Option<&LanStackCountersSnapshot>,
+        out: &mut [u8],
+    ) -> Result<UdpDiagRxEvent> {
+        self.handle_ethernet_frame_full(
+            frame, local_mac, local_ip, now_ms, health, fleet, counters, None, out,
+        )
+    }
+
+    /// Processes an untrusted incoming Ethernet II frame with optional fleet-peer health summary,
+    /// LAN-stack counter snapshot, and LLDP neighbor-table summary context, writing any unicast
+    /// reply into `out`.
     ///
     /// Returns:
     /// - `Ok(UdpDiagRxEvent::Ignored)` when disabled, non-UDP, self-originated, or not addressed
@@ -537,13 +891,15 @@ impl UdpDiagResponder {
     ///   written to `out[..len]`.
     /// - `Ok(UdpDiagRxEvent::StatReply(len))` when an `"NLS1"` LAN-stack counter snapshot reply
     ///   was written to `out[..len]`.
+    /// - `Ok(UdpDiagRxEvent::LldpReply(len))` when an `"NLL1"` LLDP neighbor-table summary reply
+    ///   was written to `out[..len]`.
     /// - `Ok(UdpDiagRxEvent::UnknownCommand)` for valid 4-byte payloads other than `"PING"`,
-    ///   `"HLTH"`, `"PEER"`, or `"STAT"`.
+    ///   `"HLTH"`, `"PEER"`, `"STAT"`, or `"LLDP"`.
     /// - `Ok(UdpDiagRxEvent::Malformed)` for fragmented packets, invalid source ports/IPs, or
     ///   non-4-byte payloads.
     /// - `Err(Status::BUFFER_TOO_SMALL)` when a valid reply does not fit in `out`.
     #[allow(clippy::too_many_arguments)]
-    pub fn handle_ethernet_frame_with_context(
+    pub fn handle_ethernet_frame_full(
         &mut self,
         frame: &[u8],
         local_mac: MacAddr,
@@ -552,6 +908,7 @@ impl UdpDiagResponder {
         health: &LanHealthSnapshot,
         fleet: Option<&LanHealthFleetSummary>,
         counters: Option<&LanStackCountersSnapshot>,
+        lldp: Option<&LanLldpSummarySnapshot>,
         out: &mut [u8],
     ) -> Result<UdpDiagRxEvent> {
         if self.port == 0 {
@@ -701,6 +1058,37 @@ impl UdpDiagResponder {
                     self.ip_id = self.ip_id.wrapping_add(1);
                     self.stats.stat_replies_sent = self.stats.stat_replies_sent.saturating_add(1);
                     Ok(UdpDiagRxEvent::StatReply(len))
+                }
+                Err(Status::BUFFER_TOO_SMALL) => {
+                    self.stats.buffer_too_small = self.stats.buffer_too_small.saturating_add(1);
+                    Err(Status::BUFFER_TOO_SMALL)
+                }
+                Err(err) => Err(err),
+            }
+        } else if parsed.payload == UDP_DIAG_CMD_LLDP {
+            let summary = match lldp {
+                Some(s) => *s,
+                None => LanLldpSummarySnapshot {
+                    now_ms,
+                    ..LanLldpSummarySnapshot::zero()
+                },
+            };
+            let mut buf = [0u8; LAN_LLDP_SUMMARY_WIRE_LEN];
+            let payload_len = encode_lan_lldp_summary(&summary, &mut buf)?;
+            let mut params = UdpFrameParams::new(
+                local_mac,
+                parsed.eth.src_mac,
+                local_ip,
+                parsed.ipv4.src_ip,
+                self.port,
+                parsed.udp.src_port,
+            );
+            params.identification = self.ip_id;
+            match build_eth_ipv4_udp(&params, &buf[..payload_len], out) {
+                Ok(len) => {
+                    self.ip_id = self.ip_id.wrapping_add(1);
+                    self.stats.lldp_replies_sent = self.stats.lldp_replies_sent.saturating_add(1);
+                    Ok(UdpDiagRxEvent::LldpReply(len))
                 }
                 Err(Status::BUFFER_TOO_SMALL) => {
                     self.stats.buffer_too_small = self.stats.buffer_too_small.saturating_add(1);
@@ -1996,6 +2384,510 @@ mod tests {
         assert_eq!(resp.stats().health_replies_sent, 1);
         assert_eq!(resp.stats().peer_replies_sent, 1);
         assert_eq!(resp.stats().stat_replies_sent, 3);
+        assert_eq!(resp.stats().lldp_replies_sent, 0);
         assert_eq!(resp.stats().total_replies_sent(), 6);
+    }
+
+    #[test]
+    fn nll1_lldp_summary_wire_encode_decode_roundtrip_truncation_and_rejections() {
+        use crate::lldp::{LLDP_CHASSIS_SUBTYPE_MAC, LLDP_PORT_SUBTYPE_IF_NAME, build_lldp_frame};
+
+        const ZERO_SNAP: LanLldpSummarySnapshot = LanLldpSummarySnapshot::zero();
+        assert_eq!(ZERO_SNAP, LanLldpSummarySnapshot::default());
+        assert_eq!(UDP_DIAG_CMD_LLDP, *b"LLDP");
+        assert_eq!(LAN_LLDP_SUMMARY_MAGIC, *b"NLL1");
+        assert_eq!(LAN_LLDP_SUMMARY_VERSION, 1);
+        assert_eq!(LAN_LLDP_SUMMARY_WIRE_LEN, 128);
+        assert_eq!(LAN_LLDP_SUMMARY_ID_MAX_LEN, 32);
+        assert_eq!(LAN_LLDP_SUMMARY_FLAG_TABLE_ENABLED, 1 << 0);
+        assert_eq!(LAN_LLDP_SUMMARY_FLAG_HAS_LATEST, 1 << 1);
+        assert_eq!(LAN_LLDP_SUMMARY_FLAG_HAS_MGMT_IPV4, 1 << 2);
+        assert_eq!(UDP_DIAG_LLDP_REPLY_FRAME_LEN, 170);
+
+        let mut chassis_id = [0u8; LAN_LLDP_SUMMARY_ID_MAX_LEN];
+        chassis_id[..6].copy_from_slice(&PEER_MAC.octets());
+        let mut port_id = [0u8; LAN_LLDP_SUMMARY_ID_MAX_LEN];
+        port_id[..7].copy_from_slice(b"ge-0/14");
+
+        let summary = LanLldpSummarySnapshot {
+            table_enabled: true,
+            has_latest: true,
+            active_neighbors: 3,
+            table_capacity: 8,
+            latest_ttl_secs: 120,
+            now_ms: 0x0102_0304,
+            frames_accepted: 0x0506_0708,
+            frames_rejected: 0x090A_0B0C,
+            neighbors_added: 0x1D1E_1F20,
+            neighbors_expired: 0x0D0E_0F10,
+            neighbors_evicted: 0x1112_1314,
+            latest_remaining_ttl_ms: 0x1516_1718,
+            latest_last_seen_ms: 0x191A_1B1C,
+            latest_src_mac: PEER_MAC,
+            latest_mgmt_ipv4: Some(PEER_IP),
+            latest_chassis_subtype: LLDP_CHASSIS_SUBTYPE_MAC,
+            latest_chassis_id: chassis_id,
+            latest_chassis_len: 6,
+            latest_port_subtype: LLDP_PORT_SUBTYPE_IF_NAME,
+            latest_port_id: port_id,
+            latest_port_len: 7,
+        };
+        assert_eq!(summary.latest_chassis_id_bytes(), &PEER_MAC.octets());
+        assert_eq!(summary.latest_port_id_bytes(), b"ge-0/14");
+
+        let mut buf = [0u8; LAN_LLDP_SUMMARY_WIRE_LEN];
+        // Buffer too small rejected.
+        assert_eq!(
+            encode_lan_lldp_summary(&summary, &mut buf[..LAN_LLDP_SUMMARY_WIRE_LEN - 1]),
+            Err(Status::BUFFER_TOO_SMALL)
+        );
+
+        // Exact 128-byte wire layout verification + round-trip.
+        let n = encode_lan_lldp_summary(&summary, &mut buf).unwrap();
+        assert_eq!(n, LAN_LLDP_SUMMARY_WIRE_LEN);
+        assert_eq!(&buf[0..4], b"NLL1");
+        assert_eq!(buf[4], 1);
+        assert_eq!(
+            buf[5],
+            LAN_LLDP_SUMMARY_FLAG_TABLE_ENABLED
+                | LAN_LLDP_SUMMARY_FLAG_HAS_LATEST
+                | LAN_LLDP_SUMMARY_FLAG_HAS_MGMT_IPV4
+        );
+        assert_eq!(&buf[6..8], &3u16.to_le_bytes());
+        assert_eq!(&buf[8..10], &8u16.to_le_bytes());
+        assert_eq!(&buf[10..12], &120u16.to_le_bytes());
+        assert_eq!(&buf[12..16], &0x0102_0304u32.to_le_bytes());
+        assert_eq!(&buf[16..20], &0x0506_0708u32.to_le_bytes());
+        assert_eq!(&buf[20..24], &0x090A_0B0Cu32.to_le_bytes());
+        assert_eq!(&buf[24..28], &0x0D0E_0F10u32.to_le_bytes());
+        assert_eq!(&buf[28..32], &0x1112_1314u32.to_le_bytes());
+        assert_eq!(&buf[32..36], &0x1516_1718u32.to_le_bytes());
+        assert_eq!(&buf[36..42], &PEER_MAC.octets());
+        assert_eq!(buf[42], LLDP_CHASSIS_SUBTYPE_MAC);
+        assert_eq!(buf[43], 6);
+        assert_eq!(buf[44], LLDP_PORT_SUBTYPE_IF_NAME);
+        assert_eq!(buf[45], 7);
+        assert_eq!(&buf[46..48], &[0, 0]);
+        assert_eq!(&buf[48..52], &PEER_IP.octets());
+        assert_eq!(&buf[52..58], &PEER_MAC.octets());
+        assert_eq!(&buf[58..84], &[0u8; 26]);
+        assert_eq!(&buf[84..91], b"ge-0/14");
+        assert_eq!(&buf[91..116], &[0u8; 25]);
+        assert_eq!(&buf[116..120], &0x191A_1B1Cu32.to_le_bytes());
+        assert_eq!(&buf[120..124], &0x1D1E_1F20u32.to_le_bytes());
+        assert_eq!(&buf[124..128], &crc32c(&buf[..124]).to_le_bytes());
+
+        assert_eq!(decode_lan_lldp_summary(&buf), Ok(summary));
+
+        // Round-trip without latest neighbor & without mgmt IPv4.
+        let no_latest = LanLldpSummarySnapshot {
+            table_enabled: true,
+            has_latest: false,
+            table_capacity: 8,
+            now_ms: 4_200,
+            ..LanLldpSummarySnapshot::zero()
+        };
+        let mut no_latest_buf = [0u8; LAN_LLDP_SUMMARY_WIRE_LEN];
+        assert_eq!(
+            encode_lan_lldp_summary(&no_latest, &mut no_latest_buf),
+            Ok(LAN_LLDP_SUMMARY_WIRE_LEN)
+        );
+        assert_eq!(no_latest_buf[5], LAN_LLDP_SUMMARY_FLAG_TABLE_ENABLED);
+        assert_eq!(&no_latest_buf[48..52], &[0u8; 4]);
+        assert_eq!(decode_lan_lldp_summary(&no_latest_buf), Ok(no_latest));
+
+        // Round-trip with latest neighbor and mgmt_ipv4 == None.
+        let no_mgmt = LanLldpSummarySnapshot {
+            latest_mgmt_ipv4: None,
+            ..summary
+        };
+        let mut no_mgmt_buf = [0u8; LAN_LLDP_SUMMARY_WIRE_LEN];
+        assert_eq!(
+            encode_lan_lldp_summary(&no_mgmt, &mut no_mgmt_buf),
+            Ok(LAN_LLDP_SUMMARY_WIRE_LEN)
+        );
+        assert_eq!(
+            no_mgmt_buf[5],
+            LAN_LLDP_SUMMARY_FLAG_TABLE_ENABLED | LAN_LLDP_SUMMARY_FLAG_HAS_LATEST
+        );
+        assert_eq!(&no_mgmt_buf[48..52], &[0u8; 4]);
+        assert_eq!(decode_lan_lldp_summary(&no_mgmt_buf), Ok(no_mgmt));
+
+        // Zeroed snapshot round-trip.
+        let mut zero_buf = [0u8; LAN_LLDP_SUMMARY_WIRE_LEN];
+        assert_eq!(
+            encode_lan_lldp_summary(&ZERO_SNAP, &mut zero_buf),
+            Ok(LAN_LLDP_SUMMARY_WIRE_LEN)
+        );
+        assert_eq!(decode_lan_lldp_summary(&zero_buf), Ok(ZERO_SNAP));
+
+        // Truncation of >32-byte port_id and chassis_id + zero-padding beyond clamped len.
+        let mut long_snap = summary;
+        long_snap.latest_chassis_id = [0xAA; LAN_LLDP_SUMMARY_ID_MAX_LEN];
+        long_snap.latest_chassis_len = 50; // clamped to 32
+        long_snap.latest_port_id = [0xBB; LAN_LLDP_SUMMARY_ID_MAX_LEN];
+        long_snap.latest_port_len = 4; // trailing bytes [4..32] must be zero-padded on wire
+        assert_eq!(long_snap.latest_chassis_id_bytes().len(), 32);
+        assert_eq!(long_snap.latest_port_id_bytes(), &[0xBB; 4]);
+        let mut trunc_buf = [0xFFu8; LAN_LLDP_SUMMARY_WIRE_LEN];
+        assert_eq!(
+            encode_lan_lldp_summary(&long_snap, &mut trunc_buf),
+            Ok(LAN_LLDP_SUMMARY_WIRE_LEN)
+        );
+        assert_eq!(trunc_buf[43], 32);
+        assert_eq!(trunc_buf[45], 4);
+        assert_eq!(&trunc_buf[88..116], &[0u8; 28]);
+        let decoded_trunc = decode_lan_lldp_summary(&trunc_buf).unwrap();
+        assert_eq!(decoded_trunc.latest_chassis_len, 32);
+        assert_eq!(decoded_trunc.latest_chassis_id_bytes(), &[0xAA; 32]);
+        assert_eq!(decoded_trunc.latest_port_len, 4);
+        assert_eq!(decoded_trunc.latest_port_id_bytes(), &[0xBB; 4]);
+        assert_eq!(&decoded_trunc.latest_port_id[4..32], &[0u8; 28]);
+
+        // from_table truncation, wrap-safe recency selection, tie-breaking, and evicted sum.
+        let mut table: LldpNeighborTable<2> = LldpNeighborTable::new();
+        let mut lldp_frame = [0u8; 256];
+        let long_port = "ethernet-very-long-interface-name-0123456789";
+        let f1 = build_lldp_frame(
+            PEER_MAC,
+            Some(long_port),
+            60,
+            None,
+            None,
+            Some(PEER_IP),
+            1,
+            &mut lldp_frame,
+        )
+        .unwrap();
+        table.handle_ethernet_frame(&lldp_frame[..f1], Some(LOCAL_MAC), u32::MAX - 500);
+        // Second neighbor heard at the exact same timestamp -> tie broken by slot iteration order (PEER_MAC wins).
+        let f2 = build_lldp_frame(
+            OTHER_MAC,
+            Some("eth1"),
+            60,
+            None,
+            None,
+            None,
+            1,
+            &mut lldp_frame,
+        )
+        .unwrap();
+        table.handle_ethernet_frame(&lldp_frame[..f2], Some(LOCAL_MAC), u32::MAX - 500);
+        let tie_snap = LanLldpSummarySnapshot::from_table(&table, 500);
+        assert_eq!(tie_snap.active_neighbors, 2);
+        assert_eq!(tie_snap.table_capacity, 2);
+        assert_eq!(tie_snap.latest_src_mac, PEER_MAC);
+        assert_eq!(tie_snap.latest_port_len, 32);
+        assert_eq!(tie_snap.latest_port_id_bytes(), &long_port.as_bytes()[..32]);
+
+        // Refresh OTHER_MAC later (across u32 wrap) -> OTHER_MAC is now strictly more recent.
+        table.handle_ethernet_frame(&lldp_frame[..f2], Some(LOCAL_MAC), 200);
+        let wrap_snap = LanLldpSummarySnapshot::from_table(&table, 500);
+        assert_eq!(wrap_snap.latest_src_mac, OTHER_MAC);
+        assert_eq!(wrap_snap.latest_last_seen_ms, 200);
+        assert_eq!(wrap_snap.latest_remaining_ttl_ms, 59_700);
+        assert_eq!(wrap_snap.latest_mgmt_ipv4, None);
+
+        // 1. Bad lengths (short and long).
+        assert_eq!(
+            decode_lan_lldp_summary(&buf[..LAN_LLDP_SUMMARY_WIRE_LEN - 1]),
+            Err(Status::INVALID_ARGUMENT)
+        );
+        let mut long_buf = [0u8; LAN_LLDP_SUMMARY_WIRE_LEN + 1];
+        long_buf[..LAN_LLDP_SUMMARY_WIRE_LEN].copy_from_slice(&buf);
+        assert_eq!(
+            decode_lan_lldp_summary(&long_buf),
+            Err(Status::INVALID_ARGUMENT)
+        );
+
+        // 2. Bad magic (even with recomputed CRC).
+        let mut bad_magic = buf;
+        bad_magic[3] = b'2';
+        let crc = crc32c(&bad_magic[..124]).to_le_bytes();
+        bad_magic[124..128].copy_from_slice(&crc);
+        assert_eq!(
+            decode_lan_lldp_summary(&bad_magic),
+            Err(Status::INVALID_ARGUMENT)
+        );
+
+        // 3. Bad version (even with recomputed CRC).
+        let mut bad_ver = buf;
+        bad_ver[4] = 2;
+        let crc = crc32c(&bad_ver[..124]).to_le_bytes();
+        bad_ver[124..128].copy_from_slice(&crc);
+        assert_eq!(
+            decode_lan_lldp_summary(&bad_ver),
+            Err(Status::INVALID_ARGUMENT)
+        );
+
+        // 4. Reserved flag bits set (even with recomputed CRC).
+        for bad_flag in [0x08u8, 0x10u8, 0x80u8, 0xFFu8] {
+            let mut bad_flags = buf;
+            bad_flags[5] |= bad_flag;
+            let crc = crc32c(&bad_flags[..124]).to_le_bytes();
+            bad_flags[124..128].copy_from_slice(&crc);
+            assert_eq!(
+                decode_lan_lldp_summary(&bad_flags),
+                Err(Status::INVALID_ARGUMENT)
+            );
+        }
+
+        // 5. Non-zero reserved bytes [46] or [47] (even with recomputed CRC).
+        for idx in [46usize, 47usize] {
+            let mut bad_res = buf;
+            bad_res[idx] = 0x01;
+            let crc = crc32c(&bad_res[..124]).to_le_bytes();
+            bad_res[124..128].copy_from_slice(&crc);
+            assert_eq!(
+                decode_lan_lldp_summary(&bad_res),
+                Err(Status::INVALID_ARGUMENT)
+            );
+        }
+
+        // 6. Bad latest_chassis_len / latest_port_len > 32 (even with recomputed CRC).
+        for (idx, bad_len) in [
+            (43usize, 33u8),
+            (43usize, 255u8),
+            (45usize, 33u8),
+            (45usize, 64u8),
+        ] {
+            let mut bad_id_len = buf;
+            bad_id_len[idx] = bad_len;
+            let crc = crc32c(&bad_id_len[..124]).to_le_bytes();
+            bad_id_len[124..128].copy_from_slice(&crc);
+            assert_eq!(
+                decode_lan_lldp_summary(&bad_id_len),
+                Err(Status::INVALID_ARGUMENT)
+            );
+        }
+
+        // 7. CRC-32C mismatch (bit flip in body and in trailing CRC).
+        let mut bad_body_crc = buf;
+        bad_body_crc[60] ^= 0x01;
+        assert_eq!(
+            decode_lan_lldp_summary(&bad_body_crc),
+            Err(Status::INVALID_ARGUMENT)
+        );
+        let mut bad_tail_crc = buf;
+        bad_tail_crc[127] ^= 0x80;
+        assert_eq!(
+            decode_lan_lldp_summary(&bad_tail_crc),
+            Err(Status::INVALID_ARGUMENT)
+        );
+    }
+
+    #[test]
+    fn lldp_unicast_broadcast_none_and_buffer_too_small() {
+        use crate::lldp::{LLDP_CHASSIS_SUBTYPE_MAC, LLDP_PORT_SUBTYPE_IF_NAME};
+
+        let mut resp = UdpDiagResponder::with_default_port();
+        let snap = sample_health();
+
+        let mut chassis_id = [0u8; LAN_LLDP_SUMMARY_ID_MAX_LEN];
+        chassis_id[..6].copy_from_slice(&PEER_MAC.octets());
+        let mut port_id = [0u8; LAN_LLDP_SUMMARY_ID_MAX_LEN];
+        port_id[..4].copy_from_slice(b"eth0");
+
+        let explicit_lldp = LanLldpSummarySnapshot {
+            table_enabled: true,
+            has_latest: true,
+            active_neighbors: 2,
+            table_capacity: 8,
+            latest_ttl_secs: 120,
+            now_ms: 44_444,
+            frames_accepted: 9,
+            frames_rejected: 2,
+            neighbors_added: 4,
+            neighbors_expired: 1,
+            neighbors_evicted: 1,
+            latest_remaining_ttl_ms: 115_000,
+            latest_last_seen_ms: 39_444,
+            latest_src_mac: PEER_MAC,
+            latest_mgmt_ipv4: Some(PEER_IP),
+            latest_chassis_subtype: LLDP_CHASSIS_SUBTYPE_MAC,
+            latest_chassis_id: chassis_id,
+            latest_chassis_len: 6,
+            latest_port_subtype: LLDP_PORT_SUBTYPE_IF_NAME,
+            latest_port_id: port_id,
+            latest_port_len: 4,
+        };
+
+        let mut req = [0u8; 128];
+        let mut out = [0u8; 256];
+
+        // 1. Unicast LLDP with Some(&explicit_lldp) -> LldpReply(170).
+        let unicast_len = build_req(
+            PEER_MAC,
+            LOCAL_MAC,
+            PEER_IP,
+            LOCAL_IP,
+            47_001,
+            DEFAULT_UDP_DIAG_PORT,
+            &UDP_DIAG_CMD_LLDP,
+            &mut req,
+        );
+        assert!(resp.is_candidate_frame(&req[..unicast_len]));
+        let ev = resp
+            .handle_ethernet_frame_full(
+                &req[..unicast_len],
+                LOCAL_MAC,
+                LOCAL_IP,
+                44_444,
+                &snap,
+                None,
+                None,
+                Some(&explicit_lldp),
+                &mut out,
+            )
+            .unwrap();
+        assert_eq!(ev, UdpDiagRxEvent::LldpReply(UDP_DIAG_LLDP_REPLY_FRAME_LEN));
+        let parsed = parse_eth_ipv4_udp(&out[..UDP_DIAG_LLDP_REPLY_FRAME_LEN]).unwrap();
+        assert_eq!(parsed.eth.src_mac, LOCAL_MAC);
+        assert_eq!(parsed.eth.dst_mac, PEER_MAC);
+        assert_eq!(parsed.ipv4.src_ip, LOCAL_IP);
+        assert_eq!(parsed.ipv4.dst_ip, PEER_IP);
+        assert_eq!(parsed.ipv4.identification, 0);
+        assert_eq!(parsed.udp.src_port, DEFAULT_UDP_DIAG_PORT);
+        assert_eq!(parsed.udp.dst_port, 47_001);
+        assert_eq!(parsed.payload.len(), LAN_LLDP_SUMMARY_WIRE_LEN);
+        assert_eq!(&parsed.payload[..4], &LAN_LLDP_SUMMARY_MAGIC);
+        assert_eq!(
+            decode_lan_lldp_summary(parsed.payload).unwrap(),
+            explicit_lldp
+        );
+
+        // 2. Broadcast LLDP with lldp = None -> LldpReply(170), table_enabled == false, now_ms set.
+        let bcast_len = build_req(
+            PEER_MAC,
+            MacAddr::BROADCAST,
+            PEER_IP,
+            Ipv4Addr::BROADCAST,
+            47_002,
+            DEFAULT_UDP_DIAG_PORT,
+            &UDP_DIAG_CMD_LLDP,
+            &mut req,
+        );
+        let ev = resp
+            .handle_ethernet_frame_full(
+                &req[..bcast_len],
+                LOCAL_MAC,
+                LOCAL_IP,
+                55_555,
+                &snap,
+                None,
+                None,
+                None,
+                &mut out,
+            )
+            .unwrap();
+        assert_eq!(ev, UdpDiagRxEvent::LldpReply(UDP_DIAG_LLDP_REPLY_FRAME_LEN));
+        let parsed_bcast = parse_eth_ipv4_udp(&out[..UDP_DIAG_LLDP_REPLY_FRAME_LEN]).unwrap();
+        assert_eq!(parsed_bcast.eth.dst_mac, PEER_MAC);
+        assert_eq!(parsed_bcast.ipv4.dst_ip, PEER_IP);
+        assert_eq!(parsed_bcast.ipv4.identification, 1);
+        assert_eq!(parsed_bcast.udp.dst_port, 47_002);
+        assert_eq!(
+            decode_lan_lldp_summary(parsed_bcast.payload).unwrap(),
+            LanLldpSummarySnapshot {
+                now_ms: 55_555,
+                ..LanLldpSummarySnapshot::zero()
+            }
+        );
+
+        // 3. Backwards-compatible handle_ethernet_frame delegates LLDP with lldp = None.
+        let ev_compat = resp
+            .handle_ethernet_frame(&req[..unicast_len], LOCAL_MAC, LOCAL_IP, &snap, &mut out)
+            .unwrap();
+        assert_eq!(
+            ev_compat,
+            UdpDiagRxEvent::LldpReply(UDP_DIAG_LLDP_REPLY_FRAME_LEN)
+        );
+        let parsed_compat = parse_eth_ipv4_udp(&out[..UDP_DIAG_LLDP_REPLY_FRAME_LEN]).unwrap();
+        assert_eq!(parsed_compat.ipv4.identification, 2);
+        assert_eq!(
+            decode_lan_lldp_summary(parsed_compat.payload).unwrap(),
+            LanLldpSummarySnapshot {
+                now_ms: snap.captured_ms as u32,
+                ..LanLldpSummarySnapshot::zero()
+            }
+        );
+
+        // 4. BUFFER_TOO_SMALL increments buffer_too_small without advancing lldp_replies_sent or ip_id.
+        let mut small = [0u8; UDP_DIAG_LLDP_REPLY_FRAME_LEN - 1];
+        assert_eq!(
+            resp.handle_ethernet_frame_full(
+                &req[..unicast_len],
+                LOCAL_MAC,
+                LOCAL_IP,
+                66_666,
+                &snap,
+                None,
+                None,
+                Some(&explicit_lldp),
+                &mut small,
+            ),
+            Err(Status::BUFFER_TOO_SMALL)
+        );
+        assert_eq!(resp.stats().lldp_replies_sent, 3);
+        assert_eq!(resp.stats().buffer_too_small, 1);
+
+        // 5. Mix all 5 commands to verify total_replies_sent() and contiguous ip_id.
+        for (port_off, cmd, expected_ev) in [
+            (
+                3u16,
+                UDP_DIAG_CMD_PING,
+                UdpDiagRxEvent::PingReply(UDP_DIAG_PING_REPLY_FRAME_LEN),
+            ),
+            (
+                4u16,
+                UDP_DIAG_CMD_HEALTH,
+                UdpDiagRxEvent::HealthReply(UDP_DIAG_HEALTH_REPLY_FRAME_LEN),
+            ),
+            (
+                5u16,
+                UDP_DIAG_CMD_PEER,
+                UdpDiagRxEvent::PeerReply(UDP_DIAG_PEER_REPLY_FRAME_LEN),
+            ),
+            (
+                6u16,
+                UDP_DIAG_CMD_STAT,
+                UdpDiagRxEvent::StatReply(UDP_DIAG_STAT_REPLY_FRAME_LEN),
+            ),
+        ] {
+            let len = build_req(
+                PEER_MAC,
+                LOCAL_MAC,
+                PEER_IP,
+                LOCAL_IP,
+                47_000 + port_off,
+                DEFAULT_UDP_DIAG_PORT,
+                &cmd,
+                &mut req,
+            );
+            assert_eq!(
+                resp.handle_ethernet_frame_full(
+                    &req[..len],
+                    LOCAL_MAC,
+                    LOCAL_IP,
+                    66_670,
+                    &snap,
+                    None,
+                    None,
+                    Some(&explicit_lldp),
+                    &mut out,
+                ),
+                Ok(expected_ev)
+            );
+        }
+        // ip_id after 3 LLDP + 4 other replies = 7; check last reply (STAT) had ip_id == 6.
+        let parsed_stat = parse_eth_ipv4_udp(&out[..UDP_DIAG_STAT_REPLY_FRAME_LEN]).unwrap();
+        assert_eq!(parsed_stat.ipv4.identification, 6);
+
+        assert_eq!(resp.stats().ping_replies_sent, 1);
+        assert_eq!(resp.stats().health_replies_sent, 1);
+        assert_eq!(resp.stats().peer_replies_sent, 1);
+        assert_eq!(resp.stats().stat_replies_sent, 1);
+        assert_eq!(resp.stats().lldp_replies_sent, 3);
+        assert_eq!(resp.stats().total_replies_sent(), 7);
     }
 }

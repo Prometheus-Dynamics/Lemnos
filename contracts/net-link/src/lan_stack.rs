@@ -38,7 +38,10 @@ use crate::mdns_peers::MdnsPeer;
 use crate::ptp::{PtpClockSample, PtpRxEvent, PtpStats, PtpV2Client, is_ptp_candidate_frame};
 use crate::responder::ResponderAction;
 use crate::udp_beacon::{BeaconRxStats, BeaconTxStats, UdpBroadcastBeacon, UdpBroadcastBeaconRx};
-use crate::udp_diag::{LanStackCountersSnapshot, UdpDiagResponder, UdpDiagRxEvent, UdpDiagStats};
+use crate::udp_diag::{
+    LanLldpSummarySnapshot, LanStackCountersSnapshot, UdpDiagResponder, UdpDiagRxEvent,
+    UdpDiagStats,
+};
 use crate::wol::{ETHERTYPE_WOL, WolDetector, WolStats, WolTransport};
 use crate::{Ipv4Addr, LinkTransport, MacAddr, NetLinkSnapshot};
 use lemnos_contract_mcu_registry::McuDeviceRegistry;
@@ -714,9 +717,10 @@ impl<'a, const MAX_PEERS: usize, const MAX_ARP: usize> LanServiceStack<'a, MAX_P
                 .as_ref()
                 .map(|table| table.fleet_summary(now_ms as u32));
             let counters = self.stack_counters_snapshot(now_ms);
+            let lldp_sum = self.lldp_summary_snapshot(now_ms);
             let local_mac = self.auto_ip.mac();
             if let Some(diag) = self.udp_diag.as_mut() {
-                match diag.handle_ethernet_frame_with_context(
+                match diag.handle_ethernet_frame_full(
                     frame,
                     local_mac,
                     local_ip,
@@ -724,13 +728,15 @@ impl<'a, const MAX_PEERS: usize, const MAX_ARP: usize> LanServiceStack<'a, MAX_P
                     &health,
                     fleet.as_ref(),
                     Some(&counters),
+                    Some(&lldp_sum),
                     out,
                 ) {
                     Ok(
                         UdpDiagRxEvent::PingReply(len)
                         | UdpDiagRxEvent::HealthReply(len)
                         | UdpDiagRxEvent::PeerReply(len)
-                        | UdpDiagRxEvent::StatReply(len),
+                        | UdpDiagRxEvent::StatReply(len)
+                        | UdpDiagRxEvent::LldpReply(len),
                     ) => {
                         return LanStackAction::SendFrame(len);
                     }
@@ -1225,6 +1231,20 @@ impl<'a, const MAX_PEERS: usize, const MAX_ARP: usize> LanServiceStack<'a, MAX_P
             acl_denied: acl_stats.total_denied(),
             diag_replies_sent: udp_diag_stats.total_replies_sent(),
             malformed_frames,
+        }
+    }
+
+    /// Captures a deterministic [`LanLldpSummarySnapshot`] from the installed
+    /// [`LldpNeighborTable`] at `now_ms`, or returns a zeroed summary with
+    /// `table_enabled == false` when no neighbor table is installed.
+    pub fn lldp_summary_snapshot(&self, now_ms: u64) -> LanLldpSummarySnapshot {
+        let now_ms_u32 = now_ms as u32;
+        match &self.lldp_neighbors {
+            Some(table) => LanLldpSummarySnapshot::from_table(table, now_ms_u32),
+            None => LanLldpSummarySnapshot {
+                now_ms: now_ms_u32,
+                ..LanLldpSummarySnapshot::zero()
+            },
         }
     }
 
@@ -5578,6 +5598,235 @@ mod tests {
         assert_eq!(post_snap.diag_replies_sent, 2);
         assert_eq!(stack.udp_diag_stats().ping_replies_sent, 1);
         assert_eq!(stack.udp_diag_stats().stat_replies_sent, 1);
+        assert_eq!(stack.udp_diag_stats().total_replies_sent(), 2);
+    }
+
+    #[test]
+    fn udp_diag_lldp_summary_over_lan_stack_and_acl() {
+        use crate::lldp::{
+            DEFAULT_LLDP_MAX_NEIGHBORS, LLDP_CHASSIS_SUBTYPE_MAC, LLDP_NEAREST_BRIDGE_MAC,
+            LLDP_PORT_SUBTYPE_IF_NAME, build_lldp_frame,
+        };
+        use crate::udp_diag::{
+            DEFAULT_UDP_DIAG_PORT, LAN_LLDP_SUMMARY_MAGIC, LAN_LLDP_SUMMARY_WIRE_LEN,
+            UDP_DIAG_CMD_LLDP, UDP_DIAG_LLDP_REPLY_FRAME_LEN, decode_lan_lldp_summary,
+        };
+
+        let svc = MdnsServiceConfig::new("node-diag-lldp", "_http._tcp", 80, Ipv4Addr::UNSPECIFIED)
+            .with_ttl(60);
+        let mut stack: LanServiceStack<'_, 4, 8> = LanServiceStack::new(DEV_MAC, svc)
+            .with_lldp_neighbors(LldpNeighborTable::new())
+            .with_udp_diag(UdpDiagResponder::with_default_port());
+
+        let server_cfg = server_offer_cfg(3_600);
+        let mut tx_buf = [0u8; 512];
+        let mut rx_buf = [0u8; 512];
+
+        let disc_len = stack.on_link_change(true, 1_000, &mut tx_buf).unwrap();
+        complete_dhcp_handshake(&mut stack, &server_cfg, 1_020, &tx_buf[..disc_len]);
+
+        // Neighbor 1: short 1s TTL at t=1_100 -> expires by t=2_500.
+        let n1_mac = MacAddr::new([0x02, 0x60, 0x00, 0x00, 0x00, 0x01]);
+        let f1 = build_lldp_frame(
+            n1_mac,
+            Some("ge-0/0/1"),
+            1,
+            Some("sw-expiring"),
+            None,
+            Some(Ipv4Addr::new(192, 168, 50, 201)),
+            1,
+            &mut rx_buf,
+        )
+        .unwrap();
+        assert_eq!(
+            stack.handle_ethernet_frame(&rx_buf[..f1], 1_100, 0, &mut tx_buf),
+            LanStackAction::None
+        );
+
+        // Neighbor 2: inserted at t=1_200 then evicted via TTL=0 shutdown at t=1_300.
+        let n2_mac = MacAddr::new([0x02, 0x60, 0x00, 0x00, 0x00, 0x02]);
+        let f2 = build_lldp_frame(
+            n2_mac,
+            Some("ge-0/0/2"),
+            120,
+            Some("sw-shutdown"),
+            None,
+            None,
+            2,
+            &mut rx_buf,
+        )
+        .unwrap();
+        assert_eq!(
+            stack.handle_ethernet_frame(&rx_buf[..f2], 1_200, 0, &mut tx_buf),
+            LanStackAction::None
+        );
+        let f2_shut = build_lldp_frame(
+            n2_mac,
+            Some("ge-0/0/2"),
+            0,
+            None,
+            None,
+            None,
+            2,
+            &mut rx_buf,
+        )
+        .unwrap();
+        assert_eq!(
+            stack.handle_ethernet_frame(&rx_buf[..f2_shut], 1_300, 0, &mut tx_buf),
+            LanStackAction::None
+        );
+
+        // Neighbor 3: older active neighbor at t=2_500 (also prunes expired Neighbor 1).
+        let n3_mac = MacAddr::new([0x02, 0x60, 0x00, 0x00, 0x00, 0x03]);
+        let f3 = build_lldp_frame(
+            n3_mac,
+            Some("ge-0/0/3"),
+            120,
+            Some("sw-older"),
+            None,
+            Some(Ipv4Addr::new(192, 168, 50, 203)),
+            3,
+            &mut rx_buf,
+        )
+        .unwrap();
+        assert_eq!(
+            stack.handle_ethernet_frame(&rx_buf[..f3], 2_500, 0, &mut tx_buf),
+            LanStackAction::None
+        );
+
+        // Neighbor 4: most recently seen active neighbor at t=3_200 with mgmt IPv4.
+        let n4_mac = MacAddr::new([0x02, 0x60, 0x00, 0x00, 0x00, 0x04]);
+        let n4_ip = Ipv4Addr::new(192, 168, 50, 204);
+        let f4 = build_lldp_frame(
+            n4_mac,
+            Some("sfp-1/1/4"),
+            90,
+            Some("sw-latest"),
+            None,
+            Some(n4_ip),
+            4,
+            &mut rx_buf,
+        )
+        .unwrap();
+        assert_eq!(
+            stack.handle_ethernet_frame(&rx_buf[..f4], 3_200, 0, &mut tx_buf),
+            LanStackAction::None
+        );
+
+        // Feed one malformed LLDP frame (too short after EtherType 0x88CC) -> frames_rejected == 1.
+        let mut bad_lldp = [0u8; 20];
+        let bad_eth = EthernetHeader {
+            dst_mac: LLDP_NEAREST_BRIDGE_MAC,
+            src_mac: n4_mac,
+            ethertype: ETHERTYPE_LLDP,
+        };
+        bad_eth.encode(&mut bad_lldp).unwrap();
+        assert_eq!(
+            stack.handle_ethernet_frame(&bad_lldp, 3_300, 0, &mut tx_buf),
+            LanStackAction::None
+        );
+
+        // 1. Send unicast LLDP probe at t=4_000 and verify decoded NLL1 summary.
+        let lldp_req_params = UdpFrameParams::new(
+            PEER_MAC,
+            DEV_MAC,
+            PEER_IP,
+            OFFERED_IP,
+            49_001,
+            DEFAULT_UDP_DIAG_PORT,
+        );
+        let lldp_req_len =
+            build_eth_ipv4_udp(&lldp_req_params, &UDP_DIAG_CMD_LLDP, &mut rx_buf).unwrap();
+        assert_eq!(
+            stack.handle_ethernet_frame(&rx_buf[..lldp_req_len], 4_000, 0, &mut tx_buf),
+            LanStackAction::SendFrame(UDP_DIAG_LLDP_REPLY_FRAME_LEN)
+        );
+
+        let parsed = parse_eth_ipv4_udp(&tx_buf[..UDP_DIAG_LLDP_REPLY_FRAME_LEN]).unwrap();
+        assert_eq!(parsed.eth.src_mac, DEV_MAC);
+        assert_eq!(parsed.eth.dst_mac, PEER_MAC);
+        assert_eq!(parsed.ipv4.src_ip, OFFERED_IP);
+        assert_eq!(parsed.ipv4.dst_ip, PEER_IP);
+        assert_eq!(parsed.udp.src_port, DEFAULT_UDP_DIAG_PORT);
+        assert_eq!(parsed.udp.dst_port, 49_001);
+        assert_eq!(parsed.payload.len(), LAN_LLDP_SUMMARY_WIRE_LEN);
+        assert_eq!(&parsed.payload[..4], &LAN_LLDP_SUMMARY_MAGIC);
+
+        let decoded = decode_lan_lldp_summary(parsed.payload).unwrap();
+        assert_eq!(decoded, stack.lldp_summary_snapshot(4_000));
+        assert!(decoded.table_enabled);
+        assert!(decoded.has_latest);
+        assert_eq!(decoded.active_neighbors, 2);
+        assert_eq!(decoded.table_capacity, DEFAULT_LLDP_MAX_NEIGHBORS as u16);
+        assert_eq!(decoded.now_ms, 4_000);
+        assert_eq!(decoded.frames_accepted, 5);
+        assert_eq!(decoded.frames_rejected, 1);
+        assert_eq!(decoded.neighbors_added, 4);
+        assert_eq!(decoded.neighbors_expired, 1);
+        assert_eq!(decoded.neighbors_evicted, 1);
+        assert_eq!(decoded.latest_src_mac, n4_mac);
+        assert_eq!(decoded.latest_chassis_subtype, LLDP_CHASSIS_SUBTYPE_MAC);
+        assert_eq!(decoded.latest_chassis_id_bytes(), &n4_mac.octets());
+        assert_eq!(decoded.latest_port_subtype, LLDP_PORT_SUBTYPE_IF_NAME);
+        assert_eq!(decoded.latest_port_id_bytes(), b"sfp-1/1/4");
+        assert_eq!(decoded.latest_ttl_secs, 90);
+        assert_eq!(decoded.latest_remaining_ttl_ms, 89_200);
+        assert_eq!(decoded.latest_last_seen_ms, 3_200);
+        assert_eq!(decoded.latest_mgmt_ipv4, Some(n4_ip));
+        assert_eq!(stack.udp_diag_stats().lldp_replies_sent, 1);
+        assert_eq!(stack.udp_diag_stats().total_replies_sent(), 1);
+
+        // 2. Fail-closed ACL denial blocks LLDP probes from external IPs.
+        let mut acl = NetAclFilter::lan_only();
+        acl.allow_udp_port(DEFAULT_UDP_DIAG_PORT).unwrap();
+        stack.set_acl(Some(acl));
+
+        let ext_params = UdpFrameParams::new(
+            PEER_MAC,
+            DEV_MAC,
+            Ipv4Addr::new(198, 51, 100, 99),
+            OFFERED_IP,
+            49_002,
+            DEFAULT_UDP_DIAG_PORT,
+        );
+        let ext_len = build_eth_ipv4_udp(&ext_params, &UDP_DIAG_CMD_LLDP, &mut rx_buf).unwrap();
+        assert_eq!(
+            stack.handle_ethernet_frame(&rx_buf[..ext_len], 4_050, 0, &mut tx_buf),
+            LanStackAction::None
+        );
+        assert_eq!(stack.acl_stats().total_denied(), 1);
+        assert_eq!(stack.udp_diag_stats().lldp_replies_sent, 1);
+
+        // 3. When lldp_neighbors is NOT installed, LLDP returns table_enabled == false and zeroed summary.
+        stack.clear_acl();
+        stack.clear_lldp_neighbors();
+        let bcast_params = UdpFrameParams::new(
+            PEER_MAC,
+            MacAddr::BROADCAST,
+            PEER_IP,
+            Ipv4Addr::BROADCAST,
+            49_003,
+            DEFAULT_UDP_DIAG_PORT,
+        );
+        let bcast_len = build_eth_ipv4_udp(&bcast_params, &UDP_DIAG_CMD_LLDP, &mut rx_buf).unwrap();
+        assert_eq!(
+            stack.handle_ethernet_frame(&rx_buf[..bcast_len], 4_100, 0, &mut tx_buf),
+            LanStackAction::SendFrame(UDP_DIAG_LLDP_REPLY_FRAME_LEN)
+        );
+        let parsed_uninstalled =
+            parse_eth_ipv4_udp(&tx_buf[..UDP_DIAG_LLDP_REPLY_FRAME_LEN]).unwrap();
+        let decoded_uninstalled = decode_lan_lldp_summary(parsed_uninstalled.payload).unwrap();
+        assert_eq!(
+            decoded_uninstalled,
+            LanLldpSummarySnapshot {
+                now_ms: 4_100,
+                ..LanLldpSummarySnapshot::zero()
+            }
+        );
+        assert_eq!(decoded_uninstalled, stack.lldp_summary_snapshot(4_100));
+        assert!(!decoded_uninstalled.table_enabled);
+        assert!(!decoded_uninstalled.has_latest);
+        assert_eq!(stack.udp_diag_stats().lldp_replies_sent, 2);
         assert_eq!(stack.udp_diag_stats().total_replies_sent(), 2);
     }
 }
