@@ -1,0 +1,216 @@
+use lemnos_core::Status;
+use lemnos_driver_ov7725::{
+    CHIP_ID, CHIP_ID_HIGH, CHIP_ID_LOW, CameraControl, DEFAULT_ADDR, MAX_GAIN_Q8, MIN_GAIN_Q8,
+    Mode, Ov7725, PixelFormat, SensorConfig, bits, code_to_gain_q8, gain_q8_to_code, reg,
+};
+use lemnos_hal::ErrorKind;
+use lemnos_hal::delay::DelayNs;
+use lemnos_hal::i2c::{ErrorType, I2c, Operation};
+use lemnos_measure::test_alloc::{Counting, allocations};
+
+#[global_allocator]
+static ALLOC: Counting = Counting;
+
+struct NoopDelay;
+impl DelayNs for NoopDelay {
+    fn delay_ns(&mut self, _ns: u32) {}
+}
+
+struct MockOv7725I2c {
+    regs: [u8; 256],
+    reset_count: usize,
+    fail_next: Option<ErrorKind>,
+}
+
+impl MockOv7725I2c {
+    fn new() -> Self {
+        let mut s = Self {
+            regs: [0u8; 256],
+            reset_count: 0,
+            fail_next: None,
+        };
+        s.regs[reg::PID as usize] = CHIP_ID_HIGH;
+        s.regs[reg::VER as usize] = CHIP_ID_LOW;
+        s
+    }
+}
+
+impl ErrorType for MockOv7725I2c {
+    type Error = ErrorKind;
+}
+
+impl I2c for MockOv7725I2c {
+    fn transaction(
+        &mut self,
+        address: u8,
+        operations: &mut [Operation<'_>],
+    ) -> Result<(), Self::Error> {
+        if let Some(err) = self.fail_next.take() {
+            return Err(err);
+        }
+        if address != DEFAULT_ADDR {
+            return Err(ErrorKind::Nack);
+        }
+        let mut reg_ptr: Option<u8> = None;
+        for op in operations {
+            match op {
+                Operation::Write(bytes) => {
+                    if bytes.len() == 1 {
+                        reg_ptr = Some(bytes[0]);
+                    } else if bytes.len() >= 2 {
+                        let (addr, val) = (bytes[0], bytes[1]);
+                        if addr == reg::COM7 && (val & bits::COM7_RESET) != 0 {
+                            self.reset_count += 1;
+                        }
+                        self.regs[addr as usize] = val;
+                        reg_ptr = Some(addr);
+                    }
+                }
+                Operation::Read(buf) => {
+                    let addr = reg_ptr.unwrap_or(0);
+                    for slot in buf.iter_mut() {
+                        *slot = self.regs[addr as usize];
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn probes_chip_id_configures_presets_formats_and_aec_agc() {
+    let mut mock = MockOv7725I2c::new();
+    mock.regs[reg::PID as usize] = 0x00;
+    let mut bad = Ov7725::with_default_address(mock);
+    assert_eq!(bad.probe(), Err(Status::NOT_FOUND));
+
+    let mut mock = bad.free();
+    mock.regs[reg::PID as usize] = CHIP_ID_HIGH;
+    let mut cam = Ov7725::with_default_address(mock);
+    let mut delay = NoopDelay;
+
+    let cfg = SensorConfig {
+        mode: Mode::Qvga320x240,
+        format: PixelFormat::Uyvy,
+        auto_exposure_gain: true,
+        hflip: true,
+        vflip: false,
+        colorbar: true,
+    };
+    assert_eq!(cam.init(&cfg, &mut delay).unwrap(), CHIP_ID);
+    assert_eq!(cam.mode(), Mode::Qvga320x240);
+    assert_eq!(cam.format(), PixelFormat::Uyvy);
+    assert!(!cam.is_streaming());
+    assert_eq!(
+        cam.read_reg(reg::COM7).unwrap(),
+        bits::COM7_RES_QVGA | bits::COM7_FMT_YUV
+    );
+    assert_eq!(
+        cam.read_reg(reg::COM3).unwrap(),
+        bits::COM3_HFLIP | bits::COM3_SWAP_YUV
+    );
+    assert_eq!(
+        cam.read_reg(reg::COM8).unwrap(),
+        bits::COM8_BASE | bits::COM8_AGC | bits::COM8_AWB | bits::COM8_AEC
+    );
+    assert_eq!(cam.read_reg(reg::COM17).unwrap(), bits::COM17_COLORBAR);
+
+    // Cycle formats and modes.
+    for (mode, fmt) in [
+        (Mode::Vga640x480, PixelFormat::Rgb565),
+        (Mode::Qvga320x240, PixelFormat::Yuyv),
+        (Mode::Vga640x480, PixelFormat::Uyvy),
+    ] {
+        cam.configure_mode(mode, fmt).unwrap();
+        let info = mode.info();
+        assert_eq!(
+            cam.read_reg(reg::HOUTSIZE).unwrap(),
+            (info.width >> 2) as u8
+        );
+        assert_eq!(
+            cam.read_reg(reg::VOUTSIZE).unwrap(),
+            (info.height >> 1) as u8
+        );
+    }
+
+    cam.set_auto_exposure_gain(false).unwrap();
+    assert_eq!(cam.read_reg(reg::COM8).unwrap(), bits::COM8_BASE);
+}
+
+#[test]
+fn camera_control_exposure_gain_fps_flips_colorbar_and_errors() {
+    let mut cam = Ov7725::with_default_address(MockOv7725I2c::new());
+    let mut delay = NoopDelay;
+    cam.init(&SensorConfig::new(), &mut delay).unwrap();
+
+    CameraControl::stream_on(&mut cam).unwrap();
+    assert_eq!(cam.read_reg(reg::COM2).unwrap(), bits::COM2_ACTIVE);
+    CameraControl::stream_off(&mut cam).unwrap();
+    assert_eq!(cam.read_reg(reg::COM2).unwrap(), bits::COM2_SOFT_SLEEP);
+
+    let lines = CameraControl::set_exposure_us(&mut cam, 10_000).unwrap();
+    assert_eq!(cam.read_exposure_lines().unwrap() as u32, lines);
+    let read_us = cam.read_exposure_us().unwrap();
+    assert!((9_900..=10_100).contains(&read_us));
+
+    // Split binary+fractional gain encoding across all 5 octaves.
+    assert_eq!(gain_q8_to_code(0), 0x00);
+    assert_eq!(code_to_gain_q8(0x00), MIN_GAIN_Q8);
+    assert_eq!(gain_q8_to_code(512), 0x10);
+    assert_eq!(code_to_gain_q8(0x10), 512);
+    assert_eq!(gain_q8_to_code(1_024), 0x30);
+    assert_eq!(code_to_gain_q8(0x30), 1_024);
+    assert_eq!(gain_q8_to_code(2_048), 0x70);
+    assert_eq!(code_to_gain_q8(0x70), 2_048);
+    assert_eq!(gain_q8_to_code(4_096), 0xF0);
+    assert_eq!(code_to_gain_q8(0xF0), 4_096);
+    assert_eq!(gain_q8_to_code(u16::MAX), 0xFF);
+    assert_eq!(code_to_gain_q8(0xFF), MAX_GAIN_Q8);
+
+    let code = CameraControl::set_gain_q8(&mut cam, 1_024).unwrap();
+    assert_eq!(code, 0x30);
+    assert_eq!(cam.read_gain_q8().unwrap(), 1_024);
+
+    assert_eq!(
+        CameraControl::set_frame_rate_hz_x10(&mut cam, 0),
+        Err(Status::INVALID_ARGUMENT)
+    );
+    let achieved = CameraControl::set_frame_rate_hz_x10(&mut cam, 300).unwrap();
+    assert!((295..=305).contains(&achieved));
+
+    CameraControl::set_hflip(&mut cam, true).unwrap();
+    CameraControl::set_vflip(&mut cam, true).unwrap();
+    assert_eq!(cam.read_flips().unwrap(), (true, true));
+    cam.set_colorbar(true).unwrap();
+    assert_eq!(cam.read_reg(reg::COM17).unwrap(), bits::COM17_COLORBAR);
+    cam.set_colorbar(false).unwrap();
+    assert_eq!(cam.read_reg(reg::COM17).unwrap(), 0x00);
+
+    let mut mock = cam.free();
+    assert_eq!(mock.reset_count, 1);
+    mock.fail_next = Some(ErrorKind::Nack);
+    let mut cam = Ov7725::with_default_address(mock);
+    assert_eq!(cam.read_chip_id(), Err(Status::NO_DEVICE));
+}
+
+#[test]
+fn steady_state_controls_allocate_nothing() {
+    let mut cam = Ov7725::with_default_address(MockOv7725I2c::new());
+    let mut delay = NoopDelay;
+    cam.init(&SensorConfig::new(), &mut delay).unwrap();
+
+    let ((), allocs) = allocations(|| {
+        CameraControl::stream_on(&mut cam).unwrap();
+        let _ = CameraControl::set_exposure_us(&mut cam, 8_000).unwrap();
+        let _ = CameraControl::set_gain_q8(&mut cam, 768).unwrap();
+        let _ = CameraControl::set_frame_rate_hz_x10(&mut cam, 300).unwrap();
+        CameraControl::set_hflip(&mut cam, true).unwrap();
+        CameraControl::set_vflip(&mut cam, false).unwrap();
+        cam.set_colorbar(true).unwrap();
+        let _ = cam.read_exposure_us().unwrap();
+        let _ = cam.read_gain_q8().unwrap();
+        CameraControl::stream_off(&mut cam).unwrap();
+    });
+    assert_eq!(allocs, 0);
+}
