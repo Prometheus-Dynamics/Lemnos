@@ -31,7 +31,10 @@ use lemnos_hal::i2c::I2c;
 pub use lemnos_contract_camera_sensor::{
     AsyncBudgetCappedExposure, AsyncCameraControl, AsyncFrameRateVtsControl,
 };
-pub use lemnos_contract_camera_sensor::{BudgetCappedExposure, CameraControl, FrameRateVtsControl};
+pub use lemnos_contract_camera_sensor::{
+    BudgetCappedExposure, CameraControl, FrameRateVtsControl, MipiTimingError, MipiTimingMetrics,
+    MipiTimingValidator, SensorClockProfile, SensorTimingInfo,
+};
 pub use lemnos_core::{Result, Status};
 
 /// Default 7-bit I2C / SCCB address of the SmartSens SC2336 (`0x30`).
@@ -625,6 +628,7 @@ impl SensorConfig {
 pub struct Sc2336<I> {
     bus: I,
     config: SensorConfig,
+    configured: bool,
     mode_info: ModeInfo,
     vts: u16,
     exposure_lines: u16,
@@ -647,6 +651,7 @@ impl<I> Sc2336<I> {
         Ok(Self {
             bus,
             config,
+            configured: false,
             mode_info,
             vts,
             exposure_lines,
@@ -668,6 +673,7 @@ impl<I> Sc2336<I> {
                 hflip: false,
                 vflip: false,
             },
+            configured: false,
             mode_info,
             vts,
             exposure_lines,
@@ -754,6 +760,30 @@ impl<I> Sc2336<I> {
     }
 }
 
+impl<I> SensorTimingInfo for Sc2336<I> {
+    fn clock_profile(&self) -> SensorClockProfile {
+        if !self.configured {
+            return SensorClockProfile::ZERO;
+        }
+        let (xclk_hz, pll_mult, pll_prediv, pll_sysdiv) = match self.mode_info.pixel_rate_hz {
+            PIXEL_RATE_1080P30_HZ => (24_000_000, 99, 2, 16),
+            37_125_000 => (24_000_000, 99, 4, 16),
+            rate => (rate, 1, 1, 1),
+        };
+        SensorClockProfile {
+            xclk_hz,
+            pll_mult,
+            pll_prediv,
+            pll_sysdiv,
+            hts: self.mode_info.hts,
+            vts: self.vts,
+            active_height: self.mode_info.height,
+            bpp: self.mode_info.format.bits(),
+            lanes: 2,
+        }
+    }
+}
+
 const fn max_exposure_lines(vts: u16) -> u16 {
     let max = vts.saturating_sub(EXPOSURE_MARGIN);
     if max < EXPOSURE_MIN {
@@ -783,6 +813,7 @@ impl<I: I2c> Sc2336<I> {
     /// Issues a software reset (`0x0103 = 0x01`) and waits 10 ms for internal logic settle.
     pub fn soft_reset<D: DelayNs>(&mut self, delay: &mut D) -> Result<()> {
         self.write_reg(reg::SOFTWARE_RESET, 0x01)?;
+        self.configured = false;
         self.streaming = false;
         delay.delay_ms(SOFT_RESET_WAIT_MS);
         Ok(())
@@ -818,6 +849,7 @@ impl<I: I2c> Sc2336<I> {
         self.set_flips(self.config.hflip, self.config.vflip)?;
         self.set_exposure_lines(max_exposure_lines(info.vts))?;
         self.set_gain_regs(GainRegs::UNITY)?;
+        self.configured = true;
         self.streaming = false;
         Ok(())
     }
@@ -1095,6 +1127,7 @@ impl<I: lemnos_hal::asynch::i2c::I2c> Sc2336<I> {
         delay: &mut D,
     ) -> Result<()> {
         self.write_reg_async(reg::SOFTWARE_RESET, 0x01).await?;
+        self.configured = false;
         self.streaming = false;
         delay.delay_ms(SOFT_RESET_WAIT_MS).await;
         Ok(())
@@ -1130,6 +1163,7 @@ impl<I: lemnos_hal::asynch::i2c::I2c> Sc2336<I> {
         self.set_exposure_lines_async(max_exposure_lines(info.vts))
             .await?;
         self.set_gain_regs_async(GainRegs::UNITY).await?;
+        self.configured = true;
         self.streaming = false;
         Ok(())
     }

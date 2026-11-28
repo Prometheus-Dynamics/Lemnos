@@ -31,7 +31,10 @@ use lemnos_hal::i2c::I2c;
 pub use lemnos_contract_camera_sensor::{
     AsyncBudgetCappedExposure, AsyncCameraControl, AsyncFrameRateVtsControl,
 };
-pub use lemnos_contract_camera_sensor::{BudgetCappedExposure, CameraControl, FrameRateVtsControl};
+pub use lemnos_contract_camera_sensor::{
+    BudgetCappedExposure, CameraControl, FrameRateVtsControl, MipiTimingError, MipiTimingMetrics,
+    MipiTimingValidator, SensorClockProfile, SensorTimingInfo,
+};
 pub use lemnos_core::{Result, Status};
 
 /// Default 7-bit I2C / SCCB address of the SmartSens SC202CS (`0x36`).
@@ -611,6 +614,7 @@ impl SensorConfig {
 pub struct Sc202cs<I> {
     bus: I,
     config: SensorConfig,
+    configured: bool,
     mode: ModeInfo,
     vts: u16,
     exposure_lines: u16,
@@ -633,6 +637,7 @@ impl<I> Sc202cs<I> {
         Ok(Self {
             bus,
             config,
+            configured: false,
             mode,
             vts: mode.default_vts,
             exposure_lines: mode.default_vts - EXPOSURE_MARGIN,
@@ -656,6 +661,7 @@ impl<I> Sc202cs<I> {
                 hflip: false,
                 vflip: false,
             },
+            configured: false,
             mode,
             vts: mode.default_vts,
             exposure_lines: mode.default_vts - EXPOSURE_MARGIN,
@@ -765,6 +771,37 @@ impl<I> Sc202cs<I> {
     }
 }
 
+impl<I> SensorTimingInfo for Sc202cs<I> {
+    fn clock_profile(&self) -> SensorClockProfile {
+        if !self.configured {
+            return SensorClockProfile::ZERO;
+        }
+        let (xclk_hz, pll_mult, pll_prediv, pll_sysdiv) = match self.mode.pixel_rate_hz {
+            PIXEL_RATE_HZ => (24_000_000, 36, 2, 3),
+            rate => (rate, 1, 1, 1),
+        };
+        let bpp = match self.config.depth {
+            PixelDepth::Raw8 => 8,
+            PixelDepth::Raw10 => 10,
+        };
+        let lanes = match self.config.lanes {
+            LaneConfig::OneLane => 1,
+            LaneConfig::TwoLane => 2,
+        };
+        SensorClockProfile {
+            xclk_hz,
+            pll_mult,
+            pll_prediv,
+            pll_sysdiv,
+            hts: self.mode.hts,
+            vts: self.vts,
+            active_height: self.mode.height,
+            bpp,
+            lanes,
+        }
+    }
+}
+
 impl<I: I2c> Sc202cs<I> {
     /// Reads the 16-bit product ID (`0x3107`/`0x3108`).
     pub fn read_chip_id(&mut self) -> Result<u16> {
@@ -786,6 +823,7 @@ impl<I: I2c> Sc202cs<I> {
     pub fn soft_reset<D: DelayNs>(&mut self, delay: &mut D) -> Result<()> {
         self.write_reg(reg::SOFTWARE_RESET, 0x01)?;
         delay.delay_ms(SOFT_RESET_WAIT_MS);
+        self.configured = false;
         self.streaming = false;
         Ok(())
     }
@@ -812,6 +850,7 @@ impl<I: I2c> Sc202cs<I> {
         self.write_exposure_raw(self.exposure_lines)?;
         self.write_gains_raw(self.gains)?;
         self.write_reg(reg::TEST_PATTERN, TestPattern::Disabled.reg_value())?;
+        self.configured = true;
         self.streaming = false;
         self.test_pattern = TestPattern::Disabled;
         Ok(())
@@ -831,6 +870,7 @@ impl<I: I2c> Sc202cs<I> {
         self.vts = mode.default_vts;
         self.exposure_lines = self.clamped_exposure(self.vts.saturating_sub(EXPOSURE_MARGIN));
         self.gains = GainRegs::UNITY;
+        self.configured = true;
         self.streaming = false;
         Ok(())
     }
@@ -1101,6 +1141,7 @@ impl<I: lemnos_hal::asynch::i2c::I2c> Sc202cs<I> {
     ) -> Result<()> {
         self.write_reg_async(reg::SOFTWARE_RESET, 0x01).await?;
         delay.delay_ms(SOFT_RESET_WAIT_MS).await;
+        self.configured = false;
         self.streaming = false;
         Ok(())
     }
@@ -1138,6 +1179,7 @@ impl<I: lemnos_hal::asynch::i2c::I2c> Sc202cs<I> {
         self.write_gains_raw_async(self.gains).await?;
         self.write_reg_async(reg::TEST_PATTERN, TestPattern::Disabled.reg_value())
             .await?;
+        self.configured = true;
         self.streaming = false;
         self.test_pattern = TestPattern::Disabled;
         Ok(())
@@ -1157,6 +1199,7 @@ impl<I: lemnos_hal::asynch::i2c::I2c> Sc202cs<I> {
         self.vts = mode.default_vts;
         self.exposure_lines = self.clamped_exposure(self.vts.saturating_sub(EXPOSURE_MARGIN));
         self.gains = GainRegs::UNITY;
+        self.configured = true;
         self.streaming = false;
         Ok(())
     }

@@ -27,7 +27,10 @@ use lemnos_hal::i2c::I2c;
 pub use lemnos_contract_camera_sensor::{
     AsyncBudgetCappedExposure, AsyncCameraControl, AsyncFrameRateVtsControl,
 };
-pub use lemnos_contract_camera_sensor::{BudgetCappedExposure, CameraControl, FrameRateVtsControl};
+pub use lemnos_contract_camera_sensor::{
+    BudgetCappedExposure, CameraControl, FrameRateVtsControl, MipiTimingError, MipiTimingMetrics,
+    MipiTimingValidator, SensorClockProfile, SensorTimingInfo,
+};
 pub use lemnos_core::{Result, Status};
 
 /// Default 7-bit I2C address of the Sony IMX219.
@@ -727,6 +730,26 @@ impl<I> Imx219<I> {
     /// Gives the I2C bus back.
     pub fn release(self) -> I {
         self.bus
+    }
+}
+
+impl<I> SensorTimingInfo for Imx219<I> {
+    fn clock_profile(&self) -> SensorClockProfile {
+        let Some(mode) = self.mode else {
+            return SensorClockProfile::ZERO;
+        };
+        let info = mode.info();
+        SensorClockProfile {
+            xclk_hz: XCLK_HZ,
+            pll_mult: 76,
+            pll_prediv: 2,
+            pll_sysdiv: 5,
+            hts: info.hts,
+            vts: self.vts,
+            active_height: info.height,
+            bpp: info.format.bpp(),
+            lanes: 2,
+        }
     }
 }
 

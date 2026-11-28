@@ -29,7 +29,10 @@ use lemnos_hal::i2c::I2c;
 pub use lemnos_contract_camera_sensor::{
     AsyncBudgetCappedExposure, AsyncCameraControl, AsyncFrameRateVtsControl,
 };
-pub use lemnos_contract_camera_sensor::{BudgetCappedExposure, CameraControl, FrameRateVtsControl};
+pub use lemnos_contract_camera_sensor::{
+    BudgetCappedExposure, CameraControl, FrameRateVtsControl, MipiTimingError, MipiTimingMetrics,
+    MipiTimingValidator, SensorClockProfile, SensorTimingInfo,
+};
 pub use lemnos_core::{Result, Status};
 
 /// Default 7-bit I2C / SCCB address of the OV5647.
@@ -773,6 +776,42 @@ impl<I> Ov5647<I> {
     /// Gives the I2C bus back.
     pub fn release(self) -> I {
         self.bus
+    }
+}
+
+impl<I> SensorTimingInfo for Ov5647<I> {
+    fn clock_profile(&self) -> SensorClockProfile {
+        let Some(mode) = self.mode else {
+            return SensorClockProfile::ZERO;
+        };
+        let info = mode.info();
+        let (xclk_hz, pll_mult, pll_prediv, pll_sysdiv) = match mode {
+            Mode::Vga640x480Raw10 | Mode::Vga640x480Raw8 => (25_000_000, 44, 2, 10),
+            Mode::Hd720pRaw10
+            | Mode::Hd720pRaw8
+            | Mode::Binned1280x960Raw10
+            | Mode::Binned1280x960Raw8
+            | Mode::Binned1296x972Raw10
+            | Mode::Binned1296x972Raw8
+            | Mode::Hd1080pRaw10
+            | Mode::Hd1080pRaw8 => (25_000_000, 98, 3, 10),
+            Mode::Full2592x1944Raw10 | Mode::Full2592x1944Raw8 => (25_000_000, 70, 2, 10),
+        };
+        let bpp = match info.format {
+            RawFormat::Raw8 => 8,
+            RawFormat::Raw10 => 10,
+        };
+        SensorClockProfile {
+            xclk_hz,
+            pll_mult,
+            pll_prediv,
+            pll_sysdiv,
+            hts: info.hts,
+            vts: self.vts,
+            active_height: info.height,
+            bpp,
+            lanes: 2,
+        }
     }
 }
 

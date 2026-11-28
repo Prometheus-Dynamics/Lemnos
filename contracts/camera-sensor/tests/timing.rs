@@ -1,5 +1,5 @@
 use lemnos_contract_camera_sensor::{
-    MipiTimingError, MipiTimingMetrics, MipiTimingValidator, SensorClockProfile,
+    MipiTimingError, MipiTimingMetrics, MipiTimingValidator, SensorClockProfile, SensorTimingInfo,
 };
 use lemnos_measure::test_alloc::{Counting, allocations};
 
@@ -187,4 +187,74 @@ fn const_validation_works_at_compile_time() {
             max_lane_mbps: 500,
         })
     );
+}
+
+#[test]
+fn sensor_timing_info_trait_and_zero_profile_allocate_nothing() {
+    struct MockSensor {
+        profile: Option<SensorClockProfile>,
+    }
+
+    impl SensorTimingInfo for MockSensor {
+        fn clock_profile(&self) -> SensorClockProfile {
+            self.profile.unwrap_or(SensorClockProfile::ZERO)
+        }
+    }
+
+    fn inspect<S: SensorTimingInfo>(
+        sensor: S,
+        rx: &MipiTimingValidator,
+    ) -> (
+        SensorClockProfile,
+        Result<MipiTimingMetrics, MipiTimingError>,
+        Result<MipiTimingMetrics, MipiTimingError>,
+    ) {
+        (
+            sensor.clock_profile(),
+            sensor.timing_metrics(),
+            sensor.validate_timing(rx),
+        )
+    }
+
+    let rx = MipiTimingValidator::new(500, 1_000, 2);
+    let mut sensor = MockSensor { profile: None };
+
+    let (results, allocs) = allocations(|| {
+        let zero_ref = inspect(&sensor, &rx);
+        let zero_mut = inspect(&mut sensor, &rx);
+        let zero_dyn = inspect(&sensor as &dyn SensorTimingInfo, &rx);
+
+        sensor.profile = Some(OV5647_720P_60);
+        let ov60_ref = inspect(&sensor, &rx);
+
+        sensor.profile = Some(OV5647_720P_50);
+        let ov50_mut = inspect(&mut sensor, &rx);
+        let ov50_dyn = inspect(&sensor as &dyn SensorTimingInfo, &rx);
+
+        (zero_ref, zero_mut, zero_dyn, ov60_ref, ov50_mut, ov50_dyn)
+    });
+
+    assert_eq!(allocs, 0);
+
+    let (zero_ref, zero_mut, zero_dyn, ov60_ref, ov50_mut, ov50_dyn) = results;
+    for (p, m, v) in [zero_ref, zero_mut, zero_dyn] {
+        assert_eq!(p, SensorClockProfile::ZERO);
+        assert_eq!(m, Err(MipiTimingError::ZeroXclk));
+        assert_eq!(v, Err(MipiTimingError::ZeroXclk));
+    }
+
+    assert_eq!(ov60_ref.0, OV5647_720P_60);
+    assert_eq!(ov60_ref.1.unwrap().fps_x10, 600);
+    assert_eq!(
+        ov60_ref.2,
+        Err(MipiTimingError::VblankBelowRequired {
+            vblank_us: 793,
+            required_vblank_us: 1_000,
+        })
+    );
+
+    assert_eq!(ov50_mut.0, OV5647_720P_50);
+    assert_eq!(ov50_mut.1, OV5647_720P_50.compute());
+    assert_eq!(ov50_mut.2, OV5647_720P_50.compute());
+    assert_eq!(ov50_dyn, ov50_mut);
 }

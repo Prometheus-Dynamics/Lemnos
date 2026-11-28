@@ -483,3 +483,79 @@ fn exposure_vts_coordinator_enforces_i2c_write_order_and_allocates_nothing() {
     });
     assert_eq!(allocs, 0);
 }
+
+#[test]
+fn sensor_timing_info_tracks_live_vts_and_allocates_nothing() {
+    use lemnos_driver_ov9281::{
+        MipiTimingError, MipiTimingValidator, SensorClockProfile, SensorTimingInfo,
+    };
+
+    let bus = mock_ov9281(DEFAULT_ADDRESS);
+    let mut cam = Ov9281::with_default_address(bus.clone());
+    let mut delay = MockDelay::new();
+    let rx_ok = MipiTimingValidator::new(800, 1_000, 2);
+    let rx_strict_vblank = MipiTimingValidator::new(800, 2_000, 2);
+    let rx_slow = MipiTimingValidator::new(750, 1_000, 2);
+
+    // Unconfigured sensor fails closed with ZeroXclk.
+    assert_eq!(cam.clock_profile(), SensorClockProfile::ZERO);
+    assert_eq!(cam.timing_metrics(), Err(MipiTimingError::ZeroXclk));
+    assert_eq!(cam.validate_timing(&rx_ok), Err(MipiTimingError::ZeroXclk));
+
+    // 1280x800 RAW10 @ 120.8 fps (VTS = 910).
+    cam.configure_mode(Mode::Full1280x800, &mut delay).unwrap();
+    let m120 = cam.validate_timing(&rx_ok).unwrap();
+    assert_eq!(m120.pixel_clock_hz, 160_000_000);
+    assert_eq!(m120.line_time_ns, 9_100);
+    assert_eq!(m120.frame_period_us, 8_281);
+    assert_eq!(m120.fps_x10, 1_208);
+    assert_eq!(m120.vblank_lines, 110);
+    assert_eq!(m120.vblank_us, 1_001);
+    assert_eq!(m120.mipi_lane_mbps, 800);
+    assert_eq!(
+        cam.validate_timing(&rx_strict_vblank),
+        Err(MipiTimingError::VblankBelowRequired {
+            vblank_us: 1_001,
+            required_vblank_us: 2_000,
+        })
+    );
+    assert_eq!(
+        cam.validate_timing(&rx_slow),
+        Err(MipiTimingError::LaneRateExceedsMax {
+            lane_mbps: 800,
+            max_lane_mbps: 750,
+        })
+    );
+
+    // Lengthen VTS to 1820: frame_period_us and vblank_us grow, lane rate stays fixed.
+    cam.set_vts(1_820).unwrap();
+    assert_eq!(cam.clock_profile().vts, 1_820);
+    let m60 = cam.validate_timing(&rx_strict_vblank).unwrap();
+    assert_eq!(m60.frame_period_us, 16_562);
+    assert!(m60.frame_period_us > m120.frame_period_us);
+    assert_eq!(m60.vblank_lines, 1_020);
+    assert_eq!(m60.vblank_us, 9_282);
+    assert!(m60.vblank_us > m120.vblank_us);
+    assert_eq!(m60.mipi_lane_mbps, m120.mipi_lane_mbps);
+
+    // Shorten VTS back to 910: metrics revert immediately and strict vblank rejects.
+    cam.set_vts(910).unwrap();
+    assert_eq!(cam.clock_profile().vts, 910);
+    assert_eq!(cam.timing_metrics(), Ok(m120));
+    assert!(cam.validate_timing(&rx_strict_vblank).is_err());
+
+    // Switching to RAW8 drops lane rate to 640 Mbps and passes the 750 Mbps validator.
+    cam.set_raw_format(RawFormat::Raw8).unwrap();
+    let m_raw8 = cam.validate_timing(&rx_slow).unwrap();
+    assert_eq!(m_raw8.mipi_lane_mbps, 640);
+
+    bus.set_logging(false);
+    let ((), allocs) = allocations(|| {
+        let p = cam.clock_profile();
+        let m = cam.timing_metrics().unwrap();
+        let v = cam.validate_timing(&rx_slow).unwrap();
+        assert_eq!(p.vts, 910);
+        assert_eq!(m, v);
+    });
+    assert_eq!(allocs, 0);
+}

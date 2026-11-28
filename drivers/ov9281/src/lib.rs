@@ -34,7 +34,10 @@ use lemnos_hal::i2c::I2c;
 pub use lemnos_contract_camera_sensor::{
     AsyncBudgetCappedExposure, AsyncCameraControl, AsyncFrameRateVtsControl,
 };
-pub use lemnos_contract_camera_sensor::{BudgetCappedExposure, CameraControl, FrameRateVtsControl};
+pub use lemnos_contract_camera_sensor::{
+    BudgetCappedExposure, CameraControl, FrameRateVtsControl, MipiTimingError, MipiTimingMetrics,
+    MipiTimingValidator, SensorClockProfile, SensorTimingInfo,
+};
 pub use lemnos_core::{Result, Status};
 
 /// Default 7-bit I2C / SCCB address (`SID` low).
@@ -808,6 +811,7 @@ pub const fn gain_code_to_q8(code: u8) -> u16 {
 pub struct Ov9281<I> {
     bus: I,
     config: SensorConfig,
+    configured: bool,
     mode: ModeInfo,
     raw_format: RawFormat,
     vts: u16,
@@ -833,6 +837,7 @@ impl<I> Ov9281<I> {
         Ok(Self {
             bus,
             config,
+            configured: false,
             mode,
             raw_format: RawFormat::Raw10,
             vts: mode.default_vts,
@@ -857,6 +862,7 @@ impl<I> Ov9281<I> {
                 hflip: false,
                 vflip: false,
             },
+            configured: false,
             mode,
             raw_format: RawFormat::Raw10,
             vts: mode.default_vts,
@@ -981,6 +987,29 @@ impl<I> Ov9281<I> {
     }
 }
 
+impl<I> SensorTimingInfo for Ov9281<I> {
+    fn clock_profile(&self) -> SensorClockProfile {
+        if !self.configured {
+            return SensorClockProfile::ZERO;
+        }
+        let (xclk_hz, pll_mult, pll_prediv, pll_sysdiv) = match self.mode.pixel_rate_hz {
+            PIXEL_RATE_HZ => (24_000_000, 40, 3, 2),
+            rate => (rate, 1, 1, 1),
+        };
+        SensorClockProfile {
+            xclk_hz,
+            pll_mult,
+            pll_prediv,
+            pll_sysdiv,
+            hts: self.mode.hts_px,
+            vts: self.vts,
+            active_height: self.mode.height,
+            bpp: self.raw_format.bits_per_pixel(),
+            lanes: 2,
+        }
+    }
+}
+
 impl<I: I2c> Ov9281<I> {
     /// Reads the 16-bit product ID (`0x300A`/`0x300B`).
     pub fn chip_id(&mut self) -> Result<u16> {
@@ -1001,6 +1030,7 @@ impl<I: I2c> Ov9281<I> {
     /// Issues a software reset (`0x0103 = 0x01`) and waits 5 ms.
     pub fn soft_reset<D: DelayNs>(&mut self, delay: &mut D) -> Result<()> {
         self.write_reg(reg::SOFTWARE_RESET, 0x01)?;
+        self.configured = false;
         self.streaming = false;
         delay.delay_ms(SOFT_RESET_WAIT_MS);
         Ok(())
@@ -1035,6 +1065,7 @@ impl<I: I2c> Ov9281<I> {
         self.trigger = TriggerMode::FreeRunning;
         self.apply_flips()?;
         self.write_reg(reg::MODE_SELECT, 0x00)?;
+        self.configured = true;
         self.streaming = false;
         Ok(())
     }
@@ -1065,6 +1096,7 @@ impl<I: I2c> Ov9281<I> {
         self.trigger = TriggerMode::FreeRunning;
         self.apply_flips()?;
         self.write_reg(reg::MODE_SELECT, 0x00)?;
+        self.configured = true;
         self.streaming = false;
         Ok(())
     }
@@ -1448,6 +1480,7 @@ impl<I: lemnos_hal::asynch::i2c::I2c> Ov9281<I> {
         delay: &mut D,
     ) -> Result<()> {
         self.write_reg_async(reg::SOFTWARE_RESET, 0x01).await?;
+        self.configured = false;
         self.streaming = false;
         delay.delay_ms(SOFT_RESET_WAIT_MS).await;
         Ok(())
@@ -1484,6 +1517,7 @@ impl<I: lemnos_hal::asynch::i2c::I2c> Ov9281<I> {
         self.trigger = TriggerMode::FreeRunning;
         self.apply_flips_async().await?;
         self.write_reg_async(reg::MODE_SELECT, 0x00).await?;
+        self.configured = true;
         self.streaming = false;
         Ok(())
     }
@@ -1513,6 +1547,7 @@ impl<I: lemnos_hal::asynch::i2c::I2c> Ov9281<I> {
         self.trigger = TriggerMode::FreeRunning;
         self.apply_flips_async().await?;
         self.write_reg_async(reg::MODE_SELECT, 0x00).await?;
+        self.configured = true;
         self.streaming = false;
         Ok(())
     }

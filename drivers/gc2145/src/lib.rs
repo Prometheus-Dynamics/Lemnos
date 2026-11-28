@@ -14,7 +14,10 @@
 pub use lemnos_contract_camera_sensor::{
     AsyncBudgetCappedExposure, AsyncCameraControl, AsyncFrameRateVtsControl,
 };
-pub use lemnos_contract_camera_sensor::{BudgetCappedExposure, CameraControl, FrameRateVtsControl};
+pub use lemnos_contract_camera_sensor::{
+    BudgetCappedExposure, CameraControl, FrameRateVtsControl, MipiTimingError, MipiTimingMetrics,
+    MipiTimingValidator, SensorClockProfile, SensorTimingInfo,
+};
 use lemnos_core::{Result, Status};
 use lemnos_hal::delay::DelayNs;
 use lemnos_hal::i2c::{Error as I2cError, ErrorKind as I2cErrorKind, I2c};
@@ -545,6 +548,7 @@ impl Default for SensorConfig {
 pub struct Gc2145<I> {
     i2c: I,
     addr: u8,
+    configured: bool,
     current_page: Option<Page>,
     mode: Mode,
     format: PixelFormat,
@@ -567,6 +571,7 @@ impl<I> Gc2145<I> {
         Self {
             i2c,
             addr,
+            configured: false,
             current_page: None,
             mode: default_mode,
             format: PixelFormat::Rgb565,
@@ -659,6 +664,37 @@ impl<I> Gc2145<I> {
     }
 }
 
+impl<I> SensorTimingInfo for Gc2145<I> {
+    fn clock_profile(&self) -> SensorClockProfile {
+        if !self.configured {
+            return SensorClockProfile::ZERO;
+        }
+        let info = self.mode.info();
+        // Exact integer PLL ratios at 24 MHz XCLK matching each mode's line_time_100ns:
+        // QVGA/VGA/SVGA: 24 MHz * 10 / (2 * 4) = 30 MHz, HTS = 1470 -> 49.0 us/line.
+        // UXGA:          24 MHz * 10 / (2 * 3) = 40 MHz, HTS = 2136 -> 53.4 us/line.
+        let (pll_mult, pll_prediv, pll_sysdiv, hts) = match self.mode {
+            Mode::Qvga320x240 | Mode::Vga640x480 | Mode::Svga800x600 => (10, 2, 4, 1_470),
+            Mode::Uxga1600x1200 => (10, 2, 3, 2_136),
+        };
+        let lanes = match self.bus {
+            OutputBus::Mipi2Lane => 2,
+            OutputBus::Dvp => 1,
+        };
+        SensorClockProfile {
+            xclk_hz: 24_000_000,
+            pll_mult,
+            pll_prediv,
+            pll_sysdiv,
+            hts,
+            vts: self.vts,
+            active_height: info.height,
+            bpp: 16,
+            lanes,
+        }
+    }
+}
+
 fn i2c_status<E: I2cError>(err: E) -> Status {
     match err.kind() {
         I2cErrorKind::NoAcknowledge(_) => Status::NO_DEVICE,
@@ -699,6 +735,7 @@ impl<I: I2c> Gc2145<I> {
     /// Issues a software reset via `0xFE = 0x80` and waits for sensor recovery.
     pub fn soft_reset<D: DelayNs>(&mut self, delay: &mut D) -> Result<()> {
         self.write_raw(reg::PAGE_SELECT, bits::SOFT_RESET)?;
+        self.configured = false;
         self.current_page = Some(Page::P0);
         self.streaming = false;
         delay.delay_ms(SOFT_RESET_WAIT_MS);
@@ -749,6 +786,7 @@ impl<I: I2c> Gc2145<I> {
 
         self.write_raw(reg::OUTPUT_FORMAT, format.reg_value())?;
 
+        self.configured = true;
         self.mode = mode;
         self.format = format;
         self.vts = info.vts_default;
@@ -1021,6 +1059,7 @@ impl<I: lemnos_hal::asynch::i2c::I2c> Gc2145<I> {
     ) -> Result<()> {
         self.write_raw_async(reg::PAGE_SELECT, bits::SOFT_RESET)
             .await?;
+        self.configured = false;
         self.current_page = Some(Page::P0);
         self.streaming = false;
         delay.delay_ms(SOFT_RESET_WAIT_MS).await;
@@ -1089,6 +1128,7 @@ impl<I: lemnos_hal::asynch::i2c::I2c> Gc2145<I> {
         self.write_raw_async(reg::OUTPUT_FORMAT, format.reg_value())
             .await?;
 
+        self.configured = true;
         self.mode = mode;
         self.format = format;
         self.vts = info.vts_default;

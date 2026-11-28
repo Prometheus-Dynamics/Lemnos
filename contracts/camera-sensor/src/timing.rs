@@ -175,6 +175,22 @@ pub enum MipiTimingError {
 }
 
 impl SensorClockProfile {
+    /// All-zero profile returned by unconfigured sensors.
+    ///
+    /// Calling [`compute`](Self::compute) or [`MipiTimingValidator::validate`] on `ZERO`
+    /// fails closed with [`MipiTimingError::ZeroXclk`].
+    pub const ZERO: Self = Self {
+        xclk_hz: 0,
+        pll_mult: 0,
+        pll_prediv: 0,
+        pll_sysdiv: 0,
+        hts: 0,
+        vts: 0,
+        active_height: 0,
+        bpp: 0,
+        lanes: 0,
+    };
+
     /// Computes the sensor pixel clock in hertz, rounded to the nearest integer.
     pub const fn pixel_clock_hz(&self) -> core::result::Result<u32, MipiTimingError> {
         if self.xclk_hz == 0 {
@@ -340,6 +356,40 @@ impl MipiTimingValidator {
             });
         }
         Ok(metrics)
+    }
+}
+
+/// Generic `#![no_std]` timing query trait for image sensors.
+///
+/// Returns the live [`SensorClockProfile`] reflecting the active mode and current
+/// programmed `VTS`, or [`SensorClockProfile::ZERO`] when no mode has been configured yet.
+pub trait SensorTimingInfo {
+    /// Returns the active [`SensorClockProfile`] at the current `VTS`.
+    fn clock_profile(&self) -> SensorClockProfile;
+
+    /// Computes derived [`MipiTimingMetrics`] for the active [`SensorClockProfile`].
+    fn timing_metrics(&self) -> core::result::Result<MipiTimingMetrics, MipiTimingError> {
+        self.clock_profile().compute()
+    }
+
+    /// Validates the active [`SensorClockProfile`] against `validator`.
+    fn validate_timing(
+        &self,
+        validator: &MipiTimingValidator,
+    ) -> core::result::Result<MipiTimingMetrics, MipiTimingError> {
+        validator.validate(&self.clock_profile())
+    }
+}
+
+impl<T: SensorTimingInfo + ?Sized> SensorTimingInfo for &T {
+    fn clock_profile(&self) -> SensorClockProfile {
+        (**self).clock_profile()
+    }
+}
+
+impl<T: SensorTimingInfo + ?Sized> SensorTimingInfo for &mut T {
+    fn clock_profile(&self) -> SensorClockProfile {
+        (**self).clock_profile()
     }
 }
 
@@ -713,5 +763,88 @@ mod tests {
                 );
             }
         }
+    }
+
+    struct DummySensor {
+        profile: Option<SensorClockProfile>,
+    }
+
+    impl SensorTimingInfo for DummySensor {
+        fn clock_profile(&self) -> SensorClockProfile {
+            self.profile.unwrap_or(SensorClockProfile::ZERO)
+        }
+    }
+
+    #[test]
+    fn zero_profile_fails_closed_with_zero_xclk() {
+        const ZERO: SensorClockProfile = SensorClockProfile::ZERO;
+        assert_eq!(ZERO.xclk_hz, 0);
+        assert_eq!(ZERO.pll_mult, 0);
+        assert_eq!(ZERO.pll_prediv, 0);
+        assert_eq!(ZERO.pll_sysdiv, 0);
+        assert_eq!(ZERO.hts, 0);
+        assert_eq!(ZERO.vts, 0);
+        assert_eq!(ZERO.active_height, 0);
+        assert_eq!(ZERO.bpp, 0);
+        assert_eq!(ZERO.lanes, 0);
+        assert_eq!(ZERO.pixel_clock_hz(), Err(MipiTimingError::ZeroXclk));
+        assert_eq!(ZERO.compute(), Err(MipiTimingError::ZeroXclk));
+        let rx = MipiTimingValidator::new(1_500, 100, 4);
+        assert_eq!(rx.validate(&ZERO), Err(MipiTimingError::ZeroXclk));
+    }
+
+    #[test]
+    fn sensor_timing_info_forwards_through_refs_and_tracks_vts() {
+        fn query<S: SensorTimingInfo>(
+            sensor: S,
+            rx: &MipiTimingValidator,
+        ) -> (
+            SensorClockProfile,
+            Result<MipiTimingMetrics, MipiTimingError>,
+            Result<MipiTimingMetrics, MipiTimingError>,
+        ) {
+            (
+                sensor.clock_profile(),
+                sensor.timing_metrics(),
+                sensor.validate_timing(rx),
+            )
+        }
+
+        let rx = MipiTimingValidator::new(500, 1_000, 2);
+        let mut sensor = DummySensor { profile: None };
+
+        // Unconfigured sensor fails closed via &T, &mut T, and trait object.
+        let (p0, m0, v0) = query(&sensor, &rx);
+        assert_eq!(p0, SensorClockProfile::ZERO);
+        assert_eq!(m0, Err(MipiTimingError::ZeroXclk));
+        assert_eq!(v0, Err(MipiTimingError::ZeroXclk));
+
+        let (p1, m1, v1) = query(&mut sensor, &rx);
+        assert_eq!(p1, SensorClockProfile::ZERO);
+        assert_eq!(m1, Err(MipiTimingError::ZeroXclk));
+        assert_eq!(v1, Err(MipiTimingError::ZeroXclk));
+
+        let dyn_ref: &dyn SensorTimingInfo = &sensor;
+        assert_eq!(query(dyn_ref, &rx).1, Err(MipiTimingError::ZeroXclk));
+
+        // Configured at 60 fps (vblank = 793 us < 1000 us required -> validator rejects).
+        sensor.profile = Some(OV5647_720P_60);
+        let (p60, m60, v60) = query(&sensor, &rx);
+        assert_eq!(p60, OV5647_720P_60);
+        assert_eq!(m60, OV5647_720P_60.compute());
+        assert_eq!(
+            v60,
+            Err(MipiTimingError::VblankBelowRequired {
+                vblank_us: 793,
+                required_vblank_us: 1_000,
+            })
+        );
+
+        // Increase VTS to 50 fps (vblank = 4122 us >= 1000 us -> validator accepts).
+        sensor.profile = Some(OV5647_720P_50);
+        let (p50, m50, v50) = query(&mut sensor, &rx);
+        assert_eq!(p50, OV5647_720P_50);
+        assert_eq!(m50, OV5647_720P_50.compute());
+        assert_eq!(v50, OV5647_720P_50.compute());
     }
 }

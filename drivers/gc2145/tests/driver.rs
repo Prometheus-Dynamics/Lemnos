@@ -347,3 +347,93 @@ fn generic_frame_rate_vts_control_dials_period_and_allocates_nothing() {
     });
     assert_eq!(allocs, 0);
 }
+
+#[test]
+fn sensor_timing_info_tracks_live_vts_and_allocates_nothing() {
+    use lemnos_driver_gc2145::{
+        FrameRateVtsControl, MipiTimingError, MipiTimingValidator, SensorClockProfile,
+        SensorTimingInfo,
+    };
+
+    let mut cam = Gc2145::with_default_address(MockGc2145I2c::new());
+    let mut delay = NoopDelay;
+    let rx_ok = MipiTimingValidator::new(400, 2_000, 2);
+    let rx_strict_vblank = MipiTimingValidator::new(400, 5_000, 2);
+    let rx_slow = MipiTimingValidator::new(300, 2_000, 2);
+
+    // Unconfigured sensor fails closed with ZeroXclk.
+    assert_eq!(cam.clock_profile(), SensorClockProfile::ZERO);
+    assert_eq!(cam.timing_metrics(), Err(MipiTimingError::ZeroXclk));
+    assert_eq!(cam.validate_timing(&rx_ok), Err(MipiTimingError::ZeroXclk));
+
+    // UXGA 1600x1200 on 2-lane MIPI (VTS = 1248, 16 bpp, 40 MHz pclk).
+    let cfg = SensorConfig {
+        mode: Mode::Uxga1600x1200,
+        format: PixelFormat::Uyvy,
+        bus: OutputBus::Mipi2Lane,
+        hflip: false,
+        vflip: false,
+        colorbar: false,
+    };
+    cam.init(&cfg, &mut delay).unwrap();
+    let m15 = cam.validate_timing(&rx_ok).unwrap();
+    assert_eq!(m15.pixel_clock_hz, 40_000_000);
+    assert_eq!(m15.line_time_ns, 53_400);
+    assert_eq!(m15.frame_period_us, 66_643);
+    assert_eq!(m15.fps_x10, 150);
+    assert_eq!(m15.vblank_lines, 48);
+    assert_eq!(m15.vblank_us, 2_563);
+    assert_eq!(m15.mipi_lane_mbps, 320);
+    assert_eq!(
+        cam.validate_timing(&rx_strict_vblank),
+        Err(MipiTimingError::VblankBelowRequired {
+            vblank_us: 2_563,
+            required_vblank_us: 5_000,
+        })
+    );
+    assert_eq!(
+        cam.validate_timing(&rx_slow),
+        Err(MipiTimingError::LaneRateExceedsMax {
+            lane_mbps: 320,
+            max_lane_mbps: 300,
+        })
+    );
+
+    // Lengthen VTS to 1400: frame_period_us and vblank_us grow, lane rate stays fixed.
+    assert_eq!(FrameRateVtsControl::set_vts(&mut cam, 1_400), Ok(1_400));
+    assert_eq!(cam.clock_profile().vts, 1_400);
+    let m_long = cam.validate_timing(&rx_strict_vblank).unwrap();
+    assert_eq!(m_long.frame_period_us, 74_760);
+    assert!(m_long.frame_period_us > m15.frame_period_us);
+    assert_eq!(m_long.vblank_lines, 200);
+    assert_eq!(m_long.vblank_us, 10_680);
+    assert!(m_long.vblank_us > m15.vblank_us);
+    assert_eq!(m_long.mipi_lane_mbps, m15.mipi_lane_mbps);
+
+    // Shorten VTS back to 1248: metrics revert immediately and strict vblank rejects.
+    assert_eq!(FrameRateVtsControl::set_vts(&mut cam, 1_248), Ok(1_248));
+    assert_eq!(cam.clock_profile().vts, 1_248);
+    assert_eq!(cam.timing_metrics(), Ok(m15));
+    assert!(cam.validate_timing(&rx_strict_vblank).is_err());
+
+    // VGA on DVP reports 1 lane, 30 MHz pclk, and 49.0 us line time.
+    cam.init(&SensorConfig::new(), &mut delay).unwrap();
+    let p_dvp = cam.clock_profile();
+    assert_eq!(p_dvp.lanes, 1);
+    assert_eq!(p_dvp.bpp, 16);
+    let m_dvp = cam.timing_metrics().unwrap();
+    assert_eq!(m_dvp.pixel_clock_hz, 30_000_000);
+    assert_eq!(m_dvp.line_time_ns, 49_000);
+    assert_eq!(m_dvp.frame_period_us, 33_320);
+    assert_eq!(m_dvp.mipi_lane_mbps, 480);
+
+    let rx_dvp = MipiTimingValidator::new(500, 1_000, 1);
+    let ((), allocs) = allocations(|| {
+        let p = cam.clock_profile();
+        let m = cam.timing_metrics().unwrap();
+        let v = cam.validate_timing(&rx_dvp).unwrap();
+        assert_eq!(p.vts, 680);
+        assert_eq!(m, v);
+    });
+    assert_eq!(allocs, 0);
+}

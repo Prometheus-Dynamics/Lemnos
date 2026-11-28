@@ -620,3 +620,75 @@ fn exposure_vts_coordinator_enforces_i2c_write_order_and_allocates_nothing() {
     });
     assert_eq!(allocs, 0);
 }
+
+#[test]
+fn sensor_timing_info_tracks_live_vts_and_allocates_nothing() {
+    use lemnos_driver_imx219::{
+        MipiTimingError, MipiTimingValidator, SensorClockProfile, SensorTimingInfo,
+    };
+
+    let bus = mock_imx219();
+    let mut cam = Imx219::new(bus.clone(), SensorConfig::default()).unwrap();
+    let mut delay = MockDelay::new();
+    let rx_ok = MipiTimingValidator::new(1_000, 1_000, 2);
+    let rx_slow = MipiTimingValidator::new(800, 1_000, 2);
+
+    // Unconfigured sensor fails closed with ZeroXclk.
+    assert_eq!(cam.clock_profile(), SensorClockProfile::ZERO);
+    assert_eq!(cam.timing_metrics(), Err(MipiTimingError::ZeroXclk));
+    assert_eq!(cam.validate_timing(&rx_ok), Err(MipiTimingError::ZeroXclk));
+
+    // 720p RAW10 @ 30 fps (VTS = 1763).
+    cam.configure_mode(Mode::Hd720pRaw10, &mut delay).unwrap();
+    let m30 = cam.validate_timing(&rx_ok).unwrap();
+    assert_eq!(m30.pixel_clock_hz, 182_400_000);
+    assert_eq!(m30.line_time_ns, 18_904);
+    assert_eq!(m30.frame_period_us, 33_327);
+    assert_eq!(m30.fps_x10, 300);
+    assert_eq!(m30.vblank_lines, 1_043);
+    assert_eq!(m30.vblank_us, 19_716);
+    assert_eq!(m30.mipi_lane_mbps, 912);
+    assert_eq!(
+        cam.validate_timing(&rx_slow),
+        Err(MipiTimingError::LaneRateExceedsMax {
+            lane_mbps: 912,
+            max_lane_mbps: 800,
+        })
+    );
+
+    // Shorten VTS to 740: frame_period_us and vblank_us drop, lane rate stays fixed.
+    cam.set_vts(740).unwrap();
+    assert_eq!(cam.clock_profile().vts, 740);
+    let m_short = cam.timing_metrics().unwrap();
+    assert!(m_short.frame_period_us < m30.frame_period_us);
+    assert_eq!(m_short.vblank_lines, 20);
+    assert_eq!(m_short.vblank_us, 378);
+    assert_eq!(m_short.mipi_lane_mbps, m30.mipi_lane_mbps);
+    assert_eq!(
+        cam.validate_timing(&rx_ok),
+        Err(MipiTimingError::VblankBelowRequired {
+            vblank_us: 378,
+            required_vblank_us: 1_000,
+        })
+    );
+
+    // Lengthen VTS back to 1763: metrics restore and validator passes.
+    cam.set_vts(1_763).unwrap();
+    assert_eq!(cam.clock_profile().vts, 1_763);
+    assert_eq!(cam.validate_timing(&rx_ok), Ok(m30));
+
+    // RAW8 lowers per-lane rate to 730 Mbps, passing the 800 Mbps validator.
+    cam.configure_mode(Mode::Hd720pRaw8, &mut delay).unwrap();
+    let m_raw8 = cam.validate_timing(&rx_slow).unwrap();
+    assert_eq!(m_raw8.mipi_lane_mbps, 730);
+
+    bus.set_logging(false);
+    let ((), allocs) = allocations(|| {
+        let p = cam.clock_profile();
+        let m = cam.timing_metrics().unwrap();
+        let v = cam.validate_timing(&rx_slow).unwrap();
+        assert_eq!(p.vts, 1_763);
+        assert_eq!(m, v);
+    });
+    assert_eq!(allocs, 0);
+}

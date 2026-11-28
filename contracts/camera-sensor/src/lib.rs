@@ -80,7 +80,9 @@ pub mod timing;
 pub use control::{AsyncBudgetCappedExposure, AsyncCameraControl, AsyncFrameRateVtsControl};
 pub use control::{BudgetCappedExposure, CameraControl, FrameRateVtsControl};
 pub use coordinator::{CoordinatedTransition, ExposureVtsCoordinator, TransitionOrder};
-pub use timing::{MipiTimingError, MipiTimingMetrics, MipiTimingValidator, SensorClockProfile};
+pub use timing::{
+    MipiTimingError, MipiTimingMetrics, MipiTimingValidator, SensorClockProfile, SensorTimingInfo,
+};
 
 use lemnos_core::{Decode, Encode, Field, Reader, Result, Shape, Status, Writer, contract};
 

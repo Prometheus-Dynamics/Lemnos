@@ -332,3 +332,90 @@ fn generic_frame_rate_vts_control_dials_period_and_allocates_nothing() {
     });
     assert_eq!(allocs, 0);
 }
+
+#[test]
+fn sensor_timing_info_tracks_live_vts_and_allocates_nothing() {
+    use lemnos_driver_sc202cs::{
+        MipiTimingError, MipiTimingValidator, SensorClockProfile, SensorTimingInfo,
+    };
+
+    let mut cam = Sc202cs::with_default_address(sc202_bus(DEFAULT_ADDRESS, CHIP_ID));
+    let mut delay = MockDelay::new();
+    let rx_ok = MipiTimingValidator::new(800, 600, 2);
+    let rx_strict_vblank = MipiTimingValidator::new(800, 1_000, 2);
+    let rx_slow = MipiTimingValidator::new(700, 600, 2);
+
+    // Unconfigured sensor fails closed with ZeroXclk.
+    assert_eq!(cam.clock_profile(), SensorClockProfile::ZERO);
+    assert_eq!(cam.timing_metrics(), Err(MipiTimingError::ZeroXclk));
+    assert_eq!(cam.validate_timing(&rx_ok), Err(MipiTimingError::ZeroXclk));
+
+    // 1600x1200 2-lane RAW10 @ 60 fps (VTS = 1250).
+    cam.configure_mode(Mode::Full1600x1200Fps60, &mut delay)
+        .unwrap();
+    let m60 = cam.validate_timing(&rx_ok).unwrap();
+    assert_eq!(m60.pixel_clock_hz, 144_000_000);
+    assert_eq!(m60.line_time_ns, 13_333);
+    assert_eq!(m60.frame_period_us, 16_667);
+    assert_eq!(m60.fps_x10, 600);
+    assert_eq!(m60.vblank_lines, 50);
+    assert_eq!(m60.vblank_us, 667);
+    assert_eq!(m60.mipi_lane_mbps, 720);
+    assert_eq!(
+        cam.validate_timing(&rx_strict_vblank),
+        Err(MipiTimingError::VblankBelowRequired {
+            vblank_us: 667,
+            required_vblank_us: 1_000,
+        })
+    );
+    assert_eq!(
+        cam.validate_timing(&rx_slow),
+        Err(MipiTimingError::LaneRateExceedsMax {
+            lane_mbps: 720,
+            max_lane_mbps: 700,
+        })
+    );
+
+    // Lengthen VTS to 2500 (30 fps): frame_period_us and vblank_us grow, lane rate stays fixed.
+    cam.set_vts(2_500).unwrap();
+    assert_eq!(cam.clock_profile().vts, 2_500);
+    let m30 = cam.validate_timing(&rx_strict_vblank).unwrap();
+    assert_eq!(m30.frame_period_us, 33_333);
+    assert!(m30.frame_period_us > m60.frame_period_us);
+    assert_eq!(m30.fps_x10, 300);
+    assert_eq!(m30.vblank_lines, 1_300);
+    assert_eq!(m30.vblank_us, 17_333);
+    assert!(m30.vblank_us > m60.vblank_us);
+    assert_eq!(m30.mipi_lane_mbps, m60.mipi_lane_mbps);
+
+    // Shorten VTS back to 1250: metrics revert immediately and strict vblank rejects.
+    cam.set_vts(1_250).unwrap();
+    assert_eq!(cam.clock_profile().vts, 1_250);
+    assert_eq!(cam.timing_metrics(), Ok(m60));
+    assert!(cam.validate_timing(&rx_strict_vblank).is_err());
+
+    // 1-lane RAW8 configuration reflects configured lanes and bpp.
+    let mut one_lane = Sc202cs::new(
+        sc202_bus(DEFAULT_ADDRESS, CHIP_ID),
+        SensorConfig::default()
+            .with_lanes(LaneConfig::OneLane)
+            .with_depth(PixelDepth::Raw8),
+    )
+    .unwrap();
+    one_lane
+        .configure_mode(Mode::Full1600x1200Fps60, &mut delay)
+        .unwrap();
+    assert_eq!(one_lane.clock_profile().lanes, 1);
+    assert_eq!(one_lane.clock_profile().bpp, 8);
+    assert_eq!(one_lane.timing_metrics().unwrap().mipi_lane_mbps, 1_152);
+
+    cam.bus_mut().set_logging(false);
+    let ((), allocs) = allocations(|| {
+        let p = cam.clock_profile();
+        let m = cam.timing_metrics().unwrap();
+        let v = cam.validate_timing(&rx_ok).unwrap();
+        assert_eq!(p.vts, 1_250);
+        assert_eq!(m, v);
+    });
+    assert_eq!(allocs, 0);
+}
