@@ -143,6 +143,10 @@ fn async_steady_state_controls_allocate_nothing() {
             let _ = AsyncCameraControl::set_exposure_us_async(&mut cam, 6_000)
                 .await
                 .unwrap();
+            let _ = cam
+                .set_budget_capped_exposure_us_async(25_000, 1_500)
+                .await
+                .unwrap();
             let _ = AsyncCameraControl::set_gain_q8_async(&mut cam, 512)
                 .await
                 .unwrap();
@@ -159,4 +163,25 @@ fn async_steady_state_controls_allocate_nothing() {
         });
     });
     assert_eq!(allocs, 0);
+}
+
+#[test]
+fn async_budget_capped_exposure_respects_vblank_guard() {
+    let mut cam = Ov7725::with_default_address(AsyncMockOv7725I2c::new());
+    let mut delay = AsyncNoopDelay;
+    block_on(async {
+        cam.init_async(&SensorConfig::new(), &mut delay)
+            .await
+            .unwrap();
+        let period = cam.frame_period_us();
+        let max_guarded = cam.max_exposure_us(1_200);
+        assert!(max_guarded <= period - 1_200);
+
+        let lines = cam
+            .set_budget_capped_exposure_us_async(40_000, 1_200)
+            .await
+            .unwrap();
+        assert_eq!(cam.read_exposure_lines_async().await.unwrap(), lines);
+        assert_eq!(cam.read_exposure_us_async().await.unwrap(), max_guarded);
+    });
 }

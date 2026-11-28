@@ -203,6 +203,7 @@ fn steady_state_controls_allocate_nothing() {
     let ((), allocs) = allocations(|| {
         CameraControl::stream_on(&mut cam).unwrap();
         let _ = CameraControl::set_exposure_us(&mut cam, 8_000).unwrap();
+        let _ = cam.set_budget_capped_exposure_us(20_000, 1_000).unwrap();
         let _ = CameraControl::set_gain_q8(&mut cam, 768).unwrap();
         let _ = CameraControl::set_frame_rate_hz_x10(&mut cam, 300).unwrap();
         CameraControl::set_hflip(&mut cam, true).unwrap();
@@ -213,4 +214,31 @@ fn steady_state_controls_allocate_nothing() {
         CameraControl::stream_off(&mut cam).unwrap();
     });
     assert_eq!(allocs, 0);
+}
+
+#[test]
+fn budget_capped_exposure_tracks_mode_and_fps_changes() {
+    let mut cam = Ov7725::with_default_address(MockOv7725I2c::new());
+    let mut delay = NoopDelay;
+    cam.init(&SensorConfig::new(), &mut delay).unwrap();
+
+    assert_eq!(cam.vts(), Mode::Vga640x480.info().base_vts);
+    let period_60 = cam.frame_period_us();
+    assert_eq!(period_60, 16_677);
+    let max_guarded = cam.max_exposure_us(1_500);
+    assert!(max_guarded <= period_60 - 1_500);
+
+    // Oversized desired exposure is capped inside frame period minus vblank guard.
+    let lines = cam.set_budget_capped_exposure_us(50_000, 1_500).unwrap();
+    assert_eq!(cam.read_exposure_lines().unwrap(), lines);
+    assert_eq!(cam.read_exposure_us().unwrap(), max_guarded);
+
+    // Dropping frame rate to 30 fps doubles VTS and expands the exposure budget.
+    let _ = CameraControl::set_frame_rate_hz_x10(&mut cam, 300).unwrap();
+    let period_30 = cam.frame_period_us();
+    assert!(period_30 > 32_000);
+    let lines_30 = cam.set_budget_capped_exposure_us(25_000, 1_500).unwrap();
+    assert_eq!(cam.read_exposure_lines().unwrap(), lines_30);
+    assert!(cam.read_exposure_us().unwrap() <= period_30 - 1_500);
+    assert!(cam.read_exposure_us().unwrap() >= 24_900);
 }
