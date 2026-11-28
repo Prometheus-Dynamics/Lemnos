@@ -3,12 +3,12 @@
 //! [`LanServiceStack`] combines [`AutoIpManager`], [`LanDiscoveryService`],
 //! [`ArpNeighborCache`], an optional fail-closed [`NetAclFilter`], an optional RFC 2236
 //! [`IgmpV2Client`], optional [`UdpBroadcastBeacon`] / [`UdpBroadcastBeaconRx`] endpoints, an
-//! optional IEEE 802.1AB [`LldpAdvertiser`], an optional [`LldpNeighborTable`], an optional
-//! [`WolDetector`], an optional RFC 5227 [`AcdMonitor`], and an optional IEEE 1588v2
-//! [`PtpV2Client`] behind a single Ethernet II frame interface. It synchronizes IPv4 address
-//! changes automatically, learns ARP neighbors passively, avoids duplicate mDNS traffic, and
-//! exports [`NetStackDiagnostics`] snapshots without heap allocation, floating-point math,
-//! 64-bit division, or `unsafe` code.
+//! optional [`LanHealthPeerTable`], an optional IEEE 802.1AB [`LldpAdvertiser`], an optional
+//! [`LldpNeighborTable`], an optional [`WolDetector`], an optional RFC 5227 [`AcdMonitor`], and
+//! an optional IEEE 1588v2 [`PtpV2Client`] behind a single Ethernet II frame interface. It
+//! synchronizes IPv4 address changes automatically, learns ARP neighbors passively, avoids
+//! duplicate mDNS traffic, and exports [`NetStackDiagnostics`] snapshots without heap allocation,
+//! floating-point math, 64-bit division, or `unsafe` code.
 
 use crate::acd::{AcdMonitor, AcdRxEvent, AcdStats};
 use crate::acl::{AclStats, NetAclFilter};
@@ -17,11 +17,14 @@ use crate::auto_ip::{AutoIpManager, AutoIpMode};
 use crate::diagnostics::NetStackDiagnostics;
 use crate::frame::{ETHERNET_HEADER_LEN, EthernetHeader};
 use crate::health::{
-    LAN_HEALTH_BEACON_LEN, LAN_SUBSYSTEM_ACD, LAN_SUBSYSTEM_ACL, LAN_SUBSYSTEM_ARP,
-    LAN_SUBSYSTEM_AUTO_IP, LAN_SUBSYSTEM_BEACON_RX, LAN_SUBSYSTEM_BEACON_TX, LAN_SUBSYSTEM_ICMP,
-    LAN_SUBSYSTEM_IGMP, LAN_SUBSYSTEM_LLDP_RX, LAN_SUBSYSTEM_LLDP_TX, LAN_SUBSYSTEM_MDNS,
-    LAN_SUBSYSTEM_PTP, LAN_SUBSYSTEM_SNTP, LAN_SUBSYSTEM_WOL, LanHealthSnapshot, LanHealthVerdict,
-    encode_lan_health_beacon,
+    LAN_HEALTH_BEACON_LEN, LAN_HEALTH_BEACON_MAGIC, LAN_SUBSYSTEM_ACD, LAN_SUBSYSTEM_ACL,
+    LAN_SUBSYSTEM_ARP, LAN_SUBSYSTEM_AUTO_IP, LAN_SUBSYSTEM_BEACON_RX, LAN_SUBSYSTEM_BEACON_TX,
+    LAN_SUBSYSTEM_HEALTH_PEERS, LAN_SUBSYSTEM_ICMP, LAN_SUBSYSTEM_IGMP, LAN_SUBSYSTEM_LLDP_RX,
+    LAN_SUBSYSTEM_LLDP_TX, LAN_SUBSYSTEM_MDNS, LAN_SUBSYSTEM_PTP, LAN_SUBSYSTEM_SNTP,
+    LAN_SUBSYSTEM_WOL, LanHealthSnapshot, LanHealthVerdict, encode_lan_health_beacon,
+};
+use crate::health_peers::{
+    LanHealthFleetSummary, LanHealthPeerTable, LanHealthPeerTableStats, write_lan_health_peers_json,
 };
 use crate::igmp::{IgmpRxEvent, IgmpStats, IgmpV2Client};
 use crate::lan_discovery::{DiscoveryRxEvent, LanDiscoveryService};
@@ -104,9 +107,10 @@ pub enum LanStackAction {
 
 /// Zero-allocation `#![no_std]` LAN service stack uniting automatic IPv4 configuration, mDNS
 /// service discovery, ARP neighbor caching, optional fail-closed ACL filtering, optional RFC 2236
-/// IGMPv2 group management, optional UDP broadcast/multicast beacon TX/RX, optional IEEE 802.1AB
-/// LLDP advertising and neighbor tracking, optional Wake-on-LAN RX detection, optional RFC 5227
-/// IPv4 Address Conflict Detection, and optional IEEE 1588v2 PTPv2 clock synchronization.
+/// IGMPv2 group management, optional UDP broadcast/multicast beacon TX/RX, optional peer health
+/// beacon tracking, optional IEEE 802.1AB LLDP advertising and neighbor tracking, optional
+/// Wake-on-LAN RX detection, optional RFC 5227 IPv4 Address Conflict Detection, and optional
+/// IEEE 1588v2 PTPv2 clock synchronization.
 ///
 /// [`AutoIpManager`] handles DHCPv4, RFC 3927 link-local fallback, ARP replies, ICMPv4 Echo,
 /// optional SNTPv4, and application UDP forwarding. [`LanDiscoveryService`] is the sole owner of
@@ -128,6 +132,7 @@ pub struct LanServiceStack<
     igmp: Option<IgmpV2Client>,
     beacon_tx: Option<UdpBroadcastBeacon>,
     beacon_rx: Option<UdpBroadcastBeaconRx>,
+    health_peers: Option<LanHealthPeerTable>,
     lldp: Option<LldpAdvertiser>,
     lldp_neighbors: Option<LldpNeighborTable>,
     wol: Option<WolDetector>,
@@ -149,6 +154,7 @@ impl<'a, const MAX_PEERS: usize, const MAX_ARP: usize> LanServiceStack<'a, MAX_P
             igmp: None,
             beacon_tx: None,
             beacon_rx: None,
+            health_peers: None,
             lldp: None,
             lldp_neighbors: None,
             wol: None,
@@ -299,6 +305,23 @@ impl<'a, const MAX_PEERS: usize, const MAX_ARP: usize> LanServiceStack<'a, MAX_P
         self.beacon_rx = None;
     }
 
+    /// Installs a [`LanHealthPeerTable`] populated from incoming `"NLH1"` beacons accepted by
+    /// [`UdpBroadcastBeaconRx`].
+    pub const fn with_health_peers(mut self, table: LanHealthPeerTable) -> Self {
+        self.health_peers = Some(table);
+        self
+    }
+
+    /// Replaces or clears the active [`LanHealthPeerTable`].
+    pub fn set_health_peers(&mut self, table: Option<LanHealthPeerTable>) {
+        self.health_peers = table;
+    }
+
+    /// Removes any active [`LanHealthPeerTable`].
+    pub fn clear_health_peers(&mut self) {
+        self.health_peers = None;
+    }
+
     /// Installs an IEEE 802.1AB [`LldpAdvertiser`] polled during [`Self::poll_tx`] whenever the
     /// link is up (both before and after IPv4 acquisition).
     pub const fn with_lldp(mut self, lldp: LldpAdvertiser) -> Self {
@@ -428,8 +451,9 @@ impl<'a, const MAX_PEERS: usize, const MAX_ARP: usize> LanServiceStack<'a, MAX_P
     /// Updates link carrier state at monotonic timestamp `now_ms` without emitting a frame.
     ///
     /// - `link_up == false`: transitions down, clears [`ArpNeighborCache`], clears discovery
-    ///   peers, clears the beacon TX source IPv4 address, clears LLDP management IPv4 state, and
-    ///   queues an RFC 6762 §10.1 `TTL = 0` mDNS goodbye when an address was previously announced.
+    ///   peers, clears the beacon TX source IPv4 address, clears [`LanHealthPeerTable`], clears
+    ///   LLDP management IPv4 state and neighbors, and queues an RFC 6762 §10.1 `TTL = 0` mDNS
+    ///   goodbye when an address was previously announced.
     /// - `false -> true`: starts DHCPv4 discovery and schedules an immediate LLDP advertisement at
     ///   `now_ms`.
     /// - `true -> true`: idempotent no-op.
@@ -440,6 +464,9 @@ impl<'a, const MAX_PEERS: usize, const MAX_ARP: usize> LanServiceStack<'a, MAX_P
             self.discovery.on_link_down(now_ms);
             if let Some(beacon) = self.beacon_tx.as_mut() {
                 beacon.set_source_ip(Ipv4Addr::UNSPECIFIED);
+            }
+            if let Some(table) = self.health_peers.as_mut() {
+                table.clear();
             }
             if let Some(lldp) = self.lldp.as_mut() {
                 lldp.on_link_down();
@@ -533,12 +560,14 @@ impl<'a, const MAX_PEERS: usize, const MAX_ARP: usize> LanServiceStack<'a, MAX_P
     /// [`NetAclFilter`] is installed, inspects the raw Ethernet II frame fail-closed before
     /// beacon RX, ARP neighbor learning, discovery, or protocol parsing; denied frames return
     /// [`LanStackAction::None`] without touching caches or protocol state. When an optional
-    /// [`UdpBroadcastBeaconRx`] is installed and accepts the frame, returns
-    /// [`LanStackAction::ReceivedBeacon`]. Otherwise passively learns peer IPv4-to-MAC mappings
-    /// from incoming ARP frames, dispatches DHCPv4, ARP, ICMPv4 Echo, optional SNTPv4, and
-    /// application UDP traffic through [`AutoIpManager`], synchronizes any IPv4 address change to
-    /// [`LanDiscoveryService`] and [`UdpBroadcastBeacon`], and routes mDNS queries and responses
-    /// to [`LanDiscoveryService`] without forwarding port 5353 traffic to the application.
+    /// [`UdpBroadcastBeaconRx`] is installed and accepts the frame, ingests remote `"NLH1"` health
+    /// beacons into any installed [`LanHealthPeerTable`] (ignoring self-originated frames) and
+    /// returns [`LanStackAction::ReceivedBeacon`]. Otherwise passively learns peer IPv4-to-MAC
+    /// mappings from incoming ARP frames, dispatches DHCPv4, ARP, ICMPv4 Echo, optional SNTPv4,
+    /// and application UDP traffic through [`AutoIpManager`], synchronizes any IPv4 address change
+    /// to [`LanDiscoveryService`] and [`UdpBroadcastBeacon`], and routes mDNS queries and
+    /// responses to [`LanDiscoveryService`] without forwarding port 5353 traffic to the
+    /// application.
     pub fn handle_ethernet_frame(
         &mut self,
         frame: &[u8],
@@ -630,6 +659,13 @@ impl<'a, const MAX_PEERS: usize, const MAX_ARP: usize> LanServiceStack<'a, MAX_P
         if let Some(rx) = self.beacon_rx.as_mut() {
             let prev_rejected_magic = rx.stats().rejected_magic;
             if let Some(beacon) = rx.ingest_ethernet_frame(frame, now_ms as u32) {
+                if let Some(table) = self.health_peers.as_mut()
+                    && beacon.src_mac != self.auto_ip.mac()
+                    && beacon.payload.len() >= LAN_HEALTH_BEACON_MAGIC.len()
+                    && beacon.payload[..LAN_HEALTH_BEACON_MAGIC.len()] == LAN_HEALTH_BEACON_MAGIC
+                {
+                    let _ = table.ingest_received_beacon(&beacon, now_ms as u32);
+                }
                 return LanStackAction::ReceivedBeacon {
                     src_ip: beacon.src_ip,
                     src_port: beacon.src_port,
@@ -696,8 +732,8 @@ impl<'a, const MAX_PEERS: usize, const MAX_ARP: usize> LanServiceStack<'a, MAX_P
         }
     }
 
-    /// Prunes expired ARP neighbors and discovery peers, advances protocol timers, and encodes
-    /// the next due L2 Ethernet II frame into `out`.
+    /// Prunes expired ARP neighbors, discovery peers, and health peers, advances protocol timers,
+    /// and encodes the next due L2 Ethernet II frame into `out`.
     ///
     /// Transmission priority:
     /// 1. Pending RFC 6762 §10.1 `TTL = 0` mDNS goodbye frame (drained even when link is down) and
@@ -720,6 +756,9 @@ impl<'a, const MAX_PEERS: usize, const MAX_ARP: usize> LanServiceStack<'a, MAX_P
     pub fn poll_tx(&mut self, now_ms: u64, out: &mut [u8]) -> Result<Option<usize>> {
         self.arp_cache.prune_expired(now_ms as u32);
         self.discovery.peers_mut().prune_expired(now_ms);
+        if let Some(table) = self.health_peers.as_mut() {
+            table.prune(now_ms as u32);
+        }
 
         // Priority 1: Drain queued RFC 6762 TTL=0 goodbye frames even while link is down.
         if self.discovery.announcer().phase() == MdnsAnnouncePhase::GoodbyePending
@@ -940,6 +979,9 @@ impl<'a, const MAX_PEERS: usize, const MAX_ARP: usize> LanServiceStack<'a, MAX_P
         if self.wol.is_some() {
             active_subsystems |= LAN_SUBSYSTEM_WOL;
         }
+        if self.health_peers.is_some() {
+            active_subsystems |= LAN_SUBSYSTEM_HEALTH_PEERS;
+        }
 
         let arp_neighbors =
             u16::try_from(self.arp_cache.active_len(now_ms_u32)).unwrap_or(u16::MAX);
@@ -959,6 +1001,7 @@ impl<'a, const MAX_PEERS: usize, const MAX_ARP: usize> LanServiceStack<'a, MAX_P
         let lldp_rx_stats = self.lldp_neighbor_stats();
         let beacon_tx_stats = self.beacon_tx_stats();
         let beacon_rx_stats = self.beacon_rx_stats();
+        let health_peer_stats = self.health_peer_stats();
         let wol_stats = self.wol_stats();
         let resp_stats = self.auto_ip.responder_stats();
 
@@ -968,6 +1011,7 @@ impl<'a, const MAX_PEERS: usize, const MAX_ARP: usize> LanServiceStack<'a, MAX_P
             .saturating_add(igmp_stats.rejected_malformed)
             .saturating_add(lldp_rx_stats.frames_rejected)
             .saturating_add(beacon_rx_stats.rejected_malformed)
+            .saturating_add(health_peer_stats.malformed_beacons)
             .saturating_add(wol_stats.rejected_malformed)
             .saturating_add(resp_stats.malformed_frames);
 
@@ -1195,6 +1239,55 @@ impl<'a, const MAX_PEERS: usize, const MAX_ARP: usize> LanServiceStack<'a, MAX_P
         match &self.beacon_rx {
             Some(rx) => rx.stats(),
             None => BeaconRxStats::zero(),
+        }
+    }
+
+    /// Returns a shared reference to the active [`LanHealthPeerTable`], if installed.
+    pub const fn health_peers(&self) -> Option<&LanHealthPeerTable> {
+        self.health_peers.as_ref()
+    }
+
+    /// Returns a mutable reference to the active [`LanHealthPeerTable`], if installed.
+    pub fn health_peers_mut(&mut self) -> Option<&mut LanHealthPeerTable> {
+        self.health_peers.as_mut()
+    }
+
+    /// Returns cumulative ingest and lifecycle statistics for the active peer health table, or
+    /// [`LanHealthPeerTableStats::zero`] when none is installed.
+    pub const fn health_peer_stats(&self) -> LanHealthPeerTableStats {
+        match &self.health_peers {
+            Some(table) => table.stats(),
+            None => LanHealthPeerTableStats::zero(),
+        }
+    }
+
+    /// Aggregates a [`LanHealthFleetSummary`] over active peers at `now_ms`, or returns
+    /// [`LanHealthFleetSummary::zero`] when no [`LanHealthPeerTable`] is installed.
+    pub fn health_fleet_summary(&self, now_ms: u64) -> LanHealthFleetSummary {
+        match &self.health_peers {
+            Some(table) => table.fleet_summary(now_ms as u32),
+            None => LanHealthFleetSummary::zero(),
+        }
+    }
+
+    /// Writes the active peer health table and fleet summary at `now_ms` as compact `/v1/net/peers`
+    /// JSON into `out`.
+    ///
+    /// Returns `Err(Status::NOT_FOUND)` when no [`LanHealthPeerTable`] is installed, or
+    /// `Err(Status::BUFFER_TOO_SMALL)` when `out` cannot hold the JSON object.
+    pub fn write_health_peers_json(&self, now_ms: u64, out: &mut [u8]) -> Result<usize> {
+        let Some(table) = self.health_peers.as_ref() else {
+            return Err(Status::NOT_FOUND);
+        };
+        write_lan_health_peers_json(table, now_ms as u32, out)
+    }
+
+    /// Removes expired entries from the active [`LanHealthPeerTable`] at `now_ms`, returning the
+    /// number of peers pruned (or `0` when none is installed).
+    pub fn prune_health_peers(&mut self, now_ms: u64) -> usize {
+        match self.health_peers.as_mut() {
+            Some(table) => table.prune(now_ms as u32),
+            None => 0,
         }
     }
 
@@ -3599,6 +3692,7 @@ mod tests {
         assert!(!s0.has_subsystem(LAN_SUBSYSTEM_BEACON_TX));
         assert!(!s0.has_subsystem(LAN_SUBSYSTEM_BEACON_RX));
         assert!(!s0.has_subsystem(LAN_SUBSYSTEM_WOL));
+        assert!(!s0.has_subsystem(LAN_SUBSYSTEM_HEALTH_PEERS));
 
         // Enable SNTP via builder.
         stack = stack.with_sntp(2, *b"LOCL");
@@ -3663,10 +3757,14 @@ mod tests {
         assert_eq!(stack.health_snapshot(208).active_subsystem_count(), 13);
 
         stack.set_wol(Some(WolDetector::new(DEV_MAC)));
-        let full = stack.health_snapshot(209);
-        assert!(full.has_subsystem(LAN_SUBSYSTEM_WOL));
-        assert_eq!(full.active_subsystem_count(), 14);
-        assert_eq!(full.active_subsystems, (1u16 << 14) - 1);
+        assert!(stack.health_snapshot(209).has_subsystem(LAN_SUBSYSTEM_WOL));
+        assert_eq!(stack.health_snapshot(209).active_subsystem_count(), 14);
+
+        stack.set_health_peers(Some(LanHealthPeerTable::new()));
+        let full = stack.health_snapshot(210);
+        assert!(full.has_subsystem(LAN_SUBSYSTEM_HEALTH_PEERS));
+        assert_eq!(full.active_subsystem_count(), 15);
+        assert_eq!(full.active_subsystems, (1u16 << 15) - 1);
 
         // Clear all optional runtime subsystems and confirm only base + SNTP remain.
         stack.clear_ptp();
@@ -3678,7 +3776,8 @@ mod tests {
         stack.clear_beacon_tx();
         stack.clear_beacon_rx();
         stack.clear_wol();
-        let cleared = stack.health_snapshot(210);
+        stack.clear_health_peers();
+        let cleared = stack.health_snapshot(211);
         assert_eq!(cleared.active_subsystems, base_mask | LAN_SUBSYSTEM_SNTP);
         assert_eq!(cleared.active_subsystem_count(), 5);
     }
@@ -4070,5 +4169,447 @@ mod tests {
         assert_eq!(snap.ptp_mean_path_delay_ns, Some(10_000));
         assert_eq!(snap.ptp_smoothed_offset_ns, Some(40_000));
         assert_eq!(snap.ptp_clock_updates, 2);
+    }
+
+    #[test]
+    fn health_peers_two_node_auto_population_summary_json_and_pruning() {
+        use crate::health_peers::{
+            LAN_HEALTH_PEER_JSON_ENTRY_MAX_LEN, LAN_HEALTH_PEERS_JSON_HEADER_MAX_LEN,
+        };
+        use crate::udp_beacon::{BeaconTarget, build_udp_beacon_frame};
+
+        const BEACON_PORT: u16 = 5_950;
+        const NODE_A_SVC: MdnsServiceConfig<'static> =
+            MdnsServiceConfig::new("node-a", "_http._tcp", 80, Ipv4Addr::UNSPECIFIED).with_ttl(60);
+        const NODE_B_SVC: MdnsServiceConfig<'static> =
+            MdnsServiceConfig::new("node-b", "_http._tcp", 80, Ipv4Addr::UNSPECIFIED).with_ttl(60);
+        const NODE_B_INIT: LanServiceStack<'static, 4, 8> =
+            LanServiceStack::new(PEER_MAC, NODE_B_SVC)
+                .with_beacon_rx(
+                    UdpBroadcastBeaconRx::new(BEACON_PORT)
+                        .with_magic_prefix(LAN_HEALTH_BEACON_MAGIC),
+                )
+                .with_health_peers(
+                    LanHealthPeerTable::new()
+                        .with_stale_timeout_ms(2_000)
+                        .with_expire_timeout_ms(5_000),
+                );
+        const INIT_STATS: LanHealthPeerTableStats = NODE_B_INIT.health_peer_stats();
+        assert_eq!(INIT_STATS, LanHealthPeerTableStats::zero());
+        assert!(NODE_B_INIT.health_peers().is_some());
+
+        let mut node_a: LanServiceStack<'static, 4, 8> =
+            LanServiceStack::new(DEV_MAC, NODE_A_SVC).with_beacon_tx(
+                UdpBroadcastBeacon::broadcast(DEV_MAC, Ipv4Addr::UNSPECIFIED, BEACON_PORT, 1_000),
+            );
+        let mut node_b = NODE_B_INIT;
+        assert_eq!(
+            node_b.health_peers_mut().unwrap().expire_timeout_ms(),
+            5_000
+        );
+
+        let server_cfg_a = server_offer_cfg(3_600);
+        let server_cfg_b =
+            Dhcpv4OfferConfig::new(SERVER_IP, PEER_IP, SUBNET_MASK, Some(SERVER_IP), 3_600);
+        let mut tx_buf = [0u8; 512];
+        let mut out_buf = [0u8; 512];
+
+        // Bring both nodes up and complete DHCP handshakes.
+        let disc_a = node_a.on_link_change(true, 1_000, &mut tx_buf).unwrap();
+        complete_dhcp_handshake(&mut node_a, &server_cfg_a, 1_010, &tx_buf[..disc_a]);
+        let disc_b = node_b.on_link_change(true, 1_000, &mut tx_buf).unwrap();
+        complete_dhcp_handshake(&mut node_b, &server_cfg_b, 1_010, &tx_buf[..disc_b]);
+
+        // Node A encodes and emits an "NLH1" health beacon via poll_tx.
+        assert_eq!(
+            node_a.update_health_beacon(1_200),
+            Ok(LAN_HEALTH_BEACON_LEN)
+        );
+        let mut beacon_frame = [0u8; 512];
+        let mut beacon_len = None;
+        for _ in 0..8 {
+            let Some(len) = node_a.poll_tx(1_200, &mut tx_buf).unwrap() else {
+                break;
+            };
+            if let Ok(parsed) = parse_eth_ipv4_udp(&tx_buf[..len])
+                && parsed.udp.dst_port == BEACON_PORT
+            {
+                beacon_frame[..len].copy_from_slice(&tx_buf[..len]);
+                beacon_len = Some(len);
+                break;
+            }
+        }
+        let beacon_len = beacon_len.expect("node A should emit health beacon");
+
+        // Node B receives Node A's beacon via handle_ethernet_frame.
+        let action =
+            node_b.handle_ethernet_frame(&beacon_frame[..beacon_len], 1_210, 0, &mut out_buf);
+        assert!(matches!(
+            action,
+            LanStackAction::ReceivedBeacon {
+                src_ip,
+                dst_port: BEACON_PORT,
+                payload_len: LAN_HEALTH_BEACON_LEN,
+                ..
+            } if src_ip == OFFERED_IP
+        ));
+
+        let peer_a = node_b
+            .health_peers()
+            .unwrap()
+            .get_by_mac(DEV_MAC, 1_210)
+            .expect("node A should be auto-populated");
+        assert_eq!(peer_a.ip, OFFERED_IP);
+        assert_eq!(peer_a.verdict, LanHealthVerdict::Ready);
+        assert_eq!(peer_a.beacons_received, 1);
+        assert_eq!(node_b.health_peer_stats().beacons_ingested, 1);
+        assert_eq!(node_b.health_peer_stats().malformed_beacons, 0);
+
+        // Ingest a second degraded peer at t=2_000.
+        let peer2_mac = MacAddr::new([0x02, 0xCC, 0xDD, 0xEE, 0x00, 0x09]);
+        let peer2_ip = Ipv4Addr::new(192, 168, 50, 99);
+        let mut snap2 = LanHealthSnapshot::zero();
+        snap2.captured_ms = 2_000;
+        snap2.link_up = true;
+        snap2.active_ip = Some(peer2_ip);
+        snap2.auto_ip_mode = AutoIpMode::LinkLocalActive(peer2_ip);
+        snap2.acl_denied = 2;
+        snap2.verdict = snap2.classify_verdict();
+        let mut payload2 = [0u8; LAN_HEALTH_BEACON_LEN];
+        encode_lan_health_beacon(&snap2, &mut payload2).unwrap();
+        let frame2_len = build_udp_beacon_frame(
+            peer2_mac,
+            peer2_ip,
+            BEACON_PORT,
+            BEACON_PORT,
+            BeaconTarget::LimitedBroadcast,
+            1,
+            0x0022,
+            &payload2,
+            &mut tx_buf,
+        )
+        .unwrap();
+        assert!(matches!(
+            node_b.handle_ethernet_frame(&tx_buf[..frame2_len], 2_000, 0, &mut out_buf),
+            LanStackAction::ReceivedBeacon { .. }
+        ));
+
+        // Verify fleet summary and JSON rendering at t=2_100.
+        let summary = node_b.health_fleet_summary(2_100);
+        assert_eq!(summary.total_peers, 2);
+        assert_eq!(summary.ready_peers, 1);
+        assert_eq!(summary.degraded_peers, 1);
+        assert_eq!(summary.faulted_peers, 0);
+        assert_eq!(summary.stale_peers, 0);
+        assert_eq!(summary.total_acl_denied, 2);
+
+        let mut json_buf =
+            [0u8; LAN_HEALTH_PEERS_JSON_HEADER_MAX_LEN + 2 * LAN_HEALTH_PEER_JSON_ENTRY_MAX_LEN];
+        let json_len = node_b
+            .write_health_peers_json(2_100, &mut json_buf)
+            .unwrap();
+        let json = core::str::from_utf8(&json_buf[..json_len]).unwrap();
+        assert!(json.contains("\"now_ms\":2100"));
+        assert!(json.contains("\"total\":2"));
+        assert!(json.contains("\"ready\":1"));
+        assert!(json.contains("\"degraded\":1"));
+        assert!(json.contains("\"mac\":\"02:11:22:33:44:55\""));
+        assert!(json.contains("\"mac\":\"02:cc:dd:ee:00:09\""));
+        assert_eq!(
+            node_b.write_health_peers_json(2_100, &mut json_buf[..json_len - 1]),
+            Err(Status::BUFFER_TOO_SMALL)
+        );
+
+        // At t=6_300, node A (seen at 1_210) is expired (>= 5_000 ms), peer 2 (seen at 2_000) is stale.
+        assert_eq!(node_b.prune_health_peers(6_300), 1);
+        assert_eq!(node_b.health_peer_stats().peers_expired, 1);
+        assert!(
+            node_b
+                .health_peers()
+                .unwrap()
+                .get_by_mac(DEV_MAC, 6_300)
+                .is_none()
+        );
+        let after_prune = node_b.health_fleet_summary(6_300);
+        assert_eq!(after_prune.total_peers, 1);
+        assert_eq!(after_prune.stale_peers, 1);
+    }
+
+    #[test]
+    fn health_peers_ignores_self_loopback_and_non_health_beacons_and_degrades_on_malformed() {
+        use crate::udp_beacon::{BeaconTarget, build_udp_beacon_frame};
+
+        const BEACON_PORT: u16 = 5_951;
+        let svc = MdnsServiceConfig::new("node-filter", "_http._tcp", 80, Ipv4Addr::UNSPECIFIED)
+            .with_ttl(60);
+        let server_cfg = server_offer_cfg(3_600);
+        let mut stack: LanServiceStack<'_, 4, 8> = LanServiceStack::new(DEV_MAC, svc)
+            .with_beacon_rx(UdpBroadcastBeaconRx::new(BEACON_PORT))
+            .with_health_peers(LanHealthPeerTable::new());
+
+        let mut tx_buf = [0u8; 512];
+        let mut rx_buf = [0u8; 512];
+        let disc = stack.on_link_change(true, 1_000, &mut tx_buf).unwrap();
+        complete_dhcp_handshake(&mut stack, &server_cfg, 1_010, &tx_buf[..disc]);
+        assert_eq!(
+            stack.health_snapshot(1_050).verdict,
+            LanHealthVerdict::Ready
+        );
+
+        // 1. Self-loopback "NLH1" beacon (src_mac == DEV_MAC) is ignored by health_peers.
+        let self_snap = stack.health_snapshot(1_100);
+        let mut payload = [0u8; LAN_HEALTH_BEACON_LEN];
+        encode_lan_health_beacon(&self_snap, &mut payload).unwrap();
+        let self_frame_len = build_udp_beacon_frame(
+            DEV_MAC,
+            OFFERED_IP,
+            BEACON_PORT,
+            BEACON_PORT,
+            BeaconTarget::LimitedBroadcast,
+            1,
+            0x0001,
+            &payload,
+            &mut rx_buf,
+        )
+        .unwrap();
+        assert!(matches!(
+            stack.handle_ethernet_frame(&rx_buf[..self_frame_len], 1_100, 0, &mut tx_buf),
+            LanStackAction::ReceivedBeacon {
+                payload_len: LAN_HEALTH_BEACON_LEN,
+                ..
+            }
+        ));
+        assert_eq!(stack.health_peers().unwrap().active_count(1_100), 0);
+        assert_eq!(stack.health_peer_stats().beacons_ingested, 0);
+        assert_eq!(stack.health_peer_stats().malformed_beacons, 0);
+
+        // 2. Non-"NLH1" UDP beacons (both >=4 bytes and <4 bytes) do not bump malformed_beacons.
+        let other_len = build_udp_beacon_frame(
+            PEER_MAC,
+            PEER_IP,
+            BEACON_PORT,
+            BEACON_PORT,
+            BeaconTarget::LimitedBroadcast,
+            1,
+            0x0002,
+            b"OTHR-beacon-payload",
+            &mut rx_buf,
+        )
+        .unwrap();
+        assert!(matches!(
+            stack.handle_ethernet_frame(&rx_buf[..other_len], 1_110, 0, &mut tx_buf),
+            LanStackAction::ReceivedBeacon { .. }
+        ));
+        let short_len = build_udp_beacon_frame(
+            PEER_MAC,
+            PEER_IP,
+            BEACON_PORT,
+            BEACON_PORT,
+            BeaconTarget::LimitedBroadcast,
+            1,
+            0x0003,
+            b"HI",
+            &mut rx_buf,
+        )
+        .unwrap();
+        assert!(matches!(
+            stack.handle_ethernet_frame(&rx_buf[..short_len], 1_115, 0, &mut tx_buf),
+            LanStackAction::ReceivedBeacon { .. }
+        ));
+        assert_eq!(stack.beacon_rx_stats().frames_accepted, 3);
+        assert_eq!(stack.health_peers().unwrap().active_count(1_115), 0);
+        assert_eq!(stack.health_peer_stats().beacons_ingested, 0);
+        assert_eq!(stack.health_peer_stats().malformed_beacons, 0);
+        assert_eq!(
+            stack.health_snapshot(1_115).verdict,
+            LanHealthVerdict::Ready
+        );
+
+        // 3. Malformed "NLH1" beacon (corrupted CRC) increments malformed_beacons and degrades snapshot.
+        let mut bad_crc = payload;
+        bad_crc[60] ^= 0xFF;
+        let bad_crc_len = build_udp_beacon_frame(
+            PEER_MAC,
+            PEER_IP,
+            BEACON_PORT,
+            BEACON_PORT,
+            BeaconTarget::LimitedBroadcast,
+            1,
+            0x0004,
+            &bad_crc,
+            &mut rx_buf,
+        )
+        .unwrap();
+        assert!(matches!(
+            stack.handle_ethernet_frame(&rx_buf[..bad_crc_len], 1_120, 0, &mut tx_buf),
+            LanStackAction::ReceivedBeacon { .. }
+        ));
+        assert_eq!(stack.health_peer_stats().malformed_beacons, 1);
+        let snap_after_crc = stack.health_snapshot(1_120);
+        assert_eq!(snap_after_crc.malformed_frames, 1);
+        assert_eq!(snap_after_crc.verdict, LanHealthVerdict::Degraded);
+
+        // 4. Malformed "NLH1" beacon (truncated length) also increments malformed_beacons.
+        let bad_len_frame = build_udp_beacon_frame(
+            PEER_MAC,
+            PEER_IP,
+            BEACON_PORT,
+            BEACON_PORT,
+            BeaconTarget::LimitedBroadcast,
+            1,
+            0x0005,
+            b"NLH1short",
+            &mut rx_buf,
+        )
+        .unwrap();
+        assert!(matches!(
+            stack.handle_ethernet_frame(&rx_buf[..bad_len_frame], 1_130, 0, &mut tx_buf),
+            LanStackAction::ReceivedBeacon { .. }
+        ));
+        assert_eq!(stack.health_peer_stats().malformed_beacons, 2);
+        assert_eq!(stack.health_peer_stats().beacons_ingested, 0);
+        assert_eq!(stack.health_snapshot(1_130).malformed_frames, 2);
+        assert_eq!(
+            stack.health_snapshot(1_130).verdict,
+            LanHealthVerdict::Degraded
+        );
+    }
+
+    #[test]
+    fn health_peers_acl_denial_link_down_poll_tx_prune_and_uninstalled_behavior() {
+        use crate::udp_beacon::{BeaconTarget, build_udp_beacon_frame};
+
+        const BEACON_PORT: u16 = 5_952;
+        let svc = MdnsServiceConfig::new("node-acl-hp", "_http._tcp", 80, Ipv4Addr::UNSPECIFIED)
+            .with_ttl(60);
+        let server_cfg = server_offer_cfg(3_600);
+        let mut stack: LanServiceStack<'_, 4, 8> = LanServiceStack::new(DEV_MAC, svc);
+
+        // Uninstalled state checks.
+        let mut json_buf = [0u8; 512];
+        assert!(stack.health_peers().is_none());
+        assert!(stack.health_peers_mut().is_none());
+        assert_eq!(stack.health_peer_stats(), LanHealthPeerTableStats::zero());
+        assert_eq!(
+            stack.health_fleet_summary(1_000),
+            LanHealthFleetSummary::zero()
+        );
+        assert_eq!(stack.prune_health_peers(1_000), 0);
+        assert_eq!(
+            stack.write_health_peers_json(1_000, &mut json_buf),
+            Err(Status::NOT_FOUND)
+        );
+        assert!(
+            !stack
+                .health_snapshot(1_000)
+                .has_subsystem(LAN_SUBSYSTEM_HEALTH_PEERS)
+        );
+
+        let mut tx_buf = [0u8; 512];
+        let mut rx_buf = [0u8; 512];
+        let disc = stack.on_link_change(true, 1_000, &mut tx_buf).unwrap();
+        complete_dhcp_handshake(&mut stack, &server_cfg, 1_010, &tx_buf[..disc]);
+
+        let mut acl = NetAclFilter::lan_only();
+        acl.allow_udp_port(BEACON_PORT).unwrap();
+        stack.set_acl(Some(acl));
+        stack.set_beacon_rx(Some(
+            UdpBroadcastBeaconRx::new(BEACON_PORT).with_magic_prefix(LAN_HEALTH_BEACON_MAGIC),
+        ));
+        stack.set_health_peers(Some(
+            LanHealthPeerTable::new()
+                .with_stale_timeout_ms(1_500)
+                .with_expire_timeout_ms(3_000),
+        ));
+        assert!(
+            stack
+                .health_snapshot(1_050)
+                .has_subsystem(LAN_SUBSYSTEM_HEALTH_PEERS)
+        );
+
+        let mut peer_snap = LanHealthSnapshot::zero();
+        peer_snap.captured_ms = 1_100;
+        peer_snap.link_up = true;
+        peer_snap.active_ip = Some(PEER_IP);
+        peer_snap.verdict = LanHealthVerdict::Ready;
+        let mut payload = [0u8; LAN_HEALTH_BEACON_LEN];
+        encode_lan_health_beacon(&peer_snap, &mut payload).unwrap();
+
+        // 1. Fail-closed ACL denial prevents external "NLH1" beacon from populating health_peers.
+        let ext_frame_len = build_udp_beacon_frame(
+            PEER_MAC,
+            Ipv4Addr::new(198, 51, 100, 20),
+            BEACON_PORT,
+            BEACON_PORT,
+            BeaconTarget::LimitedBroadcast,
+            1,
+            0x0010,
+            &payload,
+            &mut rx_buf,
+        )
+        .unwrap();
+        assert_eq!(
+            stack.handle_ethernet_frame(&rx_buf[..ext_frame_len], 1_100, 0, &mut tx_buf),
+            LanStackAction::None
+        );
+        assert_eq!(stack.acl_stats().total_denied(), 1);
+        assert_eq!(stack.health_peers().unwrap().active_count(1_100), 0);
+        assert_eq!(stack.health_peer_stats().beacons_ingested, 0);
+
+        // 2. Allowed LAN beacon populates health_peers; poll_tx prunes it once expired.
+        let lan_frame_len = build_udp_beacon_frame(
+            PEER_MAC,
+            PEER_IP,
+            BEACON_PORT,
+            BEACON_PORT,
+            BeaconTarget::LimitedBroadcast,
+            1,
+            0x0011,
+            &payload,
+            &mut rx_buf,
+        )
+        .unwrap();
+        assert!(matches!(
+            stack.handle_ethernet_frame(&rx_buf[..lan_frame_len], 1_200, 0, &mut tx_buf),
+            LanStackAction::ReceivedBeacon { .. }
+        ));
+        assert_eq!(stack.health_peers().unwrap().active_count(1_200), 1);
+        assert_eq!(stack.health_peer_stats().beacons_ingested, 1);
+
+        let _ = stack.poll_tx(4_200, &mut tx_buf).unwrap();
+        assert_eq!(stack.health_peers().unwrap().active_count(4_200), 0);
+        assert_eq!(stack.health_peer_stats().peers_expired, 1);
+
+        // 3. Re-ingest, then link-down clears table entries while preserving cumulative stats.
+        assert!(matches!(
+            stack.handle_ethernet_frame(&rx_buf[..lan_frame_len], 4_300, 0, &mut tx_buf),
+            LanStackAction::ReceivedBeacon { .. }
+        ));
+        assert_eq!(stack.health_peers().unwrap().active_count(4_300), 1);
+        assert_eq!(stack.health_peer_stats().beacons_ingested, 2);
+
+        stack.set_link_up(false, 4_400);
+        assert_eq!(stack.health_peers().unwrap().active_count(4_400), 0);
+        assert_eq!(stack.health_fleet_summary(4_400).total_peers, 0);
+        assert_eq!(stack.health_peer_stats().beacons_ingested, 2);
+        assert_eq!(stack.health_peer_stats().peers_expired, 1);
+
+        // Buffer-too-small check when installed.
+        assert_eq!(
+            stack.write_health_peers_json(4_400, &mut json_buf[..4]),
+            Err(Status::BUFFER_TOO_SMALL)
+        );
+
+        // Removing the table restores NOT_FOUND and clears the subsystem bit.
+        stack.clear_health_peers();
+        assert_eq!(
+            stack.write_health_peers_json(4_400, &mut json_buf),
+            Err(Status::NOT_FOUND)
+        );
+        assert!(
+            !stack
+                .health_snapshot(4_400)
+                .has_subsystem(LAN_SUBSYSTEM_HEALTH_PEERS)
+        );
     }
 }
