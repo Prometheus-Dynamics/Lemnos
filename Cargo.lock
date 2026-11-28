@@ -3446,6 +3446,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "lemnos-driver-w5500"
+version = "2.0.1-dev"
+dependencies = [
+ "lemnos-contract-mcu-registry",
+ "lemnos-contract-net-link",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
 name = "lemnos-driver-ws2812"
 version = "2.0.1-dev"
 dependencies = [
