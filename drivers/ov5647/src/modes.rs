@@ -391,17 +391,21 @@ pub(crate) const WINDOW_1280X960_OVERRIDE: &[RegVal] = &[
 /// Window and line-length override applied on top of [`BINNED_1296X972_10BPP`] for `1280x720`
 /// 60 fps (`HTS = 1800`, `VTS = 756` at `81.6667 MHz` pixel clock = `60.0 fps`; OV5647 datasheet
 /// Section 5.1 timing registers).
+///
+/// Active raw window is `Y = 244..=1699` (`1456` raw rows -> `728` 2x2-binned rows), leaving
+/// 4 binned rows top (`ISP_Y_OFF = 4`) and 4 binned rows bottom margin around the 720-line output
+/// while keeping even `Y_START` and odd `Y_END` to preserve Bayer `BGGR` phase.
 pub(crate) const WINDOW_1280X720_60FPS_OVERRIDE: &[RegVal] = &[
     (0x3802, 0x00),
-    (0x3803, 0xfc), // TIMING_Y_START = 252
+    (0x3803, 0xf4), // TIMING_Y_START = 244 (even, preserves BGGR phase)
     (0x3806, 0x06),
-    (0x3807, 0x9b), // TIMING_Y_END = 1691 (1440 raw rows -> 720 2x2-binned rows)
+    (0x3807, 0xa3), // TIMING_Y_END = 1699 (1456 raw rows -> 728 2x2-binned rows >= 4 + 720)
     (0x3808, 0x05),
     (0x3809, 0x00), // TIMING_X_OUTPUT_SIZE = 1280
     (0x380a, 0x02),
     (0x380b, 0xd0), // TIMING_Y_OUTPUT_SIZE = 720
     (0x380c, 0x07),
     (0x380d, 0x08), // TIMING_HTS = 1800
-    (0x3811, 0x14), // ISP X crop offset
-    (0x3813, 0x04), // ISP Y crop offset
+    (0x3811, 0x14), // ISP X crop offset (20 + 1280 = 1300 <= 1312 binned cols)
+    (0x3813, 0x04), // ISP Y crop offset (4 + 720 = 724 <= 728 binned rows)
 ];

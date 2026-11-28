@@ -231,6 +231,11 @@ impl ModeInfo {
         if min > VTS_MAX { VTS_MAX } else { min }
     }
 
+    /// Vertical blanking lines (`vts - height`, saturating at `0`) for a given `vts`.
+    pub const fn vblank_for_vts(self, vts: u16) -> u16 {
+        vts.saturating_sub(self.height)
+    }
+
     /// Maximum achievable frame rate in tenths of a hertz (`Hz * 10`) at [`min_vts`](Self::min_vts).
     pub const fn max_fps_x10(self) -> u32 {
         self.frame_rate_hz_x10(self.min_vts())
@@ -614,6 +619,14 @@ impl<I> Ov5647<I> {
     /// The currently programmed vertical total size (`VTS`), or `0` before `configure_mode`.
     pub const fn vts(&self) -> u16 {
         self.vts
+    }
+
+    /// Vertical blanking lines (`vts - mode.height`) for the currently programmed [`Mode`].
+    pub const fn vblank(&self) -> Option<u16> {
+        match self.mode {
+            Some(mode) => Some(mode.info().vblank_for_vts(self.vts)),
+            None => None,
+        }
     }
 
     /// Pure-integer active frame rate in tenths of a hertz (`Hz * 10`), if a mode is configured.

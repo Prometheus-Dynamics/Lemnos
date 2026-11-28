@@ -376,3 +376,104 @@ fn configures_1280x960_30fps_and_1280x720_60fps_with_pll_and_readback() {
     cam.set_vflip(true).unwrap();
     assert_eq!(cam.read_flips().unwrap(), (true, true));
 }
+
+#[test]
+fn high_fps_audit_720p_960p_and_vga_vts_vblank_margins() {
+    use lemnos_driver_ov5647::VBLANK_MIN;
+
+    let bus = mock_sensor(DEFAULT_ADDRESS);
+    let mut cam = Ov5647::new(bus.clone(), SensorConfig::default()).unwrap();
+    let mut delay = MockDelay::new();
+    assert_eq!(cam.vblank(), None);
+
+    // 1) 1280x720 RAW8 (pclk = 81.6667 MHz, HTS = 1800, min_vts = 724 -> max 62.7 Hz).
+    cam.configure_mode(Mode::Hd720pRaw8, &mut delay).unwrap();
+    let hd = Mode::Hd720pRaw8.info();
+    assert_eq!(
+        (hd.pixel_rate_hz, hd.hts, hd.min_vts()),
+        (81_666_700, 1800, 724)
+    );
+    assert_eq!(hd.max_fps_x10(), 627);
+    assert_eq!(cam.vts(), 756);
+    assert_eq!(cam.vblank(), Some(36));
+    assert_eq!(cam.frame_rate_hz_x10(), Some(600));
+    // Verify 2x2-binned Y window has full ISP crop headroom (244..=1699 -> 1456 raw -> 728 binned >= 4 + 720).
+    let y_start = bus.value(DEFAULT_ADDRESS, 0x3802, 2);
+    let y_end = bus.value(DEFAULT_ADDRESS, 0x3806, 2);
+    let isp_y_off = u32::from(bus.register(DEFAULT_ADDRESS, 0x3813));
+    assert_eq!((y_start, y_end, isp_y_off), (244, 1699, 4));
+    assert_eq!(y_start & 1, 0);
+    assert_eq!(y_end & 1, 1);
+    let raw_rows = y_end - y_start + 1;
+    assert_eq!(raw_rows, 1456);
+    assert!(raw_rows / 2 >= isp_y_off + u32::from(hd.height));
+
+    for (target_fps_x10, expected_vts, expected_vblank, expected_fps_x10) in [
+        (450u32, 1008u16, 288u16, 450u32), // 45.0 Hz
+        (500, 907, 187, 500),              // 50.0 Hz
+        (600, 756, 36, 600),               // 60.0 Hz
+        (700, 724, VBLANK_MIN, 627),       // Clamped cleanly to VBLANK_MIN = 4 (62.7 Hz)
+    ] {
+        assert_eq!(
+            cam.set_frame_rate_hz_x10(target_fps_x10).unwrap(),
+            expected_fps_x10
+        );
+        assert_eq!(cam.vts(), expected_vts);
+        assert_eq!(cam.vblank(), Some(expected_vblank));
+        assert_eq!(
+            bus.value(DEFAULT_ADDRESS, reg::VTS_HI, 2),
+            u32::from(expected_vts)
+        );
+    }
+
+    // 2) 1280x960 RAW8 (pclk = 81.6667 MHz, HTS = 1896, min_vts = 964 -> max 44.7 Hz).
+    cam.configure_mode(Mode::Binned1280x960Raw8, &mut delay)
+        .unwrap();
+    let xga = Mode::Binned1280x960Raw8.info();
+    assert_eq!(
+        (xga.pixel_rate_hz, xga.hts, xga.min_vts()),
+        (81_666_700, 1896, 964)
+    );
+    assert_eq!(xga.max_fps_x10(), 447);
+    assert_eq!(cam.vts(), 1435);
+    assert_eq!(cam.vblank(), Some(475));
+    assert_eq!(cam.frame_rate_hz_x10(), Some(300));
+
+    for (target_fps_x10, expected_vts, expected_vblank, expected_fps_x10) in [
+        (300u32, 1436u16, 476u16, 300u32), // 30.0 Hz
+        (360, 1196, 236, 360),             // 36.0 Hz
+        (365, 1180, 220, 365),             // 36.5 Hz
+        (400, 1077, 117, 400),             // 40.0 Hz
+        (600, 964, VBLANK_MIN, 447),       // Clamped cleanly to VBLANK_MIN = 4 (44.7 Hz)
+    ] {
+        assert_eq!(
+            cam.set_frame_rate_hz_x10(target_fps_x10).unwrap(),
+            expected_fps_x10
+        );
+        assert_eq!(cam.vts(), expected_vts);
+        assert_eq!(cam.vblank(), Some(expected_vblank));
+        assert_eq!(
+            bus.value(DEFAULT_ADDRESS, reg::VTS_HI, 2),
+            u32::from(expected_vts)
+        );
+    }
+
+    // 3) 640x480 RAW8 (pclk = 55.0 MHz, HTS = 1852, min_vts = 484 -> max 61.4 Hz).
+    cam.configure_mode(Mode::Vga640x480Raw8, &mut delay)
+        .unwrap();
+    let vga = Mode::Vga640x480Raw8.info();
+    assert_eq!(
+        (vga.pixel_rate_hz, vga.hts, vga.min_vts()),
+        (55_000_000, 1852, 484)
+    );
+    assert_eq!(vga.max_fps_x10(), 614);
+    assert_eq!(cam.vts(), 504);
+    assert_eq!(cam.vblank(), Some(24));
+    assert_eq!(cam.frame_rate_hz_x10(), Some(589));
+    assert_eq!(cam.set_frame_rate_hz_x10(600).unwrap(), 600);
+    assert_eq!(cam.vts(), 495);
+    assert_eq!(cam.vblank(), Some(15));
+    assert_eq!(cam.set_frame_rate_hz_x10(900).unwrap(), 614);
+    assert_eq!(cam.vts(), 484);
+    assert_eq!(cam.vblank(), Some(VBLANK_MIN));
+}
