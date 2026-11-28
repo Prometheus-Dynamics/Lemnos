@@ -6,7 +6,8 @@ use core::task::{Context, Poll, Waker};
 
 use lemnos_contract_camera_sensor::AsyncCameraControl;
 use lemnos_driver_sc035hgs::{
-    CHIP_ID, DEFAULT_ADDRESS, GainRegs, Mode, Sc035hgs, TestPattern, gain_q8_to_regs, reg,
+    CHIP_ID, DEFAULT_ADDRESS, GainRegs, Mode, Sc035hgs, StrobeMode, TestPattern, TriggerMode,
+    gain_q8_to_regs, reg,
 };
 use lemnos_hal::mock::{MockDelay, MockI2c};
 use lemnos_hal::register::AddressWidth;
@@ -56,11 +57,22 @@ fn async_configure_and_contract() {
         assert_eq!(gain, 512);
         assert_eq!(fps, 600);
         cam.set_test_pattern_async(TestPattern::Bars).await.unwrap();
+        cam.set_trigger_mode_async(TriggerMode::ExternalFsync)
+            .await
+            .unwrap();
+        cam.set_strobe_mode_async(StrobeMode::ActiveHigh)
+            .await
+            .unwrap();
     });
 
     assert_eq!(delay.total_ns, 10_000_000);
     assert_eq!(cam.bus().register(DEFAULT_ADDRESS, reg::TEST_PATTERN), 0x08);
     assert_eq!(cam.bus().register(DEFAULT_ADDRESS, reg::FLIP_MIRROR), 0x66);
+    assert_eq!(
+        cam.bus().register(DEFAULT_ADDRESS, reg::FSYNC_TRIGGER_CTRL),
+        0x01
+    );
+    assert_eq!(cam.bus().register(DEFAULT_ADDRESS, reg::STROBE_CTRL), 0x01);
 }
 
 #[test]

@@ -21,6 +21,7 @@
 //! SC035HGS drivers.
 
 #![no_std]
+#![forbid(unsafe_code)]
 
 use lemnos_core::status_of;
 use lemnos_hal::ErrorKind;
@@ -95,6 +96,10 @@ pub mod reg {
     pub const BINNING_CTRL: u16 = 0x3220;
     /// Horizontal mirror (`0x06`) and vertical flip (`0x60`) control.
     pub const FLIP_MIRROR: u16 = 0x3221;
+    /// External FSYNC / hardware trigger control (`0x00` free-run, `0x01` external trigger).
+    pub const FSYNC_TRIGGER_CTRL: u16 = 0x3222;
+    /// Illumination strobe output control (`0x00` off, `0x01` active-high, `0x03` active-low).
+    pub const STROBE_CTRL: u16 = 0x3361;
     /// Atomic register group hold (`0x00` hold, `0x30` launch).
     pub const GROUP_HOLD: u16 = 0x3812;
     /// Exposure high byte (bits `[3:0]` = `raw_exp[19:16]`).
@@ -174,6 +179,8 @@ impl PixelDepth {
 /// Built-in SmartSens SC035HGS global-shutter operating modes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum Mode {
+    /// Full VGA `640 x 480` @ 60.0 FPS (`72 MHz`, `HTS = 1200`, `VTS = 1000`, min `VTS = 500`).
+    Vga640x480Fps60,
     /// Full VGA `640 x 480` @ 120.0 FPS (`72 MHz`, `HTS = 1200`, `VTS = 500`).
     #[default]
     Vga640x480Fps120,
@@ -187,6 +194,15 @@ impl Mode {
     /// Returns the mode's resolution and pixel-clock timing metadata.
     pub const fn info(self) -> ModeInfo {
         match self {
+            Self::Vga640x480Fps60 => ModeInfo {
+                width: 640,
+                height: 480,
+                hts: DEFAULT_HTS,
+                default_vts: 1_000,
+                min_vts: 500,
+                pixel_rate_hz: PIXEL_RATE_STD_HZ,
+                binning_reg: 0x00,
+            },
             Self::Vga640x480Fps120 => ModeInfo {
                 width: 640,
                 height: 480,
@@ -331,6 +347,47 @@ impl ModeInfo {
             Some(VTS_MAX)
         } else {
             Some(vts as u16)
+        }
+    }
+}
+
+/// Frame synchronization trigger mode (`reg::FSYNC_TRIGGER_CTRL`, `0x3222`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum TriggerMode {
+    /// Internal free-running continuous readout (`0x00`).
+    #[default]
+    FreeRun,
+    /// External hardware `FSYNC` trigger input (`0x01`).
+    ExternalFsync,
+}
+
+impl TriggerMode {
+    const fn reg_value(self) -> u8 {
+        match self {
+            Self::FreeRun => 0x00,
+            Self::ExternalFsync => 0x01,
+        }
+    }
+}
+
+/// Exposure illumination strobe output mode (`reg::STROBE_CTRL`, `0x3361`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum StrobeMode {
+    /// Strobe output disabled (`0x00`).
+    #[default]
+    Disabled,
+    /// Active-high exposure-aligned strobe output (`0x01`).
+    ActiveHigh,
+    /// Active-low inverted exposure strobe output (`0x03`).
+    ActiveLow,
+}
+
+impl StrobeMode {
+    const fn reg_value(self) -> u8 {
+        match self {
+            Self::Disabled => 0x00,
+            Self::ActiveHigh => 0x01,
+            Self::ActiveLow => 0x03,
         }
     }
 }
@@ -549,6 +606,8 @@ pub struct Sc035hgs<I> {
     hflip: bool,
     vflip: bool,
     streaming: bool,
+    trigger_mode: TriggerMode,
+    strobe_mode: StrobeMode,
     test_pattern: TestPattern,
 }
 
@@ -571,6 +630,8 @@ impl<I> Sc035hgs<I> {
             hflip: config.hflip,
             vflip: config.vflip,
             streaming: false,
+            trigger_mode: TriggerMode::FreeRun,
+            strobe_mode: StrobeMode::Disabled,
             test_pattern: TestPattern::Disabled,
         })
     }
@@ -594,6 +655,8 @@ impl<I> Sc035hgs<I> {
             hflip: false,
             vflip: false,
             streaming: false,
+            trigger_mode: TriggerMode::FreeRun,
+            strobe_mode: StrobeMode::Disabled,
             test_pattern: TestPattern::Disabled,
         }
     }
@@ -646,6 +709,16 @@ impl<I> Sc035hgs<I> {
     /// Returns whether MIPI streaming is active.
     pub const fn is_streaming(&self) -> bool {
         self.streaming
+    }
+
+    /// Returns the active [`TriggerMode`].
+    pub const fn trigger_mode(&self) -> TriggerMode {
+        self.trigger_mode
+    }
+
+    /// Returns the active [`StrobeMode`].
+    pub const fn strobe_mode(&self) -> StrobeMode {
+        self.strobe_mode
     }
 
     /// Returns the active [`TestPattern`].
@@ -707,6 +780,8 @@ impl<I: I2c> Sc035hgs<I> {
         self.write_reg(reg::SOFTWARE_RESET, 0x01)?;
         delay.delay_ms(SOFT_RESET_WAIT_MS);
         self.streaming = false;
+        self.trigger_mode = TriggerMode::FreeRun;
+        self.strobe_mode = StrobeMode::Disabled;
         Ok(())
     }
 
@@ -865,6 +940,20 @@ impl<I: I2c> Sc035hgs<I> {
         Ok(())
     }
 
+    /// Selects internal free-run vs external `FSYNC` trigger mode (`0x3222`).
+    pub fn set_trigger_mode(&mut self, mode: TriggerMode) -> Result<()> {
+        self.write_reg(reg::FSYNC_TRIGGER_CTRL, mode.reg_value())?;
+        self.trigger_mode = mode;
+        Ok(())
+    }
+
+    /// Configures the exposure illumination strobe output (`0x3361`).
+    pub fn set_strobe_mode(&mut self, mode: StrobeMode) -> Result<()> {
+        self.write_reg(reg::STROBE_CTRL, mode.reg_value())?;
+        self.strobe_mode = mode;
+        Ok(())
+    }
+
     /// Reads one 8-bit register at 16-bit big-endian `register`.
     pub fn read_reg(&mut self, register: u16) -> Result<u8> {
         let mut buf = [0u8; 1];
@@ -967,6 +1056,8 @@ impl<I: lemnos_hal::asynch::i2c::I2c> Sc035hgs<I> {
         self.write_reg_async(reg::SOFTWARE_RESET, 0x01).await?;
         delay.delay_ms(SOFT_RESET_WAIT_MS).await;
         self.streaming = false;
+        self.trigger_mode = TriggerMode::FreeRun;
+        self.strobe_mode = StrobeMode::Disabled;
         Ok(())
     }
 
@@ -1142,6 +1233,22 @@ impl<I: lemnos_hal::asynch::i2c::I2c> Sc035hgs<I> {
         self.write_reg_async(reg::TEST_PATTERN, pattern.reg_value())
             .await?;
         self.test_pattern = pattern;
+        Ok(())
+    }
+
+    /// Async twin of [`set_trigger_mode`](Self::set_trigger_mode).
+    pub async fn set_trigger_mode_async(&mut self, mode: TriggerMode) -> Result<()> {
+        self.write_reg_async(reg::FSYNC_TRIGGER_CTRL, mode.reg_value())
+            .await?;
+        self.trigger_mode = mode;
+        Ok(())
+    }
+
+    /// Async twin of [`set_strobe_mode`](Self::set_strobe_mode).
+    pub async fn set_strobe_mode_async(&mut self, mode: StrobeMode) -> Result<()> {
+        self.write_reg_async(reg::STROBE_CTRL, mode.reg_value())
+            .await?;
+        self.strobe_mode = mode;
         Ok(())
     }
 

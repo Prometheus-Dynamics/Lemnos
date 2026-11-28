@@ -2,7 +2,8 @@ use lemnos_contract_camera_sensor::CameraControl;
 use lemnos_core::Status;
 use lemnos_driver_sc035hgs::{
     ALT_ADDRESS, CHIP_ID, DEFAULT_ADDRESS, EXPOSURE_MARGIN, GainRegs, LaneConfig, Mode, PixelDepth,
-    RegVal, Sc035hgs, SensorConfig, TestPattern, gain_q8_to_regs, pack_exposure_lines, reg,
+    RegVal, Sc035hgs, SensorConfig, StrobeMode, TestPattern, TriggerMode, gain_q8_to_regs,
+    pack_exposure_lines, reg,
 };
 use lemnos_hal::ErrorKind;
 use lemnos_hal::mock::{MockDelay, MockI2c};
@@ -86,6 +87,11 @@ fn configures_120_180_and_240fps_modes_across_lanes_and_bit_depths() {
     assert_eq!(cam.bus().register(DEFAULT_ADDRESS, reg::FLIP_MIRROR), 0x66);
     assert_eq!(cam.bus().register(DEFAULT_ADDRESS, reg::BINNING_CTRL), 0x00);
 
+    cam.configure_mode(Mode::Vga640x480Fps60, &mut delay)
+        .unwrap();
+    assert_eq!(cam.vts(), 1_000);
+    assert_eq!(cam.mode_info().frame_rate_hz_x10(cam.vts()), 600);
+
     cam.configure_mode(Mode::Vga640x480Fps180, &mut delay)
         .unwrap();
     assert_eq!(cam.mode_info().max_fps_x10(), 1_800);
@@ -165,6 +171,28 @@ fn vts_exposure_gains_grouped_hold_and_test_patterns() {
     assert_eq!(cam.bus().register(DEFAULT_ADDRESS, reg::TEST_PATTERN), 0x88);
     cam.set_test_pattern(TestPattern::Disabled).unwrap();
     assert_eq!(cam.bus().register(DEFAULT_ADDRESS, reg::TEST_PATTERN), 0x00);
+
+    // External FSYNC trigger and illumination strobe.
+    assert_eq!(cam.trigger_mode(), TriggerMode::FreeRun);
+    assert_eq!(cam.strobe_mode(), StrobeMode::Disabled);
+    cam.set_trigger_mode(TriggerMode::ExternalFsync).unwrap();
+    cam.set_strobe_mode(StrobeMode::ActiveHigh).unwrap();
+    assert_eq!(cam.trigger_mode(), TriggerMode::ExternalFsync);
+    assert_eq!(cam.strobe_mode(), StrobeMode::ActiveHigh);
+    assert_eq!(
+        cam.bus().register(DEFAULT_ADDRESS, reg::FSYNC_TRIGGER_CTRL),
+        0x01
+    );
+    assert_eq!(cam.bus().register(DEFAULT_ADDRESS, reg::STROBE_CTRL), 0x01);
+    cam.set_strobe_mode(StrobeMode::ActiveLow).unwrap();
+    assert_eq!(cam.bus().register(DEFAULT_ADDRESS, reg::STROBE_CTRL), 0x03);
+    cam.set_trigger_mode(TriggerMode::FreeRun).unwrap();
+    cam.set_strobe_mode(StrobeMode::Disabled).unwrap();
+    assert_eq!(
+        cam.bus().register(DEFAULT_ADDRESS, reg::FSYNC_TRIGGER_CTRL),
+        0x00
+    );
+    assert_eq!(cam.bus().register(DEFAULT_ADDRESS, reg::STROBE_CTRL), 0x00);
 }
 
 #[test]
