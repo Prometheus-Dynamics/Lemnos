@@ -248,3 +248,32 @@ fn steady_state_controls_allocate_nothing() {
     });
     assert_eq!(allocs, 0);
 }
+
+#[test]
+fn budget_capped_exposure_enforces_frame_headroom_without_allocating() {
+    use lemnos_driver_ov3660::{EXPOSURE_MARGIN, MIN_EXPOSURE_LINES};
+
+    let mut cam = Ov3660::with_default_address(MockOv3660I2c::new());
+    let mut delay = NoopDelay;
+    cam.init(&SensorConfig::new(), &mut delay).unwrap();
+
+    let period_us = cam.frame_period_us();
+    assert!(period_us > 33_000);
+    let max_us = cam.max_exposure_us(1_000);
+    assert!(max_us <= period_us - 1_000);
+
+    let applied = cam.set_budget_capped_exposure_us(100_000, 1_000).unwrap();
+    assert!(applied <= cam.vts() - EXPOSURE_MARGIN);
+    assert_eq!(cam.read_exposure_lines().unwrap(), applied);
+    assert!(cam.read_exposure_us().unwrap() <= period_us - 1_000);
+
+    assert_eq!(
+        cam.set_budget_capped_exposure_us(10_000, period_us + 100),
+        Ok(MIN_EXPOSURE_LINES)
+    );
+
+    let ((), allocs) = allocations(|| {
+        let _ = cam.set_budget_capped_exposure_us(50_000, 500).unwrap();
+    });
+    assert_eq!(allocs, 0, "OV3660 set_budget_capped_exposure_us allocated");
+}

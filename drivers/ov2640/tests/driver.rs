@@ -263,3 +263,52 @@ fn steady_state_operations_allocate_nothing() {
     });
     assert_eq!(allocs, 0);
 }
+
+#[test]
+fn budget_capped_exposure_enforces_frame_headroom_without_allocating() {
+    use lemnos_driver_ov2640::{EXPOSURE_MARGIN, EXPOSURE_MIN};
+
+    let mut cam = Ov2640::with_default_address(MockOv2640Bus::new(DEFAULT_ADDRESS));
+    let mut delay = MockDelay::new();
+    cam.init(
+        CameraConfig {
+            frame_size: FrameSize::Vga,
+            exposure: ExposureMode::Manual {
+                exposure: 200,
+                gain: 0x22,
+            },
+            ..CameraConfig::default()
+        },
+        &mut delay,
+    )
+    .unwrap();
+
+    let period_us = cam.frame_period_us();
+    assert!(period_us > 33_000);
+    let max_us = cam.max_exposure_us(1_000);
+    assert!(max_us <= period_us - 1_000);
+
+    let applied = cam.set_budget_capped_exposure_us(100_000, 1_000).unwrap();
+    assert!(applied <= FrameSize::Vga.timing().vts - EXPOSURE_MARGIN);
+    assert!(FrameSize::Vga.timing().lines_to_exposure_us(applied) <= period_us - 1_000);
+    assert_eq!(
+        unpack_exposure(
+            cam.bus().reg(Bank::Sensor, reg::sensor::REG45),
+            cam.bus().reg(Bank::Sensor, reg::sensor::AEC),
+            cam.bus().reg(Bank::Sensor, reg::sensor::COM1),
+        ),
+        applied
+    );
+    // Preserves existing manual gain.
+    assert_eq!(cam.bus().reg(Bank::Sensor, reg::sensor::GAIN), 0x22);
+
+    assert_eq!(
+        cam.set_budget_capped_exposure_us(5_000, period_us + 100),
+        Ok(EXPOSURE_MIN)
+    );
+
+    let ((), allocs) = allocations(|| {
+        let _ = cam.set_budget_capped_exposure_us(50_000, 500).unwrap();
+    });
+    assert_eq!(allocs, 0, "OV2640 set_budget_capped_exposure_us allocated");
+}
