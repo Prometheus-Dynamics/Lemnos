@@ -265,3 +265,54 @@ fn steady_state_operations_allocate_nothing() {
     res.unwrap();
     assert_eq!(allocs, 0, "steady-state SC035HGS ops must allocate nothing");
 }
+
+#[test]
+fn budget_capped_exposure_enforces_frame_headroom_without_allocating() {
+    use lemnos_driver_sc035hgs::EXPOSURE_MIN;
+
+    let mut cam = Sc035hgs::with_default_address(sc035_bus(DEFAULT_ADDRESS, CHIP_ID));
+    let mut delay = MockDelay::new();
+    cam.configure_mode(Mode::Binned320x240Fps240, &mut delay)
+        .unwrap();
+
+    let period_us = cam.frame_period_us();
+    assert!(period_us > 4_000);
+    let max_us = cam.max_exposure_us(500);
+    assert!(max_us <= period_us - 500);
+
+    let applied = cam.set_budget_capped_exposure_us(50_000, 500).unwrap();
+    assert!(applied <= cam.vts() - EXPOSURE_MARGIN);
+    assert!(
+        Mode::Binned320x240Fps240
+            .info()
+            .lines_to_exposure_us(applied)
+            <= period_us - 500
+    );
+    let packed = pack_exposure_lines(applied);
+    assert_eq!(
+        cam.bus().register(DEFAULT_ADDRESS, reg::EXPOSURE_HI),
+        packed[0]
+    );
+    assert_eq!(
+        cam.bus().register(DEFAULT_ADDRESS, reg::EXPOSURE_MID),
+        packed[1]
+    );
+    assert_eq!(
+        cam.bus().register(DEFAULT_ADDRESS, reg::EXPOSURE_LO),
+        packed[2]
+    );
+
+    assert_eq!(
+        cam.set_budget_capped_exposure_us(2_000, period_us + 100),
+        Ok(EXPOSURE_MIN)
+    );
+
+    cam.bus_mut().set_logging(false);
+    let ((), allocs) = allocations(|| {
+        let _ = cam.set_budget_capped_exposure_us(20_000, 500).unwrap();
+    });
+    assert_eq!(
+        allocs, 0,
+        "SC035HGS set_budget_capped_exposure_us allocated"
+    );
+}

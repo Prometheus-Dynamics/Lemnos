@@ -178,3 +178,51 @@ fn async_steady_state_controls_allocate_nothing() {
     });
     assert_eq!(allocs, 0);
 }
+
+#[test]
+fn async_budget_capped_exposure_enforces_headroom_and_allocates_nothing() {
+    use lemnos_driver_gc2145::{EXPOSURE_MARGIN, MIN_EXPOSURE_LINES};
+
+    let mut cam = Gc2145::with_default_address(AsyncMockGc2145I2c::new());
+    let mut delay = AsyncNoopDelay;
+
+    block_on(async {
+        let cfg = SensorConfig {
+            mode: Mode::Uxga1600x1200,
+            ..SensorConfig::new()
+        };
+        cam.init_async(&cfg, &mut delay).await.unwrap();
+
+        let period_us = cam.frame_period_us();
+        assert!(period_us > 66_000);
+        let max_us = cam.max_exposure_us(1_000);
+        assert!(max_us <= period_us - 1_000);
+
+        let lines = cam
+            .set_budget_capped_exposure_us_async(100_000, 1_000)
+            .await
+            .unwrap();
+        assert!(lines <= cam.vts() - EXPOSURE_MARGIN);
+        assert_eq!(cam.read_exposure_lines_async().await.unwrap(), lines);
+        assert!(cam.read_exposure_us_async().await.unwrap() <= period_us - 1_000);
+
+        assert_eq!(
+            cam.set_budget_capped_exposure_us_async(10_000, period_us + 100)
+                .await,
+            Ok(MIN_EXPOSURE_LINES)
+        );
+    });
+
+    let ((), allocs) = allocations(|| {
+        block_on(async {
+            let _ = cam
+                .set_budget_capped_exposure_us_async(80_000, 500)
+                .await
+                .unwrap();
+        });
+    });
+    assert_eq!(
+        allocs, 0,
+        "async GC2145 set_budget_capped_exposure_us_async allocated"
+    );
+}

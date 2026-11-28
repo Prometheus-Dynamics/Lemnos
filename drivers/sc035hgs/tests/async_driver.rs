@@ -112,3 +112,51 @@ fn async_steady_state_allocates_nothing() {
         "async steady-state SC035HGS ops must allocate nothing"
     );
 }
+
+#[test]
+fn async_budget_capped_exposure_enforces_headroom_and_allocates_nothing() {
+    use lemnos_driver_sc035hgs::{EXPOSURE_MARGIN, EXPOSURE_MIN};
+
+    let bus = MockI2c::new()
+        .with_target(DEFAULT_ADDRESS, AddressWidth::Bits16)
+        .with_registers(DEFAULT_ADDRESS, reg::CHIP_ID_HI, &CHIP_ID.to_be_bytes());
+    let mut cam = Sc035hgs::with_default_address(bus);
+    let mut delay = MockDelay::new();
+
+    block_on(async {
+        cam.configure_mode_async(Mode::Vga640x480Fps180, &mut delay)
+            .await
+            .unwrap();
+        let period_us = cam.frame_period_us();
+        assert!(period_us > 5_000);
+        let max_us = cam.max_exposure_us(500);
+        assert!(max_us <= period_us - 500);
+
+        let lines = cam
+            .set_budget_capped_exposure_us_async(50_000, 500)
+            .await
+            .unwrap();
+        assert!(lines <= cam.vts() - EXPOSURE_MARGIN);
+        assert!(Mode::Vga640x480Fps180.info().lines_to_exposure_us(lines) <= period_us - 500);
+
+        assert_eq!(
+            cam.set_budget_capped_exposure_us_async(2_000, period_us + 100)
+                .await,
+            Ok(EXPOSURE_MIN)
+        );
+    });
+
+    cam.bus_mut().set_logging(false);
+    let ((), allocs) = allocations(|| {
+        block_on(async {
+            let _ = cam
+                .set_budget_capped_exposure_us_async(25_000, 500)
+                .await
+                .unwrap();
+        });
+    });
+    assert_eq!(
+        allocs, 0,
+        "async SC035HGS set_budget_capped_exposure_us_async allocated"
+    );
+}
