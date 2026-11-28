@@ -8,12 +8,12 @@
 //! UDP forwarding without heap allocation, floating-point math, 64-bit division, or `unsafe` code.
 
 use crate::frame::{ETH_IPV4_UDP_HEADER_LEN, parse_eth_ipv4_udp};
-use crate::mdns::MdnsServiceConfig;
+use crate::mdns::{MdnsAnnouncePhase, MdnsAnnounceScheduler, MdnsServiceConfig};
 use crate::responder::{ResponderAction, StaticLinkResponder};
 use crate::{
     DEFAULT_DHCPV4_LEASE_SECS, DHCPV4_CLIENT_PORT, DHCPV4_HEADER_LEN, DHCPV4_MAGIC_COOKIE,
-    DHCPV4_SERVER_PORT, Dhcpv4MessageType, Dhcpv4OfferConfig, Ipv4Addr, Ipv4Config, LinkState,
-    LinkTransport, MacAddr, NetLinkCounters, NetLinkSnapshot, UsbNcmIdentity,
+    DHCPV4_SERVER_PORT, Dhcpv4MessageType, Dhcpv4OfferConfig, Ipv4Addr, Ipv4Config, LinkFlapStats,
+    LinkState, LinkTransport, MacAddr, NetLinkCounters, NetLinkSnapshot, UsbNcmIdentity,
 };
 use lemnos_core::Result;
 
@@ -50,8 +50,9 @@ pub enum HostLeaseState {
 ///
 /// Couples a deterministic [`UsbNcmIdentity`] with an embedded [`StaticLinkResponder`] configured
 /// for single-client DHCPv4 without default router (Option 3) or DNS server (Option 6) options.
-/// Also handles ARP, ICMPv4 Echo, optional `.local` mDNS/DNS-SD, optional SNTPv4, and application
-/// UDP forwarding while tracking [`HostLeaseState`] and [`NetLinkCounters`].
+/// Also handles ARP, ICMPv4 Echo, optional `.local` mDNS/DNS-SD (with [`MdnsAnnounceScheduler`]),
+/// optional SNTPv4, and application UDP forwarding while tracking [`HostLeaseState`] and
+/// [`LinkFlapStats`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UsbNcmAutoLink<'a> {
     identity: UsbNcmIdentity,
@@ -59,7 +60,8 @@ pub struct UsbNcmAutoLink<'a> {
     lease_state: HostLeaseState,
     dhcp_config: Dhcpv4OfferConfig,
     speed_mbps: u16,
-    counters: NetLinkCounters,
+    flap_stats: LinkFlapStats,
+    mdns_scheduler: Option<MdnsAnnounceScheduler<'a>>,
     responder: StaticLinkResponder<'a>,
 }
 
@@ -91,7 +93,8 @@ impl<'a> UsbNcmAutoLink<'a> {
             lease_state: HostLeaseState::Unassigned,
             dhcp_config,
             speed_mbps: USB_NCM_DEFAULT_SPEED_MBPS,
-            counters: NetLinkCounters::zero(),
+            flap_stats: LinkFlapStats::new(),
+            mdns_scheduler: None,
             responder,
         }
     }
@@ -102,7 +105,7 @@ impl<'a> UsbNcmAutoLink<'a> {
     }
 
     /// Enables `.local` mDNS and DNS-SD advertisement for `hostname`, `service_type`, `port`, and
-    /// `txt`, bound to `self.identity.device_ip`.
+    /// `txt`, bound to `self.identity.device_ip`, and attaches an [`MdnsAnnounceScheduler`].
     pub const fn with_mdns_service(
         mut self,
         hostname: &'a str,
@@ -113,14 +116,25 @@ impl<'a> UsbNcmAutoLink<'a> {
         let cfg = MdnsServiceConfig::new(hostname, service_type, port, self.identity.device_ip)
             .with_txt(txt);
         self.responder = self.responder.with_mdns(cfg);
+        self.mdns_scheduler = Some(MdnsAnnounceScheduler::new(self.identity.device_mac, cfg));
         self
     }
 
-    /// Attaches an [`MdnsServiceConfig`], overriding `cfg.ipv4` with `self.identity.device_ip` so
-    /// mDNS always advertises the USB-NCM device endpoint address.
+    /// Attaches an [`MdnsServiceConfig`] and [`MdnsAnnounceScheduler`], overriding `cfg.ipv4` with
+    /// `self.identity.device_ip` so mDNS always advertises the USB-NCM device endpoint address.
     pub const fn with_mdns(mut self, mut cfg: MdnsServiceConfig<'a>) -> Self {
         cfg.ipv4 = self.identity.device_ip;
         self.responder = self.responder.with_mdns(cfg);
+        self.mdns_scheduler = Some(MdnsAnnounceScheduler::new(self.identity.device_mac, cfg));
+        self
+    }
+
+    /// Configures the steady-state mDNS announcement refresh interval in milliseconds when mDNS is
+    /// enabled (no-op if neither [`Self::with_mdns`] nor [`Self::with_mdns_service`] was called).
+    pub const fn with_mdns_refresh_interval_ms(mut self, interval_ms: u64) -> Self {
+        if let Some(sched) = self.mdns_scheduler {
+            self.mdns_scheduler = Some(sched.with_refresh_interval_ms(interval_ms));
+        }
         self
     }
 
@@ -146,17 +160,82 @@ impl<'a> UsbNcmAutoLink<'a> {
         self
     }
 
-    /// Updates the USB CDC-NCM carrier state.
+    /// Updates the USB CDC-NCM carrier state at timestamp `0`.
     ///
-    /// Transitioning down clears `link_up` and resets the host lease state to
-    /// [`HostLeaseState::Unassigned`]. Calling `set_link_up(true)` when already up is idempotent.
+    /// Delegates to [`Self::set_link_up_at`]`(up, 0)`. Transitioning down clears `link_up`, resets
+    /// the host lease state to [`HostLeaseState::Unassigned`], and queues an mDNS `TTL = 0`
+    /// goodbye if previously announced. Calling `set_link_up(true)` when already up is idempotent.
     pub fn set_link_up(&mut self, up: bool) {
+        self.set_link_up_at(up, 0);
+    }
+
+    /// Updates the USB CDC-NCM carrier state at monotonic timestamp `now_ms`.
+    ///
+    /// Records carrier transitions and uptime in [`Self::flap_stats`], notifies the embedded
+    /// [`MdnsAnnounceScheduler`] with `on_ipv4_ready(self.identity.device_ip, now_ms)` on
+    /// down-to-up or `on_link_down(now_ms)` on link-down, and resets [`HostLeaseState`] to
+    /// [`HostLeaseState::Unassigned`] when transitioning down.
+    pub fn set_link_up_at(&mut self, up: bool, now_ms: u64) {
+        self.flap_stats.record_state(up, now_ms);
         if !up {
             self.link_up = false;
             self.lease_state = HostLeaseState::Unassigned;
+            if let Some(sched) = self.mdns_scheduler.as_mut() {
+                sched.on_link_down(now_ms);
+            }
+            return;
+        }
+        if self.link_up {
             return;
         }
         self.link_up = true;
+        if let Some(sched) = self.mdns_scheduler.as_mut() {
+            sched.on_ipv4_ready(self.identity.device_ip, now_ms);
+        }
+    }
+
+    /// Initiates graceful mDNS shutdown at monotonic timestamp `now_ms`.
+    ///
+    /// When mDNS is enabled and an announcement was previously transmitted, queues an RFC 6762
+    /// §10.1 `TTL = 0` goodbye frame for emission by [`Self::poll_tx`] while keeping `link_up`
+    /// intact until the caller drains [`Self::poll_tx`] or calls
+    /// [`Self::set_link_up_at`]`(false, _)`.
+    pub fn shutdown(&mut self, now_ms: u64) {
+        if let Some(sched) = self.mdns_scheduler.as_mut() {
+            sched.on_shutdown(now_ms);
+        }
+    }
+
+    /// Advances the embedded [`MdnsAnnounceScheduler`] and encodes any due multicast Ethernet II
+    /// frame into `reply_buf`.
+    ///
+    /// Queued RFC 6762 §10.1 `TTL = 0` goodbye frames are emitted even when `!self.is_link_up()`
+    /// so callers can drain graceful goodbye packets on link-down. Records emitted frames in
+    /// [`Self::flap_stats`] / [`Self::counters`] and returns `Some(len)`.
+    pub fn poll_tx(&mut self, now_ms: u64, reply_buf: &mut [u8]) -> Option<usize> {
+        let sched = self.mdns_scheduler.as_mut()?;
+        if !self.link_up && sched.phase() != MdnsAnnouncePhase::GoodbyePending {
+            return None;
+        }
+        let (_, len) = sched.poll_tx(now_ms, reply_buf)?;
+        self.flap_stats
+            .record_tx(u32::try_from(len).unwrap_or(u32::MAX));
+        Some(len)
+    }
+
+    /// Returns the earliest monotonic timestamp in milliseconds at which [`Self::poll_tx`] has
+    /// scheduled work, or `u64::MAX` when idle or when the link is down with no goodbye pending.
+    pub const fn next_action_ms(&self) -> u64 {
+        match &self.mdns_scheduler {
+            Some(sched) => {
+                if !self.link_up && !matches!(sched.phase(), MdnsAnnouncePhase::GoodbyePending) {
+                    u64::MAX
+                } else {
+                    sched.next_action_ms()
+                }
+            }
+            None => u64::MAX,
+        }
     }
 
     /// Returns the deterministic USB CDC-NCM link identity.
@@ -184,12 +263,23 @@ impl<'a> UsbNcmAutoLink<'a> {
 
     /// Returns the accumulated transmit and receive traffic counters.
     pub const fn counters(&self) -> NetLinkCounters {
-        self.counters
+        self.flap_stats.counters
     }
 
     /// Resets all transmit and receive traffic counters to zero.
     pub fn reset_counters(&mut self) {
-        self.counters = NetLinkCounters::zero();
+        self.flap_stats.counters = NetLinkCounters::zero();
+    }
+
+    /// Returns a shared reference to the accumulated link-flap, uptime, and traffic statistics.
+    pub const fn flap_stats(&self) -> &LinkFlapStats {
+        &self.flap_stats
+    }
+
+    /// Returns a shared reference to the embedded mDNS announcement scheduler when mDNS is
+    /// configured.
+    pub const fn mdns_scheduler(&self) -> Option<&MdnsAnnounceScheduler<'a>> {
+        self.mdns_scheduler.as_ref()
     }
 
     /// Returns a shared reference to the embedded [`StaticLinkResponder`].
@@ -224,7 +314,7 @@ impl<'a> UsbNcmAutoLink<'a> {
             return ResponderAction::Ignored;
         }
 
-        self.counters
+        self.flap_stats
             .record_rx(u32::try_from(incoming.len()).unwrap_or(u32::MAX));
 
         let action = self
@@ -233,7 +323,7 @@ impl<'a> UsbNcmAutoLink<'a> {
 
         match action {
             ResponderAction::Reply(len) => {
-                self.counters
+                self.flap_stats
                     .record_tx(u32::try_from(len).unwrap_or(u32::MAX));
                 if len <= reply_buf.len() {
                     self.inspect_dhcp_reply(&reply_buf[..len], now_ms);
@@ -252,7 +342,7 @@ impl<'a> UsbNcmAutoLink<'a> {
     /// records it in the TX traffic counters on success.
     pub fn build_mdns_announcement(&mut self, reply_buf: &mut [u8]) -> Result<usize> {
         let len = self.responder.build_mdns_announcement_frame(reply_buf)?;
-        self.counters
+        self.flap_stats
             .record_tx(u32::try_from(len).unwrap_or(u32::MAX));
         Ok(len)
     }
@@ -261,7 +351,7 @@ impl<'a> UsbNcmAutoLink<'a> {
     /// and records it in the TX traffic counters on success.
     pub fn build_arp_announcement(&mut self, reply_buf: &mut [u8]) -> Result<usize> {
         let len = self.responder.build_arp_announcement_frame(reply_buf)?;
-        self.counters
+        self.flap_stats
             .record_tx(u32::try_from(len).unwrap_or(u32::MAX));
         Ok(len)
     }
@@ -290,7 +380,7 @@ impl<'a> UsbNcmAutoLink<'a> {
                 gateway: None,
                 dns: None,
             },
-            counters: self.counters,
+            counters: self.flap_stats.counters,
         }
     }
 
@@ -514,7 +604,9 @@ mod tests {
     };
     use crate::link_local::{ARP_PACKET_LEN, ArpOpcode, ArpPacket, ETHERTYPE_ARP};
     use crate::mdns::{
-        DNS_CLASS_IN, DNS_TYPE_A, DNS_TYPE_PTR, DNS_TYPE_SRV, MDNS_MULTICAST_IPV4, MDNS_PORT,
+        DNS_CLASS_IN, DNS_TYPE_A, DNS_TYPE_PTR, DNS_TYPE_SRV, DNS_TYPE_TXT,
+        MDNS_ANNOUNCE_BURST_INTERVALS_MS, MDNS_DEFAULT_TTL_SECS, MDNS_HEADER_LEN,
+        MDNS_MULTICAST_IPV4, MDNS_PORT,
     };
     use crate::sntp::{
         NtpTimestamp, SNTP_PACKET_LEN, SNTP_PORT, SntpPacket, parse_sntp_server_reply,
@@ -1359,5 +1451,192 @@ mod tests {
             link.to_net_link_snapshot("usb0").counters,
             NetLinkCounters::zero()
         );
+    }
+
+    fn skip_dns_name(pkt: &[u8], mut off: usize) -> usize {
+        loop {
+            let len = pkt[off];
+            if len == 0 {
+                return off + 1;
+            }
+            if (len & 0xC0) == 0xC0 {
+                return off + 2;
+            }
+            off += 1 + (len as usize);
+        }
+    }
+
+    fn assert_mdns_frame_rr_ttl(frame: &[u8], expected_ip: Ipv4Addr, expected_ttl: u32) {
+        let parsed = parse_eth_ipv4_udp(frame).unwrap();
+        assert_eq!(parsed.ipv4.src_ip, expected_ip);
+        assert_eq!(parsed.ipv4.dst_ip, MDNS_MULTICAST_IPV4);
+        assert_eq!(parsed.ipv4.ttl, 255);
+        assert_eq!(parsed.udp.src_port, MDNS_PORT);
+        assert_eq!(parsed.udp.dst_port, MDNS_PORT);
+
+        let pkt = parsed.payload;
+        assert!(pkt.len() > MDNS_HEADER_LEN);
+        assert_eq!(u16::from_be_bytes([pkt[6], pkt[7]]), 4);
+
+        let mut off = MDNS_HEADER_LEN;
+        for expected_type in [DNS_TYPE_PTR, DNS_TYPE_SRV, DNS_TYPE_TXT, DNS_TYPE_A] {
+            let next = skip_dns_name(pkt, off);
+            let rtype = u16::from_be_bytes([pkt[next], pkt[next + 1]]);
+            let ttl =
+                u32::from_be_bytes([pkt[next + 4], pkt[next + 5], pkt[next + 6], pkt[next + 7]]);
+            let rdlen = u16::from_be_bytes([pkt[next + 8], pkt[next + 9]]) as usize;
+            assert_eq!(rtype, expected_type);
+            assert_eq!(ttl, expected_ttl);
+            if expected_type == DNS_TYPE_A {
+                assert_eq!(rdlen, 4);
+                assert_eq!(&pkt[next + 10..next + 14], &expected_ip.octets());
+            }
+            off = next + 10 + rdlen;
+        }
+        assert_eq!(off, pkt.len());
+    }
+
+    #[test]
+    fn mdns_scheduler_burst_shutdown_link_down_goodbye_and_flap_stats() {
+        const TXT: &[&str] = &["path=/", "proto=ncm"];
+        const NO_MDNS: UsbNcmAutoLink<'static> =
+            UsbNcmAutoLink::from_efuse_mac(TEST_EFUSE_MAC).with_mdns_refresh_interval_ms(10_000);
+        const WITH_MDNS: UsbNcmAutoLink<'static> = UsbNcmAutoLink::from_efuse_mac(TEST_EFUSE_MAC)
+            .with_mdns_service("node-0abcde", "_http._tcp", 80, TXT)
+            .with_mdns_refresh_interval_ms(15_000);
+
+        let mut no_mdns = NO_MDNS;
+        assert!(no_mdns.mdns_scheduler().is_none());
+        assert_eq!(no_mdns.next_action_ms(), u64::MAX);
+        no_mdns.set_link_up_at(true, 500);
+        let mut tx_buf = [0u8; 512];
+        assert_eq!(no_mdns.next_action_ms(), u64::MAX);
+        assert_eq!(no_mdns.poll_tx(500, &mut tx_buf), None);
+
+        let mut link = WITH_MDNS;
+        let id = link.identity();
+        assert_eq!(
+            link.mdns_scheduler().unwrap().phase(),
+            MdnsAnnouncePhase::Idle
+        );
+        assert_eq!(link.next_action_ms(), u64::MAX);
+        assert_eq!(link.poll_tx(0, &mut tx_buf), None);
+        assert_eq!(link.flap_stats().flap_count(), 0);
+
+        // Link up at t = 1_000 triggers 0 / +1s / +2s / +4s startup burst via poll_tx.
+        link.set_link_up_at(true, 1_000);
+        assert!(link.is_link_up());
+        assert_eq!(link.flap_stats().up_transitions, 1);
+        assert_eq!(link.flap_stats().down_transitions, 0);
+        assert_eq!(
+            link.mdns_scheduler().unwrap().phase(),
+            MdnsAnnouncePhase::StartupBurst { sent: 0 }
+        );
+
+        let mut expected_tx_frames = 0u32;
+        let mut expected_tx_bytes = 0u64;
+        let mut now_ms = 1_000u64;
+        for delta in [
+            0,
+            MDNS_ANNOUNCE_BURST_INTERVALS_MS[0],
+            MDNS_ANNOUNCE_BURST_INTERVALS_MS[1],
+            MDNS_ANNOUNCE_BURST_INTERVALS_MS[2],
+        ] {
+            now_ms += delta;
+            assert_eq!(link.next_action_ms(), now_ms);
+            let len = link.poll_tx(now_ms, &mut tx_buf).unwrap();
+            assert_mdns_frame_rr_ttl(&tx_buf[..len], id.device_ip, MDNS_DEFAULT_TTL_SECS);
+            expected_tx_frames += 1;
+            expected_tx_bytes += len as u64;
+        }
+        assert_eq!(
+            link.mdns_scheduler().unwrap().phase(),
+            MdnsAnnouncePhase::SteadyRefresh
+        );
+        assert_eq!(
+            link.mdns_scheduler().unwrap().announced_ip(),
+            Some(id.device_ip)
+        );
+        assert_eq!(link.next_action_ms(), now_ms + 15_000);
+
+        // Steady refresh emits another authoritative announcement after 15_000 ms.
+        let refresh_ms = link.next_action_ms();
+        let refresh_len = link.poll_tx(refresh_ms, &mut tx_buf).unwrap();
+        assert_mdns_frame_rr_ttl(&tx_buf[..refresh_len], id.device_ip, MDNS_DEFAULT_TTL_SECS);
+        expected_tx_frames += 1;
+        expected_tx_bytes += refresh_len as u64;
+
+        // shutdown(t) queues TTL=0 goodbye while keeping link_up intact.
+        let shut_ms = refresh_ms + 500;
+        link.shutdown(shut_ms);
+        assert!(link.is_link_up());
+        assert_eq!(
+            link.mdns_scheduler().unwrap().phase(),
+            MdnsAnnouncePhase::GoodbyePending
+        );
+        assert_eq!(link.next_action_ms(), shut_ms);
+
+        let shut_gb_len = link.poll_tx(shut_ms, &mut tx_buf).unwrap();
+        assert_mdns_frame_rr_ttl(&tx_buf[..shut_gb_len], id.device_ip, 0);
+        expected_tx_frames += 1;
+        expected_tx_bytes += shut_gb_len as u64;
+        assert_eq!(
+            link.mdns_scheduler().unwrap().phase(),
+            MdnsAnnouncePhase::Idle
+        );
+        assert_eq!(link.next_action_ms(), u64::MAX);
+        assert_eq!(link.poll_tx(shut_ms + 10, &mut tx_buf), None);
+
+        // Link down after drained shutdown does not emit a duplicate goodbye.
+        let down1_ms = shut_ms + 500;
+        link.set_link_up_at(false, down1_ms);
+        assert!(!link.is_link_up());
+        assert_eq!(link.next_action_ms(), u64::MAX);
+        assert_eq!(link.poll_tx(down1_ms, &mut tx_buf), None);
+
+        // Reconnect, announce once, then link-down drains TTL=0 goodbye even when !link_up.
+        let up2_ms = down1_ms + 1_000;
+        link.set_link_up_at(true, up2_ms);
+        let reann_len = link.poll_tx(up2_ms, &mut tx_buf).unwrap();
+        assert_mdns_frame_rr_ttl(&tx_buf[..reann_len], id.device_ip, MDNS_DEFAULT_TTL_SECS);
+        expected_tx_frames += 1;
+        expected_tx_bytes += reann_len as u64;
+
+        let down2_ms = up2_ms + 750;
+        link.set_link_up_at(false, down2_ms);
+        assert!(!link.is_link_up());
+        assert_eq!(
+            link.mdns_scheduler().unwrap().phase(),
+            MdnsAnnouncePhase::GoodbyePending
+        );
+        assert_eq!(link.next_action_ms(), down2_ms);
+
+        let down_gb_len = link.poll_tx(down2_ms, &mut tx_buf).unwrap();
+        assert_mdns_frame_rr_ttl(&tx_buf[..down_gb_len], id.device_ip, 0);
+        expected_tx_frames += 1;
+        expected_tx_bytes += down_gb_len as u64;
+        assert_eq!(
+            link.mdns_scheduler().unwrap().phase(),
+            MdnsAnnouncePhase::Idle
+        );
+        assert_eq!(link.next_action_ms(), u64::MAX);
+        assert_eq!(link.poll_tx(down2_ms + 50, &mut tx_buf), None);
+
+        // Verify flap_stats() and to_net_link_snapshot() match exact counts and uptime.
+        assert_eq!(link.flap_stats().up_transitions, 2);
+        assert_eq!(link.flap_stats().down_transitions, 2);
+        assert_eq!(link.flap_stats().flap_count(), 4);
+        assert_eq!(link.flap_stats().current_uptime_ms(down2_ms + 500), 0);
+        assert_eq!(
+            link.flap_stats().total_uptime_ms(down2_ms + 500),
+            (down1_ms - 1_000) + (down2_ms - up2_ms)
+        );
+        assert_eq!(link.counters().tx_frames, expected_tx_frames);
+        assert_eq!(link.counters().tx_bytes, expected_tx_bytes);
+        assert_eq!(link.flap_stats().counters, link.counters());
+
+        let snap = link.to_net_link_snapshot("usb0");
+        assert_eq!(snap.state, LinkState::Down);
+        assert_eq!(snap.counters, link.flap_stats().counters);
     }
 }

@@ -12,11 +12,11 @@ use crate::link_local::{
     ArpPacket, ETHERTYPE_ARP, LINK_LOCAL_PREFIX_LEN, LinkLocalStateMachine,
     detect_link_local_conflict,
 };
-use crate::mdns::MdnsServiceConfig;
+use crate::mdns::{MdnsAnnouncePhase, MdnsAnnounceScheduler, MdnsServiceConfig};
 use crate::responder::{ResponderAction, StaticLinkResponder};
 use crate::{
-    DHCPV4_CLIENT_PORT, DHCPV4_SERVER_PORT, Ipv4Addr, Ipv4Config, LinkState, LinkTransport,
-    MacAddr, NetLinkCounters, NetLinkSnapshot,
+    DHCPV4_CLIENT_PORT, DHCPV4_SERVER_PORT, Ipv4Addr, Ipv4Config, LinkFlapStats, LinkState,
+    LinkTransport, MacAddr, NetLinkSnapshot,
 };
 
 /// Default background DHCPv4 retry interval in milliseconds while using link-local fallback
@@ -46,13 +46,14 @@ pub enum AutoIpMode {
 }
 
 /// Zero-allocation automatic IPv4 address manager uniting [`Dhcpv4ClientStateMachine`],
-/// [`LinkLocalStateMachine`], and [`StaticLinkResponder`].
+/// [`LinkLocalStateMachine`], [`StaticLinkResponder`], [`MdnsAnnounceScheduler`], and
+/// [`LinkFlapStats`].
 ///
 /// On link-up, the manager attempts RFC 2131 DHCPv4 discovery first. If discovery exhausts its
 /// attempts or an active lease expires, it activates RFC 3927 link-local probing and claiming
 /// while periodically retrying DHCPv4 in the background. When a DHCPv4 lease is later committed,
-/// the manager upgrades atomically to [`AutoIpMode::DhcpBound`] and keeps the responder and
-/// optional mDNS IPv4 address synchronized.
+/// the manager upgrades atomically to [`AutoIpMode::DhcpBound`] and keeps the responder, mDNS
+/// announcement scheduler, and link-flap telemetry synchronized.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AutoIpManager<'a> {
     mac: MacAddr,
@@ -61,6 +62,8 @@ pub struct AutoIpManager<'a> {
     dhcp: Dhcpv4ClientStateMachine,
     link_local: LinkLocalStateMachine,
     responder: StaticLinkResponder<'a>,
+    mdns_scheduler: Option<MdnsAnnounceScheduler<'a>>,
+    flap_stats: LinkFlapStats,
     dhcp_retry_interval_ms: u64,
     dhcp_bg_retry_ms: u64,
 }
@@ -75,16 +78,29 @@ impl<'a> AutoIpManager<'a> {
             dhcp: Dhcpv4ClientStateMachine::new(mac, 0),
             link_local: LinkLocalStateMachine::new(mac, 0),
             responder: StaticLinkResponder::new(mac, Ipv4Addr::UNSPECIFIED),
+            mdns_scheduler: None,
+            flap_stats: LinkFlapStats::new(),
             dhcp_retry_interval_ms: AUTO_IP_DHCP_RETRY_INTERVAL_MS,
             dhcp_bg_retry_ms: u64::MAX,
         }
     }
 
-    /// Enables mDNS/DNS-SD on the embedded responder.
+    /// Enables mDNS/DNS-SD on the embedded responder and attaches an [`MdnsAnnounceScheduler`].
     ///
-    /// Its `ipv4` field is updated atomically whenever the active IPv4 address changes.
+    /// Its `ipv4` field and announcement lifecycle are updated atomically whenever the active
+    /// IPv4 address or carrier state changes.
     pub const fn with_mdns(mut self, cfg: MdnsServiceConfig<'a>) -> Self {
         self.responder = self.responder.with_mdns(cfg);
+        self.mdns_scheduler = Some(MdnsAnnounceScheduler::new(self.responder.mac, cfg));
+        self
+    }
+
+    /// Configures the steady-state mDNS announcement refresh interval in milliseconds when mDNS is
+    /// enabled (no-op if [`Self::with_mdns`] has not been called).
+    pub const fn with_mdns_refresh_interval_ms(mut self, interval_ms: u64) -> Self {
+        if let Some(sched) = self.mdns_scheduler {
+            self.mdns_scheduler = Some(sched.with_refresh_interval_ms(interval_ms));
+        }
         self
     }
 
@@ -109,17 +125,20 @@ impl<'a> AutoIpManager<'a> {
 
     /// Updates the link carrier state at monotonic timestamp `now_ms`.
     ///
-    /// - `up == false`: transitions to [`AutoIpMode::LinkDown`] and clears responder/mDNS IPv4 to
-    ///   `0.0.0.0`.
+    /// - Records carrier transitions and uptime in [`Self::flap_stats`].
+    /// - `up == false`: transitions to [`AutoIpMode::LinkDown`], clears responder/mDNS IPv4 to
+    ///   `0.0.0.0`, and queues an RFC 6762 §10.1 `TTL = 0` goodbye frame if mDNS previously
+    ///   announced an address.
     /// - `false -> true`: restarts DHCPv4 discovery and link-local state at `now_ms`, sets
     ///   [`AutoIpMode::DhcpDiscovering`], and clears responder/mDNS IPv4 to `0.0.0.0`.
     /// - `true -> true`: idempotent no-op.
     pub fn set_link_up(&mut self, up: bool, now_ms: u64) {
+        self.flap_stats.record_state(up, now_ms);
         if !up {
             self.link_up = false;
             self.mode = AutoIpMode::LinkDown;
             self.dhcp_bg_retry_ms = u64::MAX;
-            self.set_responder_ip(Ipv4Addr::UNSPECIFIED);
+            self.sync_ip_and_mdns(None, now_ms);
             return;
         }
         if self.link_up {
@@ -130,7 +149,18 @@ impl<'a> AutoIpManager<'a> {
         self.link_local = LinkLocalStateMachine::new(self.mac, now_ms);
         self.mode = AutoIpMode::DhcpDiscovering;
         self.dhcp_bg_retry_ms = u64::MAX;
-        self.set_responder_ip(Ipv4Addr::UNSPECIFIED);
+        self.sync_ip_and_mdns(None, now_ms);
+    }
+
+    /// Initiates graceful mDNS shutdown at monotonic timestamp `now_ms`.
+    ///
+    /// When mDNS is enabled and an IPv4 address was previously announced, queues an RFC 6762
+    /// §10.1 `TTL = 0` goodbye frame for emission by [`Self::poll_tx`]. Leaves [`Self::is_link_up`]
+    /// intact until the caller drains [`Self::poll_tx`] or calls [`Self::set_link_up`]`(false, _)`.
+    pub fn shutdown(&mut self, now_ms: u64) {
+        if let Some(sched) = self.mdns_scheduler.as_mut() {
+            sched.on_shutdown(now_ms);
+        }
     }
 
     /// Returns the local hardware MAC address.
@@ -190,13 +220,35 @@ impl<'a> AutoIpManager<'a> {
         &mut self.responder
     }
 
+    /// Returns a shared reference to the embedded mDNS announcement scheduler when mDNS is
+    /// configured.
+    pub const fn mdns_scheduler(&self) -> Option<&MdnsAnnounceScheduler<'a>> {
+        self.mdns_scheduler.as_ref()
+    }
+
+    /// Returns a shared reference to the accumulated link-flap, uptime, and traffic statistics.
+    pub const fn flap_stats(&self) -> &LinkFlapStats {
+        &self.flap_stats
+    }
+
     /// Returns the earliest monotonic timestamp in milliseconds at which [`Self::poll_tx`] has
-    /// scheduled work, or `u64::MAX` when [`AutoIpMode::LinkDown`].
+    /// scheduled work, or `u64::MAX` when idle and down with no goodbye pending.
     pub const fn next_action_ms(&self) -> u64 {
+        let (mdns_next, mdns_goodbye_pending) = match &self.mdns_scheduler {
+            Some(sched) => (
+                sched.next_action_ms(),
+                matches!(sched.phase(), MdnsAnnouncePhase::GoodbyePending),
+            ),
+            None => (u64::MAX, false),
+        };
         if !self.link_up {
-            return u64::MAX;
+            return if mdns_goodbye_pending {
+                mdns_next
+            } else {
+                u64::MAX
+            };
         }
-        match self.mode {
+        let proto_next = match self.mode {
             AutoIpMode::LinkDown => u64::MAX,
             AutoIpMode::DhcpDiscovering | AutoIpMode::DhcpBound(_) => self.dhcp.next_action_ms(),
             AutoIpMode::LinkLocalProbing | AutoIpMode::LinkLocalActive(_) => {
@@ -208,48 +260,69 @@ impl<'a> AutoIpManager<'a> {
                 };
                 min_u64(ll_next, dhcp_next)
             }
-        }
+        };
+        min_u64(proto_next, mdns_next)
     }
 
-    /// Advances timers and encodes any due DHCPv4 or RFC 3927 ARP frame into `reply_buf`.
+    /// Advances timers and encodes any due mDNS goodbye, DHCPv4, RFC 3927 ARP, or mDNS
+    /// announcement frame into `reply_buf`.
     ///
-    /// Returns `Some(len)` when a complete Ethernet II frame has been written to
-    /// `reply_buf[..len]`, or `None` when the link is down, no transmit is due, or `reply_buf` is
-    /// too small for the scheduled frame.
+    /// Priority order:
+    /// 1. Queued RFC 6762 §10.1 `TTL = 0` mDNS goodbye frame (drained even when `!link_up`).
+    /// 2. DHCPv4 or RFC 3927 link-local protocol frames (when `link_up`).
+    /// 3. Scheduled mDNS startup burst or steady-state refresh announcements (when `link_up`).
+    ///
+    /// Returns `Some(len)` after recording TX counters in [`Self::flap_stats`], or `None` when
+    /// no transmit is due or `reply_buf` is too small.
     pub fn poll_tx(&mut self, now_ms: u64, reply_buf: &mut [u8]) -> Option<usize> {
+        // Priority 1: Drain queued RFC 6762 TTL=0 goodbye frames even when !link_up.
+        if let Some(len) = self.poll_mdns_goodbye_tx(now_ms, reply_buf) {
+            return Some(self.record_tx_len(len));
+        }
+
         if !self.link_up {
             return None;
         }
 
-        match self.mode {
+        // Priority 2: DHCPv4 and RFC 3927 link-local protocol frames.
+        let proto_len = match self.mode {
             AutoIpMode::LinkDown => None,
             AutoIpMode::DhcpDiscovering | AutoIpMode::DhcpBound(_) => {
                 if let Some(len) = self.dhcp.poll_tx(now_ms, reply_buf) {
-                    self.sync_from_dhcp();
-                    return Some(len);
-                }
-                if self.dhcp.is_fallback() {
+                    self.sync_from_dhcp(now_ms);
+                    Some(len)
+                } else if self.dhcp.is_fallback() {
                     self.activate_link_local(now_ms);
-                    return self.poll_link_local_tx(now_ms, reply_buf);
+                    self.poll_mdns_goodbye_tx(now_ms, reply_buf)
+                        .or_else(|| self.poll_link_local_tx(now_ms, reply_buf))
+                } else {
+                    self.sync_from_dhcp(now_ms);
+                    None
                 }
-                self.sync_from_dhcp();
-                None
             }
-            AutoIpMode::LinkLocalProbing | AutoIpMode::LinkLocalActive(_) => {
-                if let Some(len) = self.poll_link_local_tx(now_ms, reply_buf) {
-                    return Some(len);
-                }
-                self.poll_background_dhcp_tx(now_ms, reply_buf)
-            }
+            AutoIpMode::LinkLocalProbing | AutoIpMode::LinkLocalActive(_) => self
+                .poll_link_local_tx(now_ms, reply_buf)
+                .or_else(|| self.poll_background_dhcp_tx(now_ms, reply_buf)),
+        };
+        if let Some(len) = proto_len {
+            return Some(self.record_tx_len(len));
         }
+
+        // Priority 3: Scheduled mDNS startup burst or steady-state refresh frames.
+        if let Some(len) = self.poll_mdns_tx(now_ms, reply_buf) {
+            return Some(self.record_tx_len(len));
+        }
+
+        None
     }
 
     /// Processes an untrusted incoming Ethernet II frame and writes any immediate L2 reply into
     /// `reply_buf`.
     ///
-    /// Intercepts DHCPv4 server replies (`UDP 67 -> 68`) and RFC 3927 link-local ARP conflicts
-    /// before delegating active-address traffic to [`StaticLinkResponder::handle_ethernet_frame`].
-    /// Never emits replies while the link is down or no IPv4 address is active.
+    /// Records RX and TX traffic counters in [`Self::flap_stats`], intercepts DHCPv4 server
+    /// replies (`UDP 67 -> 68`) and RFC 3927 link-local ARP conflicts, and delegates
+    /// active-address traffic to [`StaticLinkResponder::handle_ethernet_frame`]. Never emits
+    /// replies while the link is down or no IPv4 address is active.
     pub fn handle_ethernet_frame(
         &mut self,
         incoming: &[u8],
@@ -260,31 +333,18 @@ impl<'a> AutoIpManager<'a> {
         if !self.link_up {
             return ResponderAction::Ignored;
         }
-        let Ok((eth, eth_payload)) = EthernetHeader::parse(incoming) else {
-            return ResponderAction::Ignored;
-        };
-        if eth.src_mac == self.mac {
-            return ResponderAction::Ignored;
-        }
+        self.flap_stats
+            .record_rx(u32::try_from(incoming.len()).unwrap_or(u32::MAX));
 
-        if let Some(udp_payload) = extract_dhcp_server_payload(&eth, eth_payload, self.mac) {
-            return self.handle_dhcp_reply(now_ms, udp_payload, reply_buf);
+        let action = self.handle_ethernet_frame_inner(incoming, now_unix_us, now_ms, reply_buf);
+        if let ResponderAction::Reply(len) = action {
+            self.record_tx_len(len);
         }
-
-        if let Some(peer_mac) = self.check_link_local_arp_conflict(&eth, eth_payload, now_ms) {
-            return ResponderAction::Conflict { peer_mac };
-        }
-
-        if self.active_ip().is_none() {
-            return ResponderAction::Ignored;
-        }
-
-        self.responder
-            .handle_ethernet_frame(incoming, now_unix_us, reply_buf)
+        action
     }
 
     /// Builds a [`NetLinkSnapshot`] reflecting the current link state, active IPv4 address,
-    /// subnet prefix length, gateway, and provisioning configuration.
+    /// subnet prefix length, gateway, provisioning configuration, and traffic counters.
     pub const fn to_net_link_snapshot(
         &self,
         name: &'static str,
@@ -317,25 +377,58 @@ impl<'a> AutoIpManager<'a> {
             prefix_len,
             gateway,
             config: self.active_config(),
-            counters: NetLinkCounters::zero(),
+            counters: self.flap_stats.counters,
         }
     }
 
-    fn set_responder_ip(&mut self, ip: Ipv4Addr) {
+    fn record_tx_len(&mut self, len: usize) -> usize {
+        self.flap_stats
+            .record_tx(u32::try_from(len).unwrap_or(u32::MAX));
+        len
+    }
+
+    fn poll_mdns_goodbye_tx(&mut self, now_ms: u64, reply_buf: &mut [u8]) -> Option<usize> {
+        let sched = self.mdns_scheduler.as_mut()?;
+        if sched.phase() != MdnsAnnouncePhase::GoodbyePending {
+            return None;
+        }
+        let (_, len) = sched.poll_tx(now_ms, reply_buf)?;
+        Some(len)
+    }
+
+    fn poll_mdns_tx(&mut self, now_ms: u64, reply_buf: &mut [u8]) -> Option<usize> {
+        let sched = self.mdns_scheduler.as_mut()?;
+        let (_, len) = sched.poll_tx(now_ms, reply_buf)?;
+        Some(len)
+    }
+
+    fn sync_ip_and_mdns(&mut self, new_ip: Option<Ipv4Addr>, now_ms: u64) {
+        let ip = new_ip.unwrap_or(Ipv4Addr::UNSPECIFIED);
         self.responder.mac = self.mac;
         self.responder.ipv4 = ip;
         if let Some(mdns) = self.responder.mdns.as_mut() {
             mdns.ipv4 = ip;
         }
+        if let Some(sched) = self.mdns_scheduler.as_mut() {
+            match new_ip {
+                Some(addr) => sched.on_ipv4_ready(addr, now_ms),
+                None => sched.on_link_down(now_ms),
+            }
+        }
     }
 
-    fn sync_from_dhcp(&mut self) {
+    fn sync_from_dhcp(&mut self, now_ms: u64) {
+        let prev_ip = self.active_ip();
         if let Some(lease) = self.dhcp.active_lease() {
             self.mode = AutoIpMode::DhcpBound(lease);
-            let _ = self.dhcp.sync_responder(&mut self.responder);
+            if prev_ip != Some(lease.assigned_ip) {
+                self.sync_ip_and_mdns(Some(lease.assigned_ip), now_ms);
+            }
         } else {
             self.mode = AutoIpMode::DhcpDiscovering;
-            self.set_responder_ip(Ipv4Addr::UNSPECIFIED);
+            if prev_ip.is_some() {
+                self.sync_ip_and_mdns(None, now_ms);
+            }
         }
     }
 
@@ -343,17 +436,20 @@ impl<'a> AutoIpManager<'a> {
         self.link_local = LinkLocalStateMachine::new(self.mac, now_ms);
         self.mode = AutoIpMode::LinkLocalProbing;
         self.dhcp_bg_retry_ms = now_ms.saturating_add(self.dhcp_retry_interval_ms);
-        self.set_responder_ip(Ipv4Addr::UNSPECIFIED);
+        self.sync_ip_and_mdns(None, now_ms);
     }
 
     fn poll_link_local_tx(&mut self, now_ms: u64, reply_buf: &mut [u8]) -> Option<usize> {
+        let prev_ip = self.active_ip();
         let tx_len = self.link_local.poll_tx(now_ms, reply_buf);
-        if let Some(ip) = self.link_local.active_ip() {
+        let next_ip = self.link_local.active_ip();
+        if let Some(ip) = next_ip {
             self.mode = AutoIpMode::LinkLocalActive(ip);
-            self.set_responder_ip(ip);
         } else {
             self.mode = AutoIpMode::LinkLocalProbing;
-            self.set_responder_ip(Ipv4Addr::UNSPECIFIED);
+        }
+        if next_ip != prev_ip {
+            self.sync_ip_and_mdns(next_ip, now_ms);
         }
         tx_len
     }
@@ -374,6 +470,36 @@ impl<'a> AutoIpManager<'a> {
         None
     }
 
+    fn handle_ethernet_frame_inner(
+        &mut self,
+        incoming: &[u8],
+        now_unix_us: u64,
+        now_ms: u64,
+        reply_buf: &mut [u8],
+    ) -> ResponderAction {
+        let Ok((eth, eth_payload)) = EthernetHeader::parse(incoming) else {
+            return ResponderAction::Ignored;
+        };
+        if eth.src_mac == self.mac {
+            return ResponderAction::Ignored;
+        }
+
+        if let Some(udp_payload) = extract_dhcp_server_payload(&eth, eth_payload, self.mac) {
+            return self.handle_dhcp_reply(now_ms, udp_payload, reply_buf);
+        }
+
+        if let Some(peer_mac) = self.check_link_local_arp_conflict(&eth, eth_payload, now_ms) {
+            return ResponderAction::Conflict { peer_mac };
+        }
+
+        if self.active_ip().is_none() {
+            return ResponderAction::Ignored;
+        }
+
+        self.responder
+            .handle_ethernet_frame(incoming, now_unix_us, reply_buf)
+    }
+
     fn handle_dhcp_reply(
         &mut self,
         now_ms: u64,
@@ -384,7 +510,7 @@ impl<'a> AutoIpManager<'a> {
             Ok(Dhcpv4ClientState::Bound(lease)) => {
                 self.mode = AutoIpMode::DhcpBound(lease);
                 self.dhcp_bg_retry_ms = u64::MAX;
-                let _ = self.dhcp.sync_responder(&mut self.responder);
+                self.sync_ip_and_mdns(Some(lease.assigned_ip), now_ms);
                 ResponderAction::Ignored
             }
             Ok(Dhcpv4ClientState::Requesting { .. }) => {
@@ -397,7 +523,7 @@ impl<'a> AutoIpManager<'a> {
             Ok(Dhcpv4ClientState::Init) => {
                 if matches!(self.mode, AutoIpMode::DhcpBound(_)) {
                     self.mode = AutoIpMode::DhcpDiscovering;
-                    self.set_responder_ip(Ipv4Addr::UNSPECIFIED);
+                    self.sync_ip_and_mdns(None, now_ms);
                 }
                 ResponderAction::Ignored
             }
@@ -405,7 +531,7 @@ impl<'a> AutoIpManager<'a> {
                 if let Some(lease) = self.dhcp.active_lease() {
                     self.mode = AutoIpMode::DhcpBound(lease);
                     self.dhcp_bg_retry_ms = u64::MAX;
-                    let _ = self.dhcp.sync_responder(&mut self.responder);
+                    self.sync_ip_and_mdns(Some(lease.assigned_ip), now_ms);
                 }
                 ResponderAction::Ignored
             }
@@ -436,7 +562,7 @@ impl<'a> AutoIpManager<'a> {
         }
         let _ = self.link_local.on_arp_conflict(now_ms);
         self.mode = AutoIpMode::LinkLocalProbing;
-        self.set_responder_ip(Ipv4Addr::UNSPECIFIED);
+        self.sync_ip_and_mdns(None, now_ms);
         Some(arp.sender_mac)
     }
 }
@@ -482,7 +608,11 @@ mod tests {
         internet_checksum, verify_internet_checksum,
     };
     use crate::link_local::{ARP_PACKET_LEN, ArpOpcode, LinkLocalState, is_ipv4_link_local};
-    use crate::mdns::{DNS_CLASS_IN, DNS_TYPE_A, MDNS_MULTICAST_IPV4, MDNS_PORT};
+    use crate::mdns::{
+        DNS_CLASS_IN, DNS_TYPE_A, DNS_TYPE_PTR, DNS_TYPE_SRV, DNS_TYPE_TXT,
+        MDNS_ANNOUNCE_BURST_INTERVALS_MS, MDNS_DEFAULT_TTL_SECS, MDNS_HEADER_LEN,
+        MDNS_MULTICAST_IPV4, MDNS_PORT,
+    };
     use crate::{
         DHCPV4_HEADER_LEN, DHCPV4_MAGIC_COOKIE, DHCPV4_MIN_REPLY_LEN, Dhcpv4MessageType,
         Dhcpv4OfferConfig, handle_dhcpv4_request,
@@ -672,12 +802,55 @@ mod tests {
         now_ms
     }
 
+    fn skip_dns_name(pkt: &[u8], mut off: usize) -> usize {
+        loop {
+            let len = pkt[off];
+            if len == 0 {
+                return off + 1;
+            }
+            if (len & 0xC0) == 0xC0 {
+                return off + 2;
+            }
+            off += 1 + (len as usize);
+        }
+    }
+
+    fn assert_mdns_frame_rr_ttl(frame: &[u8], expected_ip: Ipv4Addr, expected_ttl: u32) {
+        let parsed = parse_eth_ipv4_udp(frame).unwrap();
+        assert_eq!(parsed.ipv4.src_ip, expected_ip);
+        assert_eq!(parsed.ipv4.dst_ip, MDNS_MULTICAST_IPV4);
+        assert_eq!(parsed.ipv4.ttl, 255);
+        assert_eq!(parsed.udp.src_port, MDNS_PORT);
+        assert_eq!(parsed.udp.dst_port, MDNS_PORT);
+
+        let pkt = parsed.payload;
+        assert!(pkt.len() > MDNS_HEADER_LEN);
+        assert_eq!(u16::from_be_bytes([pkt[6], pkt[7]]), 4); // PTR + SRV + TXT + A
+
+        let mut off = MDNS_HEADER_LEN;
+        for expected_type in [DNS_TYPE_PTR, DNS_TYPE_SRV, DNS_TYPE_TXT, DNS_TYPE_A] {
+            let next = skip_dns_name(pkt, off);
+            let rtype = u16::from_be_bytes([pkt[next], pkt[next + 1]]);
+            let ttl =
+                u32::from_be_bytes([pkt[next + 4], pkt[next + 5], pkt[next + 6], pkt[next + 7]]);
+            let rdlen = u16::from_be_bytes([pkt[next + 8], pkt[next + 9]]) as usize;
+            assert_eq!(rtype, expected_type);
+            assert_eq!(ttl, expected_ttl);
+            if expected_type == DNS_TYPE_A {
+                assert_eq!(rdlen, 4);
+                assert_eq!(&pkt[next + 10..next + 14], &expected_ip.octets());
+            }
+            off = next + 10 + rdlen;
+        }
+        assert_eq!(off, pkt.len());
+    }
+
     fn drive_link_local_to_active(
         mgr: &mut AutoIpManager<'_>,
         tx_buf: &mut [u8],
     ) -> (Ipv4Addr, u64) {
         let mut now_ms = mgr.next_action_ms();
-        for _ in 0..10 {
+        for _ in 0..16 {
             let _ = mgr.poll_tx(now_ms, tx_buf);
             if mgr.link_local().is_active() {
                 break;
@@ -849,7 +1022,8 @@ mod tests {
         assert_eq!(lease.dns, Some(DNS_IP));
         assert_eq!(mgr.active_ip(), Some(OFFERED_IP));
         assert_eq!(mgr.active_config(), lease.ipv4_config());
-        assert_eq!(mgr.next_action_ms(), lease.t1_renew_ms);
+        assert_eq!(mgr.next_action_ms(), 1_050);
+        assert_eq!(mgr.dhcp_client().next_action_ms(), lease.t1_renew_ms);
         assert_eq!(mgr.responder().ipv4, OFFERED_IP);
         assert_eq!(mgr.responder().mdns.unwrap().ipv4, OFFERED_IP);
 
@@ -1135,6 +1309,15 @@ mod tests {
         let _ = exhaust_dhcp_to_link_local_probing(&mut mgr, &mut tx_buf);
         let (ll_ip, _) = drive_link_local_to_active(&mut mgr, &mut tx_buf);
 
+        // Drain the final mDNS startup burst packet so scheduler enters SteadyRefresh.
+        let burst4_t = mgr.next_action_ms();
+        let burst4_len = mgr.poll_tx(burst4_t, &mut tx_buf).unwrap();
+        assert_mdns_frame_rr_ttl(&tx_buf[..burst4_len], ll_ip, MDNS_DEFAULT_TTL_SECS);
+        assert_eq!(
+            mgr.mdns_scheduler().unwrap().phase(),
+            MdnsAnnouncePhase::SteadyRefresh
+        );
+
         // First background retry cycle with no server still keeps LinkLocalActive uninterrupted.
         let mut bg_t = mgr.next_action_ms();
         assert_ne!(bg_t, u64::MAX);
@@ -1287,6 +1470,15 @@ mod tests {
         let (ll_ip, _) = drive_link_local_to_active(&mut mgr, &mut tx_buf);
         assert_eq!(mgr.mode(), AutoIpMode::LinkLocalActive(ll_ip));
 
+        // Drain the final mDNS startup burst packet before the background DHCP retry window.
+        let burst4_t = mgr.next_action_ms();
+        let burst4_len = mgr.poll_tx(burst4_t, &mut tx_buf).unwrap();
+        assert_mdns_frame_rr_ttl(&tx_buf[..burst4_len], ll_ip, MDNS_DEFAULT_TTL_SECS);
+        assert_eq!(
+            mgr.mdns_scheduler().unwrap().phase(),
+            MdnsAnnouncePhase::SteadyRefresh
+        );
+
         // A DHCPNAK during background DHCP retry keeps LinkLocalActive untouched.
         let bg_t = mgr.next_action_ms();
         let bg_disc_len = mgr.poll_tx(bg_t, &mut tx_buf).unwrap();
@@ -1305,5 +1497,301 @@ mod tests {
         assert_eq!(mgr.mode(), AutoIpMode::LinkLocalActive(ll_ip));
         assert_eq!(mgr.responder().ipv4, ll_ip);
         assert_eq!(mgr.responder().mdns.unwrap().ipv4, ll_ip);
+    }
+
+    #[test]
+    fn mdns_scheduler_burst_dhcp_upgrade_conflict_shutdown_and_flap_stats() {
+        const MDNS_CFG: MdnsServiceConfig<'static> =
+            MdnsServiceConfig::new("node-334455", "_http._tcp", 80, Ipv4Addr::UNSPECIFIED)
+                .with_txt(&["path=/", "api=v1"]);
+        const INIT_MGR: AutoIpManager<'static> = AutoIpManager::new(DEV_MAC)
+            .with_mdns(MDNS_CFG)
+            .with_mdns_refresh_interval_ms(20_000)
+            .with_dhcp_retry_interval_ms(15_000);
+        const DHCP_SERVER_IP: Ipv4Addr = Ipv4Addr::new(10, 42, 7, 1);
+        const DHCP_LEASE_IP: Ipv4Addr = Ipv4Addr::new(10, 42, 7, 10);
+
+        let mut mgr = INIT_MGR;
+        assert_eq!(
+            mgr.mdns_scheduler().unwrap().phase(),
+            MdnsAnnouncePhase::Idle
+        );
+        assert_eq!(mgr.flap_stats().flap_count(), 0);
+        assert_eq!(mgr.flap_stats().total_uptime_ms(1_000), 0);
+
+        let dhcp_cfg = Dhcpv4OfferConfig::new(
+            DHCP_SERVER_IP,
+            DHCP_LEASE_IP,
+            SUBNET_MASK,
+            Some(DHCP_SERVER_IP),
+            120,
+        );
+        let mut tx_buf = [0u8; 512];
+        let mut rx_buf = [0u8; 512];
+        let mut req_buf = [0u8; 512];
+
+        // Link up at t = 1_000 -> exhaust DHCP -> enter LinkLocalProbing (4 discovers + Probe #1).
+        mgr.set_link_up(true, 1_000);
+        assert_eq!(mgr.flap_stats().up_transitions, 1);
+        assert_eq!(mgr.flap_stats().down_transitions, 0);
+        assert!(mgr.flap_stats().link_up);
+        let _ll_start_ms = exhaust_dhcp_to_link_local_probing(&mut mgr, &mut tx_buf);
+        let mut expected_tx_frames = 5u32;
+        let mut expected_tx_bytes = (4 * (ETH_IPV4_UDP_HEADER_LEN + DHCPV4_MIN_REPLY_LEN)
+            + (ETHERNET_HEADER_LEN + ARP_PACKET_LEN)) as u64;
+
+        // Send Probes #2 and #3.
+        for _ in 0..2 {
+            let probe_ms = mgr.next_action_ms();
+            let n = mgr.poll_tx(probe_ms, &mut tx_buf).unwrap();
+            assert_eq!(n, ETHERNET_HEADER_LEN + ARP_PACKET_LEN);
+            expected_tx_frames += 1;
+            expected_tx_bytes += n as u64;
+        }
+
+        // ARP Announce #1 activates LinkLocalActive(ll_ip) and arms mDNS startup burst at ann1_ms.
+        let ann1_ms = mgr.next_action_ms();
+        let ann1_len = mgr.poll_tx(ann1_ms, &mut tx_buf).unwrap();
+        assert_eq!(ann1_len, ETHERNET_HEADER_LEN + ARP_PACKET_LEN);
+        expected_tx_frames += 1;
+        expected_tx_bytes += ann1_len as u64;
+
+        let ll_ip = mgr.active_ip().unwrap();
+        assert!(is_ipv4_link_local(ll_ip));
+        assert_eq!(
+            mgr.mdns_scheduler().unwrap().phase(),
+            MdnsAnnouncePhase::StartupBurst { sent: 0 }
+        );
+        assert_eq!(mgr.next_action_ms(), ann1_ms);
+
+        // Verify exact 0 / +1s / +2s / +4s mDNS startup burst interleaved with ARP Announce #2.
+        let b1_len = mgr.poll_tx(ann1_ms, &mut tx_buf).unwrap();
+        assert_mdns_frame_rr_ttl(&tx_buf[..b1_len], ll_ip, MDNS_DEFAULT_TTL_SECS);
+        expected_tx_frames += 1;
+        expected_tx_bytes += b1_len as u64;
+        assert_eq!(
+            mgr.mdns_scheduler().unwrap().phase(),
+            MdnsAnnouncePhase::StartupBurst { sent: 1 }
+        );
+
+        let b2_t = ann1_ms + MDNS_ANNOUNCE_BURST_INTERVALS_MS[0];
+        assert_eq!(mgr.next_action_ms(), b2_t);
+        let b2_len = mgr.poll_tx(b2_t, &mut tx_buf).unwrap();
+        assert_mdns_frame_rr_ttl(&tx_buf[..b2_len], ll_ip, MDNS_DEFAULT_TTL_SECS);
+        expected_tx_frames += 1;
+        expected_tx_bytes += b2_len as u64;
+        assert_eq!(
+            mgr.mdns_scheduler().unwrap().phase(),
+            MdnsAnnouncePhase::StartupBurst { sent: 2 }
+        );
+
+        // ARP Announce #2 at ann1_ms + 2_000.
+        let ann2_t = ann1_ms + 2_000;
+        assert_eq!(mgr.next_action_ms(), ann2_t);
+        let ann2_len = mgr.poll_tx(ann2_t, &mut tx_buf).unwrap();
+        assert_eq!(ann2_len, ETHERNET_HEADER_LEN + ARP_PACKET_LEN);
+        expected_tx_frames += 1;
+        expected_tx_bytes += ann2_len as u64;
+
+        // mDNS Burst #3 at +2s after Burst #2 (ann1_ms + 3_000).
+        let b3_t = b2_t + MDNS_ANNOUNCE_BURST_INTERVALS_MS[1];
+        assert_eq!(mgr.next_action_ms(), b3_t);
+        let b3_len = mgr.poll_tx(b3_t, &mut tx_buf).unwrap();
+        assert_mdns_frame_rr_ttl(&tx_buf[..b3_len], ll_ip, MDNS_DEFAULT_TTL_SECS);
+        expected_tx_frames += 1;
+        expected_tx_bytes += b3_len as u64;
+        assert_eq!(
+            mgr.mdns_scheduler().unwrap().phase(),
+            MdnsAnnouncePhase::StartupBurst { sent: 3 }
+        );
+
+        // Link-local transitions to Active at ann1_ms + 4_000.
+        assert_eq!(mgr.next_action_ms(), ann1_ms + 4_000);
+        assert_eq!(mgr.poll_tx(ann1_ms + 4_000, &mut tx_buf), None);
+        assert!(mgr.link_local().is_active());
+
+        // mDNS Burst #4 at +4s after Burst #3 (ann1_ms + 7_000) -> SteadyRefresh.
+        let b4_t = b3_t + MDNS_ANNOUNCE_BURST_INTERVALS_MS[2];
+        assert_eq!(mgr.next_action_ms(), b4_t);
+        let b4_len = mgr.poll_tx(b4_t, &mut tx_buf).unwrap();
+        assert_mdns_frame_rr_ttl(&tx_buf[..b4_len], ll_ip, MDNS_DEFAULT_TTL_SECS);
+        expected_tx_frames += 1;
+        expected_tx_bytes += b4_len as u64;
+        assert_eq!(
+            mgr.mdns_scheduler().unwrap().phase(),
+            MdnsAnnouncePhase::SteadyRefresh
+        );
+        assert_eq!(mgr.mdns_scheduler().unwrap().announced_ip(), Some(ll_ip));
+
+        // Background DHCP upgrade to 10.42.7.10 queues TTL=0 goodbye for ll_ip followed by burst.
+        let bg_t = mgr.next_action_ms();
+        let disc_len = mgr.poll_tx(bg_t, &mut tx_buf).unwrap();
+        assert_eq!(disc_len, ETH_IPV4_UDP_HEADER_LEN + DHCPV4_MIN_REPLY_LEN);
+        expected_tx_frames += 1;
+        expected_tx_bytes += disc_len as u64;
+
+        let offer_len = build_dhcp_server_frame(&dhcp_cfg, &tx_buf[..disc_len], &mut rx_buf);
+        let ResponderAction::Reply(req_len) =
+            mgr.handle_ethernet_frame(&rx_buf[..offer_len], 0, bg_t + 20, &mut req_buf)
+        else {
+            panic!("expected immediate DHCPREQUEST");
+        };
+        expected_tx_frames += 1;
+        expected_tx_bytes += req_len as u64;
+
+        let ack_len = build_dhcp_server_frame(&dhcp_cfg, &req_buf[..req_len], &mut rx_buf);
+        let ack_ms = bg_t + 40;
+        assert_eq!(
+            mgr.handle_ethernet_frame(&rx_buf[..ack_len], 0, ack_ms, &mut tx_buf),
+            ResponderAction::Ignored
+        );
+        let expected_rx_frames = 2u32;
+        let expected_rx_bytes = (offer_len + ack_len) as u64;
+
+        assert_eq!(mgr.active_ip(), Some(DHCP_LEASE_IP));
+        assert_eq!(
+            mgr.mdns_scheduler().unwrap().phase(),
+            MdnsAnnouncePhase::GoodbyePending
+        );
+        assert_eq!(mgr.next_action_ms(), ack_ms);
+
+        // Priority 1 emits TTL=0 goodbye for the old 169.254.x.y address.
+        let upgrade_gb_len = mgr.poll_tx(ack_ms, &mut tx_buf).unwrap();
+        assert_mdns_frame_rr_ttl(&tx_buf[..upgrade_gb_len], ll_ip, 0);
+        expected_tx_frames += 1;
+        expected_tx_bytes += upgrade_gb_len as u64;
+        assert_eq!(
+            mgr.mdns_scheduler().unwrap().phase(),
+            MdnsAnnouncePhase::StartupBurst { sent: 0 }
+        );
+
+        // Followed immediately by the 0 / +1s / +2s / +4s startup burst for 10.42.7.10.
+        let mut burst_t = ack_ms;
+        for delta in [
+            0,
+            MDNS_ANNOUNCE_BURST_INTERVALS_MS[0],
+            MDNS_ANNOUNCE_BURST_INTERVALS_MS[1],
+            MDNS_ANNOUNCE_BURST_INTERVALS_MS[2],
+        ] {
+            burst_t += delta;
+            assert_eq!(mgr.next_action_ms(), burst_t);
+            let len = mgr.poll_tx(burst_t, &mut tx_buf).unwrap();
+            assert_mdns_frame_rr_ttl(&tx_buf[..len], DHCP_LEASE_IP, MDNS_DEFAULT_TTL_SECS);
+            expected_tx_frames += 1;
+            expected_tx_bytes += len as u64;
+        }
+        assert_eq!(
+            mgr.mdns_scheduler().unwrap().phase(),
+            MdnsAnnouncePhase::SteadyRefresh
+        );
+        assert_eq!(
+            mgr.mdns_scheduler().unwrap().announced_ip(),
+            Some(DHCP_LEASE_IP)
+        );
+
+        // Graceful shutdown(now_ms) emits TTL=0 goodbye while keeping link_up intact.
+        let shut_ms = burst_t + 500;
+        mgr.shutdown(shut_ms);
+        assert!(mgr.is_link_up());
+        assert_eq!(
+            mgr.mdns_scheduler().unwrap().phase(),
+            MdnsAnnouncePhase::GoodbyePending
+        );
+        assert_eq!(mgr.next_action_ms(), shut_ms);
+
+        let shut_gb_len = mgr.poll_tx(shut_ms, &mut tx_buf).unwrap();
+        assert_mdns_frame_rr_ttl(&tx_buf[..shut_gb_len], DHCP_LEASE_IP, 0);
+        expected_tx_frames += 1;
+        expected_tx_bytes += shut_gb_len as u64;
+        assert_eq!(
+            mgr.mdns_scheduler().unwrap().phase(),
+            MdnsAnnouncePhase::Idle
+        );
+        assert_eq!(mgr.poll_tx(shut_ms + 10, &mut tx_buf), None);
+
+        // Snapshot and flap_stats reflect exact RX/TX counters and uptime.
+        let snap = mgr.to_net_link_snapshot("eth0", LinkTransport::EthernetRmii, 100, true);
+        assert_eq!(snap.counters, mgr.flap_stats().counters);
+        assert_eq!(snap.counters.rx_frames, expected_rx_frames);
+        assert_eq!(snap.counters.rx_bytes, expected_rx_bytes);
+        assert_eq!(snap.counters.tx_frames, expected_tx_frames);
+        assert_eq!(snap.counters.tx_bytes, expected_tx_bytes);
+        assert_eq!(
+            mgr.flap_stats().current_uptime_ms(shut_ms + 1_000),
+            shut_ms + 1_000 - 1_000
+        );
+
+        // Link down after shutdown does not emit a duplicate goodbye.
+        let down1_ms = shut_ms + 1_000;
+        mgr.set_link_up(false, down1_ms);
+        assert_eq!(mgr.flap_stats().up_transitions, 1);
+        assert_eq!(mgr.flap_stats().down_transitions, 1);
+        assert_eq!(mgr.flap_stats().flap_count(), 2);
+        assert_eq!(mgr.flap_stats().current_uptime_ms(down1_ms + 500), 0);
+        assert_eq!(mgr.flap_stats().total_uptime_ms(down1_ms + 500), shut_ms);
+        assert_eq!(mgr.next_action_ms(), u64::MAX);
+        assert_eq!(mgr.poll_tx(down1_ms, &mut tx_buf), None);
+
+        // Reconnect, claim link-local, and verify ARP conflict TTL=0 goodbye.
+        let up2_ms = down1_ms + 1_000;
+        mgr.set_link_up(true, up2_ms);
+        let _ = exhaust_dhcp_to_link_local_probing(&mut mgr, &mut tx_buf);
+        let (ll_ip1, ll_active_ms) = drive_link_local_to_active(&mut mgr, &mut tx_buf);
+        assert_eq!(mgr.mdns_scheduler().unwrap().announced_ip(), Some(ll_ip1));
+
+        let mut conflict_in = [0u8; 64];
+        let ann_conflict = ArpPacket::announce(PEER_MAC, ll_ip1);
+        let c_len = build_eth_arp_frame(
+            PEER_MAC,
+            MacAddr::BROADCAST,
+            &ann_conflict,
+            &mut conflict_in,
+        )
+        .unwrap();
+        let conflict_ms = ll_active_ms + 100;
+        assert_eq!(
+            mgr.handle_ethernet_frame(&conflict_in[..c_len], 0, conflict_ms, &mut tx_buf),
+            ResponderAction::Conflict { peer_mac: PEER_MAC }
+        );
+        assert_eq!(
+            mgr.mdns_scheduler().unwrap().phase(),
+            MdnsAnnouncePhase::GoodbyePending
+        );
+        assert_eq!(mgr.next_action_ms(), conflict_ms);
+        let conflict_gb_len = mgr.poll_tx(conflict_ms, &mut tx_buf).unwrap();
+        assert_mdns_frame_rr_ttl(&tx_buf[..conflict_gb_len], ll_ip1, 0);
+        assert_eq!(
+            mgr.mdns_scheduler().unwrap().phase(),
+            MdnsAnnouncePhase::Idle
+        );
+
+        // Re-claim next candidate and verify link-down drains TTL=0 goodbye even when !link_up.
+        let (ll_ip2, ll2_active_ms) = drive_link_local_to_active(&mut mgr, &mut tx_buf);
+        assert_ne!(ll_ip2, ll_ip1);
+        let down2_ms = ll2_active_ms + 250;
+        mgr.set_link_up(false, down2_ms);
+        assert!(!mgr.is_link_up());
+        assert_eq!(
+            mgr.mdns_scheduler().unwrap().phase(),
+            MdnsAnnouncePhase::GoodbyePending
+        );
+        assert_eq!(mgr.next_action_ms(), down2_ms);
+
+        let down_gb_len = mgr.poll_tx(down2_ms, &mut tx_buf).unwrap();
+        assert_mdns_frame_rr_ttl(&tx_buf[..down_gb_len], ll_ip2, 0);
+        assert_eq!(
+            mgr.mdns_scheduler().unwrap().phase(),
+            MdnsAnnouncePhase::Idle
+        );
+        assert_eq!(mgr.next_action_ms(), u64::MAX);
+        assert_eq!(mgr.poll_tx(down2_ms + 100, &mut tx_buf), None);
+
+        assert_eq!(mgr.flap_stats().up_transitions, 2);
+        assert_eq!(mgr.flap_stats().down_transitions, 2);
+        assert_eq!(mgr.flap_stats().flap_count(), 4);
+        assert_eq!(
+            mgr.flap_stats().total_uptime_ms(down2_ms + 1_000),
+            shut_ms + (down2_ms - up2_ms)
+        );
     }
 }

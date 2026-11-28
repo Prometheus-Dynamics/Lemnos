@@ -12,15 +12,15 @@ use lemnos_contract_net_link::{
     IP_PROTO_UDP, IPV4_DEFAULT_TTL, IPV4_MIN_HEADER_LEN, Icmpv4EchoInfo, Ipv4Addr, Ipv4Config,
     Ipv4Header, LinkFlapStats, LinkLocalFallback, LinkLocalState, LinkLocalStateMachine, LinkState,
     LinkTransport, MDNS_ANNOUNCE_BURST_INTERVALS_MS, MDNS_ANNOUNCE_INITIAL_DELAY_MS,
-    MDNS_DEFAULT_REFRESH_INTERVAL_MS, MDNS_MULTICAST_IPV4, MDNS_PORT, MacAddr, MdnsAnnouncePhase,
-    MdnsAnnounceScheduler, MdnsServiceConfig, MdnsTxKind, NetLink, NetLinkSnapshot, NtpTimestamp,
-    ResponderAction, Result, SNTP_PACKET_LEN, SNTP_PORT, SntpPacket, SntpSample,
-    StaticLinkResponder, Status, UdpFrameParams, UsbNcmAutoLink, UsbNcmIdentity,
-    build_eth_arp_frame, build_eth_ipv4_packet, build_eth_ipv4_udp, build_mdns_announcement,
-    build_mdns_goodbye, handle_arp_for_ipv4, handle_dhcpv4_request, handle_icmpv4_echo_request,
-    handle_icmpv4_echo_request_in_place, handle_mdns_query, handle_sntp_client_request,
-    internet_checksum, is_ipv4_link_local, multicast_mac_for_ipv4, parse_eth_ipv4_udp,
-    parse_sntp_server_reply, verify_internet_checksum,
+    MDNS_DEFAULT_REFRESH_INTERVAL_MS, MDNS_DEFAULT_TTL_SECS, MDNS_HEADER_LEN, MDNS_MULTICAST_IPV4,
+    MDNS_PORT, MacAddr, MdnsAnnouncePhase, MdnsAnnounceScheduler, MdnsServiceConfig, MdnsTxKind,
+    NetLink, NetLinkSnapshot, NtpTimestamp, ResponderAction, Result, SNTP_PACKET_LEN, SNTP_PORT,
+    SntpPacket, SntpSample, StaticLinkResponder, Status, UdpFrameParams, UsbNcmAutoLink,
+    UsbNcmIdentity, build_eth_arp_frame, build_eth_ipv4_packet, build_eth_ipv4_udp,
+    build_mdns_announcement, build_mdns_goodbye, handle_arp_for_ipv4, handle_dhcpv4_request,
+    handle_icmpv4_echo_request, handle_icmpv4_echo_request_in_place, handle_mdns_query,
+    handle_sntp_client_request, internet_checksum, is_ipv4_link_local, multicast_mac_for_ipv4,
+    parse_eth_ipv4_udp, parse_sntp_server_reply, verify_internet_checksum,
 };
 use lemnos_measure::test_alloc::{Counting, allocations};
 
@@ -970,15 +970,58 @@ fn steady_state_dhcpv4_client_allocates_nothing() {
     assert_eq!(out.final_state, Dhcpv4ClientState::Bound(out.renewed_lease));
 }
 
+fn assert_mdns_all_rr_ttl(frame: &[u8], expected_ip: Ipv4Addr, expected_ttl: u32) {
+    let parsed = parse_eth_ipv4_udp(frame).unwrap();
+    assert_eq!(parsed.ipv4.src_ip, expected_ip);
+    assert_eq!(parsed.ipv4.dst_ip, MDNS_MULTICAST_IPV4);
+    assert_eq!(parsed.ipv4.ttl, 255);
+    assert_eq!(parsed.udp.src_port, MDNS_PORT);
+    assert_eq!(parsed.udp.dst_port, MDNS_PORT);
+
+    let pkt = parsed.payload;
+    assert!(pkt.len() > MDNS_HEADER_LEN);
+    let ancount = u16::from_be_bytes([pkt[6], pkt[7]]);
+    assert_eq!(ancount, 4);
+
+    let mut off = MDNS_HEADER_LEN;
+    for _ in 0..ancount {
+        loop {
+            let tag = pkt[off];
+            if tag == 0 {
+                off += 1;
+                break;
+            }
+            if (tag & 0xC0) == 0xC0 {
+                off += 2;
+                break;
+            }
+            off += 1 + (tag as usize);
+        }
+        let ttl = u32::from_be_bytes([pkt[off + 4], pkt[off + 5], pkt[off + 6], pkt[off + 7]]);
+        assert_eq!(ttl, expected_ttl);
+        let rdlen = u16::from_be_bytes([pkt[off + 8], pkt[off + 9]]) as usize;
+        off += 10 + rdlen;
+    }
+    assert_eq!(off, pkt.len());
+}
+
 #[test]
 fn steady_state_auto_ip_manager_allocates_nothing() {
     struct Outcome {
         ll_ip: Ipv4Addr,
+        ll_mdns_burst4_len: usize,
         ll_arp_reply_len: usize,
         ll_icmp_reply_len: usize,
         bg_disc_len: usize,
         bg_req_len: usize,
+        upgrade_goodbye_len: usize,
+        dhcp_burst_count: u8,
+        dhcp_burst_last_len: usize,
         dhcp_arp_reply_len: usize,
+        shutdown_goodbye_len: usize,
+        final_mdns_phase: MdnsAnnouncePhase,
+        flap_count: u32,
+        uptime_ms: u64,
         lease: Dhcpv4Lease,
         resp_ip: Ipv4Addr,
         mdns_ip: Ipv4Addr,
@@ -999,6 +1042,10 @@ fn steady_state_auto_ip_manager_allocates_nothing() {
     let mut tx_buf = [0u8; 512];
     let mut rx_buf = [0u8; 512];
     let mut req_buf = [0u8; 512];
+    let mut ll_burst_buf = [0u8; 512];
+    let mut upgrade_gb_buf = [0u8; 512];
+    let mut dhcp_burst_buf = [0u8; 512];
+    let mut shut_gb_buf = [0u8; 512];
     let mut dhcp_reply = [0u8; DHCPV4_MIN_REPLY_LEN];
     let mut arp_in = [0u8; 64];
     let mut icmp_payload = [0u8; 16];
@@ -1017,6 +1064,7 @@ fn steady_state_auto_ip_manager_allocates_nothing() {
             MdnsServiceConfig::new("node-334455", "_http._tcp", 80, Ipv4Addr::UNSPECIFIED);
         let mut mgr = AutoIpManager::new(dev_mac)
             .with_mdns(mdns_cfg)
+            .with_mdns_refresh_interval_ms(MDNS_DEFAULT_REFRESH_INTERVAL_MS)
             .with_dhcp_retry_interval_ms(15_000);
         mgr.set_link_up(true, 1_000);
 
@@ -1033,8 +1081,8 @@ fn steady_state_auto_ip_manager_allocates_nothing() {
             .poll_tx(t, &mut tx_buf)
             .ok_or(Status::FAILED_PRECONDITION)?;
 
-        // Drive Link-Local probing & announcing to LinkLocalActive.
-        for _ in 0..8 {
+        // Drive Link-Local probing, announcing, and initial mDNS burst frames to LinkLocalActive.
+        for _ in 0..16 {
             t = mgr.next_action_ms();
             let _ = mgr.poll_tx(t, &mut tx_buf);
             if mgr.link_local().is_active() {
@@ -1042,6 +1090,21 @@ fn steady_state_auto_ip_manager_allocates_nothing() {
             }
         }
         let ll_ip = mgr.active_ip().ok_or(Status::FAILED_PRECONDITION)?;
+
+        // Drain the 4th mDNS startup burst packet so mDNS enters SteadyRefresh.
+        let ll_burst4_t = mgr.next_action_ms();
+        let ll_mdns_burst4_len = mgr
+            .poll_tx(ll_burst4_t, &mut ll_burst_buf)
+            .ok_or(Status::FAILED_PRECONDITION)?;
+        if mgr
+            .mdns_scheduler()
+            .ok_or(Status::FAILED_PRECONDITION)?
+            .phase()
+            != MdnsAnnouncePhase::SteadyRefresh
+        {
+            return Err(Status::FAILED_PRECONDITION);
+        }
+
         let peer_ll = if ll_ip == Ipv4Addr::new(169, 254, 1, 2) {
             Ipv4Addr::new(169, 254, 1, 3)
         } else {
@@ -1059,7 +1122,7 @@ fn steady_state_auto_ip_manager_allocates_nothing() {
         let arp_in_len =
             build_eth_arp_frame(peer_mac, MacAddr::BROADCAST, &ll_arp_req, &mut arp_in)?;
         let ResponderAction::Reply(ll_arp_reply_len) =
-            mgr.handle_ethernet_frame(&arp_in[..arp_in_len], 0, t + 10, &mut tx_buf)
+            mgr.handle_ethernet_frame(&arp_in[..arp_in_len], 0, ll_burst4_t + 10, &mut tx_buf)
         else {
             return Err(Status::FAILED_PRECONDITION);
         };
@@ -1076,7 +1139,7 @@ fn steady_state_auto_ip_manager_allocates_nothing() {
             &mut icmp_in,
         )?;
         let ResponderAction::Reply(ll_icmp_reply_len) =
-            mgr.handle_ethernet_frame(&icmp_in[..icmp_in_len], 0, t + 20, &mut tx_buf)
+            mgr.handle_ethernet_frame(&icmp_in[..icmp_in_len], 0, ll_burst4_t + 20, &mut tx_buf)
         else {
             return Err(Status::FAILED_PRECONDITION);
         };
@@ -1114,7 +1177,8 @@ fn steady_state_auto_ip_manager_allocates_nothing() {
             &dhcp_reply[..ack_info.reply_len],
             &mut rx_buf,
         )?;
-        if mgr.handle_ethernet_frame(&rx_buf[..ack_len], 0, bg_t + 40, &mut tx_buf)
+        let ack_ms = bg_t + 40;
+        if mgr.handle_ethernet_frame(&rx_buf[..ack_len], 0, ack_ms, &mut tx_buf)
             != ResponderAction::Ignored
         {
             return Err(Status::FAILED_PRECONDITION);
@@ -1123,6 +1187,27 @@ fn steady_state_auto_ip_manager_allocates_nothing() {
         let AutoIpMode::DhcpBound(lease) = mgr.mode() else {
             return Err(Status::FAILED_PRECONDITION);
         };
+
+        // IP-change TTL=0 goodbye for ll_ip followed by 4-packet startup burst for offered_ip.
+        let upgrade_goodbye_len = mgr
+            .poll_tx(ack_ms, &mut upgrade_gb_buf)
+            .ok_or(Status::FAILED_PRECONDITION)?;
+        let mut burst_t = ack_ms;
+        let mut dhcp_burst_count = 0u8;
+        let mut dhcp_burst_last_len = 0usize;
+        for delta in [
+            0,
+            MDNS_ANNOUNCE_BURST_INTERVALS_MS[0],
+            MDNS_ANNOUNCE_BURST_INTERVALS_MS[1],
+            MDNS_ANNOUNCE_BURST_INTERVALS_MS[2],
+        ] {
+            burst_t += delta;
+            let len = mgr
+                .poll_tx(burst_t, &mut dhcp_burst_buf)
+                .ok_or(Status::FAILED_PRECONDITION)?;
+            dhcp_burst_count += 1;
+            dhcp_burst_last_len = len;
+        }
 
         // ARP reply on newly bound DHCP IP.
         let dhcp_arp_req = ArpPacket {
@@ -1135,21 +1220,42 @@ fn steady_state_auto_ip_manager_allocates_nothing() {
         let dhcp_arp_in_len =
             build_eth_arp_frame(peer_mac, MacAddr::BROADCAST, &dhcp_arp_req, &mut arp_in)?;
         let ResponderAction::Reply(dhcp_arp_reply_len) =
-            mgr.handle_ethernet_frame(&arp_in[..dhcp_arp_in_len], 0, bg_t + 50, &mut tx_buf)
+            mgr.handle_ethernet_frame(&arp_in[..dhcp_arp_in_len], 0, burst_t + 50, &mut tx_buf)
         else {
             return Err(Status::FAILED_PRECONDITION);
         };
+
+        // Graceful shutdown TTL=0 goodbye and LinkFlapStats snapshot.
+        let shut_ms = burst_t + 100;
+        mgr.shutdown(shut_ms);
+        let shutdown_goodbye_len = mgr
+            .poll_tx(shut_ms, &mut shut_gb_buf)
+            .ok_or(Status::FAILED_PRECONDITION)?;
+        let final_mdns_phase = mgr
+            .mdns_scheduler()
+            .ok_or(Status::FAILED_PRECONDITION)?
+            .phase();
+        let flap_count = mgr.flap_stats().flap_count();
+        let uptime_ms = mgr.flap_stats().total_uptime_ms(shut_ms);
 
         let mdns_ip = mgr.responder().mdns.ok_or(Status::NOT_FOUND)?.ipv4;
         let snap = mgr.to_net_link_snapshot("eth0", LinkTransport::EthernetRmii, 100, true);
 
         Ok(Outcome {
             ll_ip,
+            ll_mdns_burst4_len,
             ll_arp_reply_len,
             ll_icmp_reply_len,
             bg_disc_len,
             bg_req_len,
+            upgrade_goodbye_len,
+            dhcp_burst_count,
+            dhcp_burst_last_len,
             dhcp_arp_reply_len,
+            shutdown_goodbye_len,
+            final_mdns_phase,
+            flap_count,
+            uptime_ms,
             lease,
             resp_ip: mgr.responder().ipv4,
             mdns_ip,
@@ -1163,6 +1269,11 @@ fn steady_state_auto_ip_manager_allocates_nothing() {
         "AutoIpManager steady-state paths must allocate nothing"
     );
     assert!(is_ipv4_link_local(out.ll_ip));
+    assert_mdns_all_rr_ttl(
+        &ll_burst_buf[..out.ll_mdns_burst4_len],
+        out.ll_ip,
+        MDNS_DEFAULT_TTL_SECS,
+    );
     assert_eq!(out.ll_arp_reply_len, ETHERNET_HEADER_LEN + ARP_PACKET_LEN);
     assert_eq!(
         out.ll_icmp_reply_len,
@@ -1176,7 +1287,18 @@ fn steady_state_auto_ip_manager_allocates_nothing() {
         out.bg_req_len,
         ETH_IPV4_UDP_HEADER_LEN + DHCPV4_MIN_REPLY_LEN
     );
+    assert_mdns_all_rr_ttl(&upgrade_gb_buf[..out.upgrade_goodbye_len], out.ll_ip, 0);
+    assert_eq!(out.dhcp_burst_count, 4);
+    assert_mdns_all_rr_ttl(
+        &dhcp_burst_buf[..out.dhcp_burst_last_len],
+        offered_ip,
+        MDNS_DEFAULT_TTL_SECS,
+    );
     assert_eq!(out.dhcp_arp_reply_len, ETHERNET_HEADER_LEN + ARP_PACKET_LEN);
+    assert_mdns_all_rr_ttl(&shut_gb_buf[..out.shutdown_goodbye_len], offered_ip, 0);
+    assert_eq!(out.final_mdns_phase, MdnsAnnouncePhase::Idle);
+    assert_eq!(out.flap_count, 1);
+    assert!(out.uptime_ms > 0);
     assert_eq!(out.lease.assigned_ip, offered_ip);
     assert_eq!(out.lease.prefix_len(), 24);
     assert_eq!(out.resp_ip, offered_ip);
@@ -1186,6 +1308,8 @@ fn steady_state_auto_ip_manager_allocates_nothing() {
     assert_eq!(out.snap.prefix_len, 24);
     assert_eq!(out.snap.gateway, Some(server_ip));
     assert_eq!(out.snap.config, out.lease.ipv4_config());
+    assert_eq!(out.snap.counters.rx_frames, 5);
+    assert!(out.snap.counters.tx_frames >= 20);
 }
 
 #[test]
@@ -1204,7 +1328,14 @@ fn steady_state_usb_ncm_auto_link_allocates_nothing() {
         leased_before_expiry: bool,
         leased_at_expiry: bool,
         released_state: HostLeaseState,
+        mdns_burst_count: u8,
+        mdns_burst_last_len: usize,
+        shutdown_goodbye_len: usize,
+        final_mdns_phase: MdnsAnnouncePhase,
+        flap_count: u32,
+        total_uptime_ms: u64,
         snap: NetLinkSnapshot,
+        post_snap: NetLinkSnapshot,
     }
 
     let efuse_mac = [0x10, 0x22, 0x33, 0x0A, 0xBC, 0xDE];
@@ -1347,6 +1478,8 @@ fn steady_state_usb_ncm_auto_link_allocates_nothing() {
     let mut arp_reply_buf = [0u8; 64];
     let mut icmp_reply_buf = [0u8; 128];
     let mut mdns_reply_buf = [0u8; 512];
+    let mut mdns_burst_buf = [0u8; 512];
+    let mut mdns_shut_buf = [0u8; 512];
     let mut scratch_buf = [0u8; 64];
 
     let (res, allocs) = allocations(|| -> Result<Outcome> {
@@ -1357,8 +1490,9 @@ fn steady_state_usb_ncm_auto_link_allocates_nothing() {
         let hostname = id.format_hostname(DEFAULT_HOSTNAME_PREFIX, &mut host_buf)?;
         let mut link = UsbNcmAutoLink::from_efuse_mac(efuse_mac)
             .with_mdns_service(hostname, "_http._tcp", 80, &["path=/"])
+            .with_mdns_refresh_interval_ms(MDNS_DEFAULT_REFRESH_INTERVAL_MS)
             .with_lease_secs(600);
-        link.set_link_up(true);
+        link.set_link_up_at(true, 1_000);
 
         let arp_ann_len = link.build_arp_announcement(&mut arp_ann_buf)?;
         let mdns_ann_len = link.build_mdns_announcement(&mut mdns_ann_buf)?;
@@ -1407,6 +1541,48 @@ fn steady_state_usb_ncm_auto_link_allocates_nothing() {
         }
         let released_state = link.lease_state();
 
+        // Drain 4-packet mDNS startup burst via poll_tx, then shutdown TTL=0 goodbye and link down.
+        let mut burst_t = 3_000u64;
+        let mut mdns_burst_count = 0u8;
+        let mut mdns_burst_last_len = 0usize;
+        for delta in [
+            0,
+            MDNS_ANNOUNCE_BURST_INTERVALS_MS[0],
+            MDNS_ANNOUNCE_BURST_INTERVALS_MS[1],
+            MDNS_ANNOUNCE_BURST_INTERVALS_MS[2],
+        ] {
+            burst_t += delta;
+            let len = link
+                .poll_tx(burst_t, &mut mdns_burst_buf)
+                .ok_or(Status::FAILED_PRECONDITION)?;
+            mdns_burst_count += 1;
+            mdns_burst_last_len = len;
+        }
+        if link
+            .mdns_scheduler()
+            .ok_or(Status::FAILED_PRECONDITION)?
+            .phase()
+            != MdnsAnnouncePhase::SteadyRefresh
+        {
+            return Err(Status::FAILED_PRECONDITION);
+        }
+
+        let shut_ms = burst_t + 500;
+        link.shutdown(shut_ms);
+        let shutdown_goodbye_len = link
+            .poll_tx(shut_ms, &mut mdns_shut_buf)
+            .ok_or(Status::FAILED_PRECONDITION)?;
+        let final_mdns_phase = link
+            .mdns_scheduler()
+            .ok_or(Status::FAILED_PRECONDITION)?
+            .phase();
+
+        let down_ms = shut_ms + 500;
+        link.set_link_up_at(false, down_ms);
+        let flap_count = link.flap_stats().flap_count();
+        let total_uptime_ms = link.flap_stats().total_uptime_ms(down_ms + 1_000);
+        let post_snap = link.to_net_link_snapshot("usb0");
+
         Ok(Outcome {
             arp_ann_len,
             mdns_ann_len,
@@ -1421,7 +1597,14 @@ fn steady_state_usb_ncm_auto_link_allocates_nothing() {
             leased_before_expiry,
             leased_at_expiry,
             released_state,
+            mdns_burst_count,
+            mdns_burst_last_len,
+            shutdown_goodbye_len,
+            final_mdns_phase,
+            flap_count,
+            total_uptime_ms,
             snap,
+            post_snap,
         })
     });
 
@@ -1503,6 +1686,20 @@ fn steady_state_usb_ncm_auto_link_allocates_nothing() {
     assert_eq!(out.snap.gateway, None);
     assert_eq!(out.snap.counters.rx_frames, 6);
     assert_eq!(out.snap.counters.tx_frames, 7);
+
+    assert_eq!(out.mdns_burst_count, 4);
+    assert_mdns_all_rr_ttl(
+        &mdns_burst_buf[..out.mdns_burst_last_len],
+        dev_ip,
+        MDNS_DEFAULT_TTL_SECS,
+    );
+    assert_mdns_all_rr_ttl(&mdns_shut_buf[..out.shutdown_goodbye_len], dev_ip, 0);
+    assert_eq!(out.final_mdns_phase, MdnsAnnouncePhase::Idle);
+    assert_eq!(out.flap_count, 2);
+    assert_eq!(out.total_uptime_ms, 10_000);
+    assert_eq!(out.post_snap.state, LinkState::Down);
+    assert_eq!(out.post_snap.counters.rx_frames, 7);
+    assert_eq!(out.post_snap.counters.tx_frames, 12);
 
     let entry = reg.get("usb0").unwrap();
     assert_eq!(entry.health(), DeviceHealth::Healthy);
