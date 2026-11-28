@@ -709,10 +709,26 @@ impl<'a, const MAX_PEERS: usize, const MAX_ARP: usize> LanServiceStack<'a, MAX_P
                 .is_some_and(|diag| diag.is_candidate_frame(frame))
         {
             let health = self.health_snapshot(now_ms);
+            let fleet = self
+                .health_peers
+                .as_ref()
+                .map(|table| table.fleet_summary(now_ms as u32));
             let local_mac = self.auto_ip.mac();
             if let Some(diag) = self.udp_diag.as_mut() {
-                match diag.handle_ethernet_frame(frame, local_mac, local_ip, &health, out) {
-                    Ok(UdpDiagRxEvent::PingReply(len) | UdpDiagRxEvent::HealthReply(len)) => {
+                match diag.handle_ethernet_frame_with_peers(
+                    frame,
+                    local_mac,
+                    local_ip,
+                    now_ms as u32,
+                    &health,
+                    fleet.as_ref(),
+                    out,
+                ) {
+                    Ok(
+                        UdpDiagRxEvent::PingReply(len)
+                        | UdpDiagRxEvent::HealthReply(len)
+                        | UdpDiagRxEvent::PeerReply(len),
+                    ) => {
                         return LanStackAction::SendFrame(len);
                     }
                     Ok(UdpDiagRxEvent::UnknownCommand | UdpDiagRxEvent::Malformed) | Err(_) => {
@@ -4909,5 +4925,242 @@ mod tests {
         let snap = mal_stack.health_snapshot(1_120);
         assert_eq!(snap.malformed_frames, 1);
         assert_eq!(snap.verdict, LanHealthVerdict::Degraded);
+    }
+
+    #[test]
+    fn udp_diag_peer_fleet_summary_over_lan_stack_with_and_without_tracker_and_acl() {
+        use crate::udp_beacon::{BeaconTarget, build_udp_beacon_frame};
+        use crate::udp_diag::{
+            DEFAULT_UDP_DIAG_PORT, LAN_FLEET_PEERS_MAGIC, LAN_FLEET_PEERS_WIRE_LEN,
+            LanFleetPeersWire, UDP_DIAG_CMD_PEER, UDP_DIAG_PEER_REPLY_FRAME_LEN,
+            decode_lan_fleet_peers,
+        };
+
+        const BEACON_PORT: u16 = 5_877;
+        let svc = MdnsServiceConfig::new("node-diag-peer", "_http._tcp", 80, Ipv4Addr::UNSPECIFIED)
+            .with_ttl(60);
+        let server_cfg = server_offer_cfg(3_600);
+        let mut stack: LanServiceStack<'_, 4, 8> = LanServiceStack::new(DEV_MAC, svc)
+            .with_beacon_rx(
+                UdpBroadcastBeaconRx::new(BEACON_PORT).with_magic_prefix(LAN_HEALTH_BEACON_MAGIC),
+            )
+            .with_health_peers(
+                LanHealthPeerTable::new()
+                    .with_stale_timeout_ms(2_000)
+                    .with_expire_timeout_ms(10_000),
+            )
+            .with_udp_diag(UdpDiagResponder::with_default_port());
+
+        let mut tx_buf = [0u8; 512];
+        let mut rx_buf = [0u8; 512];
+
+        let disc = stack.on_link_change(true, 1_000, &mut tx_buf).unwrap();
+        complete_dhcp_handshake(&mut stack, &server_cfg, 1_020, &tx_buf[..disc]);
+
+        let ingest_peer = |stack: &mut LanServiceStack<'_, 4, 8>,
+                           mac: MacAddr,
+                           ip: Ipv4Addr,
+                           snap: &LanHealthSnapshot,
+                           ts_ms: u64,
+                           ip_id: u16| {
+            let mut payload = [0u8; LAN_HEALTH_BEACON_LEN];
+            encode_lan_health_beacon(snap, &mut payload).unwrap();
+            let mut frame = [0u8; 256];
+            let mut scratch = [0u8; 256];
+            let len = build_udp_beacon_frame(
+                mac,
+                ip,
+                BEACON_PORT,
+                BEACON_PORT,
+                BeaconTarget::LimitedBroadcast,
+                1,
+                ip_id,
+                &payload,
+                &mut frame,
+            )
+            .unwrap();
+            assert!(matches!(
+                stack.handle_ethernet_frame(&frame[..len], ts_ms, 0, &mut scratch),
+                LanStackAction::ReceivedBeacon { .. }
+            ));
+        };
+
+        // Peer 1 (ingested at t=1_100): will be STALE at t=4_000 (age 2_900 >= 2_000, < 10_000).
+        let mut snap_stale = LanHealthSnapshot::zero();
+        snap_stale.captured_ms = 1_100;
+        snap_stale.link_up = true;
+        snap_stale.active_ip = Some(Ipv4Addr::new(192, 168, 50, 101));
+        snap_stale.verdict = LanHealthVerdict::Ready;
+        snap_stale.ptp_locked = true;
+        snap_stale.ptp_offset_ns = Some(-2_500_000); // -2_500 us
+        snap_stale.acd_conflicts = 1;
+        snap_stale.acl_denied = 2;
+        snap_stale.malformed_frames = 3;
+        ingest_peer(
+            &mut stack,
+            MacAddr::new([0x02, 0x50, 0x00, 0x00, 0x00, 0x01]),
+            Ipv4Addr::new(192, 168, 50, 101),
+            &snap_stale,
+            1_100,
+            0x0101,
+        );
+
+        // Peer 2 (ingested at t=3_500): fresh READY with PTP lock and +125 us offset.
+        let mut snap_ready = LanHealthSnapshot::zero();
+        snap_ready.captured_ms = 3_500;
+        snap_ready.link_up = true;
+        snap_ready.active_ip = Some(Ipv4Addr::new(192, 168, 50, 102));
+        snap_ready.verdict = LanHealthVerdict::Ready;
+        snap_ready.ptp_locked = true;
+        snap_ready.ptp_offset_ns = Some(125_000); // +125 us
+        ingest_peer(
+            &mut stack,
+            MacAddr::new([0x02, 0x50, 0x00, 0x00, 0x00, 0x02]),
+            Ipv4Addr::new(192, 168, 50, 102),
+            &snap_ready,
+            3_500,
+            0x0102,
+        );
+
+        // Peer 3 (ingested at t=3_600): fresh DEGRADED with huge negative PTP offset, conflicts, ACL, malformed.
+        let mut snap_degraded = LanHealthSnapshot::zero();
+        snap_degraded.captured_ms = 3_600;
+        snap_degraded.link_up = true;
+        snap_degraded.active_ip = Some(Ipv4Addr::new(192, 168, 50, 103));
+        snap_degraded.verdict = LanHealthVerdict::Degraded;
+        snap_degraded.ptp_locked = false;
+        snap_degraded.ptp_offset_ns = Some(-5_000_000_000_000); // -5_000_000_000 us (> u32::MAX)
+        snap_degraded.acd_conflicts = 4;
+        snap_degraded.acl_denied = 6;
+        snap_degraded.malformed_frames = 8;
+        ingest_peer(
+            &mut stack,
+            MacAddr::new([0x02, 0x50, 0x00, 0x00, 0x00, 0x03]),
+            Ipv4Addr::new(192, 168, 50, 103),
+            &snap_degraded,
+            3_600,
+            0x0103,
+        );
+
+        // Peer 4 (ingested at t=3_700): fresh FAULTED with PTP unlocked and malformed frames.
+        let mut snap_faulted = LanHealthSnapshot::zero();
+        snap_faulted.captured_ms = 3_700;
+        snap_faulted.link_up = false;
+        snap_faulted.active_ip = None;
+        snap_faulted.verdict = LanHealthVerdict::Faulted;
+        snap_faulted.ptp_locked = false;
+        snap_faulted.acd_conflicts = 2;
+        snap_faulted.acl_denied = 1;
+        snap_faulted.malformed_frames = 5;
+        ingest_peer(
+            &mut stack,
+            MacAddr::new([0x02, 0x50, 0x00, 0x00, 0x00, 0x04]),
+            Ipv4Addr::new(192, 168, 50, 104),
+            &snap_faulted,
+            3_700,
+            0x0104,
+        );
+
+        // 1. Send PEER probe at t=4_000 and verify decoded NLP1 fleet summary.
+        let peer_req_params = UdpFrameParams::new(
+            PEER_MAC,
+            DEV_MAC,
+            PEER_IP,
+            OFFERED_IP,
+            47_001,
+            DEFAULT_UDP_DIAG_PORT,
+        );
+        let peer_req_len =
+            build_eth_ipv4_udp(&peer_req_params, &UDP_DIAG_CMD_PEER, &mut rx_buf).unwrap();
+        assert_eq!(
+            stack.handle_ethernet_frame(&rx_buf[..peer_req_len], 4_000, 0, &mut tx_buf),
+            LanStackAction::SendFrame(UDP_DIAG_PEER_REPLY_FRAME_LEN)
+        );
+
+        let parsed = parse_eth_ipv4_udp(&tx_buf[..UDP_DIAG_PEER_REPLY_FRAME_LEN]).unwrap();
+        assert_eq!(parsed.eth.src_mac, DEV_MAC);
+        assert_eq!(parsed.eth.dst_mac, PEER_MAC);
+        assert_eq!(parsed.ipv4.src_ip, OFFERED_IP);
+        assert_eq!(parsed.ipv4.dst_ip, PEER_IP);
+        assert_eq!(parsed.udp.src_port, DEFAULT_UDP_DIAG_PORT);
+        assert_eq!(parsed.udp.dst_port, 47_001);
+        assert_eq!(parsed.payload.len(), LAN_FLEET_PEERS_WIRE_LEN);
+        assert_eq!(&parsed.payload[..4], &LAN_FLEET_PEERS_MAGIC);
+
+        let decoded = decode_lan_fleet_peers(parsed.payload).unwrap();
+        let expected_summary = LanHealthFleetSummary {
+            total_peers: 4,
+            ready_peers: 1,
+            degraded_peers: 1,
+            faulted_peers: 1,
+            stale_peers: 1,
+            ptp_locked_peers: 2,
+            total_acd_conflicts: 7,
+            total_acl_denied: 9,
+            total_malformed_frames: 16,
+            max_abs_ptp_offset_us: 5_000_000_000,
+        };
+        assert_eq!(decoded.summary, stack.health_fleet_summary(4_000));
+        assert_eq!(
+            decoded,
+            LanFleetPeersWire {
+                tracker_enabled: true,
+                now_ms: 4_000,
+                summary: expected_summary,
+            }
+        );
+        assert_eq!(stack.udp_diag_stats().peer_replies_sent, 1);
+        assert_eq!(stack.udp_diag_stats().total_replies_sent(), 1);
+
+        // 2. Fail-closed ACL denial blocks PEER probes from external IPs.
+        let mut acl = NetAclFilter::lan_only();
+        acl.allow_udp_port(DEFAULT_UDP_DIAG_PORT).unwrap();
+        stack.set_acl(Some(acl));
+
+        let ext_params = UdpFrameParams::new(
+            PEER_MAC,
+            DEV_MAC,
+            Ipv4Addr::new(198, 51, 100, 77),
+            OFFERED_IP,
+            47_002,
+            DEFAULT_UDP_DIAG_PORT,
+        );
+        let ext_len = build_eth_ipv4_udp(&ext_params, &UDP_DIAG_CMD_PEER, &mut rx_buf).unwrap();
+        assert_eq!(
+            stack.handle_ethernet_frame(&rx_buf[..ext_len], 4_050, 0, &mut tx_buf),
+            LanStackAction::None
+        );
+        assert_eq!(stack.acl_stats().total_denied(), 1);
+        assert_eq!(stack.udp_diag_stats().peer_replies_sent, 1);
+
+        // 3. When health_peers is NOT installed, PEER returns tracker_enabled == false and zeroed summary.
+        stack.clear_acl();
+        stack.clear_health_peers();
+        let bcast_params = UdpFrameParams::new(
+            PEER_MAC,
+            MacAddr::BROADCAST,
+            PEER_IP,
+            Ipv4Addr::BROADCAST,
+            47_003,
+            DEFAULT_UDP_DIAG_PORT,
+        );
+        let bcast_len = build_eth_ipv4_udp(&bcast_params, &UDP_DIAG_CMD_PEER, &mut rx_buf).unwrap();
+        assert_eq!(
+            stack.handle_ethernet_frame(&rx_buf[..bcast_len], 4_100, 0, &mut tx_buf),
+            LanStackAction::SendFrame(UDP_DIAG_PEER_REPLY_FRAME_LEN)
+        );
+        let parsed_no_tracker =
+            parse_eth_ipv4_udp(&tx_buf[..UDP_DIAG_PEER_REPLY_FRAME_LEN]).unwrap();
+        let decoded_no_tracker = decode_lan_fleet_peers(parsed_no_tracker.payload).unwrap();
+        assert_eq!(
+            decoded_no_tracker,
+            LanFleetPeersWire {
+                tracker_enabled: false,
+                now_ms: 4_100,
+                summary: LanHealthFleetSummary::zero(),
+            }
+        );
+        assert_eq!(stack.udp_diag_stats().peer_replies_sent, 2);
+        assert_eq!(stack.udp_diag_stats().total_replies_sent(), 2);
     }
 }

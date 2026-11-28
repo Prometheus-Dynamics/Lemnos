@@ -31,23 +31,24 @@ use lemnos_contract_net_link::{
     IGMP_MSG_LEAVE, IGMP_MSG_QUERY, IGMP_MSG_V2_REPORT, IGMP_PACKET_LEN, IP_PROTO_ICMPV4,
     IP_PROTO_IGMP, IP_PROTO_TCP, IP_PROTO_UDP, IPV4_DEFAULT_TTL, IPV4_MIN_HEADER_LEN,
     IPV4_ROUTER_ALERT_OPTION, IcmpPingClient, Icmpv4EchoInfo, IgmpRxEvent, IgmpStats, IgmpV2Client,
-    IgmpV2Message, Ipv4Addr, Ipv4Cidr, Ipv4Config, Ipv4Header, LAN_HEALTH_BEACON_LEN,
-    LAN_HEALTH_BEACON_MAGIC, LAN_HEALTH_BEACON_VERSION, LAN_HEALTH_FLAG_ACD_CONFLICTED,
-    LAN_HEALTH_FLAG_HAS_ACTIVE_IP, LAN_HEALTH_FLAG_HAS_PTP_DELAY, LAN_HEALTH_FLAG_HAS_PTP_OFFSET,
-    LAN_HEALTH_FLAG_LINK_UP, LAN_HEALTH_FLAG_PTP_LOCKED, LAN_HEALTH_FLAG_SHUTTING_DOWN,
-    LAN_HEALTH_JSON_MAX_LEN, LAN_HEALTH_PEER_JSON_ENTRY_MAX_LEN,
-    LAN_HEALTH_PEERS_JSON_HEADER_MAX_LEN, LAN_SUBSYSTEM_ACD, LAN_SUBSYSTEM_ACL, LAN_SUBSYSTEM_ARP,
-    LAN_SUBSYSTEM_AUTO_IP, LAN_SUBSYSTEM_BEACON_RX, LAN_SUBSYSTEM_BEACON_TX,
-    LAN_SUBSYSTEM_HEALTH_PEERS, LAN_SUBSYSTEM_ICMP, LAN_SUBSYSTEM_IGMP, LAN_SUBSYSTEM_LLDP_RX,
-    LAN_SUBSYSTEM_LLDP_TX, LAN_SUBSYSTEM_MDNS, LAN_SUBSYSTEM_PTP, LAN_SUBSYSTEM_SNTP,
-    LAN_SUBSYSTEM_UDP_DIAG, LAN_SUBSYSTEM_WOL, LLDP_CHASSIS_SUBTYPE_MAC, LLDP_MAX_STR_LEN,
-    LLDP_MIN_FRAME_LEN, LLDP_NEAREST_BRIDGE_MAC, LLDP_PORT_SUBTYPE_IF_NAME, LanDiscoveryService,
-    LanHealthBeacon, LanHealthFleetSummary, LanHealthPeerEntry, LanHealthPeerTable,
-    LanHealthPeerTableStats, LanHealthPeerUpdate, LanHealthSnapshot, LanHealthVerdict,
-    LanServiceStack, LanStackAction, LinkFlapStats, LinkLocalFallback, LinkLocalState,
-    LinkLocalStateMachine, LinkState, LinkTransport, LldpAdvertiser, LldpNeighbor,
-    LldpNeighborEvent, LldpNeighborStats, LldpNeighborTable, LldpStats,
-    MDNS_ANNOUNCE_BURST_INTERVALS_MS, MDNS_ANNOUNCE_INITIAL_DELAY_MS, MDNS_CLASS_QU_BIT,
+    IgmpV2Message, Ipv4Addr, Ipv4Cidr, Ipv4Config, Ipv4Header,
+    LAN_FLEET_PEERS_FLAG_TRACKER_ENABLED, LAN_FLEET_PEERS_MAGIC, LAN_FLEET_PEERS_VERSION,
+    LAN_FLEET_PEERS_WIRE_LEN, LAN_HEALTH_BEACON_LEN, LAN_HEALTH_BEACON_MAGIC,
+    LAN_HEALTH_BEACON_VERSION, LAN_HEALTH_FLAG_ACD_CONFLICTED, LAN_HEALTH_FLAG_HAS_ACTIVE_IP,
+    LAN_HEALTH_FLAG_HAS_PTP_DELAY, LAN_HEALTH_FLAG_HAS_PTP_OFFSET, LAN_HEALTH_FLAG_LINK_UP,
+    LAN_HEALTH_FLAG_PTP_LOCKED, LAN_HEALTH_FLAG_SHUTTING_DOWN, LAN_HEALTH_JSON_MAX_LEN,
+    LAN_HEALTH_PEER_JSON_ENTRY_MAX_LEN, LAN_HEALTH_PEERS_JSON_HEADER_MAX_LEN, LAN_SUBSYSTEM_ACD,
+    LAN_SUBSYSTEM_ACL, LAN_SUBSYSTEM_ARP, LAN_SUBSYSTEM_AUTO_IP, LAN_SUBSYSTEM_BEACON_RX,
+    LAN_SUBSYSTEM_BEACON_TX, LAN_SUBSYSTEM_HEALTH_PEERS, LAN_SUBSYSTEM_ICMP, LAN_SUBSYSTEM_IGMP,
+    LAN_SUBSYSTEM_LLDP_RX, LAN_SUBSYSTEM_LLDP_TX, LAN_SUBSYSTEM_MDNS, LAN_SUBSYSTEM_PTP,
+    LAN_SUBSYSTEM_SNTP, LAN_SUBSYSTEM_UDP_DIAG, LAN_SUBSYSTEM_WOL, LLDP_CHASSIS_SUBTYPE_MAC,
+    LLDP_MAX_STR_LEN, LLDP_MIN_FRAME_LEN, LLDP_NEAREST_BRIDGE_MAC, LLDP_PORT_SUBTYPE_IF_NAME,
+    LanDiscoveryService, LanFleetPeersWire, LanHealthBeacon, LanHealthFleetSummary,
+    LanHealthPeerEntry, LanHealthPeerTable, LanHealthPeerTableStats, LanHealthPeerUpdate,
+    LanHealthSnapshot, LanHealthVerdict, LanServiceStack, LanStackAction, LinkFlapStats,
+    LinkLocalFallback, LinkLocalState, LinkLocalStateMachine, LinkState, LinkTransport,
+    LldpAdvertiser, LldpNeighbor, LldpNeighborEvent, LldpNeighborStats, LldpNeighborTable,
+    LldpStats, MDNS_ANNOUNCE_BURST_INTERVALS_MS, MDNS_ANNOUNCE_INITIAL_DELAY_MS, MDNS_CLASS_QU_BIT,
     MDNS_DEFAULT_REFRESH_INTERVAL_MS, MDNS_DEFAULT_TTL_SECS, MDNS_HEADER_LEN,
     MDNS_MAX_KNOWN_ANSWERS, MDNS_MULTICAST_IPV4, MDNS_PEER_MAX_HOST_LEN,
     MDNS_PEER_MAX_TXT_SUMMARY_LEN, MDNS_PORT, MDNS_QUERY_BASE_INTERVAL_MS,
@@ -68,21 +69,22 @@ use lemnos_contract_net_link::{
     SyslogRateLimiter, SyslogSeverity, TCP_MIN_HEADER_LEN, TELEMETRY_SEQ_HEADER_LEN,
     TELEMETRY_SEQ_VERSION, TELEMETRY_UDP_MAX_FRAME_LEN, TELEMETRY_UDP_MAX_PAYLOAD_LEN,
     TelemetryRateLimiter, TelemetryRxPacket, TelemetryRxStats, TelemetrySeqOrder,
-    TelemetryStreamState, UDP_DIAG_CMD_HEALTH, UDP_DIAG_CMD_PING, UDP_DIAG_HEALTH_REPLY_FRAME_LEN,
-    UDP_DIAG_PING_REPLY_FRAME_LEN, UDP_DIAG_REPLY_PONG, UdpBroadcastBeacon, UdpBroadcastBeaconRx,
-    UdpDiagResponder, UdpDiagRxEvent, UdpDiagStats, UdpFrameParams, UdpSyslogEmitter,
-    UdpTelemetryEmitter, UdpTelemetryHeader, UdpTelemetryReceiver, UdpTelemetrySeq,
-    UdpTelemetryStats, UsbNcmAutoLink, UsbNcmIdentity, WOL_ALT_UDP_PORT, WOL_L2_FRAME_LEN,
-    WOL_L2_MAX_FRAME_LEN, WOL_MAC_REPETITIONS, WOL_MAGIC_LEN, WOL_SECUREON_LEN_4,
-    WOL_SECUREON_LEN_6, WOL_SYNC_LEN, WOL_UDP_FRAME_LEN, WOL_UDP_MAX_FRAME_LEN, WOL_UDP_PORT,
-    WolDetector, WolMagicPacket, WolPassword, WolStats, WolTransport, build_a_query_frame,
-    build_acd_announcement_frame, build_acd_probe_frame, build_arp_request_frame,
-    build_eth_arp_frame, build_eth_ipv4_packet, build_eth_ipv4_udp, build_igmpv2_leave_frame,
-    build_igmpv2_query_frame, build_igmpv2_report_frame, build_lldp_frame, build_mdns_announcement,
-    build_mdns_goodbye, build_mdns_ptr_query, build_ptp_l2_frame, build_ptp_udp_frame,
-    build_syslog_frame, build_syslog_frame_with_format, build_udp_beacon_frame,
-    build_udp_datagram_frame, build_udp_datagram_frame_with_id, build_wol_l2_frame,
-    build_wol_magic_payload, build_wol_udp_frame, crc32c, crc32c_update, decode_lan_health_beacon,
+    TelemetryStreamState, UDP_DIAG_CMD_HEALTH, UDP_DIAG_CMD_PEER, UDP_DIAG_CMD_PING,
+    UDP_DIAG_HEALTH_REPLY_FRAME_LEN, UDP_DIAG_PEER_REPLY_FRAME_LEN, UDP_DIAG_PING_REPLY_FRAME_LEN,
+    UDP_DIAG_REPLY_PONG, UdpBroadcastBeacon, UdpBroadcastBeaconRx, UdpDiagResponder,
+    UdpDiagRxEvent, UdpDiagStats, UdpFrameParams, UdpSyslogEmitter, UdpTelemetryEmitter,
+    UdpTelemetryHeader, UdpTelemetryReceiver, UdpTelemetrySeq, UdpTelemetryStats, UsbNcmAutoLink,
+    UsbNcmIdentity, WOL_ALT_UDP_PORT, WOL_L2_FRAME_LEN, WOL_L2_MAX_FRAME_LEN, WOL_MAC_REPETITIONS,
+    WOL_MAGIC_LEN, WOL_SECUREON_LEN_4, WOL_SECUREON_LEN_6, WOL_SYNC_LEN, WOL_UDP_FRAME_LEN,
+    WOL_UDP_MAX_FRAME_LEN, WOL_UDP_PORT, WolDetector, WolMagicPacket, WolPassword, WolStats,
+    WolTransport, build_a_query_frame, build_acd_announcement_frame, build_acd_probe_frame,
+    build_arp_request_frame, build_eth_arp_frame, build_eth_ipv4_packet, build_eth_ipv4_udp,
+    build_igmpv2_leave_frame, build_igmpv2_query_frame, build_igmpv2_report_frame,
+    build_lldp_frame, build_mdns_announcement, build_mdns_goodbye, build_mdns_ptr_query,
+    build_ptp_l2_frame, build_ptp_udp_frame, build_syslog_frame, build_syslog_frame_with_format,
+    build_udp_beacon_frame, build_udp_datagram_frame, build_udp_datagram_frame_with_id,
+    build_wol_l2_frame, build_wol_magic_payload, build_wol_udp_frame, crc32c, crc32c_update,
+    decode_lan_fleet_peers, decode_lan_health_beacon, encode_lan_fleet_peers,
     encode_lan_health_beacon, encode_syslog_payload, handle_arp_for_ipv4, handle_dhcpv4_request,
     handle_icmpv4_echo_request, handle_icmpv4_echo_request_in_place, handle_mdns_query,
     handle_sntp_client_request, internet_checksum, ipv4_multicast_mac, is_ipv4_link_local,
@@ -7451,12 +7453,17 @@ fn steady_state_lan_stack_health_peers_wiring_allocates_nothing() {
 fn steady_state_lan_stack_udp_diag_ping_and_health_allocate_nothing() {
     struct Outcome {
         direct_ping_ev: UdpDiagRxEvent,
+        direct_peer_ev: UdpDiagRxEvent,
         stack_ping_action: LanStackAction,
         stack_hlth_action: LanStackAction,
+        stack_peer_action: LanStackAction,
         decoded_health: LanHealthBeacon,
+        decoded_peers: LanFleetPeersWire,
+        wire_roundtrip: LanFleetPeersWire,
         stats: UdpDiagStats,
     }
 
+    const BEACON_PORT: u16 = 5_966;
     let local_mac = MacAddr::new([0x02, 0x44, 0x55, 0x66, 0x77, 0x01]);
     let peer_mac = MacAddr::new([0x02, 0x44, 0x55, 0x66, 0x77, 0x02]);
     let server_mac = MacAddr::new([0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0x01]);
@@ -7467,8 +7474,12 @@ fn steady_state_lan_stack_udp_diag_ping_and_health_allocate_nothing() {
 
     let svc = MdnsServiceConfig::new("node-diag-alloc", "_http._tcp", 80, Ipv4Addr::UNSPECIFIED)
         .with_ttl(60);
-    let mut stack: LanServiceStack<'_, 4, 8> =
-        LanServiceStack::new(local_mac, svc).with_udp_diag(UdpDiagResponder::with_default_port());
+    let mut stack: LanServiceStack<'_, 4, 8> = LanServiceStack::new(local_mac, svc)
+        .with_beacon_rx(
+            UdpBroadcastBeaconRx::new(BEACON_PORT).with_magic_prefix(LAN_HEALTH_BEACON_MAGIC),
+        )
+        .with_health_peers(LanHealthPeerTable::new())
+        .with_udp_diag(UdpDiagResponder::with_default_port());
 
     // Bind DHCP outside the steady-state allocation measurement.
     let server_cfg = Dhcpv4OfferConfig::new(server_ip, local_ip, netmask, Some(server_ip), 3_600);
@@ -7505,6 +7516,40 @@ fn steady_state_lan_stack_udp_diag_ping_and_health_allocate_nothing() {
         LanStackAction::None
     );
 
+    // Seed one tracked remote peer before steady-state measurement.
+    let mut peer_snap = LanHealthSnapshot::zero();
+    peer_snap.captured_ms = 1_400;
+    peer_snap.link_up = true;
+    peer_snap.active_ip = Some(peer_ip);
+    peer_snap.verdict = LanHealthVerdict::Ready;
+    peer_snap.ptp_locked = true;
+    peer_snap.ptp_offset_ns = Some(-75_000);
+    peer_snap.acd_conflicts = 1;
+    let mut peer_beacon_payload = [0u8; LAN_HEALTH_BEACON_LEN];
+    encode_lan_health_beacon(&peer_snap, &mut peer_beacon_payload).unwrap();
+    let mut peer_beacon_frame = [0u8; 256];
+    let peer_beacon_len = build_udp_beacon_frame(
+        peer_mac,
+        peer_ip,
+        BEACON_PORT,
+        BEACON_PORT,
+        BeaconTarget::LimitedBroadcast,
+        1,
+        0x0042,
+        &peer_beacon_payload,
+        &mut peer_beacon_frame,
+    )
+    .unwrap();
+    assert!(matches!(
+        stack.handle_ethernet_frame(
+            &peer_beacon_frame[..peer_beacon_len],
+            1_450,
+            0,
+            &mut tmp_out
+        ),
+        LanStackAction::ReceivedBeacon { .. }
+    ));
+
     let mut ping_req = [0u8; 128];
     let ping_params = UdpFrameParams::new(
         peer_mac,
@@ -7527,13 +7572,28 @@ fn steady_state_lan_stack_udp_diag_ping_and_health_allocate_nothing() {
     );
     let hlth_len = build_eth_ipv4_udp(&hlth_params, &UDP_DIAG_CMD_HEALTH, &mut hlth_req).unwrap();
 
+    let mut peer_req = [0u8; 128];
+    let peer_params = UdpFrameParams::new(
+        peer_mac,
+        local_mac,
+        peer_ip,
+        local_ip,
+        48_003,
+        DEFAULT_UDP_DIAG_PORT,
+    );
+    let peer_len = build_eth_ipv4_udp(&peer_params, &UDP_DIAG_CMD_PEER, &mut peer_req).unwrap();
+
     let mut direct_diag = UdpDiagResponder::with_default_port();
     let mut direct_out = [0u8; 256];
+    let mut direct_peer_out = [0u8; 256];
     let mut pong_out = [0u8; 256];
     let mut hlth_out = [0u8; 256];
+    let mut peer_out = [0u8; 256];
+    let mut nlp1_buf = [0u8; LAN_FLEET_PEERS_WIRE_LEN];
 
     let (res, allocs) = allocations(|| -> Result<Outcome> {
         let snap = stack.health_snapshot(1_500);
+        let fleet = stack.health_fleet_summary(1_500);
         let direct_ping_ev = direct_diag.handle_ethernet_frame(
             &ping_req[..ping_len],
             local_mac,
@@ -7541,23 +7601,48 @@ fn steady_state_lan_stack_udp_diag_ping_and_health_allocate_nothing() {
             &snap,
             &mut direct_out,
         )?;
+        let direct_peer_ev = direct_diag.handle_ethernet_frame_with_peers(
+            &peer_req[..peer_len],
+            local_mac,
+            local_ip,
+            1_500,
+            &snap,
+            Some(&fleet),
+            &mut direct_peer_out,
+        )?;
+
+        let n = encode_lan_fleet_peers(&fleet, 1_500, true, &mut nlp1_buf)?;
+        let wire_roundtrip = decode_lan_fleet_peers(&nlp1_buf[..n])?;
 
         let stack_ping_action =
             stack.handle_ethernet_frame(&ping_req[..ping_len], 1_510, 0, &mut pong_out);
         let stack_hlth_action =
             stack.handle_ethernet_frame(&hlth_req[..hlth_len], 1_520, 0, &mut hlth_out);
+        let stack_peer_action =
+            stack.handle_ethernet_frame(&peer_req[..peer_len], 1_530, 0, &mut peer_out);
+
         let LanStackAction::SendFrame(hlth_reply_len) = stack_hlth_action else {
             return Err(Status::INVALID_ARGUMENT);
         };
         let parsed_hlth = parse_eth_ipv4_udp(&hlth_out[..hlth_reply_len])?;
         let decoded_health = decode_lan_health_beacon(parsed_hlth.payload)?;
+
+        let LanStackAction::SendFrame(peer_reply_len) = stack_peer_action else {
+            return Err(Status::INVALID_ARGUMENT);
+        };
+        let parsed_peer = parse_eth_ipv4_udp(&peer_out[..peer_reply_len])?;
+        let decoded_peers = decode_lan_fleet_peers(parsed_peer.payload)?;
         let stats = stack.udp_diag_stats();
 
         Ok(Outcome {
             direct_ping_ev,
+            direct_peer_ev,
             stack_ping_action,
             stack_hlth_action,
+            stack_peer_action,
             decoded_health,
+            decoded_peers,
+            wire_roundtrip,
             stats,
         })
     });
@@ -7565,11 +7650,15 @@ fn steady_state_lan_stack_udp_diag_ping_and_health_allocate_nothing() {
     let out = res.unwrap();
     assert_eq!(
         allocs, 0,
-        "LanServiceStack UDP diagnostic PING and HLTH replies must allocate nothing"
+        "LanServiceStack UDP diagnostic PING, HLTH, and PEER replies must allocate nothing"
     );
     assert_eq!(
         out.direct_ping_ev,
         UdpDiagRxEvent::PingReply(UDP_DIAG_PING_REPLY_FRAME_LEN)
+    );
+    assert_eq!(
+        out.direct_peer_ev,
+        UdpDiagRxEvent::PeerReply(UDP_DIAG_PEER_REPLY_FRAME_LEN)
     );
     assert_eq!(
         out.stack_ping_action,
@@ -7578,6 +7667,10 @@ fn steady_state_lan_stack_udp_diag_ping_and_health_allocate_nothing() {
     assert_eq!(
         out.stack_hlth_action,
         LanStackAction::SendFrame(UDP_DIAG_HEALTH_REPLY_FRAME_LEN)
+    );
+    assert_eq!(
+        out.stack_peer_action,
+        LanStackAction::SendFrame(UDP_DIAG_PEER_REPLY_FRAME_LEN)
     );
     let parsed_pong = parse_eth_ipv4_udp(&pong_out[..UDP_DIAG_PING_REPLY_FRAME_LEN]).unwrap();
     assert_eq!(parsed_pong.payload, &UDP_DIAG_REPLY_PONG);
@@ -7591,9 +7684,25 @@ fn steady_state_lan_stack_udp_diag_ping_and_health_allocate_nothing() {
         out.decoded_health.active_subsystems & LAN_SUBSYSTEM_UDP_DIAG,
         0
     );
+
+    assert_eq!(&nlp1_buf[..4], &LAN_FLEET_PEERS_MAGIC);
+    assert_eq!(nlp1_buf[4], LAN_FLEET_PEERS_VERSION);
+    assert_eq!(nlp1_buf[5], LAN_FLEET_PEERS_FLAG_TRACKER_ENABLED);
+    assert!(out.wire_roundtrip.tracker_enabled);
+    assert_eq!(out.wire_roundtrip.now_ms, 1_500);
+
+    assert!(out.decoded_peers.tracker_enabled);
+    assert_eq!(out.decoded_peers.now_ms, 1_530);
+    assert_eq!(out.decoded_peers.summary.total_peers, 1);
+    assert_eq!(out.decoded_peers.summary.ready_peers, 1);
+    assert_eq!(out.decoded_peers.summary.ptp_locked_peers, 1);
+    assert_eq!(out.decoded_peers.summary.total_acd_conflicts, 1);
+    assert_eq!(out.decoded_peers.summary.max_abs_ptp_offset_us, 75);
+
     assert_eq!(out.stats.ping_replies_sent, 1);
     assert_eq!(out.stats.health_replies_sent, 1);
-    assert_eq!(out.stats.total_replies_sent(), 2);
+    assert_eq!(out.stats.peer_replies_sent, 1);
+    assert_eq!(out.stats.total_replies_sent(), 3);
     assert_eq!(out.stats.unknown_commands, 0);
     assert_eq!(out.stats.malformed_requests, 0);
     assert_eq!(out.stats.buffer_too_small, 0);

@@ -193,9 +193,11 @@ pub use udp_beacon::{
     is_ipv4_multicast, parse_udp_beacon_frame, subnet_broadcast_ipv4,
 };
 pub use udp_diag::{
-    DEFAULT_UDP_DIAG_PORT, UDP_DIAG_CMD_HEALTH, UDP_DIAG_CMD_PING, UDP_DIAG_HEALTH_REPLY_FRAME_LEN,
-    UDP_DIAG_PING_REPLY_FRAME_LEN, UDP_DIAG_REPLY_PONG, UdpDiagResponder, UdpDiagRxEvent,
-    UdpDiagStats,
+    DEFAULT_UDP_DIAG_PORT, LAN_FLEET_PEERS_FLAG_TRACKER_ENABLED, LAN_FLEET_PEERS_MAGIC,
+    LAN_FLEET_PEERS_VERSION, LAN_FLEET_PEERS_WIRE_LEN, LanFleetPeersWire, UDP_DIAG_CMD_HEALTH,
+    UDP_DIAG_CMD_PEER, UDP_DIAG_CMD_PING, UDP_DIAG_HEALTH_REPLY_FRAME_LEN,
+    UDP_DIAG_PEER_REPLY_FRAME_LEN, UDP_DIAG_PING_REPLY_FRAME_LEN, UDP_DIAG_REPLY_PONG,
+    UdpDiagResponder, UdpDiagRxEvent, UdpDiagStats, decode_lan_fleet_peers, encode_lan_fleet_peers,
 };
 pub use usb_ncm_link::{HostLeaseState, UsbNcmAutoLink};
 pub use wol::{

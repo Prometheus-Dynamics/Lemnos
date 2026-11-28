@@ -1,4 +1,5 @@
-//! Zero-allocation `#![no_std]` UDP diagnostic responder for `"PING"` and `"HLTH"` probes.
+//! Zero-allocation `#![no_std]` UDP diagnostic responder for `"PING"`, `"HLTH"`, and `"PEER"`
+//! probes.
 //!
 //! [`UdpDiagResponder`] inspects incoming Ethernet II + IPv4 + UDP frames addressed to a
 //! configured diagnostic port (default [`DEFAULT_UDP_DIAG_PORT`], `5811`) and writes unicast
@@ -7,6 +8,8 @@
 //! - `"PING"` (`4` bytes) -> `"PONG"` (`4` bytes).
 //! - `"HLTH"` (`4` bytes) -> 64-byte `"NLH1"` [`crate::LanHealthBeacon`] encoded from a
 //!   [`LanHealthSnapshot`].
+//! - `"PEER"` (`4` bytes) -> 48-byte `"NLP1"` [`LanFleetPeersWire`] encoded from an optional
+//!   [`LanHealthFleetSummary`].
 //!
 //! Uses no heap allocation, `core::fmt`, floating-point math, 64-bit division, variable 64-bit
 //! shifts, or `unsafe` code.
@@ -15,6 +18,8 @@ use crate::frame::{
     ETH_IPV4_UDP_HEADER_LEN, UdpFrameParams, build_eth_ipv4_udp, parse_eth_ipv4_udp,
 };
 use crate::health::{LAN_HEALTH_BEACON_LEN, LanHealthSnapshot, encode_lan_health_beacon};
+use crate::health_peers::LanHealthFleetSummary;
+use crate::telemetry_udp::crc32c;
 use crate::udp_beacon::is_ipv4_multicast;
 use crate::{Ipv4Addr, MacAddr};
 use lemnos_core::{Result, Status};
@@ -31,14 +36,135 @@ pub const UDP_DIAG_REPLY_PONG: [u8; 4] = *b"PONG";
 /// Four-byte ASCII command payload requesting a 64-byte `"NLH1"` health beacon reply.
 pub const UDP_DIAG_CMD_HEALTH: [u8; 4] = *b"HLTH";
 
+/// Four-byte ASCII command payload requesting a 48-byte `"NLP1"` fleet-peer summary reply.
+pub const UDP_DIAG_CMD_PEER: [u8; 4] = *b"PEER";
+
+/// Four-byte magic prefix for compact binary LAN fleet-peer summary payloads (`"NLP1"`).
+pub const LAN_FLEET_PEERS_MAGIC: [u8; 4] = *b"NLP1";
+
+/// Wire format version for `"NLP1"` LAN fleet-peer summary payloads (`1`).
+pub const LAN_FLEET_PEERS_VERSION: u8 = 1;
+
+/// Fixed wire length in bytes of an `"NLP1"` LAN fleet-peer summary payload (`48`).
+pub const LAN_FLEET_PEERS_WIRE_LEN: usize = 48;
+
+/// Flag bit indicating that a [`crate::LanHealthPeerTable`] is installed and tracking peers.
+pub const LAN_FLEET_PEERS_FLAG_TRACKER_ENABLED: u8 = 1 << 0;
+
 /// Fixed wire length in bytes of an Ethernet II + IPv4 + UDP `"PONG"` reply frame (`46`).
 pub const UDP_DIAG_PING_REPLY_FRAME_LEN: usize = ETH_IPV4_UDP_HEADER_LEN + 4;
 
 /// Fixed wire length in bytes of an Ethernet II + IPv4 + UDP `"NLH1"` health reply frame (`106`).
 pub const UDP_DIAG_HEALTH_REPLY_FRAME_LEN: usize = ETH_IPV4_UDP_HEADER_LEN + LAN_HEALTH_BEACON_LEN;
 
+/// Fixed wire length in bytes of an Ethernet II + IPv4 + UDP `"NLP1"` fleet-peer reply frame
+/// (`90`).
+pub const UDP_DIAG_PEER_REPLY_FRAME_LEN: usize = ETH_IPV4_UDP_HEADER_LEN + LAN_FLEET_PEERS_WIRE_LEN;
+
 /// Mask covering the IPv4 More Fragments (MF) bit and 13-bit fragment offset field.
 const IPV4_FRAG_MASK: u16 = 0x3FFF;
+
+/// Decoded 48-byte `"NLP1"` compact binary LAN fleet-peer summary payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct LanFleetPeersWire {
+    /// `true` when the sender has an active peer health tracker installed.
+    pub tracker_enabled: bool,
+    /// Sender-side monotonic timestamp in milliseconds at which `summary` was sampled.
+    pub now_ms: u32,
+    /// Aggregated fleet health summary across tracked non-expired peers.
+    pub summary: LanHealthFleetSummary,
+}
+
+/// Encodes `summary` into a fixed 48-byte little-endian `"NLP1"` fleet-peer summary payload with a
+/// trailing Castagnoli CRC-32C checksum over `out[0..44]`.
+///
+/// Returns `Err(Status::BUFFER_TOO_SMALL)` when `out.len() < LAN_FLEET_PEERS_WIRE_LEN`, or
+/// `Ok(LAN_FLEET_PEERS_WIRE_LEN)` on success.
+pub fn encode_lan_fleet_peers(
+    summary: &LanHealthFleetSummary,
+    now_ms: u32,
+    tracker_enabled: bool,
+    out: &mut [u8],
+) -> Result<usize> {
+    if out.len() < LAN_FLEET_PEERS_WIRE_LEN {
+        return Err(Status::BUFFER_TOO_SMALL);
+    }
+
+    let flags = if tracker_enabled {
+        LAN_FLEET_PEERS_FLAG_TRACKER_ENABLED
+    } else {
+        0
+    };
+
+    out[0..4].copy_from_slice(&LAN_FLEET_PEERS_MAGIC);
+    out[4] = LAN_FLEET_PEERS_VERSION;
+    out[5] = flags;
+    out[6..8].copy_from_slice(&summary.total_peers.to_le_bytes());
+    out[8..10].copy_from_slice(&summary.ready_peers.to_le_bytes());
+    out[10..12].copy_from_slice(&summary.degraded_peers.to_le_bytes());
+    out[12..14].copy_from_slice(&summary.faulted_peers.to_le_bytes());
+    out[14..16].copy_from_slice(&summary.stale_peers.to_le_bytes());
+    out[16..18].copy_from_slice(&summary.ptp_locked_peers.to_le_bytes());
+    out[18] = 0;
+    out[19] = 0;
+    out[20..24].copy_from_slice(&summary.total_acd_conflicts.to_le_bytes());
+    out[24..28].copy_from_slice(&summary.total_acl_denied.to_le_bytes());
+    out[28..32].copy_from_slice(&summary.total_malformed_frames.to_le_bytes());
+    out[32..40].copy_from_slice(&summary.max_abs_ptp_offset_us.to_le_bytes());
+    out[40..44].copy_from_slice(&now_ms.to_le_bytes());
+
+    let checksum = crc32c(&out[..44]);
+    out[44..48].copy_from_slice(&checksum.to_le_bytes());
+    Ok(LAN_FLEET_PEERS_WIRE_LEN)
+}
+
+/// Decodes and validates an untrusted 48-byte `"NLP1"` LAN fleet-peer summary payload fail-closed.
+///
+/// Rejects wrong lengths, unknown magic or version, non-zero reserved flag bits, non-zero reserved
+/// padding bytes, or Castagnoli CRC-32C mismatches with `Err(Status::INVALID_ARGUMENT)`.
+pub fn decode_lan_fleet_peers(data: &[u8]) -> Result<LanFleetPeersWire> {
+    if data.len() != LAN_FLEET_PEERS_WIRE_LEN {
+        return Err(Status::INVALID_ARGUMENT);
+    }
+    if data[0..4] != LAN_FLEET_PEERS_MAGIC || data[4] != LAN_FLEET_PEERS_VERSION {
+        return Err(Status::INVALID_ARGUMENT);
+    }
+
+    let flags = data[5];
+    if (flags & !LAN_FLEET_PEERS_FLAG_TRACKER_ENABLED) != 0 {
+        return Err(Status::INVALID_ARGUMENT);
+    }
+    if data[18] != 0 || data[19] != 0 {
+        return Err(Status::INVALID_ARGUMENT);
+    }
+
+    let expected_crc = u32::from_le_bytes([data[44], data[45], data[46], data[47]]);
+    if crc32c(&data[..44]) != expected_crc {
+        return Err(Status::INVALID_ARGUMENT);
+    }
+
+    let summary = LanHealthFleetSummary {
+        total_peers: u16::from_le_bytes([data[6], data[7]]),
+        ready_peers: u16::from_le_bytes([data[8], data[9]]),
+        degraded_peers: u16::from_le_bytes([data[10], data[11]]),
+        faulted_peers: u16::from_le_bytes([data[12], data[13]]),
+        stale_peers: u16::from_le_bytes([data[14], data[15]]),
+        ptp_locked_peers: u16::from_le_bytes([data[16], data[17]]),
+        total_acd_conflicts: u32::from_le_bytes([data[20], data[21], data[22], data[23]]),
+        total_acl_denied: u32::from_le_bytes([data[24], data[25], data[26], data[27]]),
+        total_malformed_frames: u32::from_le_bytes([data[28], data[29], data[30], data[31]]),
+        max_abs_ptp_offset_us: u64::from_le_bytes([
+            data[32], data[33], data[34], data[35], data[36], data[37], data[38], data[39],
+        ]),
+    };
+    let now_ms = u32::from_le_bytes([data[40], data[41], data[42], data[43]]);
+
+    Ok(LanFleetPeersWire {
+        tracker_enabled: (flags & LAN_FLEET_PEERS_FLAG_TRACKER_ENABLED) != 0,
+        now_ms,
+        summary,
+    })
+}
 
 /// Saturating counters recorded by [`UdpDiagResponder`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -47,6 +173,8 @@ pub struct UdpDiagStats {
     pub ping_replies_sent: u32,
     /// Total `"NLH1"` health beacon reply frames emitted in response to `"HLTH"` probes.
     pub health_replies_sent: u32,
+    /// Total `"NLP1"` fleet-peer summary reply frames emitted in response to `"PEER"` probes.
+    pub peer_replies_sent: u32,
     /// Total 4-byte requests carrying an unrecognized diagnostic command.
     pub unknown_commands: u32,
     /// Total requests rejected due to invalid headers, addresses, ports, or payload lengths.
@@ -61,21 +189,25 @@ impl UdpDiagStats {
         Self {
             ping_replies_sent: 0,
             health_replies_sent: 0,
+            peer_replies_sent: 0,
             unknown_commands: 0,
             malformed_requests: 0,
             buffer_too_small: 0,
         }
     }
 
-    /// Returns the saturating sum of [`Self::ping_replies_sent`] and [`Self::health_replies_sent`].
+    /// Returns the saturating sum of [`Self::ping_replies_sent`], [`Self::health_replies_sent`],
+    /// and [`Self::peer_replies_sent`].
     pub const fn total_replies_sent(&self) -> u32 {
         self.ping_replies_sent
             .saturating_add(self.health_replies_sent)
+            .saturating_add(self.peer_replies_sent)
     }
 }
 
 /// Outcome of processing an incoming Ethernet II frame in
-/// [`UdpDiagResponder::handle_ethernet_frame`].
+/// [`UdpDiagResponder::handle_ethernet_frame`] or
+/// [`UdpDiagResponder::handle_ethernet_frame_with_peers`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum UdpDiagRxEvent {
     /// Frame was not addressed to this responder, was self-originated, or the responder is disabled.
@@ -84,13 +216,16 @@ pub enum UdpDiagRxEvent {
     PingReply(usize),
     /// Encoded a unicast `"NLH1"` health beacon reply frame of `len` bytes into `out[..len]`.
     HealthReply(usize),
+    /// Encoded a unicast `"NLP1"` fleet-peer summary reply frame of `len` bytes into `out[..len]`.
+    PeerReply(usize),
     /// Received a valid 4-byte request carrying an unknown command.
     UnknownCommand,
     /// Received a request on this responder's port with invalid IPv4/UDP fields or payload length.
     Malformed,
 }
 
-/// Zero-allocation `#![no_std]` UDP diagnostic responder answering `"PING"` and `"HLTH"` requests.
+/// Zero-allocation `#![no_std]` UDP diagnostic responder answering `"PING"`, `"HLTH"`, and
+/// `"PEER"` requests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UdpDiagResponder {
     port: u16,
@@ -158,23 +293,52 @@ impl UdpDiagResponder {
 
     /// Processes an untrusted incoming Ethernet II frame and writes any unicast reply into `out`.
     ///
-    /// Returns:
-    /// - `Ok(UdpDiagRxEvent::Ignored)` when disabled, non-UDP, self-originated, or not addressed
-    ///   to `(local_mac, local_ip)` (or limited broadcast when enabled).
-    /// - `Ok(UdpDiagRxEvent::PingReply(len))` when a `"PONG"` reply was written to `out[..len]`.
-    /// - `Ok(UdpDiagRxEvent::HealthReply(len))` when an `"NLH1"` health beacon reply was written
-    ///   to `out[..len]`.
-    /// - `Ok(UdpDiagRxEvent::UnknownCommand)` for valid 4-byte payloads other than `"PING"` or
-    ///   `"HLTH"`.
-    /// - `Ok(UdpDiagRxEvent::Malformed)` for fragmented packets, invalid source ports/IPs, or
-    ///   non-4-byte payloads.
-    /// - `Err(Status::BUFFER_TOO_SMALL)` when a valid reply does not fit in `out`.
+    /// Delegates to [`Self::handle_ethernet_frame_with_peers`] with `now_ms = health.captured_ms as u32`
+    /// and `fleet = None`.
     pub fn handle_ethernet_frame(
         &mut self,
         frame: &[u8],
         local_mac: MacAddr,
         local_ip: Ipv4Addr,
         health: &LanHealthSnapshot,
+        out: &mut [u8],
+    ) -> Result<UdpDiagRxEvent> {
+        self.handle_ethernet_frame_with_peers(
+            frame,
+            local_mac,
+            local_ip,
+            health.captured_ms as u32,
+            health,
+            None,
+            out,
+        )
+    }
+
+    /// Processes an untrusted incoming Ethernet II frame with an optional fleet-peer health
+    /// summary and writes any unicast reply into `out`.
+    ///
+    /// Returns:
+    /// - `Ok(UdpDiagRxEvent::Ignored)` when disabled, non-UDP, self-originated, or not addressed
+    ///   to `(local_mac, local_ip)` (or limited broadcast when enabled).
+    /// - `Ok(UdpDiagRxEvent::PingReply(len))` when a `"PONG"` reply was written to `out[..len]`.
+    /// - `Ok(UdpDiagRxEvent::HealthReply(len))` when an `"NLH1"` health beacon reply was written
+    ///   to `out[..len]`.
+    /// - `Ok(UdpDiagRxEvent::PeerReply(len))` when an `"NLP1"` fleet-peer summary reply was
+    ///   written to `out[..len]`.
+    /// - `Ok(UdpDiagRxEvent::UnknownCommand)` for valid 4-byte payloads other than `"PING"`,
+    ///   `"HLTH"`, or `"PEER"`.
+    /// - `Ok(UdpDiagRxEvent::Malformed)` for fragmented packets, invalid source ports/IPs, or
+    ///   non-4-byte payloads.
+    /// - `Err(Status::BUFFER_TOO_SMALL)` when a valid reply does not fit in `out`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn handle_ethernet_frame_with_peers(
+        &mut self,
+        frame: &[u8],
+        local_mac: MacAddr,
+        local_ip: Ipv4Addr,
+        now_ms: u32,
+        health: &LanHealthSnapshot,
+        fleet: Option<&LanHealthFleetSummary>,
         out: &mut [u8],
     ) -> Result<UdpDiagRxEvent> {
         if self.port == 0 {
@@ -247,6 +411,34 @@ impl UdpDiagResponder {
                     self.stats.health_replies_sent =
                         self.stats.health_replies_sent.saturating_add(1);
                     Ok(UdpDiagRxEvent::HealthReply(len))
+                }
+                Err(Status::BUFFER_TOO_SMALL) => {
+                    self.stats.buffer_too_small = self.stats.buffer_too_small.saturating_add(1);
+                    Err(Status::BUFFER_TOO_SMALL)
+                }
+                Err(err) => Err(err),
+            }
+        } else if parsed.payload == UDP_DIAG_CMD_PEER {
+            let (summary, tracker_enabled) = match fleet {
+                Some(s) => (*s, true),
+                None => (LanHealthFleetSummary::zero(), false),
+            };
+            let mut buf = [0u8; LAN_FLEET_PEERS_WIRE_LEN];
+            let payload_len = encode_lan_fleet_peers(&summary, now_ms, tracker_enabled, &mut buf)?;
+            let mut params = UdpFrameParams::new(
+                local_mac,
+                parsed.eth.src_mac,
+                local_ip,
+                parsed.ipv4.src_ip,
+                self.port,
+                parsed.udp.src_port,
+            );
+            params.identification = self.ip_id;
+            match build_eth_ipv4_udp(&params, &buf[..payload_len], out) {
+                Ok(len) => {
+                    self.ip_id = self.ip_id.wrapping_add(1);
+                    self.stats.peer_replies_sent = self.stats.peer_replies_sent.saturating_add(1);
+                    Ok(UdpDiagRxEvent::PeerReply(len))
                 }
                 Err(Status::BUFFER_TOO_SMALL) => {
                     self.stats.buffer_too_small = self.stats.buffer_too_small.saturating_add(1);
@@ -808,5 +1000,349 @@ mod tests {
         assert_eq!(parsed.ipv4.identification, 0);
         assert_eq!(resp.stats().health_replies_sent, 1);
         assert_eq!(resp.stats().buffer_too_small, 2);
+    }
+
+    #[test]
+    fn nlp1_fleet_peers_wire_encode_decode_roundtrip_and_rejections() {
+        assert_eq!(LAN_FLEET_PEERS_WIRE_LEN, 48);
+        assert_eq!(UDP_DIAG_PEER_REPLY_FRAME_LEN, 90);
+        assert_eq!(LAN_FLEET_PEERS_MAGIC, *b"NLP1");
+        assert_eq!(LAN_FLEET_PEERS_VERSION, 1);
+        assert_eq!(LAN_FLEET_PEERS_FLAG_TRACKER_ENABLED, 1);
+
+        let summary = LanHealthFleetSummary {
+            total_peers: 7,
+            ready_peers: 3,
+            degraded_peers: 2,
+            faulted_peers: 1,
+            stale_peers: 1,
+            ptp_locked_peers: 4,
+            total_acd_conflicts: 0x0102_0304,
+            total_acl_denied: 0x0506_0708,
+            total_malformed_frames: 0x090A_0B0C,
+            max_abs_ptp_offset_us: 0x1122_3344_5566_7788,
+        };
+        let mut buf = [0u8; LAN_FLEET_PEERS_WIRE_LEN];
+
+        // Buffer too small rejected.
+        assert_eq!(
+            encode_lan_fleet_peers(
+                &summary,
+                0xAABB_CCDD,
+                true,
+                &mut buf[..LAN_FLEET_PEERS_WIRE_LEN - 1],
+            ),
+            Err(Status::BUFFER_TOO_SMALL)
+        );
+
+        // Round-trip with tracker_enabled == true and exact byte layout checks.
+        let n = encode_lan_fleet_peers(&summary, 0xAABB_CCDD, true, &mut buf).unwrap();
+        assert_eq!(n, LAN_FLEET_PEERS_WIRE_LEN);
+        assert_eq!(&buf[0..4], b"NLP1");
+        assert_eq!(buf[4], 1);
+        assert_eq!(buf[5], LAN_FLEET_PEERS_FLAG_TRACKER_ENABLED);
+        assert_eq!(&buf[6..8], &7u16.to_le_bytes());
+        assert_eq!(&buf[8..10], &3u16.to_le_bytes());
+        assert_eq!(&buf[10..12], &2u16.to_le_bytes());
+        assert_eq!(&buf[12..14], &1u16.to_le_bytes());
+        assert_eq!(&buf[14..16], &1u16.to_le_bytes());
+        assert_eq!(&buf[16..18], &4u16.to_le_bytes());
+        assert_eq!(&buf[18..20], &[0, 0]);
+        assert_eq!(&buf[20..24], &0x0102_0304u32.to_le_bytes());
+        assert_eq!(&buf[24..28], &0x0506_0708u32.to_le_bytes());
+        assert_eq!(&buf[28..32], &0x090A_0B0Cu32.to_le_bytes());
+        assert_eq!(&buf[32..40], &0x1122_3344_5566_7788u64.to_le_bytes());
+        assert_eq!(&buf[40..44], &0xAABB_CCDDu32.to_le_bytes());
+        assert_eq!(&buf[44..48], &crc32c(&buf[..44]).to_le_bytes());
+
+        let decoded = decode_lan_fleet_peers(&buf).unwrap();
+        assert_eq!(
+            decoded,
+            LanFleetPeersWire {
+                tracker_enabled: true,
+                now_ms: 0xAABB_CCDD,
+                summary,
+            }
+        );
+
+        // Round-trip with tracker_enabled == false and zeroed summary.
+        let zero_summary = LanHealthFleetSummary::zero();
+        let n_off = encode_lan_fleet_peers(&zero_summary, 42, false, &mut buf).unwrap();
+        assert_eq!(n_off, LAN_FLEET_PEERS_WIRE_LEN);
+        assert_eq!(buf[5], 0);
+        let decoded_off = decode_lan_fleet_peers(&buf).unwrap();
+        assert_eq!(
+            decoded_off,
+            LanFleetPeersWire {
+                tracker_enabled: false,
+                now_ms: 42,
+                summary: zero_summary,
+            }
+        );
+
+        // Re-encode valid payload to test every fail-closed rejection path.
+        let _ = encode_lan_fleet_peers(&summary, 9_000, true, &mut buf).unwrap();
+
+        // 1. Bad lengths (short and long).
+        assert_eq!(
+            decode_lan_fleet_peers(&buf[..LAN_FLEET_PEERS_WIRE_LEN - 1]),
+            Err(Status::INVALID_ARGUMENT)
+        );
+        let mut long_buf = [0u8; LAN_FLEET_PEERS_WIRE_LEN + 1];
+        long_buf[..LAN_FLEET_PEERS_WIRE_LEN].copy_from_slice(&buf);
+        assert_eq!(
+            decode_lan_fleet_peers(&long_buf),
+            Err(Status::INVALID_ARGUMENT)
+        );
+
+        // 2. Bad magic (even with recomputed CRC).
+        let mut bad_magic = buf;
+        bad_magic[3] = b'2';
+        let crc = crc32c(&bad_magic[..44]).to_le_bytes();
+        bad_magic[44..48].copy_from_slice(&crc);
+        assert_eq!(
+            decode_lan_fleet_peers(&bad_magic),
+            Err(Status::INVALID_ARGUMENT)
+        );
+
+        // 3. Bad version (even with recomputed CRC).
+        let mut bad_ver = buf;
+        bad_ver[4] = 2;
+        let crc = crc32c(&bad_ver[..44]).to_le_bytes();
+        bad_ver[44..48].copy_from_slice(&crc);
+        assert_eq!(
+            decode_lan_fleet_peers(&bad_ver),
+            Err(Status::INVALID_ARGUMENT)
+        );
+
+        // 4. Non-zero reserved flag bits (even with recomputed CRC).
+        for flag_bit in [0x02u8, 0x80u8, 0xFFu8] {
+            let mut bad_flags = buf;
+            bad_flags[5] |= flag_bit;
+            let crc = crc32c(&bad_flags[..44]).to_le_bytes();
+            bad_flags[44..48].copy_from_slice(&crc);
+            assert_eq!(
+                decode_lan_fleet_peers(&bad_flags),
+                Err(Status::INVALID_ARGUMENT)
+            );
+        }
+
+        // 5. Non-zero reserved bytes [18..20] (even with recomputed CRC).
+        for idx in [18usize, 19usize] {
+            let mut bad_res = buf;
+            bad_res[idx] = 1;
+            let crc = crc32c(&bad_res[..44]).to_le_bytes();
+            bad_res[44..48].copy_from_slice(&crc);
+            assert_eq!(
+                decode_lan_fleet_peers(&bad_res),
+                Err(Status::INVALID_ARGUMENT)
+            );
+        }
+
+        // 6. CRC-32C mismatch (bit flip in body and in CRC).
+        let mut bad_body_crc = buf;
+        bad_body_crc[32] ^= 0x01;
+        assert_eq!(
+            decode_lan_fleet_peers(&bad_body_crc),
+            Err(Status::INVALID_ARGUMENT)
+        );
+        let mut bad_tail_crc = buf;
+        bad_tail_crc[47] ^= 0x80;
+        assert_eq!(
+            decode_lan_fleet_peers(&bad_tail_crc),
+            Err(Status::INVALID_ARGUMENT)
+        );
+    }
+
+    #[test]
+    fn peer_unicast_broadcast_none_and_buffer_too_small() {
+        let mut resp = UdpDiagResponder::with_default_port();
+        let snap = sample_health();
+        let fleet = LanHealthFleetSummary {
+            total_peers: 4,
+            ready_peers: 1,
+            degraded_peers: 1,
+            faulted_peers: 1,
+            stale_peers: 1,
+            ptp_locked_peers: 2,
+            total_acd_conflicts: 3,
+            total_acl_denied: 5,
+            total_malformed_frames: 7,
+            max_abs_ptp_offset_us: 9_876_543_210,
+        };
+        let mut req = [0u8; 128];
+        let mut out = [0u8; 256];
+
+        // 1. Unicast PEER with Some(&fleet) -> PeerReply(90), tracker_enabled == true.
+        let unicast_len = build_req(
+            PEER_MAC,
+            LOCAL_MAC,
+            PEER_IP,
+            LOCAL_IP,
+            45_001,
+            DEFAULT_UDP_DIAG_PORT,
+            &UDP_DIAG_CMD_PEER,
+            &mut req,
+        );
+        assert!(resp.is_candidate_frame(&req[..unicast_len]));
+        let ev = resp
+            .handle_ethernet_frame_with_peers(
+                &req[..unicast_len],
+                LOCAL_MAC,
+                LOCAL_IP,
+                55_555,
+                &snap,
+                Some(&fleet),
+                &mut out,
+            )
+            .unwrap();
+        assert_eq!(ev, UdpDiagRxEvent::PeerReply(UDP_DIAG_PEER_REPLY_FRAME_LEN));
+        let parsed = parse_eth_ipv4_udp(&out[..UDP_DIAG_PEER_REPLY_FRAME_LEN]).unwrap();
+        assert_eq!(parsed.eth.src_mac, LOCAL_MAC);
+        assert_eq!(parsed.eth.dst_mac, PEER_MAC);
+        assert_eq!(parsed.ipv4.src_ip, LOCAL_IP);
+        assert_eq!(parsed.ipv4.dst_ip, PEER_IP);
+        assert_eq!(parsed.ipv4.identification, 0);
+        assert_eq!(parsed.udp.src_port, DEFAULT_UDP_DIAG_PORT);
+        assert_eq!(parsed.udp.dst_port, 45_001);
+        assert_eq!(parsed.payload.len(), LAN_FLEET_PEERS_WIRE_LEN);
+        let decoded = decode_lan_fleet_peers(parsed.payload).unwrap();
+        assert_eq!(
+            decoded,
+            LanFleetPeersWire {
+                tracker_enabled: true,
+                now_ms: 55_555,
+                summary: fleet,
+            }
+        );
+
+        // 2. Broadcast PEER with fleet = None -> PeerReply(90), tracker_enabled == false, zeroed summary.
+        let bcast_len = build_req(
+            PEER_MAC,
+            MacAddr::BROADCAST,
+            PEER_IP,
+            Ipv4Addr::BROADCAST,
+            45_002,
+            DEFAULT_UDP_DIAG_PORT,
+            &UDP_DIAG_CMD_PEER,
+            &mut req,
+        );
+        let ev = resp
+            .handle_ethernet_frame_with_peers(
+                &req[..bcast_len],
+                LOCAL_MAC,
+                LOCAL_IP,
+                66_666,
+                &snap,
+                None,
+                &mut out,
+            )
+            .unwrap();
+        assert_eq!(ev, UdpDiagRxEvent::PeerReply(UDP_DIAG_PEER_REPLY_FRAME_LEN));
+        let parsed_bcast = parse_eth_ipv4_udp(&out[..UDP_DIAG_PEER_REPLY_FRAME_LEN]).unwrap();
+        assert_eq!(parsed_bcast.eth.dst_mac, PEER_MAC);
+        assert_eq!(parsed_bcast.ipv4.dst_ip, PEER_IP);
+        assert_eq!(parsed_bcast.ipv4.identification, 1);
+        assert_eq!(parsed_bcast.udp.dst_port, 45_002);
+        let decoded_none = decode_lan_fleet_peers(parsed_bcast.payload).unwrap();
+        assert_eq!(
+            decoded_none,
+            LanFleetPeersWire {
+                tracker_enabled: false,
+                now_ms: 66_666,
+                summary: LanHealthFleetSummary::zero(),
+            }
+        );
+
+        // 3. Backwards-compatible handle_ethernet_frame delegates with health.captured_ms and None.
+        let ev_compat = resp
+            .handle_ethernet_frame(&req[..bcast_len], LOCAL_MAC, LOCAL_IP, &snap, &mut out)
+            .unwrap();
+        assert_eq!(
+            ev_compat,
+            UdpDiagRxEvent::PeerReply(UDP_DIAG_PEER_REPLY_FRAME_LEN)
+        );
+        let parsed_compat = parse_eth_ipv4_udp(&out[..UDP_DIAG_PEER_REPLY_FRAME_LEN]).unwrap();
+        assert_eq!(parsed_compat.ipv4.identification, 2);
+        let decoded_compat = decode_lan_fleet_peers(parsed_compat.payload).unwrap();
+        assert_eq!(
+            decoded_compat,
+            LanFleetPeersWire {
+                tracker_enabled: false,
+                now_ms: snap.captured_ms as u32,
+                summary: LanHealthFleetSummary::zero(),
+            }
+        );
+
+        // 4. BUFFER_TOO_SMALL increments buffer_too_small without advancing peer_replies_sent or ip_id.
+        let mut small = [0u8; UDP_DIAG_PEER_REPLY_FRAME_LEN - 1];
+        assert_eq!(
+            resp.handle_ethernet_frame_with_peers(
+                &req[..bcast_len],
+                LOCAL_MAC,
+                LOCAL_IP,
+                77_777,
+                &snap,
+                Some(&fleet),
+                &mut small,
+            ),
+            Err(Status::BUFFER_TOO_SMALL)
+        );
+        assert_eq!(resp.stats().peer_replies_sent, 3);
+        assert_eq!(resp.stats().buffer_too_small, 1);
+
+        // Also mix in PING and HLTH to verify total_replies_sent() sums all three counters.
+        let ping_len = build_req(
+            PEER_MAC,
+            LOCAL_MAC,
+            PEER_IP,
+            LOCAL_IP,
+            45_003,
+            DEFAULT_UDP_DIAG_PORT,
+            &UDP_DIAG_CMD_PING,
+            &mut req,
+        );
+        assert_eq!(
+            resp.handle_ethernet_frame_with_peers(
+                &req[..ping_len],
+                LOCAL_MAC,
+                LOCAL_IP,
+                77_778,
+                &snap,
+                Some(&fleet),
+                &mut out,
+            ),
+            Ok(UdpDiagRxEvent::PingReply(UDP_DIAG_PING_REPLY_FRAME_LEN))
+        );
+        // Verify ip_id continued at 3 (not skipped by the failed BUFFER_TOO_SMALL call).
+        let parsed_ping = parse_eth_ipv4_udp(&out[..UDP_DIAG_PING_REPLY_FRAME_LEN]).unwrap();
+        assert_eq!(parsed_ping.ipv4.identification, 3);
+
+        let hlth_len = build_req(
+            PEER_MAC,
+            LOCAL_MAC,
+            PEER_IP,
+            LOCAL_IP,
+            45_004,
+            DEFAULT_UDP_DIAG_PORT,
+            &UDP_DIAG_CMD_HEALTH,
+            &mut req,
+        );
+        assert_eq!(
+            resp.handle_ethernet_frame_with_peers(
+                &req[..hlth_len],
+                LOCAL_MAC,
+                LOCAL_IP,
+                77_779,
+                &snap,
+                Some(&fleet),
+                &mut out,
+            ),
+            Ok(UdpDiagRxEvent::HealthReply(UDP_DIAG_HEALTH_REPLY_FRAME_LEN))
+        );
+        assert_eq!(resp.stats().ping_replies_sent, 1);
+        assert_eq!(resp.stats().health_replies_sent, 1);
+        assert_eq!(resp.stats().peer_replies_sent, 3);
+        assert_eq!(resp.stats().total_replies_sent(), 5);
     }
 }
