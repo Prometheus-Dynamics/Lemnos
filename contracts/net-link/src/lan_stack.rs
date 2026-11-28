@@ -40,8 +40,8 @@ use crate::responder::ResponderAction;
 use crate::sntp_client::SntpClockSample;
 use crate::udp_beacon::{BeaconRxStats, BeaconTxStats, UdpBroadcastBeacon, UdpBroadcastBeaconRx};
 use crate::udp_diag::{
-    LanLldpSummarySnapshot, LanStackCountersSnapshot, LanTimeSyncSummarySnapshot, UdpDiagContext,
-    UdpDiagResponder, UdpDiagRxEvent, UdpDiagStats,
+    LanLldpSummarySnapshot, LanMdnsSummarySnapshot, LanStackCountersSnapshot,
+    LanTimeSyncSummarySnapshot, UdpDiagContext, UdpDiagResponder, UdpDiagRxEvent, UdpDiagStats,
 };
 use crate::wol::{ETHERTYPE_WOL, WolDetector, WolStats, WolTransport};
 use crate::{Ipv4Addr, LinkTransport, MacAddr, NetLinkSnapshot};
@@ -738,14 +738,16 @@ impl<'a, const MAX_PEERS: usize, const MAX_ARP: usize> LanServiceStack<'a, MAX_P
             let counters = self.stack_counters_snapshot(now_ms);
             let lldp_sum = self.lldp_summary_snapshot(now_ms);
             let time_sync = self.time_sync_summary_snapshot(now_ms);
+            let mdns_sum = self.mdns_summary_snapshot(now_ms);
             let local_mac = self.auto_ip.mac();
-            let ctx = UdpDiagContext {
-                health: &health,
-                fleet: fleet.as_ref(),
-                counters: Some(&counters),
-                lldp: Some(&lldp_sum),
-                time_sync: Some(&time_sync),
-            };
+            let mut ctx = UdpDiagContext::new(&health)
+                .with_counters(&counters)
+                .with_lldp(&lldp_sum)
+                .with_time_sync(&time_sync)
+                .with_mdns(&mdns_sum);
+            if let Some(f) = fleet.as_ref() {
+                ctx = ctx.with_fleet(f);
+            }
             if let Some(diag) = self.udp_diag.as_mut() {
                 match diag.handle_ethernet_frame_with_diag_context(
                     frame,
@@ -761,7 +763,8 @@ impl<'a, const MAX_PEERS: usize, const MAX_ARP: usize> LanServiceStack<'a, MAX_P
                         | UdpDiagRxEvent::PeerReply(len)
                         | UdpDiagRxEvent::StatReply(len)
                         | UdpDiagRxEvent::LldpReply(len)
-                        | UdpDiagRxEvent::TimeReply(len),
+                        | UdpDiagRxEvent::TimeReply(len)
+                        | UdpDiagRxEvent::MdnsReply(len),
                     ) => {
                         return LanStackAction::SendFrame(len);
                     }
@@ -1289,6 +1292,12 @@ impl<'a, const MAX_PEERS: usize, const MAX_ARP: usize> LanServiceStack<'a, MAX_P
             self.auto_ip.responder_stats().sntp_replies_sent,
             now_ms as u32,
         )
+    }
+
+    /// Captures a deterministic [`LanMdnsSummarySnapshot`] from the embedded mDNS peer cache at
+    /// `now_ms`.
+    pub fn mdns_summary_snapshot(&self, now_ms: u64) -> LanMdnsSummarySnapshot {
+        LanMdnsSummarySnapshot::from_cache(self.discovery.peers(), now_ms)
     }
 
     /// Captures [`Self::health_snapshot`] at `now_ms`, encodes the 64-byte `"NLH1"` health beacon
@@ -6086,5 +6095,191 @@ mod tests {
         let disabled = stack.time_sync_summary_snapshot(11_100);
         assert!(!disabled.ptp_enabled);
         assert_eq!(disabled.ptp_state, PtpSyncState::Disabled);
+    }
+
+    #[test]
+    fn lan_service_stack_udp_diag_mdns_and_acl_gate() {
+        use crate::frame::{UdpFrameParams, build_eth_ipv4_udp, multicast_mac_for_ipv4};
+        use crate::mdns::{MDNS_MULTICAST_IPV4, MDNS_PORT, build_mdns_announcement};
+        use crate::udp_diag::{
+            DEFAULT_UDP_DIAG_PORT, LAN_MDNS_SUMMARY_MAGIC, LAN_MDNS_SUMMARY_WIRE_LEN,
+            UDP_DIAG_CMD_MDNS, UDP_DIAG_MDNS_REPLY_FRAME_LEN, decode_lan_mdns_summary,
+        };
+
+        let svc = MdnsServiceConfig::new("node-diag-mdns", "_http._tcp", 80, Ipv4Addr::UNSPECIFIED)
+            .with_ttl(60);
+        let mut stack: LanServiceStack<'_, 4, 8> =
+            LanServiceStack::new(DEV_MAC, svc).with_udp_diag(UdpDiagResponder::with_default_port());
+
+        let server_cfg = server_offer_cfg(3_600);
+        let mut tx_buf = [0u8; 512];
+        let mut rx_buf = [0u8; 512];
+        let mut mdns_pkt = [0u8; 512];
+
+        let disc_len = stack.on_link_change(true, 1_000, &mut tx_buf).unwrap();
+        complete_dhcp_handshake(&mut stack, &server_cfg, 1_020, &tx_buf[..disc_len]);
+
+        // 1. Query MDNS before any peers are learned -> empty discovery summary.
+        let mdns_req_params = UdpFrameParams::new(
+            PEER_MAC,
+            DEV_MAC,
+            PEER_IP,
+            OFFERED_IP,
+            49_601,
+            DEFAULT_UDP_DIAG_PORT,
+        );
+        let req_len =
+            build_eth_ipv4_udp(&mdns_req_params, &UDP_DIAG_CMD_MDNS, &mut rx_buf).unwrap();
+        assert_eq!(
+            stack.handle_ethernet_frame(&rx_buf[..req_len], 1_100, 0, &mut tx_buf),
+            LanStackAction::SendFrame(UDP_DIAG_MDNS_REPLY_FRAME_LEN)
+        );
+        let parsed = parse_eth_ipv4_udp(&tx_buf[..UDP_DIAG_MDNS_REPLY_FRAME_LEN]).unwrap();
+        assert_eq!(parsed.payload.len(), LAN_MDNS_SUMMARY_WIRE_LEN);
+        assert_eq!(&parsed.payload[..4], &LAN_MDNS_SUMMARY_MAGIC);
+        let decoded = decode_lan_mdns_summary(parsed.payload).unwrap();
+        assert_eq!(decoded, stack.mdns_summary_snapshot(1_100));
+        assert!(decoded.discovery_enabled);
+        assert!(!decoded.has_latest);
+        assert_eq!(decoded.active_peers, 0);
+        assert_eq!(decoded.stale_peers, 0);
+        assert_eq!(decoded.expired_peers, 0);
+        assert_eq!(decoded.capacity, 4);
+        assert_eq!(decoded.service_type_str(), "_http._tcp");
+
+        // 2. Ingest three mDNS peer announcements over Ethernet II frames.
+        let mdns_mcast_mac = multicast_mac_for_ipv4(MDNS_MULTICAST_IPV4).unwrap();
+        let peer_a_ip = Ipv4Addr::new(192, 168, 50, 101);
+        let peer_b_ip = Ipv4Addr::new(192, 168, 50, 102);
+        let peer_c_ip = Ipv4Addr::new(192, 168, 50, 103);
+
+        // Peer A: ttl=120s at t=2_000 -> stale at t=96_000 (26s left <= 30s).
+        let cfg_a =
+            MdnsServiceConfig::new("peer-stale", "_http._tcp", 8080, peer_a_ip).with_ttl(120);
+        let pkt_a_len = build_mdns_announcement(&cfg_a, &mut mdns_pkt).unwrap();
+        let frame_a_len = build_eth_ipv4_udp(
+            &UdpFrameParams::new(
+                PEER_MAC,
+                mdns_mcast_mac,
+                peer_a_ip,
+                MDNS_MULTICAST_IPV4,
+                MDNS_PORT,
+                MDNS_PORT,
+            ),
+            &mdns_pkt[..pkt_a_len],
+            &mut rx_buf,
+        )
+        .unwrap();
+        assert_eq!(
+            stack.handle_ethernet_frame(&rx_buf[..frame_a_len], 2_000, 0, &mut tx_buf),
+            LanStackAction::None
+        );
+
+        // Peer B: ttl=20s at t=3_000 -> expired at t=96_000.
+        let cfg_b =
+            MdnsServiceConfig::new("peer-expired", "_http._tcp", 8081, peer_b_ip).with_ttl(20);
+        let pkt_b_len = build_mdns_announcement(&cfg_b, &mut mdns_pkt).unwrap();
+        let frame_b_len = build_eth_ipv4_udp(
+            &UdpFrameParams::new(
+                PEER_MAC,
+                mdns_mcast_mac,
+                peer_b_ip,
+                MDNS_MULTICAST_IPV4,
+                MDNS_PORT,
+                MDNS_PORT,
+            ),
+            &mdns_pkt[..pkt_b_len],
+            &mut rx_buf,
+        )
+        .unwrap();
+        assert_eq!(
+            stack.handle_ethernet_frame(&rx_buf[..frame_b_len], 3_000, 0, &mut tx_buf),
+            LanStackAction::None
+        );
+
+        // Peer C: ttl=200s at t=6_000 -> latest active & fresh at t=96_000 (110s left).
+        let cfg_c =
+            MdnsServiceConfig::new("peer-fresh", "_http._tcp", 8443, peer_c_ip).with_ttl(200);
+        let pkt_c_len = build_mdns_announcement(&cfg_c, &mut mdns_pkt).unwrap();
+        let frame_c_len = build_eth_ipv4_udp(
+            &UdpFrameParams::new(
+                PEER_MAC,
+                mdns_mcast_mac,
+                peer_c_ip,
+                MDNS_MULTICAST_IPV4,
+                MDNS_PORT,
+                MDNS_PORT,
+            ),
+            &mdns_pkt[..pkt_c_len],
+            &mut rx_buf,
+        )
+        .unwrap();
+        assert_eq!(
+            stack.handle_ethernet_frame(&rx_buf[..frame_c_len], 6_000, 0, &mut tx_buf),
+            LanStackAction::None
+        );
+
+        // 3. Query MDNS at t=96_000 -> 2 active, 1 stale, 1 expired, latest = peer-fresh.
+        let req_len =
+            build_eth_ipv4_udp(&mdns_req_params, &UDP_DIAG_CMD_MDNS, &mut rx_buf).unwrap();
+        assert_eq!(
+            stack.handle_ethernet_frame(&rx_buf[..req_len], 96_000, 0, &mut tx_buf),
+            LanStackAction::SendFrame(UDP_DIAG_MDNS_REPLY_FRAME_LEN)
+        );
+        let parsed_live = parse_eth_ipv4_udp(&tx_buf[..UDP_DIAG_MDNS_REPLY_FRAME_LEN]).unwrap();
+        let decoded_live = decode_lan_mdns_summary(parsed_live.payload).unwrap();
+        assert_eq!(decoded_live, stack.mdns_summary_snapshot(96_000));
+        assert!(decoded_live.discovery_enabled);
+        assert!(decoded_live.has_latest);
+        assert_eq!(decoded_live.now_ms, 96_000);
+        assert_eq!(decoded_live.active_peers, 2);
+        assert_eq!(decoded_live.stale_peers, 1);
+        assert_eq!(decoded_live.expired_peers, 1);
+        assert_eq!(decoded_live.capacity, 4);
+        assert_eq!(decoded_live.latest_hostname_str(), "peer-fresh");
+        assert_eq!(decoded_live.latest_ipv4, peer_c_ip);
+        assert_eq!(decoded_live.latest_port, 8443);
+        assert_eq!(decoded_live.latest_ttl_secs, 200);
+        assert_eq!(decoded_live.latest_remaining_ttl_secs, 110);
+        assert_eq!(decoded_live.latest_last_seen_ms, 6_000);
+
+        // 4. Fail-closed ACL blocks external MDNS probes while allowing LAN MDNS probes.
+        let mut acl = NetAclFilter::lan_only();
+        acl.allow_udp_port(DEFAULT_UDP_DIAG_PORT).unwrap();
+        stack.set_acl(Some(acl));
+
+        let ext_params = UdpFrameParams::new(
+            PEER_MAC,
+            DEV_MAC,
+            Ipv4Addr::new(198, 51, 100, 42),
+            OFFERED_IP,
+            49_602,
+            DEFAULT_UDP_DIAG_PORT,
+        );
+        let ext_len = build_eth_ipv4_udp(&ext_params, &UDP_DIAG_CMD_MDNS, &mut rx_buf).unwrap();
+        assert_eq!(
+            stack.handle_ethernet_frame(&rx_buf[..ext_len], 96_100, 0, &mut tx_buf),
+            LanStackAction::None
+        );
+        assert_eq!(stack.acl_stats().total_denied(), 1);
+        assert_eq!(stack.udp_diag_stats().mdns_replies_sent, 2);
+
+        let lan_len =
+            build_eth_ipv4_udp(&mdns_req_params, &UDP_DIAG_CMD_MDNS, &mut rx_buf).unwrap();
+        assert_eq!(
+            stack.handle_ethernet_frame(&rx_buf[..lan_len], 96_200, 0, &mut tx_buf),
+            LanStackAction::SendFrame(UDP_DIAG_MDNS_REPLY_FRAME_LEN)
+        );
+        assert_eq!(stack.udp_diag_stats().mdns_replies_sent, 3);
+        assert_eq!(stack.udp_diag_stats().total_replies_sent(), 3);
+
+        // 5. Link down clears discovery peers in mdns_summary_snapshot.
+        stack.set_link_up(false, 97_000);
+        let down_snap = stack.mdns_summary_snapshot(97_000);
+        assert!(down_snap.discovery_enabled);
+        assert!(!down_snap.has_latest);
+        assert_eq!(down_snap.active_peers, 0);
+        assert_eq!(down_snap.stale_peers, 0);
+        assert_eq!(down_snap.expired_peers, 0);
     }
 }

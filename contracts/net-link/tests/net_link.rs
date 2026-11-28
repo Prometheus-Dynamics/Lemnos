@@ -40,20 +40,23 @@ use lemnos_contract_net_link::{
     LAN_HEALTH_PEER_JSON_ENTRY_MAX_LEN, LAN_HEALTH_PEERS_JSON_HEADER_MAX_LEN,
     LAN_LLDP_SUMMARY_FLAG_HAS_LATEST, LAN_LLDP_SUMMARY_FLAG_HAS_MGMT_IPV4,
     LAN_LLDP_SUMMARY_FLAG_TABLE_ENABLED, LAN_LLDP_SUMMARY_ID_MAX_LEN, LAN_LLDP_SUMMARY_MAGIC,
-    LAN_LLDP_SUMMARY_VERSION, LAN_LLDP_SUMMARY_WIRE_LEN, LAN_STACK_COUNTERS_MAGIC,
-    LAN_STACK_COUNTERS_VERSION, LAN_STACK_COUNTERS_WIRE_LEN, LAN_SUBSYSTEM_ACD, LAN_SUBSYSTEM_ACL,
-    LAN_SUBSYSTEM_ARP, LAN_SUBSYSTEM_AUTO_IP, LAN_SUBSYSTEM_BEACON_RX, LAN_SUBSYSTEM_BEACON_TX,
-    LAN_SUBSYSTEM_HEALTH_PEERS, LAN_SUBSYSTEM_ICMP, LAN_SUBSYSTEM_IGMP, LAN_SUBSYSTEM_LLDP_RX,
-    LAN_SUBSYSTEM_LLDP_TX, LAN_SUBSYSTEM_MDNS, LAN_SUBSYSTEM_PTP, LAN_SUBSYSTEM_SNTP,
-    LAN_SUBSYSTEM_UDP_DIAG, LAN_SUBSYSTEM_WOL, LAN_TIME_SYNC_FLAG_PTP_ENABLED,
-    LAN_TIME_SYNC_FLAG_PTP_HAS_SAMPLE, LAN_TIME_SYNC_FLAG_PTP_LOCKED,
-    LAN_TIME_SYNC_FLAG_PTP_TRANSPORT_UDP, LAN_TIME_SYNC_FLAG_SNTP_SERVER_ENABLED,
-    LAN_TIME_SYNC_FLAG_SNTP_SYNCED, LAN_TIME_SYNC_SUMMARY_MAGIC, LAN_TIME_SYNC_SUMMARY_VERSION,
-    LAN_TIME_SYNC_SUMMARY_WIRE_LEN, LLDP_CHASSIS_SUBTYPE_MAC, LLDP_MAX_STR_LEN, LLDP_MIN_FRAME_LEN,
-    LLDP_NEAREST_BRIDGE_MAC, LLDP_PORT_SUBTYPE_IF_NAME, LanDiscoveryService, LanFleetPeersWire,
-    LanHealthBeacon, LanHealthFleetSummary, LanHealthPeerEntry, LanHealthPeerTable,
-    LanHealthPeerTableStats, LanHealthPeerUpdate, LanHealthSnapshot, LanHealthVerdict,
-    LanLldpSummarySnapshot, LanServiceStack, LanStackAction, LanStackCountersSnapshot,
+    LAN_LLDP_SUMMARY_VERSION, LAN_LLDP_SUMMARY_WIRE_LEN, LAN_MDNS_SUMMARY_FLAG_DISCOVERY_ENABLED,
+    LAN_MDNS_SUMMARY_FLAG_HAS_LATEST, LAN_MDNS_SUMMARY_HOST_MAX_LEN, LAN_MDNS_SUMMARY_MAGIC,
+    LAN_MDNS_SUMMARY_SERVICE_MAX_LEN, LAN_MDNS_SUMMARY_VERSION, LAN_MDNS_SUMMARY_WIRE_LEN,
+    LAN_STACK_COUNTERS_MAGIC, LAN_STACK_COUNTERS_VERSION, LAN_STACK_COUNTERS_WIRE_LEN,
+    LAN_SUBSYSTEM_ACD, LAN_SUBSYSTEM_ACL, LAN_SUBSYSTEM_ARP, LAN_SUBSYSTEM_AUTO_IP,
+    LAN_SUBSYSTEM_BEACON_RX, LAN_SUBSYSTEM_BEACON_TX, LAN_SUBSYSTEM_HEALTH_PEERS,
+    LAN_SUBSYSTEM_ICMP, LAN_SUBSYSTEM_IGMP, LAN_SUBSYSTEM_LLDP_RX, LAN_SUBSYSTEM_LLDP_TX,
+    LAN_SUBSYSTEM_MDNS, LAN_SUBSYSTEM_PTP, LAN_SUBSYSTEM_SNTP, LAN_SUBSYSTEM_UDP_DIAG,
+    LAN_SUBSYSTEM_WOL, LAN_TIME_SYNC_FLAG_PTP_ENABLED, LAN_TIME_SYNC_FLAG_PTP_HAS_SAMPLE,
+    LAN_TIME_SYNC_FLAG_PTP_LOCKED, LAN_TIME_SYNC_FLAG_PTP_TRANSPORT_UDP,
+    LAN_TIME_SYNC_FLAG_SNTP_SERVER_ENABLED, LAN_TIME_SYNC_FLAG_SNTP_SYNCED,
+    LAN_TIME_SYNC_SUMMARY_MAGIC, LAN_TIME_SYNC_SUMMARY_VERSION, LAN_TIME_SYNC_SUMMARY_WIRE_LEN,
+    LLDP_CHASSIS_SUBTYPE_MAC, LLDP_MAX_STR_LEN, LLDP_MIN_FRAME_LEN, LLDP_NEAREST_BRIDGE_MAC,
+    LLDP_PORT_SUBTYPE_IF_NAME, LanDiscoveryService, LanFleetPeersWire, LanHealthBeacon,
+    LanHealthFleetSummary, LanHealthPeerEntry, LanHealthPeerTable, LanHealthPeerTableStats,
+    LanHealthPeerUpdate, LanHealthSnapshot, LanHealthVerdict, LanLldpSummarySnapshot,
+    LanMdnsSummarySnapshot, LanServiceStack, LanStackAction, LanStackCountersSnapshot,
     LanTimeSyncSummarySnapshot, LinkFlapStats, LinkLocalFallback, LinkLocalState,
     LinkLocalStateMachine, LinkState, LinkTransport, LldpAdvertiser, LldpNeighbor,
     LldpNeighborEvent, LldpNeighborStats, LldpNeighborTable, LldpStats,
@@ -79,26 +82,27 @@ use lemnos_contract_net_link::{
     TELEMETRY_SEQ_HEADER_LEN, TELEMETRY_SEQ_VERSION, TELEMETRY_UDP_MAX_FRAME_LEN,
     TELEMETRY_UDP_MAX_PAYLOAD_LEN, TelemetryRateLimiter, TelemetryRxPacket, TelemetryRxStats,
     TelemetrySeqOrder, TelemetryStreamState, UDP_DIAG_CMD_HEALTH, UDP_DIAG_CMD_LLDP,
-    UDP_DIAG_CMD_PEER, UDP_DIAG_CMD_PING, UDP_DIAG_CMD_STAT, UDP_DIAG_CMD_TIME,
-    UDP_DIAG_HEALTH_REPLY_FRAME_LEN, UDP_DIAG_LLDP_REPLY_FRAME_LEN, UDP_DIAG_PEER_REPLY_FRAME_LEN,
-    UDP_DIAG_PING_REPLY_FRAME_LEN, UDP_DIAG_REPLY_PONG, UDP_DIAG_STAT_REPLY_FRAME_LEN,
-    UDP_DIAG_TIME_REPLY_FRAME_LEN, UdpBroadcastBeacon, UdpBroadcastBeaconRx, UdpDiagContext,
-    UdpDiagResponder, UdpDiagRxEvent, UdpDiagStats, UdpFrameParams, UdpSyslogEmitter,
-    UdpTelemetryEmitter, UdpTelemetryHeader, UdpTelemetryReceiver, UdpTelemetrySeq,
-    UdpTelemetryStats, UsbNcmAutoLink, UsbNcmIdentity, WOL_ALT_UDP_PORT, WOL_L2_FRAME_LEN,
-    WOL_L2_MAX_FRAME_LEN, WOL_MAC_REPETITIONS, WOL_MAGIC_LEN, WOL_SECUREON_LEN_4,
-    WOL_SECUREON_LEN_6, WOL_SYNC_LEN, WOL_UDP_FRAME_LEN, WOL_UDP_MAX_FRAME_LEN, WOL_UDP_PORT,
-    WolDetector, WolMagicPacket, WolPassword, WolStats, WolTransport, build_a_query_frame,
-    build_acd_announcement_frame, build_acd_probe_frame, build_arp_request_frame,
-    build_eth_arp_frame, build_eth_ipv4_packet, build_eth_ipv4_udp, build_igmpv2_leave_frame,
-    build_igmpv2_query_frame, build_igmpv2_report_frame, build_lldp_frame, build_mdns_announcement,
-    build_mdns_goodbye, build_mdns_ptr_query, build_ptp_l2_frame, build_ptp_udp_frame,
-    build_syslog_frame, build_syslog_frame_with_format, build_udp_beacon_frame,
-    build_udp_datagram_frame, build_udp_datagram_frame_with_id, build_wol_l2_frame,
-    build_wol_magic_payload, build_wol_udp_frame, crc32c, crc32c_update, decode_lan_fleet_peers,
-    decode_lan_health_beacon, decode_lan_lldp_summary, decode_lan_stack_counters,
-    decode_lan_time_sync_summary, encode_lan_fleet_peers, encode_lan_health_beacon,
-    encode_lan_lldp_summary, encode_lan_stack_counters, encode_lan_time_sync_summary,
+    UDP_DIAG_CMD_MDNS, UDP_DIAG_CMD_PEER, UDP_DIAG_CMD_PING, UDP_DIAG_CMD_STAT, UDP_DIAG_CMD_TIME,
+    UDP_DIAG_HEALTH_REPLY_FRAME_LEN, UDP_DIAG_LLDP_REPLY_FRAME_LEN, UDP_DIAG_MDNS_REPLY_FRAME_LEN,
+    UDP_DIAG_PEER_REPLY_FRAME_LEN, UDP_DIAG_PING_REPLY_FRAME_LEN, UDP_DIAG_REPLY_PONG,
+    UDP_DIAG_STAT_REPLY_FRAME_LEN, UDP_DIAG_TIME_REPLY_FRAME_LEN, UdpBroadcastBeacon,
+    UdpBroadcastBeaconRx, UdpDiagContext, UdpDiagResponder, UdpDiagRxEvent, UdpDiagStats,
+    UdpFrameParams, UdpSyslogEmitter, UdpTelemetryEmitter, UdpTelemetryHeader,
+    UdpTelemetryReceiver, UdpTelemetrySeq, UdpTelemetryStats, UsbNcmAutoLink, UsbNcmIdentity,
+    WOL_ALT_UDP_PORT, WOL_L2_FRAME_LEN, WOL_L2_MAX_FRAME_LEN, WOL_MAC_REPETITIONS, WOL_MAGIC_LEN,
+    WOL_SECUREON_LEN_4, WOL_SECUREON_LEN_6, WOL_SYNC_LEN, WOL_UDP_FRAME_LEN, WOL_UDP_MAX_FRAME_LEN,
+    WOL_UDP_PORT, WolDetector, WolMagicPacket, WolPassword, WolStats, WolTransport,
+    build_a_query_frame, build_acd_announcement_frame, build_acd_probe_frame,
+    build_arp_request_frame, build_eth_arp_frame, build_eth_ipv4_packet, build_eth_ipv4_udp,
+    build_igmpv2_leave_frame, build_igmpv2_query_frame, build_igmpv2_report_frame,
+    build_lldp_frame, build_mdns_announcement, build_mdns_goodbye, build_mdns_ptr_query,
+    build_ptp_l2_frame, build_ptp_udp_frame, build_syslog_frame, build_syslog_frame_with_format,
+    build_udp_beacon_frame, build_udp_datagram_frame, build_udp_datagram_frame_with_id,
+    build_wol_l2_frame, build_wol_magic_payload, build_wol_udp_frame, crc32c, crc32c_update,
+    decode_lan_fleet_peers, decode_lan_health_beacon, decode_lan_lldp_summary,
+    decode_lan_mdns_summary, decode_lan_stack_counters, decode_lan_time_sync_summary,
+    encode_lan_fleet_peers, encode_lan_health_beacon, encode_lan_lldp_summary,
+    encode_lan_mdns_summary, encode_lan_stack_counters, encode_lan_time_sync_summary,
     encode_syslog_payload, handle_arp_for_ipv4, handle_dhcpv4_request, handle_icmpv4_echo_request,
     handle_icmpv4_echo_request_in_place, handle_mdns_query, handle_sntp_client_request,
     internet_checksum, ipv4_multicast_mac, is_ipv4_link_local, is_ipv4_multicast,
@@ -8096,5 +8100,199 @@ fn steady_state_time_sync_summary_and_udp_diag_time_allocate_nothing() {
     assert_eq!(out.decoded_time.sntp_server_ip, server_ip);
     assert_eq!(out.decoded_time.sntp_last_sync_ms, 1_300);
     assert_eq!(out.stats.time_replies_sent, 1);
+    assert_eq!(out.stats.total_replies_sent(), 1);
+}
+
+#[test]
+fn steady_state_mdns_summary_and_udp_diag_mdns_allocate_nothing() {
+    struct Outcome {
+        direct_mdns_ev: UdpDiagRxEvent,
+        stack_mdns_action: LanStackAction,
+        wire_roundtrip: LanMdnsSummarySnapshot,
+        decoded_mdns: LanMdnsSummarySnapshot,
+        stats: UdpDiagStats,
+    }
+
+    let local_mac = MacAddr::new([0x02, 0x66, 0x77, 0x88, 0x99, 0x01]);
+    let peer_mac = MacAddr::new([0x02, 0x66, 0x77, 0x88, 0x99, 0x02]);
+    let server_mac = MacAddr::new([0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0x02]);
+    let server_ip = Ipv4Addr::new(192, 168, 94, 1);
+    let local_ip = Ipv4Addr::new(192, 168, 94, 10);
+    let peer_ip = Ipv4Addr::new(192, 168, 94, 20);
+    let stale_ip = Ipv4Addr::new(192, 168, 94, 21);
+    let fresh_ip = Ipv4Addr::new(192, 168, 94, 22);
+    let netmask = Ipv4Addr::new(255, 255, 255, 0);
+
+    let svc = MdnsServiceConfig::new("node-mdns-alloc", "_http._tcp", 80, Ipv4Addr::UNSPECIFIED)
+        .with_ttl(60);
+    let mut stack: LanServiceStack<'_, 4, 8> =
+        LanServiceStack::new(local_mac, svc).with_udp_diag(UdpDiagResponder::with_default_port());
+
+    // Bind DHCP outside the steady-state allocation measurement.
+    let server_cfg = Dhcpv4OfferConfig::new(server_ip, local_ip, netmask, Some(server_ip), 3_600);
+    let srv_params = UdpFrameParams::new(
+        server_mac,
+        MacAddr::BROADCAST,
+        server_ip,
+        Ipv4Addr::BROADCAST,
+        DHCPV4_SERVER_PORT,
+        DHCPV4_CLIENT_PORT,
+    );
+    let mut disc_frame = [0u8; 512];
+    let mut srv_frame = [0u8; 512];
+    let mut req_frame = [0u8; 512];
+    let mut tmp_out = [0u8; 512];
+    let mut dhcp_reply = [0u8; DHCPV4_MIN_REPLY_LEN];
+
+    let disc_len = stack.on_link_change(true, 1_000, &mut disc_frame).unwrap();
+    let parsed_disc = parse_eth_ipv4_udp(&disc_frame[..disc_len]).unwrap();
+    let offer = handle_dhcpv4_request(&server_cfg, parsed_disc.payload, &mut dhcp_reply).unwrap();
+    let offer_len =
+        build_eth_ipv4_udp(&srv_params, &dhcp_reply[..offer.reply_len], &mut srv_frame).unwrap();
+    let LanStackAction::SendFrame(req_len) =
+        stack.handle_ethernet_frame(&srv_frame[..offer_len], 1_010, 0, &mut req_frame)
+    else {
+        panic!("expected DHCPREQUEST frame");
+    };
+    let parsed_req = parse_eth_ipv4_udp(&req_frame[..req_len]).unwrap();
+    let ack = handle_dhcpv4_request(&server_cfg, parsed_req.payload, &mut dhcp_reply).unwrap();
+    let ack_len =
+        build_eth_ipv4_udp(&srv_params, &dhcp_reply[..ack.reply_len], &mut srv_frame).unwrap();
+    assert_eq!(
+        stack.handle_ethernet_frame(&srv_frame[..ack_len], 1_020, 0, &mut tmp_out),
+        LanStackAction::None
+    );
+
+    // Seed two mDNS peer announcements (one stale, one fresh at t=95_000) before measurement.
+    let mdns_mcast_mac = multicast_mac_for_ipv4(MDNS_MULTICAST_IPV4).unwrap();
+    let mut mdns_pkt = [0u8; 512];
+    let mut mdns_frame = [0u8; 512];
+
+    let cfg_stale = MdnsServiceConfig::new("cam-stale", "_http._tcp", 8080, stale_ip).with_ttl(120);
+    let pkt_len = build_mdns_announcement(&cfg_stale, &mut mdns_pkt).unwrap();
+    let frame_len = build_eth_ipv4_udp(
+        &UdpFrameParams::new(
+            peer_mac,
+            mdns_mcast_mac,
+            stale_ip,
+            MDNS_MULTICAST_IPV4,
+            MDNS_PORT,
+            MDNS_PORT,
+        ),
+        &mdns_pkt[..pkt_len],
+        &mut mdns_frame,
+    )
+    .unwrap();
+    assert_eq!(
+        stack.handle_ethernet_frame(&mdns_frame[..frame_len], 1_500, 0, &mut tmp_out),
+        LanStackAction::None
+    );
+
+    let cfg_fresh = MdnsServiceConfig::new("cam-fresh", "_http._tcp", 8443, fresh_ip).with_ttl(200);
+    let pkt_len = build_mdns_announcement(&cfg_fresh, &mut mdns_pkt).unwrap();
+    let frame_len = build_eth_ipv4_udp(
+        &UdpFrameParams::new(
+            peer_mac,
+            mdns_mcast_mac,
+            fresh_ip,
+            MDNS_MULTICAST_IPV4,
+            MDNS_PORT,
+            MDNS_PORT,
+        ),
+        &mdns_pkt[..pkt_len],
+        &mut mdns_frame,
+    )
+    .unwrap();
+    assert_eq!(
+        stack.handle_ethernet_frame(&mdns_frame[..frame_len], 5_000, 0, &mut tmp_out),
+        LanStackAction::None
+    );
+
+    let mut mdns_req = [0u8; 128];
+    let mdns_params = UdpFrameParams::new(
+        peer_mac,
+        local_mac,
+        peer_ip,
+        local_ip,
+        48_200,
+        DEFAULT_UDP_DIAG_PORT,
+    );
+    let mdns_len = build_eth_ipv4_udp(&mdns_params, &UDP_DIAG_CMD_MDNS, &mut mdns_req).unwrap();
+
+    let mut direct_diag = UdpDiagResponder::with_default_port();
+    let mut direct_out = [0u8; 256];
+    let mut stack_out = [0u8; 256];
+    let mut nlm1_buf = [0u8; LAN_MDNS_SUMMARY_WIRE_LEN];
+
+    let (res, allocs) = allocations(|| -> Result<Outcome> {
+        let health = stack.health_snapshot(95_000);
+        let mdns_snap = stack.mdns_summary_snapshot(95_000);
+
+        let n = encode_lan_mdns_summary(&mdns_snap, &mut nlm1_buf)?;
+        let wire_roundtrip = decode_lan_mdns_summary(&nlm1_buf[..n])?;
+
+        let ctx = UdpDiagContext::new(&health).with_mdns(&mdns_snap);
+        let direct_mdns_ev = direct_diag.handle_ethernet_frame_with_diag_context(
+            &mdns_req[..mdns_len],
+            local_mac,
+            local_ip,
+            95_000,
+            &ctx,
+            &mut direct_out,
+        )?;
+
+        let stack_mdns_action =
+            stack.handle_ethernet_frame(&mdns_req[..mdns_len], 95_000, 0, &mut stack_out);
+        let LanStackAction::SendFrame(reply_len) = stack_mdns_action else {
+            return Err(Status::INVALID_ARGUMENT);
+        };
+        let parsed = parse_eth_ipv4_udp(&stack_out[..reply_len])?;
+        let decoded_mdns = decode_lan_mdns_summary(parsed.payload)?;
+        let stats = stack.udp_diag_stats();
+
+        Ok(Outcome {
+            direct_mdns_ev,
+            stack_mdns_action,
+            wire_roundtrip,
+            decoded_mdns,
+            stats,
+        })
+    });
+
+    let out = res.unwrap();
+    assert_eq!(
+        allocs, 0,
+        "MDNS / NLM1 encode, decode, UdpDiagResponder, and LanServiceStack handling must allocate nothing"
+    );
+    assert_eq!(
+        out.direct_mdns_ev,
+        UdpDiagRxEvent::MdnsReply(UDP_DIAG_MDNS_REPLY_FRAME_LEN)
+    );
+    assert_eq!(
+        out.stack_mdns_action,
+        LanStackAction::SendFrame(UDP_DIAG_MDNS_REPLY_FRAME_LEN)
+    );
+    assert_eq!(LAN_MDNS_SUMMARY_SERVICE_MAX_LEN, 32);
+    assert_eq!(LAN_MDNS_SUMMARY_HOST_MAX_LEN, 48);
+    assert_eq!(&nlm1_buf[..4], &LAN_MDNS_SUMMARY_MAGIC);
+    assert_eq!(nlm1_buf[4], LAN_MDNS_SUMMARY_VERSION);
+    assert_eq!(
+        nlm1_buf[5],
+        LAN_MDNS_SUMMARY_FLAG_DISCOVERY_ENABLED | LAN_MDNS_SUMMARY_FLAG_HAS_LATEST
+    );
+    assert_eq!(out.wire_roundtrip.active_peers, 2);
+    assert_eq!(out.wire_roundtrip.stale_peers, 1);
+    assert_eq!(out.wire_roundtrip.expired_peers, 0);
+    assert_eq!(out.wire_roundtrip.capacity, 4);
+    assert_eq!(out.wire_roundtrip.service_type_str(), "_http._tcp");
+    assert_eq!(out.wire_roundtrip.latest_hostname_str(), "cam-fresh");
+    assert_eq!(out.wire_roundtrip.latest_ipv4, fresh_ip);
+    assert_eq!(out.wire_roundtrip.latest_port, 8443);
+    assert_eq!(out.wire_roundtrip.latest_ttl_secs, 200);
+    assert_eq!(out.wire_roundtrip.latest_remaining_ttl_secs, 110);
+    assert_eq!(out.wire_roundtrip.latest_last_seen_ms, 5_000);
+
+    assert_eq!(out.decoded_mdns, out.wire_roundtrip);
+    assert_eq!(out.stats.mdns_replies_sent, 1);
     assert_eq!(out.stats.total_replies_sent(), 1);
 }

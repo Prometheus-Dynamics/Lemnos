@@ -1,5 +1,5 @@
 //! Zero-allocation `#![no_std]` UDP diagnostic responder for `"PING"`, `"HLTH"`, `"PEER"`,
-//! `"STAT"`, `"LLDP"`, and `"TIME"` probes.
+//! `"STAT"`, `"LLDP"`, `"TIME"`, and `"MDNS"` probes.
 //!
 //! [`UdpDiagResponder`] inspects incoming Ethernet II + IPv4 + UDP frames addressed to a
 //! configured diagnostic port (default [`DEFAULT_UDP_DIAG_PORT`], `5811`) and writes unicast
@@ -16,6 +16,8 @@
 //!   optional LLDP neighbor-table summary.
 //! - `"TIME"` (`4` bytes) -> 88-byte `"NLT1"` [`LanTimeSyncSummarySnapshot`] encoded from an
 //!   optional PTPv2/SNTP clock-sync summary (or fallback derived from [`LanHealthSnapshot`]).
+//! - `"MDNS"` (`4` bytes) -> 128-byte `"NLM1"` [`LanMdnsSummarySnapshot`] encoded from an
+//!   optional mDNS peer-table summary (or fallback derived from [`LanHealthSnapshot`]).
 //!
 //! Uses no heap allocation, `core::fmt`, floating-point math, 64-bit division, variable 64-bit
 //! shifts, or `unsafe` code.
@@ -24,11 +26,12 @@ use crate::frame::{
     ETH_IPV4_UDP_HEADER_LEN, UdpFrameParams, build_eth_ipv4_udp, parse_eth_ipv4_udp,
 };
 use crate::health::{
-    LAN_HEALTH_BEACON_LEN, LAN_SUBSYSTEM_PTP, LAN_SUBSYSTEM_SNTP, LanHealthSnapshot,
-    encode_lan_health_beacon,
+    LAN_HEALTH_BEACON_LEN, LAN_SUBSYSTEM_MDNS, LAN_SUBSYSTEM_PTP, LAN_SUBSYSTEM_SNTP,
+    LanHealthSnapshot, encode_lan_health_beacon,
 };
 use crate::health_peers::LanHealthFleetSummary;
 use crate::lldp::{LldpNeighbor, LldpNeighborTable};
+use crate::mdns_peers::MdnsPeerCache;
 use crate::ptp::{PtpTransport, PtpV2Client};
 use crate::sntp_client::{SNTP_MAX_STRATUM, SntpClockSample};
 use crate::telemetry_udp::crc32c;
@@ -61,6 +64,9 @@ pub const UDP_DIAG_CMD_LLDP: [u8; 4] = *b"LLDP";
 /// Four-byte ASCII command payload requesting an 88-byte `"NLT1"` PTPv2/SNTP clock-sync summary
 /// reply.
 pub const UDP_DIAG_CMD_TIME: [u8; 4] = *b"TIME";
+
+/// Four-byte ASCII command payload requesting a 128-byte `"NLM1"` mDNS peer-table summary reply.
+pub const UDP_DIAG_CMD_MDNS: [u8; 4] = *b"MDNS";
 
 /// Four-byte magic prefix for compact binary LAN fleet-peer summary payloads (`"NLP1"`).
 pub const LAN_FLEET_PEERS_MAGIC: [u8; 4] = *b"NLP1";
@@ -145,6 +151,33 @@ const LAN_TIME_SYNC_VALID_FLAGS: u8 = LAN_TIME_SYNC_FLAG_PTP_ENABLED
     | LAN_TIME_SYNC_FLAG_SNTP_SERVER_ENABLED
     | LAN_TIME_SYNC_FLAG_SNTP_SYNCED;
 
+/// Four-byte magic prefix for compact binary mDNS peer-table summary payloads (`"NLM1"`).
+pub const LAN_MDNS_SUMMARY_MAGIC: [u8; 4] = *b"NLM1";
+
+/// Wire format version for `"NLM1"` mDNS peer-table summary payloads (`1`).
+pub const LAN_MDNS_SUMMARY_VERSION: u8 = 1;
+
+/// Fixed wire length in bytes of an `"NLM1"` mDNS peer-table summary payload (`128`).
+pub const LAN_MDNS_SUMMARY_WIRE_LEN: usize = 128;
+
+/// Maximum inline byte length for the DNS-SD service type string in [`LanMdnsSummarySnapshot`]
+/// (`32`).
+pub const LAN_MDNS_SUMMARY_SERVICE_MAX_LEN: usize = 32;
+
+/// Maximum inline byte length for the latest peer hostname string in [`LanMdnsSummarySnapshot`]
+/// (`48`).
+pub const LAN_MDNS_SUMMARY_HOST_MAX_LEN: usize = 48;
+
+/// Flag bit indicating that mDNS peer discovery is enabled on the sender.
+pub const LAN_MDNS_SUMMARY_FLAG_DISCOVERY_ENABLED: u8 = 1 << 0;
+
+/// Flag bit indicating that an active peer is populated in the `latest_*` fields.
+pub const LAN_MDNS_SUMMARY_FLAG_HAS_LATEST: u8 = 1 << 1;
+
+/// Bitmask of all defined `"NLM1"` flag bits (bits `0..=1`; bits `2..=7` must be zero).
+const LAN_MDNS_SUMMARY_VALID_FLAGS: u8 =
+    LAN_MDNS_SUMMARY_FLAG_DISCOVERY_ENABLED | LAN_MDNS_SUMMARY_FLAG_HAS_LATEST;
+
 /// Fixed wire length in bytes of an Ethernet II + IPv4 + UDP `"PONG"` reply frame (`46`).
 pub const UDP_DIAG_PING_REPLY_FRAME_LEN: usize = ETH_IPV4_UDP_HEADER_LEN + 4;
 
@@ -169,6 +202,11 @@ pub const UDP_DIAG_LLDP_REPLY_FRAME_LEN: usize =
 /// frame (`130`).
 pub const UDP_DIAG_TIME_REPLY_FRAME_LEN: usize =
     ETH_IPV4_UDP_HEADER_LEN + LAN_TIME_SYNC_SUMMARY_WIRE_LEN;
+
+/// Fixed wire length in bytes of an Ethernet II + IPv4 + UDP `"NLM1"` mDNS peer-table summary
+/// reply frame (`170`).
+pub const UDP_DIAG_MDNS_REPLY_FRAME_LEN: usize =
+    ETH_IPV4_UDP_HEADER_LEN + LAN_MDNS_SUMMARY_WIRE_LEN;
 
 /// Mask covering the IPv4 More Fragments (MF) bit and 13-bit fragment offset field.
 const IPV4_FRAG_MASK: u16 = 0x3FFF;
@@ -1149,11 +1187,319 @@ const fn fallback_time_sync_from_health(
     }
 }
 
+/// Copies up to `N` bytes of `src` into `dst` without splitting a UTF-8 code point, zero-padding
+/// trailing bytes, and returns the byte length copied.
+fn copy_utf8_prefix<const N: usize>(src: &str, dst: &mut [u8; N]) -> u8 {
+    let bytes = src.as_bytes();
+    let mut end = bytes.len().min(N);
+    while end > 0 && !src.is_char_boundary(end) {
+        end -= 1;
+    }
+    dst[..end].copy_from_slice(&bytes[..end]);
+    dst[end..].fill(0);
+    end as u8
+}
+
+/// Point-in-time `Copy` summary of mDNS peer-cache state and the most recently heard active peer,
+/// serialized into the fixed 128-byte `"NLM1"` wire payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct LanMdnsSummarySnapshot {
+    /// `true` when mDNS peer discovery is enabled on the sender.
+    pub discovery_enabled: bool,
+    /// Sender-side monotonic timestamp in milliseconds when this summary was captured.
+    pub now_ms: u32,
+    /// Count of active (non-expired) peers in the cache at [`Self::now_ms`].
+    pub active_peers: u16,
+    /// Count of active peers in the final 25% of their TTL refresh window.
+    pub stale_peers: u16,
+    /// Count of expired peers still occupying cache slots prior to pruning.
+    pub expired_peers: u16,
+    /// Fixed slot capacity of the sender's mDNS peer cache.
+    pub capacity: u16,
+    /// `true` when an active peer is populated in the `latest_*` fields.
+    pub has_latest: bool,
+    /// Valid UTF-8 prefix length in bytes of [`Self::service_type`] (`0..=32`).
+    pub service_type_len: u8,
+    /// Configured DNS-SD service type UTF-8 bytes, zero-padded to 32 bytes.
+    pub service_type: [u8; LAN_MDNS_SUMMARY_SERVICE_MAX_LEN],
+    /// Valid UTF-8 prefix length in bytes of [`Self::latest_hostname`] (`0..=48`).
+    pub latest_hostname_len: u8,
+    /// Hostname UTF-8 bytes of the most recently heard active peer, zero-padded to 48 bytes.
+    pub latest_hostname: [u8; LAN_MDNS_SUMMARY_HOST_MAX_LEN],
+    /// IPv4 address of the most recently heard active peer (`0.0.0.0` if none).
+    pub latest_ipv4: Ipv4Addr,
+    /// Service port of the most recently heard active peer (`0` if none).
+    pub latest_port: u16,
+    /// Advertised TTL in seconds of the most recently heard active peer (`0` if none).
+    pub latest_ttl_secs: u32,
+    /// Remaining TTL in whole seconds of the most recently heard active peer (`0` if none).
+    pub latest_remaining_ttl_secs: u32,
+    /// Monotonic millisecond timestamp when the most recently heard active peer was seen.
+    pub latest_last_seen_ms: u32,
+}
+
+impl Default for LanMdnsSummarySnapshot {
+    fn default() -> Self {
+        Self::zero()
+    }
+}
+
+impl LanMdnsSummarySnapshot {
+    /// Returns a zeroed mDNS peer-table summary usable in `const` and `static` contexts.
+    pub const fn zero() -> Self {
+        Self {
+            discovery_enabled: false,
+            now_ms: 0,
+            active_peers: 0,
+            stale_peers: 0,
+            expired_peers: 0,
+            capacity: 0,
+            has_latest: false,
+            service_type_len: 0,
+            service_type: [0u8; LAN_MDNS_SUMMARY_SERVICE_MAX_LEN],
+            latest_hostname_len: 0,
+            latest_hostname: [0u8; LAN_MDNS_SUMMARY_HOST_MAX_LEN],
+            latest_ipv4: Ipv4Addr::UNSPECIFIED,
+            latest_port: 0,
+            latest_ttl_secs: 0,
+            latest_remaining_ttl_secs: 0,
+            latest_last_seen_ms: 0,
+        }
+    }
+
+    /// Packs the boolean state fields into the `"NLM1"` wire flag byte.
+    pub const fn flags(&self) -> u8 {
+        let mut flags = 0u8;
+        if self.discovery_enabled {
+            flags |= LAN_MDNS_SUMMARY_FLAG_DISCOVERY_ENABLED;
+        }
+        if self.has_latest {
+            flags |= LAN_MDNS_SUMMARY_FLAG_HAS_LATEST;
+        }
+        flags
+    }
+
+    /// Returns the valid UTF-8 prefix of [`Self::service_type`], clamped to
+    /// [`LAN_MDNS_SUMMARY_SERVICE_MAX_LEN`].
+    pub fn service_type_str(&self) -> &str {
+        let len = usize::from(self.service_type_len).min(LAN_MDNS_SUMMARY_SERVICE_MAX_LEN);
+        core::str::from_utf8(&self.service_type[..len]).unwrap_or("")
+    }
+
+    /// Returns the valid UTF-8 prefix of [`Self::latest_hostname`], clamped to
+    /// [`LAN_MDNS_SUMMARY_HOST_MAX_LEN`].
+    pub fn latest_hostname_str(&self) -> &str {
+        let len = usize::from(self.latest_hostname_len).min(LAN_MDNS_SUMMARY_HOST_MAX_LEN);
+        core::str::from_utf8(&self.latest_hostname[..len]).unwrap_or("")
+    }
+
+    /// Captures a deterministic summary of `cache` at monotonic time `now_ms` without allocating.
+    ///
+    /// Copies UTF-8-boundary-safe prefixes of `cache.service_type()` (up to 32 bytes) and the
+    /// latest active peer's hostname (up to 48 bytes).
+    pub fn from_cache<const MAX_PEERS: usize>(
+        cache: &MdnsPeerCache<'_, MAX_PEERS>,
+        now_ms: u64,
+    ) -> Self {
+        let mut snap = Self::zero();
+        snap.discovery_enabled = true;
+        snap.now_ms = now_ms as u32;
+        let (active, stale, expired) = cache.count_states(now_ms);
+        snap.active_peers = u16::try_from(active).unwrap_or(u16::MAX);
+        snap.stale_peers = u16::try_from(stale).unwrap_or(u16::MAX);
+        snap.expired_peers = u16::try_from(expired).unwrap_or(u16::MAX);
+        snap.capacity = u16::try_from(cache.capacity()).unwrap_or(u16::MAX);
+        snap.service_type_len = copy_utf8_prefix(cache.service_type(), &mut snap.service_type);
+
+        if let Some(peer) = cache.latest_active(now_ms) {
+            snap.has_latest = true;
+            snap.latest_hostname_len = copy_utf8_prefix(peer.hostname(), &mut snap.latest_hostname);
+            snap.latest_ipv4 = peer.ipv4;
+            snap.latest_port = peer.port;
+            snap.latest_ttl_secs = peer.ttl_secs;
+            snap.latest_remaining_ttl_secs = peer.remaining_ttl_secs(now_ms).min(peer.ttl_secs);
+            snap.latest_last_seen_ms = peer.last_seen_ms as u32;
+        }
+
+        snap
+    }
+}
+
+fn validate_mdns_summary(summary: &LanMdnsSummarySnapshot) -> Result<()> {
+    let svc_len = usize::from(summary.service_type_len);
+    let host_len = usize::from(summary.latest_hostname_len);
+    if svc_len > LAN_MDNS_SUMMARY_SERVICE_MAX_LEN || host_len > LAN_MDNS_SUMMARY_HOST_MAX_LEN {
+        return Err(Status::INVALID_ARGUMENT);
+    }
+    if summary.stale_peers > summary.active_peers {
+        return Err(Status::INVALID_ARGUMENT);
+    }
+    if summary.has_latest {
+        if !summary.discovery_enabled || summary.active_peers == 0 {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+    } else if summary.latest_hostname_len != 0
+        || !summary.latest_ipv4.is_unspecified()
+        || summary.latest_port != 0
+        || summary.latest_ttl_secs != 0
+        || summary.latest_remaining_ttl_secs != 0
+        || summary.latest_last_seen_ms != 0
+    {
+        return Err(Status::INVALID_ARGUMENT);
+    }
+    if summary.latest_remaining_ttl_secs > summary.latest_ttl_secs {
+        return Err(Status::INVALID_ARGUMENT);
+    }
+    if core::str::from_utf8(&summary.service_type[..svc_len]).is_err() {
+        return Err(Status::INVALID_ARGUMENT);
+    }
+    if core::str::from_utf8(&summary.latest_hostname[..host_len]).is_err() {
+        return Err(Status::INVALID_ARGUMENT);
+    }
+    Ok(())
+}
+
+/// Encodes `summary` into a fixed 128-byte little-endian `"NLM1"` mDNS peer-table summary payload
+/// with a trailing Castagnoli CRC-32C checksum over `out[0..124]`.
+///
+/// Returns `Err(Status::BUFFER_TOO_SMALL)` when `out.len() < LAN_MDNS_SUMMARY_WIRE_LEN`,
+/// `Err(Status::INVALID_ARGUMENT)` when `summary` fails coherence or UTF-8 validation, or
+/// `Ok(LAN_MDNS_SUMMARY_WIRE_LEN)` on success.
+pub fn encode_lan_mdns_summary(summary: &LanMdnsSummarySnapshot, out: &mut [u8]) -> Result<usize> {
+    if out.len() < LAN_MDNS_SUMMARY_WIRE_LEN {
+        return Err(Status::BUFFER_TOO_SMALL);
+    }
+    validate_mdns_summary(summary)?;
+
+    let svc_len = usize::from(summary.service_type_len);
+    let host_len = usize::from(summary.latest_hostname_len);
+
+    out[0..4].copy_from_slice(&LAN_MDNS_SUMMARY_MAGIC);
+    out[4] = LAN_MDNS_SUMMARY_VERSION;
+    out[5] = summary.flags();
+    out[6] = summary.service_type_len;
+    out[7] = summary.latest_hostname_len;
+    out[8..12].copy_from_slice(&summary.now_ms.to_le_bytes());
+    out[12..14].copy_from_slice(&summary.active_peers.to_le_bytes());
+    out[14..16].copy_from_slice(&summary.stale_peers.to_le_bytes());
+    out[16..18].copy_from_slice(&summary.expired_peers.to_le_bytes());
+    out[18..20].copy_from_slice(&summary.capacity.to_le_bytes());
+    out[20..24].copy_from_slice(&summary.latest_ipv4.octets());
+    out[24..26].copy_from_slice(&summary.latest_port.to_le_bytes());
+    out[26..28].copy_from_slice(&0u16.to_le_bytes());
+    out[28..32].copy_from_slice(&summary.latest_ttl_secs.to_le_bytes());
+    out[32..36].copy_from_slice(&summary.latest_remaining_ttl_secs.to_le_bytes());
+    out[36..40].copy_from_slice(&summary.latest_last_seen_ms.to_le_bytes());
+    out[40..40 + svc_len].copy_from_slice(&summary.service_type[..svc_len]);
+    out[40 + svc_len..72].fill(0);
+    out[72..72 + host_len].copy_from_slice(&summary.latest_hostname[..host_len]);
+    out[72 + host_len..120].fill(0);
+    out[120..124].fill(0);
+
+    let checksum = crc32c(&out[..124]);
+    out[124..128].copy_from_slice(&checksum.to_le_bytes());
+    Ok(LAN_MDNS_SUMMARY_WIRE_LEN)
+}
+
+/// Decodes and validates an untrusted 128-byte `"NLM1"` mDNS peer-table summary payload
+/// fail-closed.
+///
+/// Returns `Err(Status::BUFFER_TOO_SMALL)` when `buf.len() < LAN_MDNS_SUMMARY_WIRE_LEN`.
+/// Rejects trailing bytes, unknown magic or version, unknown flag bits, out-of-range string
+/// lengths, non-zero string padding or reserved bytes, invalid UTF-8, incoherent fields, or
+/// Castagnoli CRC-32C mismatches with `Err(Status::INVALID_ARGUMENT)`.
+pub fn decode_lan_mdns_summary(buf: &[u8]) -> Result<LanMdnsSummarySnapshot> {
+    if buf.len() < LAN_MDNS_SUMMARY_WIRE_LEN {
+        return Err(Status::BUFFER_TOO_SMALL);
+    }
+    if buf.len() != LAN_MDNS_SUMMARY_WIRE_LEN {
+        return Err(Status::INVALID_ARGUMENT);
+    }
+    if buf[0..4] != LAN_MDNS_SUMMARY_MAGIC || buf[4] != LAN_MDNS_SUMMARY_VERSION {
+        return Err(Status::INVALID_ARGUMENT);
+    }
+
+    let flags = buf[5];
+    if (flags & !LAN_MDNS_SUMMARY_VALID_FLAGS) != 0 {
+        return Err(Status::INVALID_ARGUMENT);
+    }
+
+    let svc_len = usize::from(buf[6]);
+    let host_len = usize::from(buf[7]);
+    if svc_len > LAN_MDNS_SUMMARY_SERVICE_MAX_LEN || host_len > LAN_MDNS_SUMMARY_HOST_MAX_LEN {
+        return Err(Status::INVALID_ARGUMENT);
+    }
+
+    if buf[26] != 0
+        || buf[27] != 0
+        || buf[120] != 0
+        || buf[121] != 0
+        || buf[122] != 0
+        || buf[123] != 0
+    {
+        return Err(Status::INVALID_ARGUMENT);
+    }
+    if buf[40 + svc_len..72].iter().any(|&b| b != 0)
+        || buf[72 + host_len..120].iter().any(|&b| b != 0)
+    {
+        return Err(Status::INVALID_ARGUMENT);
+    }
+
+    let expected_crc = u32::from_le_bytes([buf[124], buf[125], buf[126], buf[127]]);
+    if crc32c(&buf[..124]) != expected_crc {
+        return Err(Status::INVALID_ARGUMENT);
+    }
+
+    let mut service_type = [0u8; LAN_MDNS_SUMMARY_SERVICE_MAX_LEN];
+    service_type[..svc_len].copy_from_slice(&buf[40..40 + svc_len]);
+    let mut latest_hostname = [0u8; LAN_MDNS_SUMMARY_HOST_MAX_LEN];
+    latest_hostname[..host_len].copy_from_slice(&buf[72..72 + host_len]);
+
+    let summary = LanMdnsSummarySnapshot {
+        discovery_enabled: (flags & LAN_MDNS_SUMMARY_FLAG_DISCOVERY_ENABLED) != 0,
+        now_ms: u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]),
+        active_peers: u16::from_le_bytes([buf[12], buf[13]]),
+        stale_peers: u16::from_le_bytes([buf[14], buf[15]]),
+        expired_peers: u16::from_le_bytes([buf[16], buf[17]]),
+        capacity: u16::from_le_bytes([buf[18], buf[19]]),
+        has_latest: (flags & LAN_MDNS_SUMMARY_FLAG_HAS_LATEST) != 0,
+        service_type_len: buf[6],
+        service_type,
+        latest_hostname_len: buf[7],
+        latest_hostname,
+        latest_ipv4: Ipv4Addr::new(buf[20], buf[21], buf[22], buf[23]),
+        latest_port: u16::from_le_bytes([buf[24], buf[25]]),
+        latest_ttl_secs: u32::from_le_bytes([buf[28], buf[29], buf[30], buf[31]]),
+        latest_remaining_ttl_secs: u32::from_le_bytes([buf[32], buf[33], buf[34], buf[35]]),
+        latest_last_seen_ms: u32::from_le_bytes([buf[36], buf[37], buf[38], buf[39]]),
+    };
+
+    validate_mdns_summary(&summary)?;
+    Ok(summary)
+}
+
+const fn fallback_mdns_from_health(
+    health: &LanHealthSnapshot,
+    now_ms: u32,
+) -> LanMdnsSummarySnapshot {
+    let discovery_enabled = (health.active_subsystems & LAN_SUBSYSTEM_MDNS) != 0;
+    let mut snap = LanMdnsSummarySnapshot::zero();
+    snap.discovery_enabled = discovery_enabled;
+    snap.now_ms = now_ms;
+    snap.active_peers = if discovery_enabled {
+        health.mdns_peers
+    } else {
+        0
+    };
+    snap
+}
+
 /// Borrowed diagnostic context passed to
 /// [`UdpDiagResponder::handle_ethernet_frame_with_diag_context`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UdpDiagContext<'a> {
-    /// Required node health snapshot used for `"HLTH"` replies and `"STAT"`/`"TIME"` fallbacks.
+    /// Required node health snapshot used for `"HLTH"` replies and `"STAT"`/`"TIME"`/`"MDNS"`
+    /// fallbacks.
     pub health: &'a LanHealthSnapshot,
     /// Optional fleet peer summary used for `"PEER"` replies.
     pub fleet: Option<&'a LanHealthFleetSummary>,
@@ -1163,6 +1509,8 @@ pub struct UdpDiagContext<'a> {
     pub lldp: Option<&'a LanLldpSummarySnapshot>,
     /// Optional PTPv2/SNTP clock-sync summary used for `"TIME"` replies.
     pub time_sync: Option<&'a LanTimeSyncSummarySnapshot>,
+    /// Optional mDNS peer-table summary used for `"MDNS"` replies.
+    pub mdns: Option<&'a LanMdnsSummarySnapshot>,
 }
 
 impl<'a> UdpDiagContext<'a> {
@@ -1174,6 +1522,7 @@ impl<'a> UdpDiagContext<'a> {
             counters: None,
             lldp: None,
             time_sync: None,
+            mdns: None,
         }
     }
 
@@ -1200,6 +1549,12 @@ impl<'a> UdpDiagContext<'a> {
         self.time_sync = Some(time_sync);
         self
     }
+
+    /// Attaches an mDNS peer-table summary for `"MDNS"` replies.
+    pub const fn with_mdns(mut self, mdns: &'a LanMdnsSummarySnapshot) -> Self {
+        self.mdns = Some(mdns);
+        self
+    }
 }
 
 /// Saturating counters recorded by [`UdpDiagResponder`].
@@ -1219,6 +1574,8 @@ pub struct UdpDiagStats {
     pub lldp_replies_sent: u32,
     /// Total `"NLT1"` clock-sync summary reply frames emitted in response to `"TIME"` probes.
     pub time_replies_sent: u32,
+    /// Total `"NLM1"` mDNS peer-table summary reply frames emitted in response to `"MDNS"` probes.
+    pub mdns_replies_sent: u32,
     /// Total 4-byte requests carrying an unrecognized diagnostic command.
     pub unknown_commands: u32,
     /// Total requests rejected due to invalid headers, addresses, ports, or payload lengths.
@@ -1237,6 +1594,7 @@ impl UdpDiagStats {
             stat_replies_sent: 0,
             lldp_replies_sent: 0,
             time_replies_sent: 0,
+            mdns_replies_sent: 0,
             unknown_commands: 0,
             malformed_requests: 0,
             buffer_too_small: 0,
@@ -1244,8 +1602,8 @@ impl UdpDiagStats {
     }
 
     /// Returns the saturating sum of [`Self::ping_replies_sent`], [`Self::health_replies_sent`],
-    /// [`Self::peer_replies_sent`], [`Self::stat_replies_sent`], [`Self::lldp_replies_sent`], and
-    /// [`Self::time_replies_sent`].
+    /// [`Self::peer_replies_sent`], [`Self::stat_replies_sent`], [`Self::lldp_replies_sent`],
+    /// [`Self::time_replies_sent`], and [`Self::mdns_replies_sent`].
     pub const fn total_replies_sent(&self) -> u32 {
         self.ping_replies_sent
             .saturating_add(self.health_replies_sent)
@@ -1253,6 +1611,7 @@ impl UdpDiagStats {
             .saturating_add(self.stat_replies_sent)
             .saturating_add(self.lldp_replies_sent)
             .saturating_add(self.time_replies_sent)
+            .saturating_add(self.mdns_replies_sent)
     }
 }
 
@@ -1280,6 +1639,9 @@ pub enum UdpDiagRxEvent {
     LldpReply(usize),
     /// Encoded a unicast `"NLT1"` clock-sync summary reply frame of `len` bytes into `out[..len]`.
     TimeReply(usize),
+    /// Encoded a unicast `"NLM1"` mDNS peer-table summary reply frame of `len` bytes into
+    /// `out[..len]`.
+    MdnsReply(usize),
     /// Received a valid 4-byte request carrying an unknown command.
     UnknownCommand,
     /// Received a request on this responder's port with invalid IPv4/UDP fields or payload length.
@@ -1287,7 +1649,7 @@ pub enum UdpDiagRxEvent {
 }
 
 /// Zero-allocation `#![no_std]` UDP diagnostic responder answering `"PING"`, `"HLTH"`, `"PEER"`,
-/// `"STAT"`, `"LLDP"`, and `"TIME"` requests.
+/// `"STAT"`, `"LLDP"`, `"TIME"`, and `"MDNS"` requests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UdpDiagResponder {
     port: u16,
@@ -1397,6 +1759,7 @@ impl UdpDiagResponder {
             counters: None,
             lldp: None,
             time_sync: None,
+            mdns: None,
         };
         self.handle_ethernet_frame_with_diag_context(frame, local_mac, local_ip, now_ms, &ctx, out)
     }
@@ -1423,6 +1786,7 @@ impl UdpDiagResponder {
             counters,
             lldp: None,
             time_sync: None,
+            mdns: None,
         };
         self.handle_ethernet_frame_with_diag_context(frame, local_mac, local_ip, now_ms, &ctx, out)
     }
@@ -1431,7 +1795,8 @@ impl UdpDiagResponder {
     /// LAN-stack counter snapshot, and LLDP neighbor-table summary context, writing any unicast
     /// reply into `out`.
     ///
-    /// Delegates to [`Self::handle_ethernet_frame_with_diag_context`] with `time_sync = None`.
+    /// Delegates to [`Self::handle_ethernet_frame_with_diag_context`] with `time_sync = None` and
+    /// `mdns = None`.
     #[allow(clippy::too_many_arguments)]
     pub fn handle_ethernet_frame_full(
         &mut self,
@@ -1451,6 +1816,7 @@ impl UdpDiagResponder {
             counters,
             lldp,
             time_sync: None,
+            mdns: None,
         };
         self.handle_ethernet_frame_with_diag_context(frame, local_mac, local_ip, now_ms, &ctx, out)
     }
@@ -1472,8 +1838,10 @@ impl UdpDiagResponder {
     ///   was written to `out[..len]`.
     /// - `Ok(UdpDiagRxEvent::TimeReply(len))` when an `"NLT1"` clock-sync summary reply was
     ///   written to `out[..len]`.
+    /// - `Ok(UdpDiagRxEvent::MdnsReply(len))` when an `"NLM1"` mDNS peer-table summary reply was
+    ///   written to `out[..len]`.
     /// - `Ok(UdpDiagRxEvent::UnknownCommand)` for valid 4-byte payloads other than `"PING"`,
-    ///   `"HLTH"`, `"PEER"`, `"STAT"`, `"LLDP"`, or `"TIME"`.
+    ///   `"HLTH"`, `"PEER"`, `"STAT"`, `"LLDP"`, `"TIME"`, or `"MDNS"`.
     /// - `Ok(UdpDiagRxEvent::Malformed)` for fragmented packets, invalid source ports/IPs, or
     ///   non-4-byte payloads.
     /// - `Err(Status::BUFFER_TOO_SMALL)` when a valid reply does not fit in `out`.
@@ -1694,6 +2062,34 @@ impl UdpDiagResponder {
                     self.ip_id = self.ip_id.wrapping_add(1);
                     self.stats.time_replies_sent = self.stats.time_replies_sent.saturating_add(1);
                     Ok(UdpDiagRxEvent::TimeReply(len))
+                }
+                Err(Status::BUFFER_TOO_SMALL) => {
+                    self.stats.buffer_too_small = self.stats.buffer_too_small.saturating_add(1);
+                    Err(Status::BUFFER_TOO_SMALL)
+                }
+                Err(err) => Err(err),
+            }
+        } else if parsed.payload == UDP_DIAG_CMD_MDNS {
+            let summary = match ctx.mdns {
+                Some(s) => *s,
+                None => fallback_mdns_from_health(health, now_ms),
+            };
+            let mut buf = [0u8; LAN_MDNS_SUMMARY_WIRE_LEN];
+            let payload_len = encode_lan_mdns_summary(&summary, &mut buf)?;
+            let mut params = UdpFrameParams::new(
+                local_mac,
+                parsed.eth.src_mac,
+                local_ip,
+                parsed.ipv4.src_ip,
+                self.port,
+                parsed.udp.src_port,
+            );
+            params.identification = self.ip_id;
+            match build_eth_ipv4_udp(&params, &buf[..payload_len], out) {
+                Ok(len) => {
+                    self.ip_id = self.ip_id.wrapping_add(1);
+                    self.stats.mdns_replies_sent = self.stats.mdns_replies_sent.saturating_add(1);
+                    Ok(UdpDiagRxEvent::MdnsReply(len))
                 }
                 Err(Status::BUFFER_TOO_SMALL) => {
                     self.stats.buffer_too_small = self.stats.buffer_too_small.saturating_add(1);
@@ -4167,5 +4563,614 @@ mod tests {
         assert_eq!(resp.stats().lldp_replies_sent, 1);
         assert_eq!(resp.stats().time_replies_sent, 4);
         assert_eq!(resp.stats().total_replies_sent(), 9);
+    }
+
+    #[test]
+    fn mdns_summary_nlm1_roundtrip_and_utf8_truncation() {
+        use crate::mdns::{MdnsServiceConfig, build_mdns_announcement};
+
+        assert_eq!(LAN_MDNS_SUMMARY_WIRE_LEN, 128);
+        assert_eq!(UDP_DIAG_MDNS_REPLY_FRAME_LEN, 170);
+
+        // 1. Empty cache summary round-trips cleanly.
+        let mut cache = MdnsPeerCache::<4>::new("_http._tcp");
+        let empty_snap = LanMdnsSummarySnapshot::from_cache(&cache, 1_000);
+        assert!(empty_snap.discovery_enabled);
+        assert!(!empty_snap.has_latest);
+        assert_eq!(empty_snap.now_ms, 1_000);
+        assert_eq!(empty_snap.active_peers, 0);
+        assert_eq!(empty_snap.stale_peers, 0);
+        assert_eq!(empty_snap.expired_peers, 0);
+        assert_eq!(empty_snap.capacity, 4);
+        assert_eq!(empty_snap.service_type_str(), "_http._tcp");
+        assert_eq!(empty_snap.latest_hostname_str(), "");
+        assert_eq!(empty_snap.flags(), LAN_MDNS_SUMMARY_FLAG_DISCOVERY_ENABLED);
+
+        let mut wire = [0xAAu8; LAN_MDNS_SUMMARY_WIRE_LEN];
+        assert_eq!(
+            encode_lan_mdns_summary(&empty_snap, &mut wire),
+            Ok(LAN_MDNS_SUMMARY_WIRE_LEN)
+        );
+        assert_eq!(&wire[0..4], &LAN_MDNS_SUMMARY_MAGIC);
+        assert_eq!(wire[4], LAN_MDNS_SUMMARY_VERSION);
+        assert_eq!(wire[5], LAN_MDNS_SUMMARY_FLAG_DISCOVERY_ENABLED);
+        assert_eq!(&wire[26..28], &[0, 0]);
+        assert_eq!(&wire[120..124], &[0, 0, 0, 0]);
+        assert_eq!(decode_lan_mdns_summary(&wire), Ok(empty_snap));
+
+        // 2. Active + stale + expired peers simultaneously.
+        let mut pkt = [0u8; 512];
+        // Peer A: ttl 120s at t=1_000 -> stale at t=95_000 (26s left <= 30s).
+        let cfg_a = MdnsServiceConfig::new("node-stale", "_http._tcp", 8080, PEER_IP).with_ttl(120);
+        let len_a = build_mdns_announcement(&cfg_a, &mut pkt).unwrap();
+        let _ = cache.ingest_mdns_payload(&pkt[..len_a], 1_000);
+
+        // Peer B: ttl 20s at t=2_000 -> expired at t=95_000.
+        let cfg_b = MdnsServiceConfig::new("node-old", "_http._tcp", 8081, OTHER_IP).with_ttl(20);
+        let len_b = build_mdns_announcement(&cfg_b, &mut pkt).unwrap();
+        let _ = cache.ingest_mdns_payload(&pkt[..len_b], 2_000);
+
+        // Peer C: long 55-byte hostname, ttl 200s at t=5_000 -> latest active & fresh at t=95_000.
+        let long_host = "node-0123456789-0123456789-0123456789-0123456789-abcdef";
+        assert_eq!(long_host.len(), 55);
+        let cfg_c = MdnsServiceConfig::new(
+            long_host,
+            "_http._tcp",
+            8443,
+            Ipv4Addr::new(192, 168, 50, 88),
+        )
+        .with_ttl(200);
+        let len_c = build_mdns_announcement(&cfg_c, &mut pkt).unwrap();
+        let _ = cache.ingest_mdns_payload(&pkt[..len_c], 5_000);
+
+        let snap = LanMdnsSummarySnapshot::from_cache(&cache, 95_000);
+        assert!(snap.discovery_enabled);
+        assert!(snap.has_latest);
+        assert_eq!(snap.now_ms, 95_000);
+        assert_eq!(snap.active_peers, 2);
+        assert_eq!(snap.stale_peers, 1);
+        assert_eq!(snap.expired_peers, 1);
+        assert_eq!(snap.capacity, 4);
+        assert_eq!(snap.service_type_str(), "_http._tcp");
+        assert_eq!(
+            snap.latest_hostname_len,
+            LAN_MDNS_SUMMARY_HOST_MAX_LEN as u8
+        );
+        assert_eq!(
+            snap.latest_hostname_str(),
+            &long_host[..LAN_MDNS_SUMMARY_HOST_MAX_LEN]
+        );
+        assert_eq!(snap.latest_ipv4, Ipv4Addr::new(192, 168, 50, 88));
+        assert_eq!(snap.latest_port, 8443);
+        assert_eq!(snap.latest_ttl_secs, 200);
+        assert_eq!(snap.latest_remaining_ttl_secs, 110);
+        assert_eq!(snap.latest_last_seen_ms, 5_000);
+        assert_eq!(
+            snap.flags(),
+            LAN_MDNS_SUMMARY_FLAG_DISCOVERY_ENABLED | LAN_MDNS_SUMMARY_FLAG_HAS_LATEST
+        );
+
+        assert_eq!(
+            encode_lan_mdns_summary(&snap, &mut wire),
+            Ok(LAN_MDNS_SUMMARY_WIRE_LEN)
+        );
+        let expected_crc = crc32c(&wire[..124]).to_le_bytes();
+        assert_eq!(&wire[124..128], &expected_crc);
+        assert_eq!(decode_lan_mdns_summary(&wire), Ok(snap));
+
+        // 3. UTF-8 multi-byte boundary truncation on both service_type (32B) and hostname (48B).
+        let svc_utf8 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa€z"; // 30 + 3 + 1 = 34 bytes
+        let utf8_cache = MdnsPeerCache::<2>::new(svc_utf8);
+        let utf8_snap = LanMdnsSummarySnapshot::from_cache(&utf8_cache, 2_000);
+        assert_eq!(utf8_snap.service_type_len, 30);
+        assert_eq!(
+            utf8_snap.service_type_str(),
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        );
+        assert_eq!(utf8_snap.service_type[30..32], [0, 0]);
+        assert_eq!(
+            encode_lan_mdns_summary(&utf8_snap, &mut wire),
+            Ok(LAN_MDNS_SUMMARY_WIRE_LEN)
+        );
+        assert_eq!(decode_lan_mdns_summary(&wire), Ok(utf8_snap));
+
+        let host_utf8 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb€x"; // 46 + 3 + 1 = 50 bytes
+        let mut host_buf = [0xFFu8; LAN_MDNS_SUMMARY_HOST_MAX_LEN];
+        let copied = copy_utf8_prefix(host_utf8, &mut host_buf);
+        assert_eq!(copied, 46);
+        assert_eq!(
+            core::str::from_utf8(&host_buf[..usize::from(copied)]).unwrap(),
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        );
+        assert_eq!(host_buf[46..48], [0, 0]);
+    }
+
+    #[test]
+    fn mdns_summary_nlm1_fail_closed_validation() {
+        fn resign_crc(buf: &mut [u8; LAN_MDNS_SUMMARY_WIRE_LEN]) {
+            let crc = crc32c(&buf[..124]);
+            buf[124..128].copy_from_slice(&crc.to_le_bytes());
+        }
+
+        let mut valid = LanMdnsSummarySnapshot::zero();
+        valid.discovery_enabled = true;
+        valid.now_ms = 5_000;
+        valid.active_peers = 2;
+        valid.stale_peers = 1;
+        valid.expired_peers = 1;
+        valid.capacity = 4;
+        valid.has_latest = true;
+        valid.service_type_len = copy_utf8_prefix("_http._tcp", &mut valid.service_type);
+        valid.latest_hostname_len = copy_utf8_prefix("cam-01", &mut valid.latest_hostname);
+        valid.latest_ipv4 = PEER_IP;
+        valid.latest_port = 8080;
+        valid.latest_ttl_secs = 120;
+        valid.latest_remaining_ttl_secs = 90;
+        valid.latest_last_seen_ms = 4_000;
+
+        let mut wire = [0u8; LAN_MDNS_SUMMARY_WIRE_LEN];
+        assert_eq!(
+            encode_lan_mdns_summary(&valid, &mut wire),
+            Ok(LAN_MDNS_SUMMARY_WIRE_LEN)
+        );
+        assert_eq!(decode_lan_mdns_summary(&wire), Ok(valid));
+
+        // Encode buffer too small.
+        let mut small = [0u8; LAN_MDNS_SUMMARY_WIRE_LEN - 1];
+        assert_eq!(
+            encode_lan_mdns_summary(&valid, &mut small),
+            Err(Status::BUFFER_TOO_SMALL)
+        );
+
+        // Encode coherence & UTF-8 rejections.
+        let mut bad = valid;
+        bad.service_type_len = (LAN_MDNS_SUMMARY_SERVICE_MAX_LEN + 1) as u8;
+        assert_eq!(
+            encode_lan_mdns_summary(&bad, &mut wire),
+            Err(Status::INVALID_ARGUMENT)
+        );
+
+        let mut bad = valid;
+        bad.latest_hostname_len = (LAN_MDNS_SUMMARY_HOST_MAX_LEN + 1) as u8;
+        assert_eq!(
+            encode_lan_mdns_summary(&bad, &mut wire),
+            Err(Status::INVALID_ARGUMENT)
+        );
+
+        let mut bad = valid;
+        bad.stale_peers = 3;
+        assert_eq!(
+            encode_lan_mdns_summary(&bad, &mut wire),
+            Err(Status::INVALID_ARGUMENT)
+        );
+
+        let mut bad = valid;
+        bad.discovery_enabled = false;
+        assert_eq!(
+            encode_lan_mdns_summary(&bad, &mut wire),
+            Err(Status::INVALID_ARGUMENT)
+        );
+
+        let mut bad = valid;
+        bad.active_peers = 0;
+        bad.stale_peers = 0;
+        assert_eq!(
+            encode_lan_mdns_summary(&bad, &mut wire),
+            Err(Status::INVALID_ARGUMENT)
+        );
+
+        let mut bad = valid;
+        bad.latest_remaining_ttl_secs = 121;
+        assert_eq!(
+            encode_lan_mdns_summary(&bad, &mut wire),
+            Err(Status::INVALID_ARGUMENT)
+        );
+
+        let mut bad = valid;
+        bad.service_type[0] = 0xFF;
+        assert_eq!(
+            encode_lan_mdns_summary(&bad, &mut wire),
+            Err(Status::INVALID_ARGUMENT)
+        );
+
+        let mut bad = valid;
+        bad.latest_hostname[0] = 0x80;
+        assert_eq!(
+            encode_lan_mdns_summary(&bad, &mut wire),
+            Err(Status::INVALID_ARGUMENT)
+        );
+
+        // !has_latest requires all latest_* fields to be zero/unspecified.
+        let base_no_latest = LanMdnsSummarySnapshot {
+            discovery_enabled: true,
+            now_ms: 5_000,
+            ..LanMdnsSummarySnapshot::zero()
+        };
+        assert_eq!(
+            encode_lan_mdns_summary(&base_no_latest, &mut wire),
+            Ok(LAN_MDNS_SUMMARY_WIRE_LEN)
+        );
+        for mutate in [
+            |s: &mut LanMdnsSummarySnapshot| s.latest_hostname_len = 1,
+            |s: &mut LanMdnsSummarySnapshot| s.latest_ipv4 = PEER_IP,
+            |s: &mut LanMdnsSummarySnapshot| s.latest_port = 80,
+            |s: &mut LanMdnsSummarySnapshot| s.latest_ttl_secs = 60,
+            |s: &mut LanMdnsSummarySnapshot| {
+                s.latest_ttl_secs = 60;
+                s.latest_remaining_ttl_secs = 10;
+            },
+            |s: &mut LanMdnsSummarySnapshot| s.latest_last_seen_ms = 1_000,
+        ] {
+            let mut m = base_no_latest;
+            mutate(&mut m);
+            assert_eq!(
+                encode_lan_mdns_summary(&m, &mut wire),
+                Err(Status::INVALID_ARGUMENT)
+            );
+        }
+
+        // Re-encode valid wire for decode mutation checks.
+        encode_lan_mdns_summary(&valid, &mut wire).unwrap();
+
+        // Decode length checks.
+        assert_eq!(
+            decode_lan_mdns_summary(&wire[..LAN_MDNS_SUMMARY_WIRE_LEN - 1]),
+            Err(Status::BUFFER_TOO_SMALL)
+        );
+        let mut oversized = [0u8; LAN_MDNS_SUMMARY_WIRE_LEN + 1];
+        oversized[..LAN_MDNS_SUMMARY_WIRE_LEN].copy_from_slice(&wire);
+        assert_eq!(
+            decode_lan_mdns_summary(&oversized),
+            Err(Status::INVALID_ARGUMENT)
+        );
+
+        // Bad magic, bad version, unknown flags, bad lengths, non-zero padding, non-zero reserved,
+        // invalid UTF-8, incoherent fields (all with valid CRC), and CRC mismatch.
+        let mut bad_wire = wire;
+        bad_wire[0] = b'X';
+        resign_crc(&mut bad_wire);
+        assert_eq!(
+            decode_lan_mdns_summary(&bad_wire),
+            Err(Status::INVALID_ARGUMENT)
+        );
+
+        let mut bad_wire = wire;
+        bad_wire[4] = 2;
+        resign_crc(&mut bad_wire);
+        assert_eq!(
+            decode_lan_mdns_summary(&bad_wire),
+            Err(Status::INVALID_ARGUMENT)
+        );
+
+        let mut bad_wire = wire;
+        bad_wire[5] |= 1 << 2;
+        resign_crc(&mut bad_wire);
+        assert_eq!(
+            decode_lan_mdns_summary(&bad_wire),
+            Err(Status::INVALID_ARGUMENT)
+        );
+
+        let mut bad_wire = wire;
+        bad_wire[6] = 33;
+        resign_crc(&mut bad_wire);
+        assert_eq!(
+            decode_lan_mdns_summary(&bad_wire),
+            Err(Status::INVALID_ARGUMENT)
+        );
+
+        let mut bad_wire = wire;
+        bad_wire[7] = 49;
+        resign_crc(&mut bad_wire);
+        assert_eq!(
+            decode_lan_mdns_summary(&bad_wire),
+            Err(Status::INVALID_ARGUMENT)
+        );
+
+        // Non-zero padding in service_type[svc_len..] and latest_hostname[host_len..].
+        let mut bad_wire = wire;
+        bad_wire[40 + usize::from(valid.service_type_len)] = 0x01;
+        resign_crc(&mut bad_wire);
+        assert_eq!(
+            decode_lan_mdns_summary(&bad_wire),
+            Err(Status::INVALID_ARGUMENT)
+        );
+
+        let mut bad_wire = wire;
+        bad_wire[72 + usize::from(valid.latest_hostname_len)] = 0x01;
+        resign_crc(&mut bad_wire);
+        assert_eq!(
+            decode_lan_mdns_summary(&bad_wire),
+            Err(Status::INVALID_ARGUMENT)
+        );
+
+        // Non-zero reserved bytes [26..28] and [120..124].
+        for reserved_idx in [26usize, 27, 120, 121, 122, 123] {
+            let mut bad_wire = wire;
+            bad_wire[reserved_idx] = 0x01;
+            resign_crc(&mut bad_wire);
+            assert_eq!(
+                decode_lan_mdns_summary(&bad_wire),
+                Err(Status::INVALID_ARGUMENT)
+            );
+        }
+
+        // Invalid UTF-8 in service_type and latest_hostname.
+        let mut bad_wire = wire;
+        bad_wire[40] = 0xFF;
+        resign_crc(&mut bad_wire);
+        assert_eq!(
+            decode_lan_mdns_summary(&bad_wire),
+            Err(Status::INVALID_ARGUMENT)
+        );
+
+        let mut bad_wire = wire;
+        bad_wire[72] = 0xC0;
+        resign_crc(&mut bad_wire);
+        assert_eq!(
+            decode_lan_mdns_summary(&bad_wire),
+            Err(Status::INVALID_ARGUMENT)
+        );
+
+        // Incoherent counts/flags with valid CRC.
+        let mut bad_wire = wire;
+        bad_wire[14..16].copy_from_slice(&3u16.to_le_bytes()); // stale_peers > active_peers
+        resign_crc(&mut bad_wire);
+        assert_eq!(
+            decode_lan_mdns_summary(&bad_wire),
+            Err(Status::INVALID_ARGUMENT)
+        );
+
+        let mut bad_wire = wire;
+        bad_wire[5] = LAN_MDNS_SUMMARY_FLAG_HAS_LATEST; // has_latest without discovery_enabled
+        resign_crc(&mut bad_wire);
+        assert_eq!(
+            decode_lan_mdns_summary(&bad_wire),
+            Err(Status::INVALID_ARGUMENT)
+        );
+
+        let mut bad_wire = wire;
+        bad_wire[5] = LAN_MDNS_SUMMARY_FLAG_DISCOVERY_ENABLED; // !has_latest with populated latest_*
+        resign_crc(&mut bad_wire);
+        assert_eq!(
+            decode_lan_mdns_summary(&bad_wire),
+            Err(Status::INVALID_ARGUMENT)
+        );
+
+        let mut bad_wire = wire;
+        bad_wire[32..36].copy_from_slice(&121u32.to_le_bytes()); // remaining_ttl > ttl
+        resign_crc(&mut bad_wire);
+        assert_eq!(
+            decode_lan_mdns_summary(&bad_wire),
+            Err(Status::INVALID_ARGUMENT)
+        );
+
+        // CRC-32C mismatch.
+        let mut bad_wire = wire;
+        bad_wire[127] ^= 0x01;
+        assert_eq!(
+            decode_lan_mdns_summary(&bad_wire),
+            Err(Status::INVALID_ARGUMENT)
+        );
+    }
+
+    #[test]
+    fn udp_diag_mdns_unicast_broadcast_fallback_and_all_commands() {
+        let mut resp = UdpDiagResponder::with_default_port();
+        let snap = sample_health();
+
+        let mut explicit_mdns = LanMdnsSummarySnapshot::zero();
+        explicit_mdns.discovery_enabled = true;
+        explicit_mdns.now_ms = 55_555;
+        explicit_mdns.active_peers = 2;
+        explicit_mdns.stale_peers = 1;
+        explicit_mdns.expired_peers = 0;
+        explicit_mdns.capacity = 8;
+        explicit_mdns.has_latest = true;
+        explicit_mdns.service_type_len =
+            copy_utf8_prefix("_lemnos._tcp", &mut explicit_mdns.service_type);
+        explicit_mdns.latest_hostname_len =
+            copy_utf8_prefix("cam-west", &mut explicit_mdns.latest_hostname);
+        explicit_mdns.latest_ipv4 = PEER_IP;
+        explicit_mdns.latest_port = 8080;
+        explicit_mdns.latest_ttl_secs = 120;
+        explicit_mdns.latest_remaining_ttl_secs = 95;
+        explicit_mdns.latest_last_seen_ms = 30_555;
+
+        let mut req = [0u8; 128];
+        let mut out = [0u8; 256];
+
+        // 1. Unicast MDNS with explicit UdpDiagContext -> MdnsReply(170).
+        let unicast_len = build_req(
+            PEER_MAC,
+            LOCAL_MAC,
+            PEER_IP,
+            LOCAL_IP,
+            48_101,
+            DEFAULT_UDP_DIAG_PORT,
+            &UDP_DIAG_CMD_MDNS,
+            &mut req,
+        );
+        assert!(resp.is_candidate_frame(&req[..unicast_len]));
+        let ctx_explicit = UdpDiagContext::new(&snap).with_mdns(&explicit_mdns);
+        let ev = resp
+            .handle_ethernet_frame_with_diag_context(
+                &req[..unicast_len],
+                LOCAL_MAC,
+                LOCAL_IP,
+                55_555,
+                &ctx_explicit,
+                &mut out,
+            )
+            .unwrap();
+        assert_eq!(ev, UdpDiagRxEvent::MdnsReply(UDP_DIAG_MDNS_REPLY_FRAME_LEN));
+        let parsed = parse_eth_ipv4_udp(&out[..UDP_DIAG_MDNS_REPLY_FRAME_LEN]).unwrap();
+        assert_eq!(parsed.eth.src_mac, LOCAL_MAC);
+        assert_eq!(parsed.eth.dst_mac, PEER_MAC);
+        assert_eq!(parsed.ipv4.src_ip, LOCAL_IP);
+        assert_eq!(parsed.ipv4.dst_ip, PEER_IP);
+        assert_eq!(parsed.ipv4.identification, 0);
+        assert_eq!(parsed.udp.src_port, DEFAULT_UDP_DIAG_PORT);
+        assert_eq!(parsed.udp.dst_port, 48_101);
+        assert_eq!(parsed.payload.len(), LAN_MDNS_SUMMARY_WIRE_LEN);
+        assert_eq!(&parsed.payload[..4], &LAN_MDNS_SUMMARY_MAGIC);
+        assert_eq!(
+            decode_lan_mdns_summary(parsed.payload).unwrap(),
+            explicit_mdns
+        );
+
+        // 2. Broadcast MDNS with mdns = None -> coherent fallback from health.
+        let bcast_len = build_req(
+            PEER_MAC,
+            MacAddr::BROADCAST,
+            PEER_IP,
+            Ipv4Addr::BROADCAST,
+            48_102,
+            DEFAULT_UDP_DIAG_PORT,
+            &UDP_DIAG_CMD_MDNS,
+            &mut req,
+        );
+        let ctx_fallback = UdpDiagContext::new(&snap);
+        let ev = resp
+            .handle_ethernet_frame_with_diag_context(
+                &req[..bcast_len],
+                LOCAL_MAC,
+                LOCAL_IP,
+                66_666,
+                &ctx_fallback,
+                &mut out,
+            )
+            .unwrap();
+        assert_eq!(ev, UdpDiagRxEvent::MdnsReply(UDP_DIAG_MDNS_REPLY_FRAME_LEN));
+        let parsed_fb = parse_eth_ipv4_udp(&out[..UDP_DIAG_MDNS_REPLY_FRAME_LEN]).unwrap();
+        assert_eq!(parsed_fb.eth.dst_mac, PEER_MAC);
+        assert_eq!(parsed_fb.ipv4.dst_ip, PEER_IP);
+        assert_eq!(parsed_fb.ipv4.identification, 1);
+        let decoded_fb = decode_lan_mdns_summary(parsed_fb.payload).unwrap();
+        assert!(decoded_fb.discovery_enabled);
+        assert!(!decoded_fb.has_latest);
+        assert_eq!(decoded_fb.now_ms, 66_666);
+        assert_eq!(decoded_fb.active_peers, snap.mdns_peers);
+        assert_eq!(decoded_fb.stale_peers, 0);
+        assert_eq!(decoded_fb.expired_peers, 0);
+
+        // 3. Fallback via backwards-compatible handle_ethernet_frame when MDNS subsystem is off.
+        let mut no_mdns_snap = snap;
+        no_mdns_snap.active_subsystems &= !LAN_SUBSYSTEM_MDNS;
+        let ev_compat = resp
+            .handle_ethernet_frame(
+                &req[..unicast_len],
+                LOCAL_MAC,
+                LOCAL_IP,
+                &no_mdns_snap,
+                &mut out,
+            )
+            .unwrap();
+        assert_eq!(
+            ev_compat,
+            UdpDiagRxEvent::MdnsReply(UDP_DIAG_MDNS_REPLY_FRAME_LEN)
+        );
+        let parsed_off = parse_eth_ipv4_udp(&out[..UDP_DIAG_MDNS_REPLY_FRAME_LEN]).unwrap();
+        let decoded_off = decode_lan_mdns_summary(parsed_off.payload).unwrap();
+        assert!(!decoded_off.discovery_enabled);
+        assert!(!decoded_off.has_latest);
+        assert_eq!(decoded_off.active_peers, 0);
+        assert_eq!(decoded_off.now_ms, no_mdns_snap.captured_ms as u32);
+
+        // 4. BUFFER_TOO_SMALL increments buffer_too_small without advancing mdns_replies_sent.
+        let mut small = [0u8; UDP_DIAG_MDNS_REPLY_FRAME_LEN - 1];
+        assert_eq!(
+            resp.handle_ethernet_frame_with_diag_context(
+                &req[..unicast_len],
+                LOCAL_MAC,
+                LOCAL_IP,
+                77_000,
+                &ctx_explicit,
+                &mut small,
+            ),
+            Err(Status::BUFFER_TOO_SMALL)
+        );
+        assert_eq!(resp.stats().mdns_replies_sent, 3);
+        assert_eq!(resp.stats().buffer_too_small, 1);
+
+        // 5. All 7 commands through UdpDiagContext builders verify stats and ip_id.
+        let fleet = LanHealthFleetSummary::zero();
+        let counters = LanStackCountersSnapshot::zero();
+        let lldp = LanLldpSummarySnapshot::zero();
+        let time_sync = LanTimeSyncSummarySnapshot::zero();
+        let ctx_all = UdpDiagContext::new(&snap)
+            .with_fleet(&fleet)
+            .with_counters(&counters)
+            .with_lldp(&lldp)
+            .with_time_sync(&time_sync)
+            .with_mdns(&explicit_mdns);
+        for (port_off, cmd, expected_ev) in [
+            (
+                20u16,
+                UDP_DIAG_CMD_PING,
+                UdpDiagRxEvent::PingReply(UDP_DIAG_PING_REPLY_FRAME_LEN),
+            ),
+            (
+                21u16,
+                UDP_DIAG_CMD_HEALTH,
+                UdpDiagRxEvent::HealthReply(UDP_DIAG_HEALTH_REPLY_FRAME_LEN),
+            ),
+            (
+                22u16,
+                UDP_DIAG_CMD_PEER,
+                UdpDiagRxEvent::PeerReply(UDP_DIAG_PEER_REPLY_FRAME_LEN),
+            ),
+            (
+                23u16,
+                UDP_DIAG_CMD_STAT,
+                UdpDiagRxEvent::StatReply(UDP_DIAG_STAT_REPLY_FRAME_LEN),
+            ),
+            (
+                24u16,
+                UDP_DIAG_CMD_LLDP,
+                UdpDiagRxEvent::LldpReply(UDP_DIAG_LLDP_REPLY_FRAME_LEN),
+            ),
+            (
+                25u16,
+                UDP_DIAG_CMD_TIME,
+                UdpDiagRxEvent::TimeReply(UDP_DIAG_TIME_REPLY_FRAME_LEN),
+            ),
+            (
+                26u16,
+                UDP_DIAG_CMD_MDNS,
+                UdpDiagRxEvent::MdnsReply(UDP_DIAG_MDNS_REPLY_FRAME_LEN),
+            ),
+        ] {
+            let len = build_req(
+                PEER_MAC,
+                LOCAL_MAC,
+                PEER_IP,
+                LOCAL_IP,
+                48_100 + port_off,
+                DEFAULT_UDP_DIAG_PORT,
+                &cmd,
+                &mut req,
+            );
+            assert_eq!(
+                resp.handle_ethernet_frame_with_diag_context(
+                    &req[..len],
+                    LOCAL_MAC,
+                    LOCAL_IP,
+                    77_100,
+                    &ctx_all,
+                    &mut out,
+                ),
+                Ok(expected_ev)
+            );
+        }
+        let parsed_last = parse_eth_ipv4_udp(&out[..UDP_DIAG_MDNS_REPLY_FRAME_LEN]).unwrap();
+        assert_eq!(parsed_last.ipv4.identification, 9);
+        assert_eq!(resp.stats().ping_replies_sent, 1);
+        assert_eq!(resp.stats().health_replies_sent, 1);
+        assert_eq!(resp.stats().peer_replies_sent, 1);
+        assert_eq!(resp.stats().stat_replies_sent, 1);
+        assert_eq!(resp.stats().lldp_replies_sent, 1);
+        assert_eq!(resp.stats().time_replies_sent, 1);
+        assert_eq!(resp.stats().mdns_replies_sent, 4);
+        assert_eq!(resp.stats().total_replies_sent(), 10);
     }
 }

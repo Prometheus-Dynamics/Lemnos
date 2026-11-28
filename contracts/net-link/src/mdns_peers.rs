@@ -83,6 +83,31 @@ impl MdnsPeer {
     pub const fn is_expired(&self, now_ms: u64) -> bool {
         now_ms >= self.expires_at_ms
     }
+
+    /// Returns `true` when this peer is still active at `now_ms` and has entered the final 25% of
+    /// its TTL refresh window (RFC 6762 §5.2).
+    pub const fn is_stale(&self, now_ms: u64) -> bool {
+        if self.is_expired(now_ms) {
+            return false;
+        }
+        let remaining_ms = self.expires_at_ms.saturating_sub(now_ms);
+        let lifetime_ms = self.expires_at_ms.saturating_sub(self.last_seen_ms);
+        remaining_ms <= (lifetime_ms >> 2)
+    }
+
+    /// Returns the remaining TTL in whole seconds at `now_ms`, or `0` when expired.
+    pub const fn remaining_ttl_secs(&self, now_ms: u64) -> u32 {
+        if self.is_expired(now_ms) {
+            return 0;
+        }
+        let rem_ms = self.expires_at_ms.saturating_sub(now_ms);
+        let secs = div_u64_by_u16(rem_ms, 1_000);
+        if secs > u32::MAX as u64 {
+            u32::MAX
+        } else {
+            secs as u32
+        }
+    }
 }
 
 impl Default for MdnsPeer {
@@ -179,6 +204,45 @@ impl<'a, const MAX_PEERS: usize> MdnsPeerCache<'a, MAX_PEERS> {
     /// Returns `true` when no non-expired peers exist at monotonic timestamp `now_ms`.
     pub fn is_empty(&self, now_ms: u64) -> bool {
         self.len(now_ms) == 0
+    }
+
+    /// Counts `(active, stale, expired)` peer entries across all occupied slots at `now_ms`.
+    ///
+    /// `stale` is the subset of `active` peers where [`MdnsPeer::is_stale`] returns `true`.
+    pub fn count_states(&self, now_ms: u64) -> (usize, usize, usize) {
+        let mut active = 0usize;
+        let mut stale = 0usize;
+        let mut expired = 0usize;
+        for peer in self.slots.iter().flatten() {
+            if peer.is_expired(now_ms) {
+                expired += 1;
+            } else {
+                active += 1;
+                if peer.is_stale(now_ms) {
+                    stale += 1;
+                }
+            }
+        }
+        (active, stale, expired)
+    }
+
+    /// Returns the active (non-expired) peer with the highest `last_seen_ms` at `now_ms`.
+    ///
+    /// Breaks equal-timestamp ties deterministically in favor of the lowest slot index.
+    pub fn latest_active(&self, now_ms: u64) -> Option<&MdnsPeer> {
+        let mut best: Option<&MdnsPeer> = None;
+        for slot in &self.slots {
+            if let Some(peer) = slot
+                && !peer.is_expired(now_ms)
+            {
+                match best {
+                    None => best = Some(peer),
+                    Some(cur) if peer.last_seen_ms > cur.last_seen_ms => best = Some(peer),
+                    _ => {}
+                }
+            }
+        }
+        best
     }
 
     /// Removes every peer entry from the cache.
@@ -598,6 +662,38 @@ impl TxtSummary {
         buf: [0; MDNS_PEER_MAX_TXT_SUMMARY_LEN],
         len: 0,
     };
+}
+
+/// Divides `n` by non-zero `d` using only 32-bit division and constant shifts so 32-bit targets
+/// emit no 64-bit division helpers (`__udivdi3`, `__umoddi3`).
+#[inline(always)]
+const fn div_u64_by_u16(n: u64, d: u16) -> u64 {
+    let d32 = d as u32;
+    let hi = (n >> 32) as u32;
+    let lo = n as u32;
+
+    let w3 = hi >> 16;
+    let w2 = hi & 0xFFFF;
+    let w1 = lo >> 16;
+    let w0 = lo & 0xFFFF;
+
+    let q3 = w3 / d32;
+    let r3 = w3 % d32;
+
+    let n2 = (r3 << 16) | w2;
+    let q2 = n2 / d32;
+    let r2 = n2 % d32;
+
+    let n1 = (r2 << 16) | w1;
+    let q1 = n1 / d32;
+    let r1 = n1 % d32;
+
+    let n0 = (r1 << 16) | w0;
+    let q0 = n0 / d32;
+
+    let q_hi = (q3 << 16) | q2;
+    let q_lo = (q1 << 16) | q0;
+    ((q_hi as u64) << 32) | (q_lo as u64)
 }
 
 fn build_peer(
@@ -1764,5 +1860,99 @@ mod tests {
             PeerCacheEvent::Ignored
         );
         assert!(cache.is_empty(1_000));
+    }
+
+    #[test]
+    fn peer_stale_remaining_ttl_and_cache_inspection_helpers() {
+        let mut cache = MdnsPeerCache::<4>::new("_http._tcp");
+        assert_eq!(cache.count_states(1_000), (0, 0, 0));
+        assert_eq!(cache.latest_active(1_000), None);
+
+        // Empty placeholder peer is expired and not stale.
+        assert!(MdnsPeer::EMPTY.is_expired(0));
+        assert!(!MdnsPeer::EMPTY.is_stale(0));
+        assert_eq!(MdnsPeer::EMPTY.remaining_ttl_secs(0), 0);
+
+        let mut buf = [0u8; 512];
+
+        // Peer A: ttl = 120s at t = 1_000 -> expires at 121_000, stale threshold = 30_000ms (t >= 91_000).
+        let cfg_a =
+            MdnsServiceConfig::new("node-a", "_http._tcp", 8080, Ipv4Addr::new(10, 0, 0, 1))
+                .with_ttl(120);
+        let len_a = build_mdns_announcement(&cfg_a, &mut buf).unwrap();
+        assert_eq!(
+            cache.ingest_mdns_payload(&buf[..len_a], 1_000),
+            PeerCacheEvent::Added(0)
+        );
+
+        let peer_a = cache.find_by_hostname("node-a", 1_000).unwrap();
+        assert!(!peer_a.is_expired(1_000));
+        assert!(!peer_a.is_stale(1_000));
+        assert_eq!(peer_a.remaining_ttl_secs(1_000), 120);
+        assert_eq!(peer_a.remaining_ttl_secs(1_001), 119);
+        assert!(!peer_a.is_stale(90_999));
+        assert_eq!(peer_a.remaining_ttl_secs(90_999), 30);
+        assert!(peer_a.is_stale(91_000));
+        assert_eq!(peer_a.remaining_ttl_secs(91_000), 30);
+        assert!(peer_a.is_stale(120_999));
+        assert_eq!(peer_a.remaining_ttl_secs(120_999), 0);
+        assert!(peer_a.is_expired(121_000));
+        assert!(!peer_a.is_stale(121_000));
+        assert_eq!(peer_a.remaining_ttl_secs(121_000), 0);
+
+        // Peer B: ttl = 20s at t = 5_000 -> expires at 25_000 (will expire before t = 95_000).
+        let cfg_b =
+            MdnsServiceConfig::new("node-b", "_http._tcp", 8081, Ipv4Addr::new(10, 0, 0, 2))
+                .with_ttl(20);
+        let len_b = build_mdns_announcement(&cfg_b, &mut buf).unwrap();
+        assert_eq!(
+            cache.ingest_mdns_payload(&buf[..len_b], 5_000),
+            PeerCacheEvent::Added(1)
+        );
+
+        // Peer C: ttl = 200s at t = 5_000 -> ties Peer B on last_seen_ms, still fresh at t = 95_000.
+        let cfg_c =
+            MdnsServiceConfig::new("node-c", "_http._tcp", 8082, Ipv4Addr::new(10, 0, 0, 3))
+                .with_ttl(200);
+        let len_c = build_mdns_announcement(&cfg_c, &mut buf).unwrap();
+        assert_eq!(
+            cache.ingest_mdns_payload(&buf[..len_c], 5_000),
+            PeerCacheEvent::Added(2)
+        );
+
+        // At t = 5_000: all 3 active, 0 stale, 0 expired. Tie on last_seen_ms = 5_000 picks slot 1 (node-b).
+        assert_eq!(cache.count_states(5_000), (3, 0, 0));
+        assert_eq!(cache.latest_active(5_000).unwrap().hostname(), "node-b");
+
+        // At t = 20_000: Peer B enters final 25% (5_000ms remaining <= 5_000ms); A and C are fresh.
+        assert_eq!(cache.count_states(20_000), (3, 1, 0));
+
+        // At t = 95_000: Peer A is active + stale (26s left <= 30s), Peer B is expired,
+        // Peer C is active + fresh (110s left > 50s).
+        assert_eq!(cache.count_states(95_000), (2, 1, 1));
+        assert_eq!(cache.latest_active(95_000).unwrap().hostname(), "node-c");
+
+        // Pruning at t = 95_000 removes only expired Peer B.
+        assert_eq!(cache.prune_expired(95_000), 1);
+        assert_eq!(cache.count_states(95_000), (2, 1, 0));
+
+        // Large 64-bit timestamps exercise chunked div_u64_by_u16 above 2^32 ms.
+        let base_ms: u64 = 5_000_000_000_000;
+        let len_a = build_mdns_announcement(&cfg_a, &mut buf).unwrap();
+        let mut hi_cache = MdnsPeerCache::<2>::new("_http._tcp");
+        assert_eq!(
+            hi_cache.ingest_mdns_payload(&buf[..len_a], base_ms),
+            PeerCacheEvent::Added(0)
+        );
+        let hi_peer = hi_cache.latest_active(base_ms + 12_345).unwrap();
+        assert_eq!(hi_peer.remaining_ttl_secs(base_ms + 12_345), 107);
+        assert!(!hi_peer.is_stale(base_ms + 89_999));
+        assert!(hi_peer.is_stale(base_ms + 90_000));
+
+        // Saturation guard when expires_at_ms - now_ms exceeds u32::MAX seconds.
+        let mut huge = MdnsPeer::EMPTY;
+        huge.last_seen_ms = 0;
+        huge.expires_at_ms = u64::MAX;
+        assert_eq!(huge.remaining_ttl_secs(0), u32::MAX);
     }
 }
