@@ -8,14 +8,14 @@ use lemnos_contract_net_link::{
     ETH_IPV4_UDP_HEADER_LEN, ETHERNET_HEADER_LEN, ETHERTYPE_ARP, ETHERTYPE_IPV4, EthernetHeader,
     ICMPV4_HEADER_LEN, ICMPV4_TYPE_ECHO_REPLY, ICMPV4_TYPE_ECHO_REQUEST, IP_PROTO_ICMPV4,
     IP_PROTO_UDP, IPV4_DEFAULT_TTL, IPV4_MIN_HEADER_LEN, Icmpv4EchoInfo, Ipv4Addr, Ipv4Config,
-    Ipv4Header, LinkLocalFallback, LinkState, LinkTransport, MDNS_MULTICAST_IPV4, MDNS_PORT,
-    MacAddr, MdnsServiceConfig, NetLink, NetLinkSnapshot, NtpTimestamp, ResponderAction, Result,
-    SNTP_PACKET_LEN, SNTP_PORT, SntpPacket, SntpSample, StaticLinkResponder, Status,
-    UdpFrameParams, UsbNcmIdentity, build_eth_arp_frame, build_eth_ipv4_packet, build_eth_ipv4_udp,
-    build_mdns_announcement, handle_arp_for_ipv4, handle_dhcpv4_request,
-    handle_icmpv4_echo_request, handle_icmpv4_echo_request_in_place, handle_mdns_query,
-    handle_sntp_client_request, internet_checksum, is_ipv4_link_local, multicast_mac_for_ipv4,
-    parse_eth_ipv4_udp, parse_sntp_server_reply, verify_internet_checksum,
+    Ipv4Header, LinkLocalFallback, LinkLocalState, LinkLocalStateMachine, LinkState, LinkTransport,
+    MDNS_MULTICAST_IPV4, MDNS_PORT, MacAddr, MdnsServiceConfig, NetLink, NetLinkSnapshot,
+    NtpTimestamp, ResponderAction, Result, SNTP_PACKET_LEN, SNTP_PORT, SntpPacket, SntpSample,
+    StaticLinkResponder, Status, UdpFrameParams, UsbNcmIdentity, build_eth_arp_frame,
+    build_eth_ipv4_packet, build_eth_ipv4_udp, build_mdns_announcement, handle_arp_for_ipv4,
+    handle_dhcpv4_request, handle_icmpv4_echo_request, handle_icmpv4_echo_request_in_place,
+    handle_mdns_query, handle_sntp_client_request, internet_checksum, is_ipv4_link_local,
+    multicast_mac_for_ipv4, parse_eth_ipv4_udp, parse_sntp_server_reply, verify_internet_checksum,
 };
 use lemnos_measure::test_alloc::{Counting, allocations};
 
@@ -769,4 +769,90 @@ fn steady_state_static_link_responder_allocates_nothing() {
     if let ResponderAction::ForwardUdp { payload_range, .. } = app_action {
         assert_eq!(&app_frame[payload_range], b"app-data");
     }
+}
+
+#[test]
+fn steady_state_link_local_state_machine_allocates_nothing() {
+    struct Outcome {
+        first_ip: Ipv4Addr,
+        second_ip: Ipv4Addr,
+        third_ip: Ipv4Addr,
+        resp_ip: Ipv4Addr,
+        mdns_ip: Ipv4Addr,
+        tx_frames: u8,
+        probe_len: usize,
+        final_state: LinkLocalState,
+    }
+
+    let local_mac = MacAddr::new([0x02, 0x11, 0x22, 0x33, 0x44, 0x55]);
+    let peer_mac = MacAddr::new([0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE]);
+    let mut tx_buf = [0u8; 64];
+
+    let (res, allocs) = allocations(|| -> Result<Outcome> {
+        let mut sm = LinkLocalStateMachine::new(local_mac, 0);
+        let first_ip = sm.candidate_ip();
+        let mdns_cfg = MdnsServiceConfig::new("node-334455", "_http._tcp", 80, first_ip);
+        let mut responder = StaticLinkResponder::new(local_mac, first_ip).with_mdns(mdns_cfg);
+
+        let mut tx_frames: u8 = 0;
+        let mut t = sm.next_action_ms();
+        for _ in 0..6 {
+            if let Some(n) = sm.poll_tx(t, &mut tx_buf) {
+                if n != ETHERNET_HEADER_LEN + ARP_PACKET_LEN {
+                    return Err(Status::INVALID_ARGUMENT);
+                }
+                tx_frames = tx_frames.saturating_add(1);
+            }
+            if sm.is_active() {
+                break;
+            }
+            t = sm.next_action_ms();
+        }
+        if !sm.is_active() {
+            return Err(Status::FAILED_PRECONDITION);
+        }
+        sm.sync_responder(&mut responder);
+
+        let peer_conflict = ArpPacket::announce(peer_mac, first_ip);
+        if !sm.inspect_arp_packet(&peer_conflict, t.saturating_add(100)) {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+        let second_ip = sm.candidate_ip();
+        sm.sync_responder(&mut responder);
+
+        let third_ip = sm.on_arp_conflict(t.saturating_add(200));
+        sm.sync_responder(&mut responder);
+
+        let probe_len = sm
+            .poll_tx(sm.next_action_ms(), &mut tx_buf)
+            .ok_or(Status::FAILED_PRECONDITION)?;
+        let mdns_ip = responder.mdns.ok_or(Status::NOT_FOUND)?.ipv4;
+
+        Ok(Outcome {
+            first_ip,
+            second_ip,
+            third_ip,
+            resp_ip: responder.ipv4,
+            mdns_ip,
+            tx_frames,
+            probe_len,
+            final_state: sm.state(),
+        })
+    });
+
+    let out = res.unwrap();
+    assert_eq!(
+        allocs, 0,
+        "LinkLocalStateMachine steady-state paths must allocate nothing"
+    );
+    assert!(is_ipv4_link_local(out.first_ip));
+    assert!(is_ipv4_link_local(out.second_ip));
+    assert!(is_ipv4_link_local(out.third_ip));
+    assert_ne!(out.first_ip, out.second_ip);
+    assert_ne!(out.second_ip, out.third_ip);
+    assert_eq!(out.resp_ip, out.third_ip);
+    assert_eq!(out.mdns_ip, out.third_ip);
+    assert_eq!(out.tx_frames, 5);
+    assert_eq!(out.probe_len, ETHERNET_HEADER_LEN + ARP_PACKET_LEN);
+    assert_eq!(out.final_state, LinkLocalState::Probing { probes_sent: 1 });
 }

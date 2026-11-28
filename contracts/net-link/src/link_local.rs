@@ -5,6 +5,8 @@
 //! 28-byte Ethernet/IPv4 ARP probes, announcements, and replies without heap allocation,
 //! floating-point math, 64-bit division, or `unsafe` code.
 
+use crate::frame::{ETHERNET_HEADER_LEN, build_eth_arp_frame};
+use crate::responder::StaticLinkResponder;
 use crate::{Ipv4Addr, Ipv4Config, MacAddr};
 use lemnos_core::{Result, Status};
 
@@ -24,6 +26,37 @@ pub const LINK_LOCAL_SUBNET_MASK: Ipv4Addr = Ipv4Addr::new(255, 255, 0, 0);
 ///
 /// Excludes the reserved first (`169.254.0.0/24`) and last (`169.254.255.0/24`) blocks.
 pub const LINK_LOCAL_POOL_SIZE: u32 = 254 * 256;
+
+/// Number of ARP probes transmitted before claiming a link-local address (RFC 3927 §9 `PROBE_NUM`).
+pub const LINK_LOCAL_PROBE_NUM: u8 = 3;
+
+/// Initial wait before probing after a conflict in milliseconds (RFC 3927 §9 `PROBE_WAIT`).
+pub const LINK_LOCAL_PROBE_WAIT_MS: u64 = 1_000;
+
+/// Minimum interval between consecutive ARP probes in milliseconds (RFC 3927 §9 `PROBE_MIN`).
+pub const LINK_LOCAL_PROBE_MIN_MS: u64 = 1_000;
+
+/// Maximum interval between consecutive ARP probes in milliseconds (RFC 3927 §9 `PROBE_MAX`).
+pub const LINK_LOCAL_PROBE_MAX_MS: u64 = 2_000;
+
+/// Wait after the last ARP probe before the first announcement in milliseconds
+/// (RFC 3927 §9 `ANNOUNCE_WAIT`).
+pub const LINK_LOCAL_ANNOUNCE_WAIT_MS: u64 = 2_000;
+
+/// Number of gratuitous ARP announcements transmitted when claiming an address
+/// (RFC 3927 §9 `ANNOUNCE_NUM`).
+pub const LINK_LOCAL_ANNOUNCE_NUM: u8 = 2;
+
+/// Interval between consecutive ARP announcements in milliseconds
+/// (RFC 3927 §9 `ANNOUNCE_INTERVAL`).
+pub const LINK_LOCAL_ANNOUNCE_INTERVAL_MS: u64 = 2_000;
+
+/// Maximum consecutive address conflicts before rate limiting (RFC 3927 §9 `MAX_CONFLICTS`).
+pub const LINK_LOCAL_MAX_CONFLICTS: u16 = 10;
+
+/// Hold-off interval in milliseconds once [`LINK_LOCAL_MAX_CONFLICTS`] conflicts occur
+/// (RFC 3927 §9 `RATE_LIMIT_INTERVAL`).
+pub const LINK_LOCAL_RATE_LIMIT_INTERVAL_MS: u64 = 60_000;
 
 /// IEEE 802 EtherType for Address Resolution Protocol frames (`0x0806`).
 pub const ETHERTYPE_ARP: u16 = 0x0806;
@@ -384,6 +417,208 @@ impl LinkLocalFallback {
     /// Returns `true` when `packet` conflicts with the current candidate address.
     pub const fn is_conflict(&self, packet: &ArpPacket) -> bool {
         detect_link_local_conflict(self.mac, self.current, packet)
+    }
+}
+
+const fn deterministic_probe_jitter_ms(seed: u32, probe_index: u8) -> u64 {
+    let lcg = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+    let mixed = lcg ^ (probe_index as u32).wrapping_mul(0x9E37_79B9);
+    let raw = (mixed ^ (mixed >> 16)) & 0x3FF;
+    let max_span = (LINK_LOCAL_PROBE_MAX_MS - LINK_LOCAL_PROBE_MIN_MS) as u32;
+    let clamped = if raw > max_span { max_span } else { raw };
+    clamped as u64
+}
+
+/// Phase of the RFC 3927 §2.2 / §2.4 IPv4 link-local probe, announce, and conflict state machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LinkLocalState {
+    /// Sending RFC 3927 §2.2.1 ARP probes for the current candidate address.
+    Probing {
+        /// Number of ARP probes already transmitted for the current candidate.
+        probes_sent: u8,
+    },
+    /// Sending RFC 3927 §2.4 gratuitous ARP announcements for the claimed address.
+    Announcing {
+        /// Number of ARP announcements already transmitted for the current address.
+        announces_sent: u8,
+    },
+    /// Address has completed probing and announcement and is active on the link.
+    Active,
+    /// Holding off after reaching [`LINK_LOCAL_MAX_CONFLICTS`] consecutive conflicts.
+    ConflictRateLimited,
+}
+
+/// Timed RFC 3927 §2.2 / §2.4 IPv4 link-local probe, announce, and conflict state machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct LinkLocalStateMachine {
+    fallback: LinkLocalFallback,
+    state: LinkLocalState,
+    next_action_ms: u64,
+    recent_conflicts: u16,
+}
+
+impl LinkLocalStateMachine {
+    /// Creates a new link-local state machine in [`LinkLocalState::Probing`] scheduled to emit
+    /// its first ARP probe at `start_ms`.
+    pub const fn new(mac: MacAddr, start_ms: u64) -> Self {
+        Self {
+            fallback: LinkLocalFallback::from_mac(mac),
+            state: LinkLocalState::Probing { probes_sent: 0 },
+            next_action_ms: start_ms,
+            recent_conflicts: 0,
+        }
+    }
+
+    /// Returns the current RFC 3927 state machine phase.
+    pub const fn state(&self) -> LinkLocalState {
+        self.state
+    }
+
+    /// Returns `true` when the state machine is in [`LinkLocalState::Active`].
+    pub const fn is_active(&self) -> bool {
+        matches!(self.state, LinkLocalState::Active)
+    }
+
+    /// Returns the currently selected IPv4 link-local candidate address.
+    pub const fn candidate_ip(&self) -> Ipv4Addr {
+        self.fallback.current_ip()
+    }
+
+    /// Returns `Some(ip)` once claiming has begun ([`LinkLocalState::Announcing`] or
+    /// [`LinkLocalState::Active`]), and `None` while probing or rate-limited.
+    pub const fn active_ip(&self) -> Option<Ipv4Addr> {
+        match self.state {
+            LinkLocalState::Announcing { .. } | LinkLocalState::Active => {
+                Some(self.fallback.current_ip())
+            }
+            LinkLocalState::Probing { .. } | LinkLocalState::ConflictRateLimited => None,
+        }
+    }
+
+    /// Returns the monotonic timestamp in milliseconds of the next scheduled transmit or state
+    /// transition (`u64::MAX` once [`LinkLocalState::Active`]).
+    pub const fn next_action_ms(&self) -> u64 {
+        self.next_action_ms
+    }
+
+    /// Returns the saturating total count of recorded address conflicts.
+    pub const fn conflict_count(&self) -> u16 {
+        self.fallback.conflict_count()
+    }
+
+    /// Returns a static `/16` [`Ipv4Config`] for the current link-local candidate address.
+    pub const fn ipv4_config(&self) -> Ipv4Config {
+        self.fallback.ipv4_config()
+    }
+
+    /// Advances the timer and encodes any due 42-byte broadcast Ethernet II + ARP probe or
+    /// announcement frame into `reply_buf`.
+    ///
+    /// Returns `None` without advancing state when `reply_buf.len() < 42`, when
+    /// `now_ms < self.next_action_ms`, or when already [`LinkLocalState::Active`]. Also returns
+    /// `None` when the post-announcement interval completes and transitions to
+    /// [`LinkLocalState::Active`].
+    pub fn poll_tx(&mut self, now_ms: u64, reply_buf: &mut [u8]) -> Option<usize> {
+        let frame_len = ETHERNET_HEADER_LEN + ARP_PACKET_LEN;
+        if reply_buf.len() < frame_len || now_ms < self.next_action_ms {
+            return None;
+        }
+
+        let mac = self.fallback.mac();
+        let ip = self.fallback.current_ip();
+
+        match self.state {
+            LinkLocalState::ConflictRateLimited => self.emit_probe(0, now_ms, reply_buf),
+            LinkLocalState::Probing { probes_sent } => {
+                if probes_sent < LINK_LOCAL_PROBE_NUM {
+                    self.emit_probe(probes_sent, now_ms, reply_buf)
+                } else {
+                    let pkt = ArpPacket::announce(mac, ip);
+                    let written =
+                        build_eth_arp_frame(mac, MacAddr::BROADCAST, &pkt, reply_buf).ok()?;
+                    self.state = LinkLocalState::Announcing { announces_sent: 1 };
+                    self.next_action_ms = now_ms.saturating_add(LINK_LOCAL_ANNOUNCE_INTERVAL_MS);
+                    Some(written)
+                }
+            }
+            LinkLocalState::Announcing { announces_sent } => {
+                if announces_sent < LINK_LOCAL_ANNOUNCE_NUM {
+                    let pkt = ArpPacket::announce(mac, ip);
+                    let written =
+                        build_eth_arp_frame(mac, MacAddr::BROADCAST, &pkt, reply_buf).ok()?;
+                    self.state = LinkLocalState::Announcing {
+                        announces_sent: announces_sent.saturating_add(1),
+                    };
+                    self.next_action_ms = now_ms.saturating_add(LINK_LOCAL_ANNOUNCE_INTERVAL_MS);
+                    Some(written)
+                } else {
+                    self.state = LinkLocalState::Active;
+                    self.recent_conflicts = 0;
+                    self.next_action_ms = u64::MAX;
+                    None
+                }
+            }
+            LinkLocalState::Active => None,
+        }
+    }
+
+    fn emit_probe(&mut self, probes_sent: u8, now_ms: u64, reply_buf: &mut [u8]) -> Option<usize> {
+        let mac = self.fallback.mac();
+        let ip = self.fallback.current_ip();
+        let pkt = ArpPacket::probe(mac, ip);
+        let written = build_eth_arp_frame(mac, MacAddr::BROADCAST, &pkt, reply_buf).ok()?;
+        let new_probes = probes_sent.saturating_add(1);
+        self.state = LinkLocalState::Probing {
+            probes_sent: new_probes,
+        };
+        if new_probes < LINK_LOCAL_PROBE_NUM {
+            let jitter_ms = deterministic_probe_jitter_ms(self.fallback.state, new_probes);
+            let delay_ms = LINK_LOCAL_PROBE_MIN_MS.saturating_add(jitter_ms);
+            self.next_action_ms = now_ms.saturating_add(delay_ms);
+        } else {
+            self.next_action_ms = now_ms.saturating_add(LINK_LOCAL_ANNOUNCE_WAIT_MS);
+        }
+        Some(written)
+    }
+
+    /// Records an RFC 3927 address conflict, rotates to a distinct link-local candidate IPv4
+    /// address, resets to probing (or [`LinkLocalState::ConflictRateLimited`] once
+    /// [`LINK_LOCAL_MAX_CONFLICTS`] consecutive conflicts occur), and returns the new candidate.
+    pub fn on_arp_conflict(&mut self, now_ms: u64) -> Ipv4Addr {
+        let next_ip = self.fallback.next_candidate_on_conflict();
+        self.recent_conflicts = self.recent_conflicts.saturating_add(1);
+        if self.recent_conflicts >= LINK_LOCAL_MAX_CONFLICTS {
+            self.state = LinkLocalState::ConflictRateLimited;
+            self.next_action_ms = now_ms.saturating_add(LINK_LOCAL_RATE_LIMIT_INTERVAL_MS);
+        } else {
+            self.state = LinkLocalState::Probing { probes_sent: 0 };
+            self.next_action_ms = now_ms.saturating_add(LINK_LOCAL_PROBE_WAIT_MS);
+        }
+        next_ip
+    }
+
+    /// Checks whether `packet` conflicts with the current candidate address and handles the
+    /// conflict via [`Self::on_arp_conflict`] when detected.
+    ///
+    /// Returns `true` if a conflict was detected and the candidate address rotated.
+    pub fn inspect_arp_packet(&mut self, packet: &ArpPacket, now_ms: u64) -> bool {
+        if self.fallback.is_conflict(packet) {
+            let _ = self.on_arp_conflict(now_ms);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Synchronizes `responder`'s MAC address, IPv4 address, and optional mDNS IPv4 address with
+    /// this state machine's current candidate address.
+    pub fn sync_responder(&self, responder: &mut StaticLinkResponder<'_>) {
+        let ip = self.candidate_ip();
+        responder.mac = self.fallback.mac();
+        responder.ipv4 = ip;
+        if let Some(cfg) = responder.mdns.as_mut() {
+            cfg.ipv4 = ip;
+        }
     }
 }
 
@@ -830,5 +1065,377 @@ mod tests {
             Ipv4Addr::UNSPECIFIED,
             &peer_probe
         ));
+    }
+
+    #[test]
+    fn state_machine_full_lifecycle_wire_frames_and_timings() {
+        use crate::frame::EthernetHeader;
+
+        let probe_num = LINK_LOCAL_PROBE_NUM;
+        let probe_wait = LINK_LOCAL_PROBE_WAIT_MS;
+        let probe_min = LINK_LOCAL_PROBE_MIN_MS;
+        let probe_max = LINK_LOCAL_PROBE_MAX_MS;
+        let announce_wait = LINK_LOCAL_ANNOUNCE_WAIT_MS;
+        let announce_num = LINK_LOCAL_ANNOUNCE_NUM;
+        let announce_interval = LINK_LOCAL_ANNOUNCE_INTERVAL_MS;
+        let max_conflicts = LINK_LOCAL_MAX_CONFLICTS;
+        let rate_limit = LINK_LOCAL_RATE_LIMIT_INTERVAL_MS;
+
+        assert_eq!(probe_num, 3);
+        assert_eq!(probe_wait, 1_000);
+        assert_eq!(probe_min, 1_000);
+        assert_eq!(probe_max, 2_000);
+        assert_eq!(announce_wait, 2_000);
+        assert_eq!(announce_num, 2);
+        assert_eq!(announce_interval, 2_000);
+        assert_eq!(max_conflicts, 10);
+        assert_eq!(rate_limit, 60_000);
+
+        // Verify const evaluation of LinkLocalStateMachine constructor and getters.
+        const CONST_MAC: MacAddr = MacAddr::new([0x02, 0x11, 0x22, 0x33, 0x44, 0x55]);
+        const CONST_SM: LinkLocalStateMachine = LinkLocalStateMachine::new(CONST_MAC, 500);
+        const CONST_STATE: LinkLocalState = CONST_SM.state();
+        const CONST_ACTIVE: bool = CONST_SM.is_active();
+        const CONST_CANDIDATE: Ipv4Addr = CONST_SM.candidate_ip();
+        const CONST_ACTIVE_IP: Option<Ipv4Addr> = CONST_SM.active_ip();
+        const CONST_NEXT_MS: u64 = CONST_SM.next_action_ms();
+        const CONST_CONFLICTS: u16 = CONST_SM.conflict_count();
+        const CONST_CFG: Ipv4Config = CONST_SM.ipv4_config();
+
+        let const_state = CONST_STATE;
+        let const_active = CONST_ACTIVE;
+        let const_candidate = CONST_CANDIDATE;
+        let const_active_ip = CONST_ACTIVE_IP;
+        let const_next_ms = CONST_NEXT_MS;
+        let const_conflicts = CONST_CONFLICTS;
+        let const_cfg = CONST_CFG;
+        assert_eq!(const_state, LinkLocalState::Probing { probes_sent: 0 });
+        assert!(!const_active);
+        assert!(is_ipv4_link_local(const_candidate));
+        assert_eq!(const_active_ip, None);
+        assert_eq!(const_next_ms, 500);
+        assert_eq!(const_conflicts, 0);
+        assert_eq!(const_cfg.validate(), Ok(const_cfg));
+
+        let mac = CONST_MAC;
+        let mut sm = LinkLocalStateMachine::new(mac, 500);
+        let candidate = sm.candidate_ip();
+        let mut buf = [0u8; 64];
+
+        // Before start_ms: nothing emitted and state does not change.
+        assert_eq!(sm.poll_tx(499, &mut buf), None);
+        assert_eq!(sm.state(), LinkLocalState::Probing { probes_sent: 0 });
+        assert_eq!(sm.active_ip(), None);
+
+        // Probe 1 at t = 500.
+        let n1 = sm.poll_tx(500, &mut buf).unwrap();
+        assert_eq!(n1, ETHERNET_HEADER_LEN + ARP_PACKET_LEN);
+        let (eth, arp_body) = EthernetHeader::parse(&buf[..n1]).unwrap();
+        assert_eq!(eth.dst_mac, MacAddr::BROADCAST);
+        assert_eq!(eth.src_mac, mac);
+        assert_eq!(eth.ethertype, ETHERTYPE_ARP);
+        assert_eq!(
+            ArpPacket::parse(arp_body).unwrap(),
+            ArpPacket::probe(mac, candidate)
+        );
+        assert_eq!(sm.state(), LinkLocalState::Probing { probes_sent: 1 });
+        assert_eq!(sm.active_ip(), None);
+        assert!(!sm.is_active());
+        let t2 = sm.next_action_ms();
+        assert!((500 + probe_min..=500 + probe_max).contains(&t2));
+
+        // Probe 2 at t = t2.
+        assert_eq!(sm.poll_tx(t2 - 1, &mut buf), None);
+        let n2 = sm.poll_tx(t2, &mut buf).unwrap();
+        assert_eq!(n2, 42);
+        let (eth, arp_body) = EthernetHeader::parse(&buf[..n2]).unwrap();
+        assert_eq!(eth.dst_mac, MacAddr::BROADCAST);
+        assert_eq!(eth.src_mac, mac);
+        assert_eq!(eth.ethertype, ETHERTYPE_ARP);
+        assert_eq!(
+            ArpPacket::parse(arp_body).unwrap(),
+            ArpPacket::probe(mac, candidate)
+        );
+        assert_eq!(sm.state(), LinkLocalState::Probing { probes_sent: 2 });
+        assert_eq!(sm.active_ip(), None);
+        let t3 = sm.next_action_ms();
+        assert!((t2 + probe_min..=t2 + probe_max).contains(&t3));
+
+        // Probe 3 at t = t3 schedules ANNOUNCE_WAIT_MS.
+        assert_eq!(sm.poll_tx(t3 - 1, &mut buf), None);
+        let n3 = sm.poll_tx(t3, &mut buf).unwrap();
+        assert_eq!(n3, 42);
+        let (eth, arp_body) = EthernetHeader::parse(&buf[..n3]).unwrap();
+        assert_eq!(eth.dst_mac, MacAddr::BROADCAST);
+        assert_eq!(eth.src_mac, mac);
+        assert_eq!(eth.ethertype, ETHERTYPE_ARP);
+        assert_eq!(
+            ArpPacket::parse(arp_body).unwrap(),
+            ArpPacket::probe(mac, candidate)
+        );
+        assert_eq!(sm.state(), LinkLocalState::Probing { probes_sent: 3 });
+        assert_eq!(sm.active_ip(), None);
+        let t4 = sm.next_action_ms();
+        assert_eq!(t4, t3 + announce_wait);
+
+        // Announcement 1 at t = t4 transitions to Announcing(1).
+        assert_eq!(sm.poll_tx(t4 - 1, &mut buf), None);
+        let n4 = sm.poll_tx(t4, &mut buf).unwrap();
+        assert_eq!(n4, 42);
+        let (eth, arp_body) = EthernetHeader::parse(&buf[..n4]).unwrap();
+        assert_eq!(eth.dst_mac, MacAddr::BROADCAST);
+        assert_eq!(eth.src_mac, mac);
+        assert_eq!(eth.ethertype, ETHERTYPE_ARP);
+        assert_eq!(
+            ArpPacket::parse(arp_body).unwrap(),
+            ArpPacket::announce(mac, candidate)
+        );
+        let ann1 = LinkLocalState::Announcing { announces_sent: 1 };
+        assert_eq!(sm.state(), ann1);
+        assert_eq!(sm.active_ip(), Some(candidate));
+        assert!(!sm.is_active());
+        let t5 = sm.next_action_ms();
+        assert_eq!(t5, t4 + announce_interval);
+
+        // Announcement 2 at t = t5 transitions to Announcing(2).
+        assert_eq!(sm.poll_tx(t5 - 1, &mut buf), None);
+        let n5 = sm.poll_tx(t5, &mut buf).unwrap();
+        assert_eq!(n5, 42);
+        let (eth, arp_body) = EthernetHeader::parse(&buf[..n5]).unwrap();
+        assert_eq!(eth.dst_mac, MacAddr::BROADCAST);
+        assert_eq!(eth.src_mac, mac);
+        assert_eq!(eth.ethertype, ETHERTYPE_ARP);
+        assert_eq!(
+            ArpPacket::parse(arp_body).unwrap(),
+            ArpPacket::announce(mac, candidate)
+        );
+        let ann2 = LinkLocalState::Announcing { announces_sent: 2 };
+        assert_eq!(sm.state(), ann2);
+        assert_eq!(sm.active_ip(), Some(candidate));
+        assert!(!sm.is_active());
+        let t6 = sm.next_action_ms();
+        assert_eq!(t6, t5 + announce_interval);
+
+        // After final announcement interval elapses: transition to Active without TX.
+        assert_eq!(sm.poll_tx(t6 - 1, &mut buf), None);
+        assert_eq!(sm.poll_tx(t6, &mut buf), None);
+        assert_eq!(sm.state(), LinkLocalState::Active);
+        assert!(sm.is_active());
+        assert_eq!(sm.active_ip(), Some(candidate));
+        assert_eq!(sm.next_action_ms(), u64::MAX);
+
+        // Active state stays quiet on subsequent polls.
+        assert_eq!(sm.poll_tx(t6 + 60_000, &mut buf), None);
+        assert_eq!(sm.poll_tx(u64::MAX, &mut buf), None);
+        assert_eq!(sm.state(), LinkLocalState::Active);
+    }
+
+    #[test]
+    fn state_machine_conflicts_rotate_ip_and_sync_responder() {
+        use crate::mdns::MdnsServiceConfig;
+
+        let local_mac = MacAddr::new([0x02, 0x11, 0x22, 0x33, 0x44, 0x55]);
+        let peer_mac = MacAddr::new([0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE]);
+        let mut expected_fb = LinkLocalFallback::from_mac(local_mac);
+        let ip0 = expected_fb.current_ip();
+        let ip1 = expected_fb.next_candidate_on_conflict();
+        let ip2 = expected_fb.next_candidate_on_conflict();
+
+        let mut sm = LinkLocalStateMachine::new(local_mac, 0);
+        assert_eq!(sm.candidate_ip(), ip0);
+
+        let mdns_cfg = MdnsServiceConfig::new("node-334455", "_http._tcp", 80, ip0);
+        let mut responder =
+            StaticLinkResponder::new(MacAddr::ZERO, Ipv4Addr::UNSPECIFIED).with_mdns(mdns_cfg);
+        let mut responder_no_mdns = StaticLinkResponder::new(MacAddr::ZERO, Ipv4Addr::UNSPECIFIED);
+
+        let mut buf = [0u8; 64];
+        assert_eq!(sm.poll_tx(0, &mut buf), Some(42));
+        assert_eq!(sm.state(), LinkLocalState::Probing { probes_sent: 1 });
+
+        // Own echo and unrelated probe are not conflicts.
+        let own_probe = ArpPacket::probe(local_mac, ip0);
+        assert!(!sm.inspect_arp_packet(&own_probe, 100));
+        let other_ip = if ip0 == Ipv4Addr::new(169, 254, 1, 1) {
+            Ipv4Addr::new(169, 254, 1, 2)
+        } else {
+            Ipv4Addr::new(169, 254, 1, 1)
+        };
+        let unrelated_probe = ArpPacket::probe(peer_mac, other_ip);
+        assert!(!sm.inspect_arp_packet(&unrelated_probe, 150));
+        assert_eq!(sm.candidate_ip(), ip0);
+        assert_eq!(sm.conflict_count(), 0);
+
+        // Conflict during Probing via simultaneous peer probe rotates IP and resets to Probing(0).
+        let peer_probe = ArpPacket::probe(peer_mac, ip0);
+        assert!(sm.inspect_arp_packet(&peer_probe, 250));
+        assert_eq!(sm.candidate_ip(), ip1);
+        assert_eq!(sm.conflict_count(), 1);
+        assert_eq!(sm.state(), LinkLocalState::Probing { probes_sent: 0 });
+        assert_eq!(sm.active_ip(), None);
+        assert_eq!(sm.next_action_ms(), 250 + LINK_LOCAL_PROBE_WAIT_MS);
+
+        sm.sync_responder(&mut responder);
+        assert_eq!(responder.mac, local_mac);
+        assert_eq!(responder.ipv4, ip1);
+        assert_eq!(responder.mdns.unwrap().ipv4, ip1);
+
+        sm.sync_responder(&mut responder_no_mdns);
+        assert_eq!(responder_no_mdns.mac, local_mac);
+        assert_eq!(responder_no_mdns.ipv4, ip1);
+        assert_eq!(responder_no_mdns.mdns, None);
+
+        // Drive ip1 through probing and announcing to Active.
+        let mut t = sm.next_action_ms();
+        for _ in 0..6 {
+            let _ = sm.poll_tx(t, &mut buf);
+            if sm.is_active() {
+                break;
+            }
+            t = sm.next_action_ms();
+        }
+        assert_eq!(sm.state(), LinkLocalState::Active);
+        assert_eq!(sm.active_ip(), Some(ip1));
+
+        // Conflict during Active via peer announcement rotates to ip2 and updates responder+mDNS.
+        let conflict_time = t + 500;
+        let peer_announce = ArpPacket::announce(peer_mac, ip1);
+        assert!(sm.inspect_arp_packet(&peer_announce, conflict_time));
+        assert_eq!(sm.candidate_ip(), ip2);
+        assert_eq!(sm.conflict_count(), 2);
+        assert_eq!(sm.state(), LinkLocalState::Probing { probes_sent: 0 });
+        assert_eq!(sm.active_ip(), None);
+        assert!(!sm.is_active());
+        assert_eq!(
+            sm.next_action_ms(),
+            conflict_time + LINK_LOCAL_PROBE_WAIT_MS
+        );
+
+        sm.sync_responder(&mut responder);
+        assert_eq!(responder.ipv4, ip2);
+        assert_eq!(responder.mdns.unwrap().ipv4, ip2);
+    }
+
+    #[test]
+    fn state_machine_rate_limits_after_ten_consecutive_conflicts() {
+        use crate::frame::EthernetHeader;
+
+        let mac = MacAddr::new([0x02, 0x22, 0x33, 0x44, 0x55, 0x66]);
+        let mut sm = LinkLocalStateMachine::new(mac, 0);
+        let mut prev_ip = sm.candidate_ip();
+
+        for i in 1u16..LINK_LOCAL_MAX_CONFLICTS {
+            let now = u64::from(i) * 1_000;
+            let next_ip = sm.on_arp_conflict(now);
+            assert!(is_ipv4_link_local(next_ip));
+            assert_ne!(next_ip, prev_ip);
+            assert_eq!(sm.conflict_count(), i);
+            assert_eq!(sm.state(), LinkLocalState::Probing { probes_sent: 0 });
+            assert_eq!(sm.next_action_ms(), now + LINK_LOCAL_PROBE_WAIT_MS);
+            prev_ip = next_ip;
+        }
+
+        // 10th consecutive conflict triggers ConflictRateLimited with 60 s hold-off.
+        let t_limit = 10_000;
+        let rate_limited_ip = sm.on_arp_conflict(t_limit);
+        assert!(is_ipv4_link_local(rate_limited_ip));
+        assert_ne!(rate_limited_ip, prev_ip);
+        assert_eq!(sm.conflict_count(), LINK_LOCAL_MAX_CONFLICTS);
+        assert_eq!(sm.state(), LinkLocalState::ConflictRateLimited);
+        assert_eq!(sm.active_ip(), None);
+        assert!(!sm.is_active());
+        let resume_ms = t_limit + LINK_LOCAL_RATE_LIMIT_INTERVAL_MS;
+        assert_eq!(sm.next_action_ms(), resume_ms);
+
+        let mut buf = [0u8; 64];
+        assert_eq!(sm.poll_tx(t_limit, &mut buf), None);
+        assert_eq!(sm.poll_tx(resume_ms - 1, &mut buf), None);
+        assert_eq!(sm.state(), LinkLocalState::ConflictRateLimited);
+
+        // Undersized buffer at resume_ms must not leave ConflictRateLimited.
+        let mut tiny = [0u8; 41];
+        assert_eq!(sm.poll_tx(resume_ms, &mut tiny), None);
+        assert_eq!(sm.state(), LinkLocalState::ConflictRateLimited);
+        assert_eq!(sm.next_action_ms(), resume_ms);
+
+        // Full buffer at resume_ms resumes probing and immediately emits Probe 1.
+        let n = sm.poll_tx(resume_ms, &mut buf).unwrap();
+        assert_eq!(n, 42);
+        let (eth, arp_body) = EthernetHeader::parse(&buf[..n]).unwrap();
+        assert_eq!(eth.dst_mac, MacAddr::BROADCAST);
+        assert_eq!(eth.src_mac, mac);
+        assert_eq!(
+            ArpPacket::parse(arp_body).unwrap(),
+            ArpPacket::probe(mac, rate_limited_ip)
+        );
+        assert_eq!(sm.state(), LinkLocalState::Probing { probes_sent: 1 });
+
+        // Reaching Active clears recent_conflicts so a later single conflict does not rate-limit.
+        let mut t = sm.next_action_ms();
+        for _ in 0..5 {
+            let _ = sm.poll_tx(t, &mut buf);
+            if sm.is_active() {
+                break;
+            }
+            t = sm.next_action_ms();
+        }
+        assert_eq!(sm.state(), LinkLocalState::Active);
+
+        let after_active_ms = t + 1_000;
+        let _ = sm.on_arp_conflict(after_active_ms);
+        assert_eq!(sm.state(), LinkLocalState::Probing { probes_sent: 0 });
+        assert_eq!(
+            sm.next_action_ms(),
+            after_active_ms + LINK_LOCAL_PROBE_WAIT_MS
+        );
+    }
+
+    #[test]
+    fn state_machine_undersized_reply_buf_never_advances_state() {
+        let mac = MacAddr::new([0x02, 0xAB, 0xCD, 0xEF, 0x01, 0x23]);
+        let mut sm = LinkLocalStateMachine::new(mac, 100);
+        let mut empty = [];
+        let mut tiny = [0u8; 41];
+        let mut full = [0u8; 42];
+
+        // Probing(0) at due timestamp.
+        let before = sm;
+        assert_eq!(sm.poll_tx(100, &mut empty), None);
+        assert_eq!(sm, before);
+        assert_eq!(sm.poll_tx(100, &mut tiny), None);
+        assert_eq!(sm, before);
+
+        // Advance through all 3 probes so next poll is due to enter Announcing(1).
+        let mut t = 100;
+        for _ in 0..3 {
+            assert_eq!(sm.poll_tx(t, &mut full), Some(42));
+            t = sm.next_action_ms();
+        }
+        assert_eq!(sm.state(), LinkLocalState::Probing { probes_sent: 3 });
+        let before_announce = sm;
+        assert_eq!(sm.poll_tx(t, &mut tiny), None);
+        assert_eq!(sm, before_announce);
+
+        // Enter Announcing(1), then verify undersized buffer does not advance to Announcing(2).
+        assert_eq!(sm.poll_tx(t, &mut full), Some(42));
+        let ann1 = LinkLocalState::Announcing { announces_sent: 1 };
+        assert_eq!(sm.state(), ann1);
+        t = sm.next_action_ms();
+        let before_ann2 = sm;
+        assert_eq!(sm.poll_tx(t, &mut tiny), None);
+        assert_eq!(sm, before_ann2);
+
+        // Emit Announce 2, then verify undersized buffer does not transition to Active.
+        assert_eq!(sm.poll_tx(t, &mut full), Some(42));
+        let ann2 = LinkLocalState::Announcing { announces_sent: 2 };
+        assert_eq!(sm.state(), ann2);
+        t = sm.next_action_ms();
+        let before_active = sm;
+        assert_eq!(sm.poll_tx(t, &mut tiny), None);
+        assert_eq!(sm, before_active);
+
+        // With a 42-byte buffer, transition to Active completes cleanly.
+        assert_eq!(sm.poll_tx(t, &mut full), None);
+        assert_eq!(sm.state(), LinkLocalState::Active);
     }
 }
