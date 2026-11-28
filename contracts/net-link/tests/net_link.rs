@@ -2,42 +2,44 @@ use lemnos_contract_mcu_registry::{
     DeviceClass, DeviceDescriptor, DeviceHealth, McuDeviceRegistry, MetricKey,
 };
 use lemnos_contract_net_link::{
-    ARP_FRAME_LEN, ARP_PACKET_LEN, ArpAction, ArpCacheEvent, ArpNeighborCache, ArpNeighborEntry,
-    ArpOpcode, ArpPacket, AutoIpManager, AutoIpMode, DEFAULT_ARP_CACHE_MAX_ENTRIES,
-    DEFAULT_ARP_CACHE_TTL_MS, DEFAULT_DNS_CACHE_MAX_ENTRIES, DEFAULT_DNS_CLIENT_PORT,
-    DEFAULT_DNS_TIMEOUT_MS, DEFAULT_HOSTNAME_PREFIX, DEFAULT_LAN_STACK_MAX_PEERS,
-    DEFAULT_PING_MAX_INFLIGHT, DEFAULT_PING_PAYLOAD_LEN, DEFAULT_PING_TIMEOUT_US,
-    DEFAULT_SNTP_CLIENT_PORT, DEFAULT_SNTP_TIMEOUT_US, DEFAULT_SYSLOG_BURST,
-    DEFAULT_SYSLOG_REFILL_INTERVAL_MS, DEFAULT_SYSLOG_SRC_PORT, DEFAULT_TELEMETRY_BURST,
-    DEFAULT_TELEMETRY_REFILL_INTERVAL_MS, DEFAULT_TELEMETRY_RX_MAX_STREAMS,
-    DHCPV4_CLIENT_MAX_DISCOVER_ATTEMPTS, DHCPV4_CLIENT_PORT, DHCPV4_HEADER_LEN,
-    DHCPV4_MAGIC_COOKIE, DHCPV4_MIN_REPLY_LEN, DHCPV4_SERVER_PORT, DNS_CACHE_MAX_HOST_LEN,
-    DNS_CACHE_MAX_TTL_SECS, DNS_CLASS_IN, DNS_HEADER_LEN, DNS_MAX_QUERY_FRAME_LEN, DNS_TYPE_A,
-    DNS_TYPE_PTR, DNS_UDP_PORT, Dhcpv4ClientState, Dhcpv4ClientStateMachine, Dhcpv4Lease,
-    Dhcpv4MessageType, Dhcpv4OfferConfig, Dhcpv4ReplyInfo, DiscoveryRxEvent, DiscoveryTxKind,
-    DnsAQueryClient, DnsARecord, DnsCache, DnsCacheEntry, DnsCacheStats, DnsClientStats,
-    ETH_IPV4_UDP_HEADER_LEN, ETHERNET_HEADER_LEN, ETHERTYPE_ARP, ETHERTYPE_IPV4, EthernetHeader,
-    HostLeaseState, ICMPV4_HEADER_LEN, ICMPV4_TYPE_ECHO_REPLY, ICMPV4_TYPE_ECHO_REQUEST,
-    IP_PROTO_ICMPV4, IP_PROTO_UDP, IPV4_DEFAULT_TTL, IPV4_MIN_HEADER_LEN, IcmpPingClient,
-    Icmpv4EchoInfo, Ipv4Addr, Ipv4Config, Ipv4Header, LanDiscoveryService, LanServiceStack,
-    LanStackAction, LinkFlapStats, LinkLocalFallback, LinkLocalState, LinkLocalStateMachine,
-    LinkState, LinkTransport, MDNS_ANNOUNCE_BURST_INTERVALS_MS, MDNS_ANNOUNCE_INITIAL_DELAY_MS,
-    MDNS_CLASS_QU_BIT, MDNS_DEFAULT_REFRESH_INTERVAL_MS, MDNS_DEFAULT_TTL_SECS, MDNS_HEADER_LEN,
+    ARP_FRAME_LEN, ARP_PACKET_LEN, AclAction, AclDecision, AclProto, AclRule, AclStats, ArpAction,
+    ArpCacheEvent, ArpNeighborCache, ArpNeighborEntry, ArpOpcode, ArpPacket, AutoIpManager,
+    AutoIpMode, DEFAULT_ACL_MAX_ALLOWED_PORTS, DEFAULT_ACL_MAX_RULES,
+    DEFAULT_ARP_CACHE_MAX_ENTRIES, DEFAULT_ARP_CACHE_TTL_MS, DEFAULT_DNS_CACHE_MAX_ENTRIES,
+    DEFAULT_DNS_CLIENT_PORT, DEFAULT_DNS_TIMEOUT_MS, DEFAULT_HOSTNAME_PREFIX,
+    DEFAULT_LAN_STACK_MAX_PEERS, DEFAULT_PING_MAX_INFLIGHT, DEFAULT_PING_PAYLOAD_LEN,
+    DEFAULT_PING_TIMEOUT_US, DEFAULT_SNTP_CLIENT_PORT, DEFAULT_SNTP_TIMEOUT_US,
+    DEFAULT_SYSLOG_BURST, DEFAULT_SYSLOG_REFILL_INTERVAL_MS, DEFAULT_SYSLOG_SRC_PORT,
+    DEFAULT_TELEMETRY_BURST, DEFAULT_TELEMETRY_REFILL_INTERVAL_MS,
+    DEFAULT_TELEMETRY_RX_MAX_STREAMS, DHCPV4_CLIENT_MAX_DISCOVER_ATTEMPTS, DHCPV4_CLIENT_PORT,
+    DHCPV4_HEADER_LEN, DHCPV4_MAGIC_COOKIE, DHCPV4_MIN_REPLY_LEN, DHCPV4_SERVER_PORT,
+    DNS_CACHE_MAX_HOST_LEN, DNS_CACHE_MAX_TTL_SECS, DNS_CLASS_IN, DNS_HEADER_LEN,
+    DNS_MAX_QUERY_FRAME_LEN, DNS_TYPE_A, DNS_TYPE_PTR, DNS_UDP_PORT, Dhcpv4ClientState,
+    Dhcpv4ClientStateMachine, Dhcpv4Lease, Dhcpv4MessageType, Dhcpv4OfferConfig, Dhcpv4ReplyInfo,
+    DiscoveryRxEvent, DiscoveryTxKind, DnsAQueryClient, DnsARecord, DnsCache, DnsCacheEntry,
+    DnsCacheStats, DnsClientStats, ETH_IPV4_UDP_HEADER_LEN, ETHERNET_HEADER_LEN, ETHERTYPE_ARP,
+    ETHERTYPE_IPV4, EthernetHeader, HostLeaseState, ICMPV4_HEADER_LEN, ICMPV4_TYPE_ECHO_REPLY,
+    ICMPV4_TYPE_ECHO_REQUEST, IP_PROTO_ICMPV4, IP_PROTO_TCP, IP_PROTO_UDP, IPV4_DEFAULT_TTL,
+    IPV4_MIN_HEADER_LEN, IcmpPingClient, Icmpv4EchoInfo, Ipv4Addr, Ipv4Cidr, Ipv4Config,
+    Ipv4Header, LanDiscoveryService, LanServiceStack, LanStackAction, LinkFlapStats,
+    LinkLocalFallback, LinkLocalState, LinkLocalStateMachine, LinkState, LinkTransport,
+    MDNS_ANNOUNCE_BURST_INTERVALS_MS, MDNS_ANNOUNCE_INITIAL_DELAY_MS, MDNS_CLASS_QU_BIT,
+    MDNS_DEFAULT_REFRESH_INTERVAL_MS, MDNS_DEFAULT_TTL_SECS, MDNS_HEADER_LEN,
     MDNS_MAX_KNOWN_ANSWERS, MDNS_MULTICAST_IPV4, MDNS_PEER_MAX_HOST_LEN,
     MDNS_PEER_MAX_TXT_SUMMARY_LEN, MDNS_PORT, MDNS_QUERY_BASE_INTERVAL_MS,
     MDNS_QUERY_MAX_INTERVAL_MS, METRIC_ARP_NEIGHBORS, METRIC_DISCOVERY_PEERS, METRIC_LINK_FLAPS,
     METRIC_LINK_HEALTH_PERMILLE, MacAddr, MdnsAnnouncePhase, MdnsAnnounceScheduler, MdnsPeer,
     MdnsPeerCache, MdnsQueryScheduler, MdnsServiceConfig, MdnsTxKind,
-    NET_HEALTH_DEGRADED_THRESHOLD_PERMILLE, NET_HEALTH_MAX_PERMILLE, NetLink, NetLinkSnapshot,
-    NetStackDiagnostics, NtpTimestamp, PING_ECHO_FRAME_LEN, PeerCacheEvent, PingInflightEntry,
-    PingReply, PingStats, ResponderAction, Result, SNTP_FRAME_LEN, SNTP_MAX_STRATUM,
-    SNTP_MIN_STRATUM, SNTP_PACKET_LEN, SNTP_PORT, SYSLOG_MAX_FRAME_LEN, SYSLOG_MAX_PAYLOAD_LEN,
-    SYSLOG_UDP_PORT, SntpClientStats, SntpClockClient, SntpClockSample, SntpPacket,
-    SntpPendingRequest, SntpSample, StaticLinkResponder, Status, SyslogEmitterStats,
-    SyslogFacility, SyslogFormat, SyslogRateLimiter, SyslogSeverity, TELEMETRY_SEQ_HEADER_LEN,
-    TELEMETRY_SEQ_VERSION, TELEMETRY_UDP_MAX_FRAME_LEN, TELEMETRY_UDP_MAX_PAYLOAD_LEN,
-    TelemetryRateLimiter, TelemetryRxPacket, TelemetryRxStats, TelemetrySeqOrder,
-    TelemetryStreamState, UdpFrameParams, UdpSyslogEmitter, UdpTelemetryEmitter,
+    NET_HEALTH_DEGRADED_THRESHOLD_PERMILLE, NET_HEALTH_MAX_PERMILLE, NetAclFilter, NetLink,
+    NetLinkSnapshot, NetStackDiagnostics, NtpTimestamp, PING_ECHO_FRAME_LEN, PeerCacheEvent,
+    PingInflightEntry, PingReply, PingStats, ResponderAction, Result, SNTP_FRAME_LEN,
+    SNTP_MAX_STRATUM, SNTP_MIN_STRATUM, SNTP_PACKET_LEN, SNTP_PORT, SYSLOG_MAX_FRAME_LEN,
+    SYSLOG_MAX_PAYLOAD_LEN, SYSLOG_UDP_PORT, SntpClientStats, SntpClockClient, SntpClockSample,
+    SntpPacket, SntpPendingRequest, SntpSample, StaticLinkResponder, Status, SyslogEmitterStats,
+    SyslogFacility, SyslogFormat, SyslogRateLimiter, SyslogSeverity, TCP_MIN_HEADER_LEN,
+    TELEMETRY_SEQ_HEADER_LEN, TELEMETRY_SEQ_VERSION, TELEMETRY_UDP_MAX_FRAME_LEN,
+    TELEMETRY_UDP_MAX_PAYLOAD_LEN, TelemetryRateLimiter, TelemetryRxPacket, TelemetryRxStats,
+    TelemetrySeqOrder, TelemetryStreamState, UdpFrameParams, UdpSyslogEmitter, UdpTelemetryEmitter,
     UdpTelemetryHeader, UdpTelemetryReceiver, UdpTelemetrySeq, UdpTelemetryStats, UsbNcmAutoLink,
     UsbNcmIdentity, build_a_query_frame, build_arp_request_frame, build_eth_arp_frame,
     build_eth_ipv4_packet, build_eth_ipv4_udp, build_mdns_announcement, build_mdns_goodbye,
@@ -45,7 +47,8 @@ use lemnos_contract_net_link::{
     build_udp_datagram_frame, build_udp_datagram_frame_with_id, crc32c, crc32c_update,
     encode_syslog_payload, handle_arp_for_ipv4, handle_dhcpv4_request, handle_icmpv4_echo_request,
     handle_icmpv4_echo_request_in_place, handle_mdns_query, handle_sntp_client_request,
-    internet_checksum, is_ipv4_link_local, multicast_mac_for_ipv4, parse_eth_ipv4_udp,
+    internet_checksum, is_ipv4_link_local, is_link_local_ipv4, is_loopback_ipv4,
+    is_private_or_link_local, is_rfc1918, multicast_mac_for_ipv4, parse_eth_ipv4_udp,
     parse_sntp_server_reply, verify_internet_checksum,
 };
 use lemnos_measure::test_alloc::{Counting, allocations};
@@ -4205,4 +4208,220 @@ fn steady_state_lan_service_stack_allocates_nothing() {
     assert_eq!(entry.metric(METRIC_LINK_FLAPS), Some(1));
     assert_eq!(entry.metric(METRIC_ARP_NEIGHBORS), Some(1));
     assert_eq!(entry.metric(METRIC_DISCOVERY_PEERS), Some(1));
+}
+
+#[test]
+fn steady_state_net_acl_filter_allocates_nothing() {
+    struct Outcome {
+        arp: AclDecision,
+        udp_allow: AclDecision,
+        tcp_allow: AclDecision,
+        icmp_allow: AclDecision,
+        pub_deny_ip: AclDecision,
+        rule_deny_ip: AclDecision,
+        rule_allow_pub: AclDecision,
+        deny_port: AclDecision,
+        malformed_short: AclDecision,
+        malformed_frag: AclDecision,
+        stats: AclStats,
+        predicates_ok: bool,
+    }
+
+    let dev_mac = MacAddr::new([0x02, 0x11, 0x22, 0x33, 0x44, 0x55]);
+    let peer_mac = MacAddr::new([0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE]);
+    let dev_ip = Ipv4Addr::new(192, 168, 10, 1);
+    let lan_ip = Ipv4Addr::new(192, 168, 10, 20);
+    let blocked_lan_ip = Ipv4Addr::new(192, 168, 10, 99);
+    let pub_ip = Ipv4Addr::new(8, 8, 8, 8);
+    let allow_pub_ip = Ipv4Addr::new(203, 0, 113, 10);
+
+    // 1. Ethernet ARP frame.
+    let arp_req = ArpPacket {
+        opcode: ArpOpcode::Request,
+        sender_mac: peer_mac,
+        sender_ip: lan_ip,
+        target_mac: MacAddr::ZERO,
+        target_ip: dev_ip,
+    };
+    let mut arp_frame = [0u8; 64];
+    let arp_len =
+        build_eth_arp_frame(peer_mac, MacAddr::BROADCAST, &arp_req, &mut arp_frame).unwrap();
+
+    // 2. Allowed LAN IPv4/UDP frame (port 5800).
+    let mut udp_allow_frame = [0u8; 96];
+    let udp_allow_len = build_eth_ipv4_udp(
+        &UdpFrameParams::new(peer_mac, dev_mac, lan_ip, dev_ip, 41_000, 5_800),
+        b"telem",
+        &mut udp_allow_frame,
+    )
+    .unwrap();
+
+    // 3. Allowed LAN IPv4/TCP frame (port 80).
+    let mut tcp_seg = [0u8; TCP_MIN_HEADER_LEN + 4];
+    tcp_seg[0..2].copy_from_slice(&50_000u16.to_be_bytes());
+    tcp_seg[2..4].copy_from_slice(&80u16.to_be_bytes());
+    tcp_seg[12] = 0x50;
+    tcp_seg[13] = 0x02;
+    tcp_seg[TCP_MIN_HEADER_LEN..].copy_from_slice(b"http");
+    let mut tcp_allow_frame = [0u8; 96];
+    let tcp_allow_len = build_eth_ipv4_packet(
+        peer_mac,
+        dev_mac,
+        lan_ip,
+        dev_ip,
+        IP_PROTO_TCP,
+        IPV4_DEFAULT_TTL,
+        0x0010,
+        &tcp_seg,
+        &mut tcp_allow_frame,
+    )
+    .unwrap();
+
+    // 4. Allowed LAN IPv4/ICMPv4 Echo Request frame.
+    let mut icmp_req = [0u8; ICMPV4_HEADER_LEN + 4];
+    icmp_req[0] = ICMPV4_TYPE_ECHO_REQUEST;
+    icmp_req[4..6].copy_from_slice(&0x1234u16.to_be_bytes());
+    icmp_req[6..8].copy_from_slice(&0x0001u16.to_be_bytes());
+    icmp_req[ICMPV4_HEADER_LEN..].copy_from_slice(b"ping");
+    let icmp_csum = internet_checksum(&icmp_req).to_be_bytes();
+    icmp_req[2] = icmp_csum[0];
+    icmp_req[3] = icmp_csum[1];
+    let mut icmp_frame = [0u8; 96];
+    let icmp_len = build_eth_ipv4_packet(
+        peer_mac,
+        dev_mac,
+        lan_ip,
+        dev_ip,
+        IP_PROTO_ICMPV4,
+        IPV4_DEFAULT_TTL,
+        0x0011,
+        &icmp_req,
+        &mut icmp_frame,
+    )
+    .unwrap();
+
+    // 5. Public IP UDP frame to allowed port (denied by private-LAN gate).
+    let mut pub_deny_frame = [0u8; 96];
+    let pub_deny_len = build_eth_ipv4_udp(
+        &UdpFrameParams::new(peer_mac, dev_mac, pub_ip, dev_ip, 41_001, 5_800),
+        b"ext",
+        &mut pub_deny_frame,
+    )
+    .unwrap();
+
+    // 6. Explicitly denied LAN host frame.
+    let mut rule_deny_frame = [0u8; 96];
+    let rule_deny_len = build_eth_ipv4_udp(
+        &UdpFrameParams::new(peer_mac, dev_mac, blocked_lan_ip, dev_ip, 41_002, 5_800),
+        b"blk",
+        &mut rule_deny_frame,
+    )
+    .unwrap();
+
+    // 7. Explicitly allowed public host UDP frame (port 53).
+    let mut rule_allow_frame = [0u8; 96];
+    let rule_allow_len = build_eth_ipv4_udp(
+        &UdpFrameParams::new(peer_mac, dev_mac, allow_pub_ip, dev_ip, 53, 53),
+        b"dns",
+        &mut rule_allow_frame,
+    )
+    .unwrap();
+
+    // 8. LAN UDP frame to unallowed port (denied by port allowlist).
+    let mut deny_port_frame = [0u8; 96];
+    let deny_port_len = build_eth_ipv4_udp(
+        &UdpFrameParams::new(peer_mac, dev_mac, lan_ip, dev_ip, 41_003, 9_999),
+        b"badp",
+        &mut deny_port_frame,
+    )
+    .unwrap();
+
+    // 9. Fragmented IPv4 frame with valid checksum (denied as malformed).
+    let mut frag_frame = udp_allow_frame;
+    frag_frame[ETHERNET_HEADER_LEN + 6..ETHERNET_HEADER_LEN + 8]
+        .copy_from_slice(&0x2000u16.to_be_bytes());
+    frag_frame[ETHERNET_HEADER_LEN + 10] = 0;
+    frag_frame[ETHERNET_HEADER_LEN + 11] = 0;
+    let frag_csum = internet_checksum(
+        &frag_frame[ETHERNET_HEADER_LEN..ETHERNET_HEADER_LEN + IPV4_MIN_HEADER_LEN],
+    )
+    .to_be_bytes();
+    frag_frame[ETHERNET_HEADER_LEN + 10] = frag_csum[0];
+    frag_frame[ETHERNET_HEADER_LEN + 11] = frag_csum[1];
+
+    let (res, allocs) = allocations(|| -> Result<Outcome> {
+        let mut acl: NetAclFilter = NetAclFilter::lan_only().with_default_action(AclAction::Deny);
+        acl.allow_udp_port(5_800)?;
+        acl.allow_tcp_port(80)?;
+        acl.add_rule(AclRule::deny(
+            Ipv4Cidr::host(blocked_lan_ip),
+            AclProto::Any,
+            None,
+        ))?;
+        acl.add_rule(AclRule::allow(
+            Ipv4Cidr::host(allow_pub_ip),
+            AclProto::Udp,
+            Some(53),
+        ))?;
+
+        let arp = acl.evaluate_ethernet_frame(&arp_frame[..arp_len]);
+        let udp_allow = acl.evaluate_ethernet_frame(&udp_allow_frame[..udp_allow_len]);
+        let tcp_allow = acl.evaluate_ethernet_frame(&tcp_allow_frame[..tcp_allow_len]);
+        let icmp_allow = acl.evaluate_ethernet_frame(&icmp_frame[..icmp_len]);
+        let pub_deny_ip = acl.evaluate_ethernet_frame(&pub_deny_frame[..pub_deny_len]);
+        let rule_deny_ip = acl.evaluate_ethernet_frame(&rule_deny_frame[..rule_deny_len]);
+        let rule_allow_pub = acl.evaluate_ethernet_frame(&rule_allow_frame[..rule_allow_len]);
+        let deny_port = acl.evaluate_ethernet_frame(&deny_port_frame[..deny_port_len]);
+        let malformed_short = acl.evaluate_ethernet_frame(&[0u8; 8]);
+        let malformed_frag = acl.evaluate_ethernet_frame(&frag_frame[..udp_allow_len]);
+        let stats = acl.stats();
+
+        let predicates_ok = is_rfc1918(lan_ip)
+            && is_link_local_ipv4(Ipv4Addr::new(169, 254, 1, 2))
+            && is_loopback_ipv4(Ipv4Addr::LOOPBACK)
+            && is_private_or_link_local(lan_ip)
+            && !is_private_or_link_local(pub_ip);
+
+        Ok(Outcome {
+            arp,
+            udp_allow,
+            tcp_allow,
+            icmp_allow,
+            pub_deny_ip,
+            rule_deny_ip,
+            rule_allow_pub,
+            deny_port,
+            malformed_short,
+            malformed_frag,
+            stats,
+            predicates_ok,
+        })
+    });
+
+    let out = res.unwrap();
+    assert_eq!(
+        allocs, 0,
+        "NetAclFilter steady-state paths must allocate nothing"
+    );
+    let max_rules = DEFAULT_ACL_MAX_RULES;
+    let max_ports = DEFAULT_ACL_MAX_ALLOWED_PORTS;
+    assert_eq!(max_rules, 16);
+    assert_eq!(max_ports, 16);
+    assert!(out.predicates_ok);
+    assert_eq!(out.arp, AclDecision::Allow);
+    assert_eq!(out.udp_allow, AclDecision::Allow);
+    assert_eq!(out.tcp_allow, AclDecision::Allow);
+    assert_eq!(out.icmp_allow, AclDecision::Allow);
+    assert_eq!(out.pub_deny_ip, AclDecision::DenyIp);
+    assert_eq!(out.rule_deny_ip, AclDecision::DenyIp);
+    assert_eq!(out.rule_allow_pub, AclDecision::Allow);
+    assert_eq!(out.deny_port, AclDecision::DenyPort);
+    assert_eq!(out.malformed_short, AclDecision::DenyMalformed);
+    assert_eq!(out.malformed_frag, AclDecision::DenyMalformed);
+    assert_eq!(out.stats.inspected, 10);
+    assert_eq!(out.stats.allowed, 5);
+    assert_eq!(out.stats.denied_ip, 2);
+    assert_eq!(out.stats.denied_port, 1);
+    assert_eq!(out.stats.denied_malformed, 2);
+    assert_eq!(out.stats.total_denied(), 5);
 }

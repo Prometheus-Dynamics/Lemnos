@@ -8,6 +8,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod acl;
 pub mod arp_cache;
 pub mod auto_ip;
 pub mod dhcpv4_client;
@@ -29,6 +30,11 @@ pub mod syslog;
 pub mod telemetry_udp;
 pub mod usb_ncm_link;
 
+pub use acl::{
+    AclAction, AclDecision, AclProto, AclRule, AclStats, DEFAULT_ACL_MAX_ALLOWED_PORTS,
+    DEFAULT_ACL_MAX_RULES, IP_PROTO_TCP, Ipv4Cidr, NetAclFilter, PortAllowEntry,
+    TCP_MIN_HEADER_LEN, is_link_local_ipv4, is_loopback_ipv4, is_private_or_link_local, is_rfc1918,
+};
 pub use arp_cache::{
     ARP_FRAME_LEN, ArpCacheEvent, ArpNeighborCache, ArpNeighborEntry, ArpNeighborIter,
     DEFAULT_ARP_CACHE_MAX_ENTRIES, DEFAULT_ARP_CACHE_TTL_MS, build_arp_request_frame,
