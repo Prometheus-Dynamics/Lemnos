@@ -8,6 +8,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod arp_cache;
 pub mod auto_ip;
 pub mod dhcpv4_client;
 pub mod frame;
@@ -21,6 +22,10 @@ pub mod responder;
 pub mod sntp;
 pub mod usb_ncm_link;
 
+pub use arp_cache::{
+    ARP_FRAME_LEN, ArpCacheEvent, ArpNeighborCache, ArpNeighborEntry, ArpNeighborIter,
+    DEFAULT_ARP_CACHE_MAX_ENTRIES, DEFAULT_ARP_CACHE_TTL_MS, build_arp_request_frame,
+};
 pub use auto_ip::{
     AUTO_IP_DHCP_RETRY_INTERVAL_MS, AUTO_IP_MIN_DHCP_RETRY_INTERVAL_MS, AutoIpManager, AutoIpMode,
 };

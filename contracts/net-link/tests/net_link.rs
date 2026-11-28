@@ -2,28 +2,30 @@ use lemnos_contract_mcu_registry::{
     DeviceClass, DeviceDescriptor, DeviceHealth, McuDeviceRegistry, MetricKey,
 };
 use lemnos_contract_net_link::{
-    ARP_PACKET_LEN, ArpAction, ArpOpcode, ArpPacket, AutoIpManager, AutoIpMode,
-    DEFAULT_HOSTNAME_PREFIX, DHCPV4_CLIENT_MAX_DISCOVER_ATTEMPTS, DHCPV4_CLIENT_PORT,
-    DHCPV4_HEADER_LEN, DHCPV4_MAGIC_COOKIE, DHCPV4_MIN_REPLY_LEN, DHCPV4_SERVER_PORT, DNS_CLASS_IN,
-    DNS_TYPE_A, DNS_TYPE_PTR, Dhcpv4ClientState, Dhcpv4ClientStateMachine, Dhcpv4Lease,
-    Dhcpv4MessageType, Dhcpv4OfferConfig, Dhcpv4ReplyInfo, DiscoveryRxEvent, DiscoveryTxKind,
-    ETH_IPV4_UDP_HEADER_LEN, ETHERNET_HEADER_LEN, ETHERTYPE_ARP, ETHERTYPE_IPV4, EthernetHeader,
-    HostLeaseState, ICMPV4_HEADER_LEN, ICMPV4_TYPE_ECHO_REPLY, ICMPV4_TYPE_ECHO_REQUEST,
-    IP_PROTO_ICMPV4, IP_PROTO_UDP, IPV4_DEFAULT_TTL, IPV4_MIN_HEADER_LEN, Icmpv4EchoInfo, Ipv4Addr,
-    Ipv4Config, Ipv4Header, LanDiscoveryService, LinkFlapStats, LinkLocalFallback, LinkLocalState,
-    LinkLocalStateMachine, LinkState, LinkTransport, MDNS_ANNOUNCE_BURST_INTERVALS_MS,
-    MDNS_ANNOUNCE_INITIAL_DELAY_MS, MDNS_CLASS_QU_BIT, MDNS_DEFAULT_REFRESH_INTERVAL_MS,
-    MDNS_DEFAULT_TTL_SECS, MDNS_HEADER_LEN, MDNS_MAX_KNOWN_ANSWERS, MDNS_MULTICAST_IPV4,
-    MDNS_PEER_MAX_HOST_LEN, MDNS_PEER_MAX_TXT_SUMMARY_LEN, MDNS_PORT, MDNS_QUERY_BASE_INTERVAL_MS,
+    ARP_FRAME_LEN, ARP_PACKET_LEN, ArpAction, ArpCacheEvent, ArpNeighborCache, ArpNeighborEntry,
+    ArpOpcode, ArpPacket, AutoIpManager, AutoIpMode, DEFAULT_ARP_CACHE_MAX_ENTRIES,
+    DEFAULT_ARP_CACHE_TTL_MS, DEFAULT_HOSTNAME_PREFIX, DHCPV4_CLIENT_MAX_DISCOVER_ATTEMPTS,
+    DHCPV4_CLIENT_PORT, DHCPV4_HEADER_LEN, DHCPV4_MAGIC_COOKIE, DHCPV4_MIN_REPLY_LEN,
+    DHCPV4_SERVER_PORT, DNS_CLASS_IN, DNS_TYPE_A, DNS_TYPE_PTR, Dhcpv4ClientState,
+    Dhcpv4ClientStateMachine, Dhcpv4Lease, Dhcpv4MessageType, Dhcpv4OfferConfig, Dhcpv4ReplyInfo,
+    DiscoveryRxEvent, DiscoveryTxKind, ETH_IPV4_UDP_HEADER_LEN, ETHERNET_HEADER_LEN, ETHERTYPE_ARP,
+    ETHERTYPE_IPV4, EthernetHeader, HostLeaseState, ICMPV4_HEADER_LEN, ICMPV4_TYPE_ECHO_REPLY,
+    ICMPV4_TYPE_ECHO_REQUEST, IP_PROTO_ICMPV4, IP_PROTO_UDP, IPV4_DEFAULT_TTL, IPV4_MIN_HEADER_LEN,
+    Icmpv4EchoInfo, Ipv4Addr, Ipv4Config, Ipv4Header, LanDiscoveryService, LinkFlapStats,
+    LinkLocalFallback, LinkLocalState, LinkLocalStateMachine, LinkState, LinkTransport,
+    MDNS_ANNOUNCE_BURST_INTERVALS_MS, MDNS_ANNOUNCE_INITIAL_DELAY_MS, MDNS_CLASS_QU_BIT,
+    MDNS_DEFAULT_REFRESH_INTERVAL_MS, MDNS_DEFAULT_TTL_SECS, MDNS_HEADER_LEN,
+    MDNS_MAX_KNOWN_ANSWERS, MDNS_MULTICAST_IPV4, MDNS_PEER_MAX_HOST_LEN,
+    MDNS_PEER_MAX_TXT_SUMMARY_LEN, MDNS_PORT, MDNS_QUERY_BASE_INTERVAL_MS,
     MDNS_QUERY_MAX_INTERVAL_MS, MacAddr, MdnsAnnouncePhase, MdnsAnnounceScheduler, MdnsPeer,
     MdnsPeerCache, MdnsQueryScheduler, MdnsServiceConfig, MdnsTxKind, NetLink, NetLinkSnapshot,
     NtpTimestamp, PeerCacheEvent, ResponderAction, Result, SNTP_PACKET_LEN, SNTP_PORT, SntpPacket,
     SntpSample, StaticLinkResponder, Status, UdpFrameParams, UsbNcmAutoLink, UsbNcmIdentity,
-    build_eth_arp_frame, build_eth_ipv4_packet, build_eth_ipv4_udp, build_mdns_announcement,
-    build_mdns_goodbye, build_mdns_ptr_query, handle_arp_for_ipv4, handle_dhcpv4_request,
-    handle_icmpv4_echo_request, handle_icmpv4_echo_request_in_place, handle_mdns_query,
-    handle_sntp_client_request, internet_checksum, is_ipv4_link_local, multicast_mac_for_ipv4,
-    parse_eth_ipv4_udp, parse_sntp_server_reply, verify_internet_checksum,
+    build_arp_request_frame, build_eth_arp_frame, build_eth_ipv4_packet, build_eth_ipv4_udp,
+    build_mdns_announcement, build_mdns_goodbye, build_mdns_ptr_query, handle_arp_for_ipv4,
+    handle_dhcpv4_request, handle_icmpv4_echo_request, handle_icmpv4_echo_request_in_place,
+    handle_mdns_query, handle_sntp_client_request, internet_checksum, is_ipv4_link_local,
+    multicast_mac_for_ipv4, parse_eth_ipv4_udp, parse_sntp_server_reply, verify_internet_checksum,
 };
 use lemnos_measure::test_alloc::{Counting, allocations};
 
@@ -2360,4 +2362,153 @@ fn steady_state_lan_discovery_service_allocates_nothing() {
     assert_eq!(parsed_gb.ipv4.src_ip, ip_a2);
     assert_eq!(parsed_gb.ipv4.dst_ip, MDNS_MULTICAST_IPV4);
     assert_eq!(parsed_gb.ipv4.ttl, 255);
+}
+
+#[test]
+fn steady_state_arp_neighbor_cache_allocates_nothing() {
+    struct Outcome {
+        req_len: usize,
+        ev_req: ArpCacheEvent,
+        ev_reply: ArpCacheEvent,
+        ev_garp: ArpCacheEvent,
+        ev_probe: ArpCacheEvent,
+        ev_mac_update: ArpCacheEvent,
+        ev_lru_evict: ArpCacheEvent,
+        lookup_a: Option<MacAddr>,
+        snap_count: usize,
+        pruned: usize,
+        default_cap: usize,
+        default_ttl: u32,
+        final_len: usize,
+    }
+
+    let mac_a = MacAddr::new([0x02, 0x11, 0x22, 0x33, 0x44, 0x01]);
+    let mac_b = MacAddr::new([0x02, 0x11, 0x22, 0x33, 0x44, 0x02]);
+    let mac_b2 = MacAddr::new([0x02, 0x11, 0x22, 0x33, 0x44, 0x12]);
+    let mac_c = MacAddr::new([0x02, 0x11, 0x22, 0x33, 0x44, 0x03]);
+    let mac_d = MacAddr::new([0x02, 0x11, 0x22, 0x33, 0x44, 0x04]);
+
+    let ip_a = Ipv4Addr::new(10, 42, 7, 1);
+    let ip_b = Ipv4Addr::new(10, 42, 7, 2);
+    let ip_c = Ipv4Addr::new(10, 42, 7, 3);
+    let ip_d = Ipv4Addr::new(10, 42, 7, 4);
+
+    let mut req_frame = [0u8; ARP_FRAME_LEN];
+    let mut reply_frame = [0u8; ARP_FRAME_LEN];
+    let mut garp_frame = [0u8; ARP_FRAME_LEN];
+    let mut probe_frame = [0u8; ARP_FRAME_LEN];
+    let mut snap = [ArpNeighborEntry::EMPTY; 4];
+
+    let (res, allocs) = allocations(|| -> Result<Outcome> {
+        let default_cache: ArpNeighborCache<DEFAULT_ARP_CACHE_MAX_ENTRIES> =
+            ArpNeighborCache::new();
+        let default_cap = default_cache.capacity();
+        let default_ttl = default_cache.default_ttl_ms();
+
+        let mut cache: ArpNeighborCache<3> = ArpNeighborCache::with_ttl_ms(100);
+        let t0 = u32::MAX - 40;
+
+        let req_len = build_arp_request_frame(mac_a, ip_a, ip_b, &mut req_frame)?;
+        let ev_req = cache.ingest_ethernet_frame(&req_frame[..req_len], t0);
+
+        let reply_pkt = ArpPacket::reply(mac_b, ip_b, mac_a, ip_a);
+        let reply_len = build_eth_arp_frame(mac_b, mac_a, &reply_pkt, &mut reply_frame)?;
+        let ev_reply = cache.ingest_ethernet_frame(&reply_frame[..reply_len], t0.wrapping_add(10));
+
+        let garp_pkt = ArpPacket::announce(mac_c, ip_c);
+        let garp_len = build_eth_arp_frame(mac_c, MacAddr::BROADCAST, &garp_pkt, &mut garp_frame)?;
+        let ev_garp = cache.ingest_ethernet_frame(&garp_frame[..garp_len], t0.wrapping_add(20));
+
+        let probe_pkt = ArpPacket::probe(mac_d, ip_d);
+        let probe_len =
+            build_eth_arp_frame(mac_d, MacAddr::BROADCAST, &probe_pkt, &mut probe_frame)?;
+        let ev_probe = cache.ingest_ethernet_frame(&probe_frame[..probe_len], t0.wrapping_add(25));
+
+        // Refresh IP_A via lookup so IP_C becomes older than IP_A and IP_B after IP_B updates.
+        let lookup_a = cache.lookup(ip_a, t0.wrapping_add(30));
+        let ev_mac_update = cache.upsert(ip_b, mac_b2, t0.wrapping_add(35), false);
+
+        // Inserting IP_D into full 3-entry cache evicts LRU entry (IP_C, last_used = t0 + 20).
+        let ev_lru_evict = cache.upsert(ip_d, mac_d, t0.wrapping_add(45), false);
+
+        let snap_count = cache.snapshot(t0.wrapping_add(50), &mut snap);
+        // At t0 + 135 (wrapped past u32::MAX): IP_A (last_seen=t0, ttl=100) and IP_B
+        // (last_seen=t0+35, ttl=100) are expired; IP_D (last_seen=t0+45, ttl=100) remains live.
+        let pruned = cache.prune_expired(t0.wrapping_add(135));
+        let final_len = cache.active_len(t0.wrapping_add(135));
+
+        Ok(Outcome {
+            req_len,
+            ev_req,
+            ev_reply,
+            ev_garp,
+            ev_probe,
+            ev_mac_update,
+            ev_lru_evict,
+            lookup_a,
+            snap_count,
+            pruned,
+            default_cap,
+            default_ttl,
+            final_len,
+        })
+    });
+
+    let out = res.unwrap();
+    assert_eq!(
+        allocs, 0,
+        "ArpNeighborCache steady-state paths must allocate nothing"
+    );
+    assert_eq!(out.default_cap, DEFAULT_ARP_CACHE_MAX_ENTRIES);
+    assert_eq!(out.default_ttl, DEFAULT_ARP_CACHE_TTL_MS);
+    assert_eq!(out.req_len, ARP_FRAME_LEN);
+    assert_eq!(
+        out.ev_req,
+        ArpCacheEvent::Added {
+            ip: ip_a,
+            mac: mac_a,
+            evicted: None,
+        }
+    );
+    assert_eq!(
+        out.ev_reply,
+        ArpCacheEvent::Added {
+            ip: ip_b,
+            mac: mac_b,
+            evicted: None,
+        }
+    );
+    assert_eq!(
+        out.ev_garp,
+        ArpCacheEvent::Added {
+            ip: ip_c,
+            mac: mac_c,
+            evicted: None,
+        }
+    );
+    assert_eq!(out.ev_probe, ArpCacheEvent::Ignored);
+    assert_eq!(out.lookup_a, Some(mac_a));
+    assert_eq!(
+        out.ev_mac_update,
+        ArpCacheEvent::Updated {
+            ip: ip_b,
+            old_mac: mac_b,
+            new_mac: mac_b2,
+        }
+    );
+    assert_eq!(
+        out.ev_lru_evict,
+        ArpCacheEvent::Added {
+            ip: ip_d,
+            mac: mac_d,
+            evicted: Some(ip_c),
+        }
+    );
+    assert_eq!(out.snap_count, 3);
+    assert_eq!(snap[0].ip, ip_a);
+    assert_eq!(snap[1].ip, ip_b);
+    assert_eq!(snap[1].mac, mac_b2);
+    assert_eq!(snap[2].ip, ip_d);
+    assert_eq!(out.pruned, 2);
+    assert_eq!(out.final_len, 1);
 }
