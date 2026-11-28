@@ -6,15 +6,15 @@ use lemnos_contract_net_link::{
     DEFAULT_HOSTNAME_PREFIX, DHCPV4_CLIENT_MAX_DISCOVER_ATTEMPTS, DHCPV4_CLIENT_PORT,
     DHCPV4_HEADER_LEN, DHCPV4_MAGIC_COOKIE, DHCPV4_MIN_REPLY_LEN, DHCPV4_SERVER_PORT, DNS_CLASS_IN,
     DNS_TYPE_A, DNS_TYPE_PTR, Dhcpv4ClientState, Dhcpv4ClientStateMachine, Dhcpv4Lease,
-    Dhcpv4MessageType, Dhcpv4OfferConfig, Dhcpv4ReplyInfo, ETH_IPV4_UDP_HEADER_LEN,
-    ETHERNET_HEADER_LEN, ETHERTYPE_ARP, ETHERTYPE_IPV4, EthernetHeader, HostLeaseState,
-    ICMPV4_HEADER_LEN, ICMPV4_TYPE_ECHO_REPLY, ICMPV4_TYPE_ECHO_REQUEST, IP_PROTO_ICMPV4,
-    IP_PROTO_UDP, IPV4_DEFAULT_TTL, IPV4_MIN_HEADER_LEN, Icmpv4EchoInfo, Ipv4Addr, Ipv4Config,
-    Ipv4Header, LinkFlapStats, LinkLocalFallback, LinkLocalState, LinkLocalStateMachine, LinkState,
-    LinkTransport, MDNS_ANNOUNCE_BURST_INTERVALS_MS, MDNS_ANNOUNCE_INITIAL_DELAY_MS,
-    MDNS_CLASS_QU_BIT, MDNS_DEFAULT_REFRESH_INTERVAL_MS, MDNS_DEFAULT_TTL_SECS, MDNS_HEADER_LEN,
-    MDNS_MAX_KNOWN_ANSWERS, MDNS_MULTICAST_IPV4, MDNS_PEER_MAX_HOST_LEN,
-    MDNS_PEER_MAX_TXT_SUMMARY_LEN, MDNS_PORT, MDNS_QUERY_BASE_INTERVAL_MS,
+    Dhcpv4MessageType, Dhcpv4OfferConfig, Dhcpv4ReplyInfo, DiscoveryRxEvent, DiscoveryTxKind,
+    ETH_IPV4_UDP_HEADER_LEN, ETHERNET_HEADER_LEN, ETHERTYPE_ARP, ETHERTYPE_IPV4, EthernetHeader,
+    HostLeaseState, ICMPV4_HEADER_LEN, ICMPV4_TYPE_ECHO_REPLY, ICMPV4_TYPE_ECHO_REQUEST,
+    IP_PROTO_ICMPV4, IP_PROTO_UDP, IPV4_DEFAULT_TTL, IPV4_MIN_HEADER_LEN, Icmpv4EchoInfo, Ipv4Addr,
+    Ipv4Config, Ipv4Header, LanDiscoveryService, LinkFlapStats, LinkLocalFallback, LinkLocalState,
+    LinkLocalStateMachine, LinkState, LinkTransport, MDNS_ANNOUNCE_BURST_INTERVALS_MS,
+    MDNS_ANNOUNCE_INITIAL_DELAY_MS, MDNS_CLASS_QU_BIT, MDNS_DEFAULT_REFRESH_INTERVAL_MS,
+    MDNS_DEFAULT_TTL_SECS, MDNS_HEADER_LEN, MDNS_MAX_KNOWN_ANSWERS, MDNS_MULTICAST_IPV4,
+    MDNS_PEER_MAX_HOST_LEN, MDNS_PEER_MAX_TXT_SUMMARY_LEN, MDNS_PORT, MDNS_QUERY_BASE_INTERVAL_MS,
     MDNS_QUERY_MAX_INTERVAL_MS, MacAddr, MdnsAnnouncePhase, MdnsAnnounceScheduler, MdnsPeer,
     MdnsPeerCache, MdnsQueryScheduler, MdnsServiceConfig, MdnsTxKind, NetLink, NetLinkSnapshot,
     NtpTimestamp, PeerCacheEvent, ResponderAction, Result, SNTP_PACKET_LEN, SNTP_PORT, SntpPacket,
@@ -2156,4 +2156,208 @@ fn steady_state_mdns_query_scheduler_allocates_nothing() {
     assert!(out.reply_len > ETH_IPV4_UDP_HEADER_LEN);
     assert_eq!(out.raw_query_len, parsed_ka.payload.len());
     assert_eq!(&raw_query_buf[..out.raw_query_len], parsed_ka.payload);
+}
+
+#[test]
+fn steady_state_lan_discovery_service_allocates_nothing() {
+    struct Outcome {
+        a_learns_b: DiscoveryRxEvent,
+        reply_len: usize,
+        b_learns_a: DiscoveryRxEvent,
+        a_ip_on_b_initial: Ipv4Addr,
+        b_ip_on_a: Ipv4Addr,
+        b_evicts_old_a: DiscoveryRxEvent,
+        b_adds_new_a: DiscoveryRxEvent,
+        a_ip_on_b_updated: Ipv4Addr,
+        ka_query_len: usize,
+        a_evicts_b_on_shutdown: DiscoveryRxEvent,
+        a_link_down_gb_len: usize,
+        final_a_phase: MdnsAnnouncePhase,
+        final_b_phase: MdnsAnnouncePhase,
+        final_a_peers: usize,
+        final_b_peers: usize,
+    }
+
+    let mac_a = MacAddr::new([0x02, 0x11, 0x22, 0x33, 0x44, 0x01]);
+    let mac_b = MacAddr::new([0x02, 0x11, 0x22, 0x33, 0x44, 0x02]);
+    let ip_a1 = Ipv4Addr::new(10, 42, 7, 1);
+    let ip_a2 = Ipv4Addr::new(10, 42, 7, 11);
+    let ip_b = Ipv4Addr::new(10, 42, 7, 2);
+
+    let mut tx_buf = [0u8; 512];
+    let mut reply_buf = [0u8; 512];
+    let mut scratch_buf = [0u8; 512];
+    let mut ka_query_buf = [0u8; 512];
+    let mut link_down_gb_buf = [0u8; 512];
+
+    let (res, allocs) = allocations(|| -> Result<Outcome> {
+        let cfg_a = MdnsServiceConfig::new("node-a", "_http._tcp", 80, Ipv4Addr::UNSPECIFIED)
+            .with_txt(&["role=sensor", "api=v1"])
+            .with_ttl(120);
+        let cfg_b = MdnsServiceConfig::new("node-b", "_http._tcp", 8080, Ipv4Addr::UNSPECIFIED)
+            .with_txt(&["role=hub", "api=v1"])
+            .with_ttl(120);
+
+        let mut node_a = LanDiscoveryService::<4>::new(mac_a, cfg_a)
+            .with_refresh_interval_ms(30_000)
+            .with_query_backoff_bounds(1_000, 30_000)
+            .with_unicast_queries(false);
+        let mut node_b = LanDiscoveryService::<4>::new(mac_b, cfg_b)
+            .with_refresh_interval_ms(30_000)
+            .with_query_backoff_bounds(1_000, 30_000)
+            .with_unicast_queries(false);
+
+        // 1. node_a comes online -> drains initial announcement and browse query.
+        node_a.on_ipv4_ready(ip_a1, 1_000);
+        let Some((DiscoveryTxKind::Announcement, _)) = node_a.poll_tx(1_000, &mut tx_buf) else {
+            return Err(Status::FAILED_PRECONDITION);
+        };
+        let Some((DiscoveryTxKind::BrowseQuery, _)) = node_a.poll_tx(1_000, &mut tx_buf) else {
+            return Err(Status::FAILED_PRECONDITION);
+        };
+
+        // 2. node_b comes online -> node_a discovers node_b via announcement, and node_b discovers
+        //    node_a via active BrowseQuery -> QueryReply -> Peer(Added).
+        node_b.on_ipv4_ready(ip_b, 1_500);
+        let Some((DiscoveryTxKind::Announcement, ann_b_len)) = node_b.poll_tx(1_500, &mut tx_buf)
+        else {
+            return Err(Status::FAILED_PRECONDITION);
+        };
+        let a_learns_b =
+            node_a.handle_ethernet_frame(&tx_buf[..ann_b_len], 1_500, &mut scratch_buf);
+        let b_ip_on_a = node_a
+            .peers()
+            .find_by_hostname("node-b", 1_500)
+            .ok_or(Status::NOT_FOUND)?
+            .ipv4;
+
+        let Some((DiscoveryTxKind::BrowseQuery, q_b_len)) = node_b.poll_tx(1_500, &mut tx_buf)
+        else {
+            return Err(Status::FAILED_PRECONDITION);
+        };
+        let DiscoveryRxEvent::QueryReply(reply_len) =
+            node_a.handle_ethernet_frame(&tx_buf[..q_b_len], 1_500, &mut reply_buf)
+        else {
+            return Err(Status::FAILED_PRECONDITION);
+        };
+        let b_learns_a =
+            node_b.handle_ethernet_frame(&reply_buf[..reply_len], 1_500, &mut scratch_buf);
+        let a_ip_on_b_initial = node_b
+            .peers()
+            .find_by_hostname("node-a", 1_500)
+            .ok_or(Status::NOT_FOUND)?
+            .ipv4;
+
+        // 3. node_a switches IPv4 -> Goodbye evicts old IP on node_b, Announcement adds new IP,
+        //    and BrowseQuery carries node-b as a known answer.
+        node_a.on_ipv4_ready(ip_a2, 2_500);
+        let Some((DiscoveryTxKind::Goodbye, gb_a1_len)) = node_a.poll_tx(2_500, &mut tx_buf) else {
+            return Err(Status::FAILED_PRECONDITION);
+        };
+        let b_evicts_old_a =
+            node_b.handle_ethernet_frame(&tx_buf[..gb_a1_len], 2_500, &mut scratch_buf);
+
+        let Some((DiscoveryTxKind::Announcement, ann_a2_len)) = node_a.poll_tx(2_500, &mut tx_buf)
+        else {
+            return Err(Status::FAILED_PRECONDITION);
+        };
+        let b_adds_new_a =
+            node_b.handle_ethernet_frame(&tx_buf[..ann_a2_len], 2_500, &mut scratch_buf);
+        let a_ip_on_b_updated = node_b
+            .peers()
+            .find_by_hostname("node-a", 2_500)
+            .ok_or(Status::NOT_FOUND)?
+            .ipv4;
+
+        let Some((DiscoveryTxKind::BrowseQuery, ka_query_len)) =
+            node_a.poll_tx(2_500, &mut ka_query_buf)
+        else {
+            return Err(Status::FAILED_PRECONDITION);
+        };
+
+        // 4. node_b shuts down -> emits TTL=0 Goodbye -> node_a evicts node_b immediately.
+        node_b.shutdown(3_000);
+        let Some((DiscoveryTxKind::Goodbye, gb_b_len)) = node_b.poll_tx(3_000, &mut tx_buf) else {
+            return Err(Status::FAILED_PRECONDITION);
+        };
+        let a_evicts_b_on_shutdown =
+            node_a.handle_ethernet_frame(&tx_buf[..gb_b_len], 3_000, &mut scratch_buf);
+
+        // 5. node_a link down -> clears cache and drains TTL=0 Goodbye for ip_a2.
+        node_a.on_link_down(3_500);
+        let Some((DiscoveryTxKind::Goodbye, a_link_down_gb_len)) =
+            node_a.poll_tx(3_500, &mut link_down_gb_buf)
+        else {
+            return Err(Status::FAILED_PRECONDITION);
+        };
+
+        Ok(Outcome {
+            a_learns_b,
+            reply_len,
+            b_learns_a,
+            a_ip_on_b_initial,
+            b_ip_on_a,
+            b_evicts_old_a,
+            b_adds_new_a,
+            a_ip_on_b_updated,
+            ka_query_len,
+            a_evicts_b_on_shutdown,
+            a_link_down_gb_len,
+            final_a_phase: node_a.announcer().phase(),
+            final_b_phase: node_b.announcer().phase(),
+            final_a_peers: node_a.peers().len(3_500),
+            final_b_peers: node_b.peers().len(3_500),
+        })
+    });
+
+    let out = res.unwrap();
+    assert_eq!(
+        allocs, 0,
+        "LanDiscoveryService steady-state paths must allocate nothing"
+    );
+
+    assert_eq!(
+        out.a_learns_b,
+        DiscoveryRxEvent::Peer(PeerCacheEvent::Added(0))
+    );
+    assert_eq!(
+        out.b_learns_a,
+        DiscoveryRxEvent::Peer(PeerCacheEvent::Added(0))
+    );
+    assert_eq!(out.b_ip_on_a, ip_b);
+    assert_eq!(out.a_ip_on_b_initial, ip_a1);
+    assert_eq!(
+        out.b_evicts_old_a,
+        DiscoveryRxEvent::Peer(PeerCacheEvent::Evicted(0))
+    );
+    assert_eq!(
+        out.b_adds_new_a,
+        DiscoveryRxEvent::Peer(PeerCacheEvent::Added(0))
+    );
+    assert_eq!(out.a_ip_on_b_updated, ip_a2);
+    assert_eq!(
+        out.a_evicts_b_on_shutdown,
+        DiscoveryRxEvent::Peer(PeerCacheEvent::Evicted(0))
+    );
+    assert_eq!(out.final_a_phase, MdnsAnnouncePhase::Idle);
+    assert_eq!(out.final_b_phase, MdnsAnnouncePhase::Idle);
+    assert_eq!(out.final_a_peers, 0);
+    assert_eq!(out.final_b_peers, 1);
+
+    let parsed_reply = parse_eth_ipv4_udp(&reply_buf[..out.reply_len]).unwrap();
+    assert_eq!(parsed_reply.ipv4.src_ip, ip_a1);
+    assert_eq!(parsed_reply.ipv4.dst_ip, MDNS_MULTICAST_IPV4);
+    assert_eq!(parsed_reply.ipv4.ttl, 255);
+
+    let parsed_ka = parse_eth_ipv4_udp(&ka_query_buf[..out.ka_query_len]).unwrap();
+    assert_eq!(parsed_ka.ipv4.src_ip, ip_a2);
+    assert_eq!(
+        u16::from_be_bytes([parsed_ka.payload[6], parsed_ka.payload[7]]),
+        1
+    );
+
+    let parsed_gb = parse_eth_ipv4_udp(&link_down_gb_buf[..out.a_link_down_gb_len]).unwrap();
+    assert_eq!(parsed_gb.ipv4.src_ip, ip_a2);
+    assert_eq!(parsed_gb.ipv4.dst_ip, MDNS_MULTICAST_IPV4);
+    assert_eq!(parsed_gb.ipv4.ttl, 255);
 }

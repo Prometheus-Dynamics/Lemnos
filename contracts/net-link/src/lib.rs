@@ -12,6 +12,7 @@ pub mod auto_ip;
 pub mod dhcpv4_client;
 pub mod frame;
 pub mod icmp;
+pub mod lan_discovery;
 pub mod link_local;
 pub mod mdns;
 pub mod mdns_peers;
@@ -39,6 +40,7 @@ pub use icmp::{
     Icmpv4EchoInfo, handle_icmpv4_echo_request, handle_icmpv4_echo_request_in_place,
     internet_checksum, verify_internet_checksum,
 };
+pub use lan_discovery::{DiscoveryRxEvent, DiscoveryTxKind, LanDiscoveryService};
 pub use link_local::{
     ARP_HLEN_ETHERNET, ARP_HTYPE_ETHERNET, ARP_PACKET_LEN, ARP_PLEN_IPV4, ARP_PTYPE_IPV4,
     ArpAction, ArpOpcode, ArpPacket, ETHERTYPE_ARP, LINK_LOCAL_ANNOUNCE_INTERVAL_MS,
