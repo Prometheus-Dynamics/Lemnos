@@ -13,9 +13,10 @@ use lemnos_contract_net_link::{
     Ipv4Header, LinkFlapStats, LinkLocalFallback, LinkLocalState, LinkLocalStateMachine, LinkState,
     LinkTransport, MDNS_ANNOUNCE_BURST_INTERVALS_MS, MDNS_ANNOUNCE_INITIAL_DELAY_MS,
     MDNS_DEFAULT_REFRESH_INTERVAL_MS, MDNS_DEFAULT_TTL_SECS, MDNS_HEADER_LEN, MDNS_MULTICAST_IPV4,
-    MDNS_PORT, MacAddr, MdnsAnnouncePhase, MdnsAnnounceScheduler, MdnsServiceConfig, MdnsTxKind,
-    NetLink, NetLinkSnapshot, NtpTimestamp, ResponderAction, Result, SNTP_PACKET_LEN, SNTP_PORT,
-    SntpPacket, SntpSample, StaticLinkResponder, Status, UdpFrameParams, UsbNcmAutoLink,
+    MDNS_PEER_MAX_HOST_LEN, MDNS_PEER_MAX_TXT_SUMMARY_LEN, MDNS_PORT, MacAddr, MdnsAnnouncePhase,
+    MdnsAnnounceScheduler, MdnsPeer, MdnsPeerCache, MdnsServiceConfig, MdnsTxKind, NetLink,
+    NetLinkSnapshot, NtpTimestamp, PeerCacheEvent, ResponderAction, Result, SNTP_PACKET_LEN,
+    SNTP_PORT, SntpPacket, SntpSample, StaticLinkResponder, Status, UdpFrameParams, UsbNcmAutoLink,
     UsbNcmIdentity, build_eth_arp_frame, build_eth_ipv4_packet, build_eth_ipv4_udp,
     build_mdns_announcement, build_mdns_goodbye, handle_arp_for_ipv4, handle_dhcpv4_request,
     handle_icmpv4_echo_request, handle_icmpv4_echo_request_in_place, handle_mdns_query,
@@ -1868,4 +1869,127 @@ fn steady_state_mdns_scheduler_and_flap_stats_allocate_nothing() {
     assert_eq!(out.snap.counters.rx_bytes, 128);
     assert_eq!(out.snap.counters.tx_errors, 1);
     assert_eq!(out.snap.counters.rx_errors, 1);
+}
+
+#[test]
+fn steady_state_mdns_peer_cache_allocates_nothing() {
+    struct Outcome {
+        ev_add1: PeerCacheEvent,
+        ev_add2: PeerCacheEvent,
+        ev_update1: PeerCacheEvent,
+        iter_count: usize,
+        snap_count: usize,
+        pruned: usize,
+        ev_goodbye1: PeerCacheEvent,
+        final_len: usize,
+        found_port: u16,
+        found_ip: Ipv4Addr,
+    }
+
+    let mac1 = MacAddr::new([0x02, 0x11, 0x22, 0x33, 0x44, 0x55]);
+    let ip1 = Ipv4Addr::new(10, 42, 7, 1);
+    let ip1_new = Ipv4Addr::new(10, 42, 7, 2);
+    let ip2 = Ipv4Addr::new(10, 42, 8, 1);
+
+    let mut eth_buf = [0u8; 512];
+    let mut raw_buf = [0u8; 512];
+    let mut snap = [MdnsPeer::EMPTY; 4];
+
+    let max_host = MDNS_PEER_MAX_HOST_LEN;
+    let max_txt = MDNS_PEER_MAX_TXT_SUMMARY_LEN;
+    assert_eq!(max_host, 63);
+    assert_eq!(max_txt, 96);
+
+    let (res, allocs) = allocations(|| -> Result<Outcome> {
+        let mut cache = MdnsPeerCache::<4>::new("_http._tcp");
+
+        // 1. Ingest peer 1 from a full L2 Ethernet frame emitted by MdnsAnnounceScheduler.
+        let cfg1 = MdnsServiceConfig::new("peer-01", "_http._tcp", 80, Ipv4Addr::UNSPECIFIED)
+            .with_txt(&["board=cam", "api=v1"])
+            .with_ttl(60);
+        let mut sched1 = MdnsAnnounceScheduler::new(mac1, cfg1);
+        sched1.on_ipv4_ready(ip1, 1_000);
+        let Some((MdnsTxKind::Announcement, eth_len)) = sched1.poll_tx(1_000, &mut eth_buf) else {
+            return Err(Status::FAILED_PRECONDITION);
+        };
+        let ev_add1 = cache.ingest_ethernet_frame(&eth_buf[..eth_len], 1_000);
+
+        // 2. Ingest peer 2 with short TTL (10 s) from raw mDNS announcement payload.
+        let cfg2 = MdnsServiceConfig::new("peer-02", "_http._tcp", 8080, ip2)
+            .with_txt(&["role=aux"])
+            .with_ttl(10);
+        let raw_len = build_mdns_announcement(&cfg2, &mut raw_buf)?;
+        let ev_add2 = cache.ingest_mdns_payload(&raw_buf[..raw_len], 2_000);
+
+        // 3. Update peer 1 with a new IP, port, and TXT summary.
+        let cfg1_upd = MdnsServiceConfig::new("PEER-01", "_http._tcp", 8443, ip1_new)
+            .with_txt(&["board=cam", "api=v2"])
+            .with_ttl(60);
+        let upd_len = build_mdns_announcement(&cfg1_upd, &mut raw_buf)?;
+        let ev_update1 = cache.ingest_mdns_payload(&raw_buf[..upd_len], 3_000);
+
+        // 4. Iterate and snapshot active peers.
+        let mut iter_count = 0usize;
+        for _peer in cache.iter(4_000) {
+            iter_count += 1;
+        }
+        let snap_count = cache.snapshot(4_000, &mut snap);
+
+        let found = cache
+            .find_by_hostname("peer-01", 4_000)
+            .ok_or(Status::NOT_FOUND)?;
+        let found_port = found.port;
+        let found_ip = found.ipv4;
+        if cache.find_by_ipv4(ip2, 4_000).is_none() {
+            return Err(Status::NOT_FOUND);
+        }
+
+        // 5. Expire peer 2 at t = 12_000 ms (2_000 + 10_000) and prune it.
+        let pruned = cache.prune_expired(12_000);
+
+        // 6. Evict peer 1 immediately via a TTL = 0 Ethernet goodbye frame.
+        sched1.on_shutdown(13_000);
+        let Some((MdnsTxKind::Goodbye, gb_len)) = sched1.poll_tx(13_000, &mut eth_buf) else {
+            return Err(Status::FAILED_PRECONDITION);
+        };
+        let ev_goodbye1 = cache.ingest_ethernet_frame(&eth_buf[..gb_len], 13_000);
+        let final_len = cache.len(13_000);
+
+        Ok(Outcome {
+            ev_add1,
+            ev_add2,
+            ev_update1,
+            iter_count,
+            snap_count,
+            pruned,
+            ev_goodbye1,
+            final_len,
+            found_port,
+            found_ip,
+        })
+    });
+
+    let out = res.unwrap();
+    assert_eq!(
+        allocs, 0,
+        "MdnsPeerCache steady-state paths must allocate nothing"
+    );
+
+    assert_eq!(out.ev_add1, PeerCacheEvent::Added(0));
+    assert_eq!(out.ev_add2, PeerCacheEvent::Added(1));
+    assert_eq!(out.ev_update1, PeerCacheEvent::Updated(0));
+    assert_eq!(out.iter_count, 2);
+    assert_eq!(out.snap_count, 2);
+    assert_eq!(snap[0].hostname(), "peer-01");
+    assert_eq!(snap[0].ipv4, ip1_new);
+    assert_eq!(snap[0].port, 8443);
+    assert_eq!(snap[0].txt_summary(), "board=cam,api=v2");
+    assert_eq!(snap[1].hostname(), "peer-02");
+    assert_eq!(snap[1].ipv4, ip2);
+    assert_eq!(snap[1].txt_summary(), "role=aux");
+    assert_eq!(out.found_port, 8443);
+    assert_eq!(out.found_ip, ip1_new);
+    assert_eq!(out.pruned, 1);
+    assert_eq!(out.ev_goodbye1, PeerCacheEvent::Evicted(0));
+    assert_eq!(out.final_len, 0);
 }
