@@ -4,21 +4,23 @@ use lemnos_contract_mcu_registry::{
 use lemnos_contract_net_link::{
     ARP_FRAME_LEN, ARP_PACKET_LEN, ArpAction, ArpCacheEvent, ArpNeighborCache, ArpNeighborEntry,
     ArpOpcode, ArpPacket, AutoIpManager, AutoIpMode, DEFAULT_ARP_CACHE_MAX_ENTRIES,
-    DEFAULT_ARP_CACHE_TTL_MS, DEFAULT_HOSTNAME_PREFIX, DEFAULT_PING_MAX_INFLIGHT,
-    DEFAULT_PING_PAYLOAD_LEN, DEFAULT_PING_TIMEOUT_US, DEFAULT_SNTP_CLIENT_PORT,
-    DEFAULT_SNTP_TIMEOUT_US, DEFAULT_SYSLOG_BURST, DEFAULT_SYSLOG_REFILL_INTERVAL_MS,
-    DEFAULT_SYSLOG_SRC_PORT, DEFAULT_TELEMETRY_BURST, DEFAULT_TELEMETRY_REFILL_INTERVAL_MS,
+    DEFAULT_ARP_CACHE_TTL_MS, DEFAULT_DNS_CLIENT_PORT, DEFAULT_DNS_TIMEOUT_MS,
+    DEFAULT_HOSTNAME_PREFIX, DEFAULT_PING_MAX_INFLIGHT, DEFAULT_PING_PAYLOAD_LEN,
+    DEFAULT_PING_TIMEOUT_US, DEFAULT_SNTP_CLIENT_PORT, DEFAULT_SNTP_TIMEOUT_US,
+    DEFAULT_SYSLOG_BURST, DEFAULT_SYSLOG_REFILL_INTERVAL_MS, DEFAULT_SYSLOG_SRC_PORT,
+    DEFAULT_TELEMETRY_BURST, DEFAULT_TELEMETRY_REFILL_INTERVAL_MS,
     DEFAULT_TELEMETRY_RX_MAX_STREAMS, DHCPV4_CLIENT_MAX_DISCOVER_ATTEMPTS, DHCPV4_CLIENT_PORT,
     DHCPV4_HEADER_LEN, DHCPV4_MAGIC_COOKIE, DHCPV4_MIN_REPLY_LEN, DHCPV4_SERVER_PORT, DNS_CLASS_IN,
-    DNS_TYPE_A, DNS_TYPE_PTR, Dhcpv4ClientState, Dhcpv4ClientStateMachine, Dhcpv4Lease,
-    Dhcpv4MessageType, Dhcpv4OfferConfig, Dhcpv4ReplyInfo, DiscoveryRxEvent, DiscoveryTxKind,
-    ETH_IPV4_UDP_HEADER_LEN, ETHERNET_HEADER_LEN, ETHERTYPE_ARP, ETHERTYPE_IPV4, EthernetHeader,
-    HostLeaseState, ICMPV4_HEADER_LEN, ICMPV4_TYPE_ECHO_REPLY, ICMPV4_TYPE_ECHO_REQUEST,
-    IP_PROTO_ICMPV4, IP_PROTO_UDP, IPV4_DEFAULT_TTL, IPV4_MIN_HEADER_LEN, IcmpPingClient,
-    Icmpv4EchoInfo, Ipv4Addr, Ipv4Config, Ipv4Header, LanDiscoveryService, LinkFlapStats,
-    LinkLocalFallback, LinkLocalState, LinkLocalStateMachine, LinkState, LinkTransport,
-    MDNS_ANNOUNCE_BURST_INTERVALS_MS, MDNS_ANNOUNCE_INITIAL_DELAY_MS, MDNS_CLASS_QU_BIT,
-    MDNS_DEFAULT_REFRESH_INTERVAL_MS, MDNS_DEFAULT_TTL_SECS, MDNS_HEADER_LEN,
+    DNS_HEADER_LEN, DNS_MAX_QUERY_FRAME_LEN, DNS_TYPE_A, DNS_TYPE_PTR, DNS_UDP_PORT,
+    Dhcpv4ClientState, Dhcpv4ClientStateMachine, Dhcpv4Lease, Dhcpv4MessageType, Dhcpv4OfferConfig,
+    Dhcpv4ReplyInfo, DiscoveryRxEvent, DiscoveryTxKind, DnsAQueryClient, DnsARecord,
+    DnsClientStats, ETH_IPV4_UDP_HEADER_LEN, ETHERNET_HEADER_LEN, ETHERTYPE_ARP, ETHERTYPE_IPV4,
+    EthernetHeader, HostLeaseState, ICMPV4_HEADER_LEN, ICMPV4_TYPE_ECHO_REPLY,
+    ICMPV4_TYPE_ECHO_REQUEST, IP_PROTO_ICMPV4, IP_PROTO_UDP, IPV4_DEFAULT_TTL, IPV4_MIN_HEADER_LEN,
+    IcmpPingClient, Icmpv4EchoInfo, Ipv4Addr, Ipv4Config, Ipv4Header, LanDiscoveryService,
+    LinkFlapStats, LinkLocalFallback, LinkLocalState, LinkLocalStateMachine, LinkState,
+    LinkTransport, MDNS_ANNOUNCE_BURST_INTERVALS_MS, MDNS_ANNOUNCE_INITIAL_DELAY_MS,
+    MDNS_CLASS_QU_BIT, MDNS_DEFAULT_REFRESH_INTERVAL_MS, MDNS_DEFAULT_TTL_SECS, MDNS_HEADER_LEN,
     MDNS_MAX_KNOWN_ANSWERS, MDNS_MULTICAST_IPV4, MDNS_PEER_MAX_HOST_LEN,
     MDNS_PEER_MAX_TXT_SUMMARY_LEN, MDNS_PORT, MDNS_QUERY_BASE_INTERVAL_MS,
     MDNS_QUERY_MAX_INTERVAL_MS, METRIC_ARP_NEIGHBORS, METRIC_DISCOVERY_PEERS, METRIC_LINK_FLAPS,
@@ -35,11 +37,11 @@ use lemnos_contract_net_link::{
     TelemetryRateLimiter, TelemetryRxPacket, TelemetryRxStats, TelemetrySeqOrder,
     TelemetryStreamState, UdpFrameParams, UdpSyslogEmitter, UdpTelemetryEmitter,
     UdpTelemetryHeader, UdpTelemetryReceiver, UdpTelemetrySeq, UdpTelemetryStats, UsbNcmAutoLink,
-    UsbNcmIdentity, build_arp_request_frame, build_eth_arp_frame, build_eth_ipv4_packet,
-    build_eth_ipv4_udp, build_mdns_announcement, build_mdns_goodbye, build_mdns_ptr_query,
-    build_syslog_frame, build_syslog_frame_with_format, build_udp_datagram_frame,
-    build_udp_datagram_frame_with_id, crc32c, crc32c_update, encode_syslog_payload,
-    handle_arp_for_ipv4, handle_dhcpv4_request, handle_icmpv4_echo_request,
+    UsbNcmIdentity, build_a_query_frame, build_arp_request_frame, build_eth_arp_frame,
+    build_eth_ipv4_packet, build_eth_ipv4_udp, build_mdns_announcement, build_mdns_goodbye,
+    build_mdns_ptr_query, build_syslog_frame, build_syslog_frame_with_format,
+    build_udp_datagram_frame, build_udp_datagram_frame_with_id, crc32c, crc32c_update,
+    encode_syslog_payload, handle_arp_for_ipv4, handle_dhcpv4_request, handle_icmpv4_echo_request,
     handle_icmpv4_echo_request_in_place, handle_mdns_query, handle_sntp_client_request,
     internet_checksum, is_ipv4_link_local, multicast_mac_for_ipv4, parse_eth_ipv4_udp,
     parse_sntp_server_reply, verify_internet_checksum,
@@ -3603,4 +3605,214 @@ fn steady_state_net_stack_diagnostics_allocates_nothing() {
     assert_eq!(entry.metric(METRIC_LINK_FLAPS), Some(3));
     assert_eq!(entry.metric(METRIC_ARP_NEIGHBORS), Some(1));
     assert_eq!(entry.metric(METRIC_DISCOVERY_PEERS), Some(1));
+}
+
+#[test]
+fn steady_state_dns_a_query_client_allocates_nothing() {
+    struct Outcome {
+        standalone_len: usize,
+        query_len: usize,
+        record: DnsARecord,
+        nxdomain_none: bool,
+        loop_rejected: bool,
+        expired: bool,
+        stats: DnsClientStats,
+    }
+
+    let client_mac = MacAddr::new([0x02, 0x11, 0x22, 0x33, 0x44, 0x51]);
+    let dns_mac = MacAddr::new([0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0x53]);
+    let client_ip = Ipv4Addr::new(10, 42, 20, 1);
+    let dns_ip = Ipv4Addr::new(10, 42, 20, 53);
+    let resolved_ip = Ipv4Addr::new(198, 51, 100, 25);
+
+    // Pre-build a valid RFC 1035 DNS reply for `api.example.com` containing a compressed CNAME
+    // (`0xC00C`) followed by a compressed IN A record.
+    let mut a_reply_pkt = [0u8; 128];
+    a_reply_pkt[0..2].copy_from_slice(&0x4242u16.to_be_bytes());
+    a_reply_pkt[2..4].copy_from_slice(&0x8180u16.to_be_bytes());
+    a_reply_pkt[4..6].copy_from_slice(&1u16.to_be_bytes());
+    a_reply_pkt[6..8].copy_from_slice(&2u16.to_be_bytes());
+    let mut pos = DNS_HEADER_LEN;
+    a_reply_pkt[pos] = 3;
+    a_reply_pkt[pos + 1..pos + 4].copy_from_slice(b"api");
+    pos += 4;
+    let domain_off = pos; // 16
+    a_reply_pkt[pos] = 7;
+    a_reply_pkt[pos + 1..pos + 8].copy_from_slice(b"example");
+    pos += 8;
+    a_reply_pkt[pos] = 3;
+    a_reply_pkt[pos + 1..pos + 4].copy_from_slice(b"com");
+    pos += 4;
+    a_reply_pkt[pos] = 0;
+    pos += 1;
+    a_reply_pkt[pos..pos + 2].copy_from_slice(&DNS_TYPE_A.to_be_bytes());
+    a_reply_pkt[pos + 2..pos + 4].copy_from_slice(&DNS_CLASS_IN.to_be_bytes());
+    pos += 4;
+    // Answer 1: CNAME 0xC00C -> edge.example.com
+    a_reply_pkt[pos] = 0xC0;
+    a_reply_pkt[pos + 1] = 0x0C;
+    pos += 2;
+    a_reply_pkt[pos..pos + 2].copy_from_slice(&5u16.to_be_bytes());
+    a_reply_pkt[pos + 2..pos + 4].copy_from_slice(&DNS_CLASS_IN.to_be_bytes());
+    a_reply_pkt[pos + 4..pos + 8].copy_from_slice(&60u32.to_be_bytes());
+    a_reply_pkt[pos + 8..pos + 10].copy_from_slice(&7u16.to_be_bytes());
+    pos += 10;
+    let cname_off = pos;
+    a_reply_pkt[pos] = 4;
+    a_reply_pkt[pos + 1..pos + 5].copy_from_slice(b"edge");
+    pos += 5;
+    a_reply_pkt[pos] = 0xC0;
+    a_reply_pkt[pos + 1] = domain_off as u8;
+    pos += 2;
+    // Answer 2: IN A -> resolved_ip, TTL 300
+    a_reply_pkt[pos] = 0xC0;
+    a_reply_pkt[pos + 1] = cname_off as u8;
+    pos += 2;
+    a_reply_pkt[pos..pos + 2].copy_from_slice(&DNS_TYPE_A.to_be_bytes());
+    a_reply_pkt[pos + 2..pos + 4].copy_from_slice(&DNS_CLASS_IN.to_be_bytes());
+    a_reply_pkt[pos + 4..pos + 8].copy_from_slice(&300u32.to_be_bytes());
+    a_reply_pkt[pos + 8..pos + 10].copy_from_slice(&4u16.to_be_bytes());
+    pos += 10;
+    a_reply_pkt[pos..pos + 4].copy_from_slice(&resolved_ip.octets());
+    let a_reply_pkt_len = pos + 4;
+
+    let reply_params = UdpFrameParams::new(
+        dns_mac,
+        client_mac,
+        dns_ip,
+        client_ip,
+        DNS_UDP_PORT,
+        DEFAULT_DNS_CLIENT_PORT,
+    );
+    let mut a_reply_frame = [0u8; 256];
+    let a_reply_frame_len = build_eth_ipv4_udp(
+        &reply_params,
+        &a_reply_pkt[..a_reply_pkt_len],
+        &mut a_reply_frame,
+    )
+    .unwrap();
+
+    // Malformed self-looping compression pointer reply (`0xC00C` at offset 12).
+    let mut loop_pkt = [0u8; 20];
+    loop_pkt[0..2].copy_from_slice(&0x4242u16.to_be_bytes());
+    loop_pkt[2..4].copy_from_slice(&0x8180u16.to_be_bytes());
+    loop_pkt[4..6].copy_from_slice(&1u16.to_be_bytes());
+    loop_pkt[12] = 0xC0;
+    loop_pkt[13] = 0x0C;
+    let mut loop_frame = [0u8; 128];
+    let loop_frame_len = build_eth_ipv4_udp(&reply_params, &loop_pkt, &mut loop_frame).unwrap();
+
+    // Valid NXDOMAIN reply (`RCODE = 3`, `QDCOUNT = 0`, `ANCOUNT = 0`) for txid 0x4243.
+    let mut nx_pkt = [0u8; DNS_HEADER_LEN];
+    nx_pkt[0..2].copy_from_slice(&0x4243u16.to_be_bytes());
+    nx_pkt[2..4].copy_from_slice(&0x8183u16.to_be_bytes());
+    let mut nx_frame = [0u8; 128];
+    let nx_frame_len = build_eth_ipv4_udp(&reply_params, &nx_pkt, &mut nx_frame).unwrap();
+
+    let mut standalone_buf = [0u8; DNS_MAX_QUERY_FRAME_LEN];
+    let mut query_buf = [0u8; DNS_MAX_QUERY_FRAME_LEN];
+
+    let (res, allocs) = allocations(|| -> Result<Outcome> {
+        let standalone_len = build_a_query_frame(
+            client_mac,
+            dns_mac,
+            client_ip,
+            dns_ip,
+            "api.example.com",
+            0x4241,
+            &mut standalone_buf,
+        )?;
+        let parsed_standalone = parse_eth_ipv4_udp(&standalone_buf[..standalone_len])?;
+        if parsed_standalone.udp.src_port != DEFAULT_DNS_CLIENT_PORT
+            || parsed_standalone.udp.dst_port != DNS_UDP_PORT
+        {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+
+        let mut client = DnsAQueryClient::new();
+        let query_len = client.start_query_frame(
+            client_mac,
+            dns_mac,
+            client_ip,
+            dns_ip,
+            "api.example.com",
+            0x4242,
+            1_000,
+            &mut query_buf,
+        )?;
+        let loop_rejected = client
+            .ingest_ethernet_frame(&loop_frame[..loop_frame_len])
+            .is_none();
+        let record = client
+            .ingest_ethernet_frame(&a_reply_frame[..a_reply_frame_len])
+            .ok_or(Status::INVALID_ARGUMENT)?;
+
+        let _ = client.start_query_frame(
+            client_mac,
+            dns_mac,
+            client_ip,
+            dns_ip,
+            "missing.example.com",
+            0x4243,
+            2_000,
+            &mut query_buf,
+        )?;
+        let nxdomain_none = client
+            .ingest_ethernet_frame(&nx_frame[..nx_frame_len])
+            .is_none();
+
+        let _ = client.start_query_frame(
+            client_mac,
+            dns_mac,
+            client_ip,
+            dns_ip,
+            "slow.example.com",
+            0x4244,
+            u32::MAX - 100,
+            &mut query_buf,
+        )?;
+        let expired = client.expire_timeout(2_899, DEFAULT_DNS_TIMEOUT_MS);
+
+        Ok(Outcome {
+            standalone_len,
+            query_len,
+            record,
+            nxdomain_none,
+            loop_rejected,
+            expired,
+            stats: client.stats(),
+        })
+    });
+
+    let out = res.unwrap();
+    assert_eq!(
+        allocs, 0,
+        "DnsAQueryClient steady-state paths must allocate nothing"
+    );
+    assert_eq!(out.standalone_len, out.query_len);
+    assert!(out.loop_rejected);
+    assert!(out.nxdomain_none);
+    assert!(out.expired);
+    assert_eq!(
+        out.record,
+        DnsARecord {
+            txid: 0x4242,
+            server_ip: dns_ip,
+            addr: resolved_ip,
+            ttl_secs: 300,
+            rcode: 0,
+        }
+    );
+    assert_eq!(
+        out.stats,
+        DnsClientStats {
+            sent: 3,
+            resolved: 1,
+            nxdomain_or_error: 1,
+            timed_out: 1,
+            rejected: 1,
+            last_ttl_secs: 300,
+            max_ttl_secs: 300,
+        }
+    );
 }
