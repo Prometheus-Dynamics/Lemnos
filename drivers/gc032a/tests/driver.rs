@@ -1,0 +1,238 @@
+use std::collections::VecDeque;
+
+use lemnos_contract_camera_sensor::CameraControl;
+use lemnos_core::Status;
+use lemnos_driver_gc032a::{
+    CHIP_ID, DEFAULT_ADDRESS, EXPOSURE_MARGIN, Gc032a, InterfaceMode, Mode, Page, PixelFormat,
+    RegVal, SensorConfig, reg,
+};
+use lemnos_hal::i2c::{Error, ErrorKind, ErrorType, I2c, Operation};
+use lemnos_hal::mock::MockDelay;
+use lemnos_measure::test_alloc::{Counting, allocations};
+
+#[global_allocator]
+static ALLOC: Counting = Counting;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MockErr(ErrorKind);
+
+impl Error for MockErr {
+    fn kind(&self) -> ErrorKind {
+        self.0
+    }
+}
+
+#[derive(Debug)]
+struct MockGc032aBus {
+    expected_addr: u8,
+    page: usize,
+    pages: [[u8; 256]; 4],
+    fail_queue: VecDeque<ErrorKind>,
+}
+
+impl MockGc032aBus {
+    fn new(addr: u8, chip_id: u16) -> Self {
+        let mut pages = [[0u8; 256]; 4];
+        let [hi, lo] = chip_id.to_be_bytes();
+        pages[0][usize::from(reg::CHIP_ID_H)] = hi;
+        pages[0][usize::from(reg::CHIP_ID_L)] = lo;
+        Self {
+            expected_addr: addr,
+            page: 0,
+            pages,
+            fail_queue: VecDeque::new(),
+        }
+    }
+
+    fn reg(&self, page: Page, r: u8) -> u8 {
+        self.pages[page as usize][usize::from(r)]
+    }
+}
+
+impl ErrorType for MockGc032aBus {
+    type Error = MockErr;
+}
+
+impl I2c for MockGc032aBus {
+    fn transaction(
+        &mut self,
+        address: u8,
+        operations: &mut [Operation<'_>],
+    ) -> Result<(), MockErr> {
+        if let Some(kind) = self.fail_queue.pop_front() {
+            return Err(MockErr(kind));
+        }
+        if address != self.expected_addr {
+            return Err(MockErr(ErrorKind::Other));
+        }
+        let mut active_reg: Option<u8> = None;
+        for op in operations {
+            match op {
+                Operation::Write(bytes) => match bytes.len() {
+                    1 => active_reg = Some(bytes[0]),
+                    2 => {
+                        let r = bytes[0];
+                        let v = bytes[1];
+                        if r == reg::PAGE_SELECT {
+                            if (v & reg::SOFT_RESET) != 0 {
+                                self.page = 0;
+                            } else {
+                                self.page = usize::from(v & 0x03);
+                            }
+                        } else {
+                            self.pages[self.page][usize::from(r)] = v;
+                        }
+                    }
+                    other => panic!("unexpected GC032A I2C write length: {other}"),
+                },
+                Operation::Read(buf) => {
+                    assert_eq!(buf.len(), 1);
+                    let r = active_reg.expect("8-bit reg addr must precede read");
+                    buf[0] = self.pages[self.page][usize::from(r)];
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn validates_config_and_probes_chip_id() {
+    assert_eq!(
+        Gc032a::new(MockGc032aBus::new(0x00, CHIP_ID), SensorConfig::new(0x00)).unwrap_err(),
+        Status::INVALID_ARGUMENT
+    );
+    assert_eq!(
+        Gc032a::new(MockGc032aBus::new(0x78, CHIP_ID), SensorConfig::new(0x78)).unwrap_err(),
+        Status::INVALID_ARGUMENT
+    );
+    assert_eq!(
+        Gc032a::new(
+            MockGc032aBus::new(DEFAULT_ADDRESS, CHIP_ID),
+            SensorConfig::new(DEFAULT_ADDRESS).with_pixel_rate_hz(0),
+        )
+        .unwrap_err(),
+        Status::INVALID_ARGUMENT
+    );
+
+    let mut bad = Gc032a::with_default_address(MockGc032aBus::new(DEFAULT_ADDRESS, 0x9B00));
+    assert_eq!(bad.probe(), Err(Status::NO_DEVICE));
+
+    let mut ok = Gc032a::with_default_address(MockGc032aBus::new(DEFAULT_ADDRESS, CHIP_ID));
+    assert_eq!(ok.probe(), Ok(CHIP_ID));
+}
+
+#[test]
+fn configure_modes_formats_spi_interface_flips_and_colorbar() {
+    let mut cam = Gc032a::new(
+        MockGc032aBus::new(DEFAULT_ADDRESS, CHIP_ID),
+        SensorConfig::default()
+            .with_format(PixelFormat::Uyvy)
+            .with_interface(InterfaceMode::Spi)
+            .with_flips(true, true),
+    )
+    .unwrap();
+    let mut delay = MockDelay::new();
+
+    cam.configure_mode(Mode::Qvga320x240, &mut delay).unwrap();
+    assert_eq!(delay.total_ns, 10_000_000);
+    assert_eq!(cam.mode_info().width, 320);
+    assert_eq!(cam.mode_info().height, 240);
+    assert_eq!(cam.interface(), InterfaceMode::Spi);
+    assert_eq!(cam.pixel_format(), PixelFormat::Uyvy);
+    assert!(!cam.is_streaming());
+    assert_eq!(cam.bus().reg(Page::P0, reg::SUBSAMPLE_MODE), 0x22);
+    assert_eq!(cam.bus().reg(Page::P0, reg::OUTPUT_FORMAT), 0x00);
+    assert_eq!(cam.bus().reg(Page::P3, reg::P3_SPI_CTRL), 0x01);
+    assert_eq!(
+        cam.bus().reg(Page::P0, reg::PAD_OUTPUT_EN),
+        reg::PAD_STANDBY
+    );
+    assert_eq!(
+        cam.bus().reg(Page::P0, reg::CISCTL_MODE1),
+        reg::CISCTL_BASE | reg::CISCTL_HFLIP | reg::CISCTL_VFLIP
+    );
+
+    cam.stream_on().unwrap();
+    assert!(cam.is_streaming());
+    assert_eq!(cam.bus().reg(Page::P0, reg::PAD_OUTPUT_EN), reg::PAD_SPI_ON);
+
+    cam.set_pixel_format(PixelFormat::Yuyv).unwrap();
+    assert_eq!(cam.bus().reg(Page::P0, reg::OUTPUT_FORMAT), 0x02);
+
+    cam.set_aec_enabled(true).unwrap();
+    assert!(cam.aec_enabled());
+    assert_eq!(cam.bus().reg(Page::P0, reg::AEC_EN), 0x01);
+
+    // Increase vblank, set long exposure, shrink vblank, verify exposure re-clamps.
+    assert_eq!(cam.set_frame_rate_hz_x10(150).unwrap(), 150);
+    assert_eq!(cam.vblank(), 520);
+    assert_eq!(cam.set_exposure_lines(900).unwrap(), 900);
+    assert_eq!(cam.set_vblank(20).unwrap(), 20);
+    assert_eq!(cam.exposure_lines(), 500 - EXPOSURE_MARGIN);
+
+    cam.set_colorbar(true).unwrap();
+    assert!(cam.colorbar());
+    assert_eq!(
+        cam.bus().reg(Page::P0, reg::DEBUG_MODE),
+        reg::DEBUG_COLORBAR
+    );
+
+    let custom = [RegVal::new(Page::P1, 0x20, 0x5A), RegVal::p0(0x50, 0x01)];
+    cam.init_with_table(&custom, Mode::Qqvga160x120.info(), &mut delay)
+        .unwrap();
+    assert_eq!(cam.bus().reg(Page::P1, 0x20), 0x5A);
+    assert_eq!(cam.bus().reg(Page::P0, 0x50), 0x01);
+}
+
+#[test]
+fn polymorphic_camera_control_and_error_rollback() {
+    let mut cam = Gc032a::with_default_address(MockGc032aBus::new(DEFAULT_ADDRESS, CHIP_ID));
+    let mut delay = MockDelay::new();
+    cam.configure_mode(Mode::Vga640x480, &mut delay).unwrap();
+
+    {
+        let ctrl: &mut dyn CameraControl = &mut cam;
+        ctrl.stream_on().unwrap();
+        assert_eq!(ctrl.set_frame_rate_hz_x10(150), Ok(150));
+        assert_eq!(ctrl.set_frame_rate_hz_x10(0), Err(Status::INVALID_ARGUMENT));
+        // 150 lines @ 800 / 12 MHz = 10_000 us
+        assert_eq!(ctrl.set_exposure_us(10_000), Ok(150));
+        assert_eq!(ctrl.set_gain_q8(512), Ok(512));
+        ctrl.set_hflip(true).unwrap();
+        ctrl.set_vflip(false).unwrap();
+        ctrl.stream_off().unwrap();
+    }
+    assert!(!cam.is_streaming());
+    assert_eq!(
+        cam.bus().reg(Page::P0, reg::PAD_OUTPUT_EN),
+        reg::PAD_STANDBY
+    );
+
+    cam.bus_mut()
+        .fail_queue
+        .push_back(ErrorKind::ArbitrationLoss);
+    assert_eq!(cam.set_vflip(true), Err(Status::BUSY));
+    assert!(!cam.vflip());
+}
+
+#[test]
+fn steady_state_operations_allocate_nothing() {
+    let mut cam = Gc032a::with_default_address(MockGc032aBus::new(DEFAULT_ADDRESS, CHIP_ID));
+    let mut delay = MockDelay::new();
+    cam.configure_mode(Mode::Vga640x480, &mut delay).unwrap();
+
+    let (res, allocs) = allocations(|| {
+        CameraControl::stream_on(&mut cam)?;
+        CameraControl::set_exposure_us(&mut cam, 10_000)?;
+        CameraControl::set_gain_q8(&mut cam, 512)?;
+        CameraControl::set_frame_rate_hz_x10(&mut cam, 150)?;
+        CameraControl::set_hflip(&mut cam, true)?;
+        CameraControl::set_vflip(&mut cam, false)?;
+        cam.set_colorbar(true)?;
+        cam.set_colorbar(false)?;
+        CameraControl::stream_off(&mut cam)
+    });
+    res.unwrap();
+    assert_eq!(allocs, 0);
+}
