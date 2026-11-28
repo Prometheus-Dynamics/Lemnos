@@ -1,9 +1,9 @@
 //! Zero-allocation `#![no_std]` fail-closed network access control filter.
 //!
-//! Evaluates raw Ethernet II, ARP, LLDP, Wake-on-LAN, and IPv4 (ICMPv4, IGMP, TCP, UDP) frames
-//! against ordered source CIDR rules, built-in private-LAN predicates (RFC 1918, RFC 3927,
-//! RFC 1122), and an optional TCP/UDP destination port allowlist without heap allocation,
-//! floating-point math, 64-bit division, or `unsafe` code.
+//! Evaluates raw Ethernet II, ARP, LLDP, Wake-on-LAN, Layer 2 PTPv2, and IPv4 (ICMPv4, IGMP, TCP,
+//! UDP) frames against ordered source CIDR rules, built-in private-LAN predicates (RFC 1918,
+//! RFC 3927, RFC 1122), and an optional TCP/UDP destination port allowlist without heap
+//! allocation, floating-point math, 64-bit division, or `unsafe` code.
 
 use crate::Ipv4Addr;
 use crate::frame::{
@@ -13,6 +13,7 @@ use crate::icmp::{ICMPV4_HEADER_LEN, IP_PROTO_ICMPV4, verify_internet_checksum};
 use crate::igmp::{IGMP_PACKET_LEN, IP_PROTO_IGMP};
 use crate::link_local::{ARP_PACKET_LEN, ETHERTYPE_ARP};
 use crate::lldp::{ETHERTYPE_LLDP, LLDP_MIN_FRAME_LEN};
+use crate::ptp::{ETHERTYPE_PTP, PTP_L2_MIN_FRAME_LEN};
 use crate::wol::{ETHERTYPE_WOL, WOL_L2_FRAME_LEN};
 use lemnos_core::{Result, Status};
 
@@ -284,11 +285,12 @@ pub struct NetAclFilter<const MAX_RULES: usize = DEFAULT_ACL_MAX_RULES> {
     allow_igmp: bool,
     allow_lldp: bool,
     allow_wol: bool,
+    allow_ptp: bool,
     stats: AclStats,
 }
 
 impl<const MAX_RULES: usize> NetAclFilter<MAX_RULES> {
-    /// Creates a fail-closed filter with default deny, ARP allowed, and ICMP/IGMP/LLDP/WoL
+    /// Creates a fail-closed filter with default deny, ARP allowed, and ICMP/IGMP/LLDP/WoL/PTPv2
     /// disabled.
     ///
     /// No explicit rules or port allowlist entries are installed, and the private-LAN gate is
@@ -307,13 +309,14 @@ impl<const MAX_RULES: usize> NetAclFilter<MAX_RULES> {
             allow_igmp: false,
             allow_lldp: false,
             allow_wol: false,
+            allow_ptp: false,
             stats: AclStats::zero(),
         }
     }
 
     /// Creates a fail-closed private-LAN filter.
     ///
-    /// Permits ARP, LLDP, Layer 2 Wake-on-LAN, and private-LAN ICMPv4/IGMP, denies
+    /// Permits ARP, LLDP, Layer 2 Wake-on-LAN, Layer 2 PTPv2, and private-LAN ICMPv4/IGMP, denies
     /// non-private/non-link-local/non-loopback source IPv4 addresses with [`AclDecision::DenyIp`],
     /// enforces the TCP/UDP port allowlist (denying all TCP/UDP ports with
     /// [`AclDecision::DenyPort`] until explicitly allowed via [`Self::allow_udp_port`] or
@@ -332,6 +335,7 @@ impl<const MAX_RULES: usize> NetAclFilter<MAX_RULES> {
             allow_igmp: true,
             allow_lldp: true,
             allow_wol: true,
+            allow_ptp: true,
             stats: AclStats::zero(),
         }
     }
@@ -375,6 +379,12 @@ impl<const MAX_RULES: usize> NetAclFilter<MAX_RULES> {
     /// Sets whether valid Layer 2 Ethernet Wake-on-LAN frames (`0x0842`) are permitted.
     pub const fn with_allow_wol(mut self, allow: bool) -> Self {
         self.allow_wol = allow;
+        self
+    }
+
+    /// Sets whether valid Layer 2 Ethernet PTPv2 frames (`0x88F7`) are permitted.
+    pub const fn with_allow_ptp(mut self, allow: bool) -> Self {
+        self.allow_ptp = allow;
         self
     }
 
@@ -590,6 +600,17 @@ impl<const MAX_RULES: usize> NetAclFilter<MAX_RULES> {
                     return self.record(AclDecision::DenyMalformed);
                 }
                 let decision = if self.allow_wol {
+                    AclDecision::Allow
+                } else {
+                    AclDecision::DenyIp
+                };
+                self.record(decision)
+            }
+            ETHERTYPE_PTP => {
+                if frame.len() < PTP_L2_MIN_FRAME_LEN {
+                    return self.record(AclDecision::DenyMalformed);
+                }
+                let decision = if self.allow_ptp {
                     AclDecision::Allow
                 } else {
                     AclDecision::DenyIp
@@ -1504,6 +1525,55 @@ mod tests {
         );
         assert_eq!(
             f_lan_no_wol.evaluate_ethernet_frame(&wol_buf[..WOL_L2_FRAME_LEN - 1]),
+            AclDecision::DenyMalformed
+        );
+
+        // Layer 2 PTPv2 (0x88F7) policy: new() denies fail-closed, lan_only() permits,
+        // with_allow_ptp toggles both, and frames shorter than PTP_L2_MIN_FRAME_LEN fail closed.
+        let ptp_msg = crate::ptp::PtpMessage::Sync {
+            header: crate::ptp::PtpHeader::new(
+                crate::ptp::PtpMessageType::Sync,
+                0,
+                crate::ptp::PtpPortIdentity::from_mac(SRC_MAC, 1),
+                1,
+            ),
+            origin_timestamp: crate::ptp::PtpTimestamp::ZERO,
+        };
+        let mut ptp_buf = [0u8; crate::ptp::PTP_L2_EVENT_FRAME_LEN];
+        let ptp_len = crate::ptp::build_ptp_l2_frame(
+            SRC_MAC,
+            crate::ptp::PTP_L2_MULTICAST_MAC,
+            &ptp_msg,
+            &mut ptp_buf,
+        )
+        .unwrap();
+
+        let mut f_new_ptp_default: NetAclFilter = NetAclFilter::new();
+        assert_eq!(
+            f_new_ptp_default.evaluate_ethernet_frame(&ptp_buf[..ptp_len]),
+            AclDecision::DenyIp
+        );
+        let mut f_new_ptp_allow: NetAclFilter = NetAclFilter::new().with_allow_ptp(true);
+        assert_eq!(
+            f_new_ptp_allow.evaluate_ethernet_frame(&ptp_buf[..ptp_len]),
+            AclDecision::Allow
+        );
+        let mut f_lan_ptp: NetAclFilter = NetAclFilter::lan_only();
+        assert_eq!(
+            f_lan_ptp.evaluate_ethernet_frame(&ptp_buf[..ptp_len]),
+            AclDecision::Allow
+        );
+        let mut f_lan_no_ptp: NetAclFilter = NetAclFilter::lan_only().with_allow_ptp(false);
+        assert_eq!(
+            f_lan_no_ptp.evaluate_ethernet_frame(&ptp_buf[..ptp_len]),
+            AclDecision::DenyIp
+        );
+        assert_eq!(
+            f_lan_ptp.evaluate_ethernet_frame(&ptp_buf[..PTP_L2_MIN_FRAME_LEN - 1]),
+            AclDecision::DenyMalformed
+        );
+        assert_eq!(
+            f_lan_no_ptp.evaluate_ethernet_frame(&ptp_buf[..PTP_L2_MIN_FRAME_LEN - 1]),
             AclDecision::DenyMalformed
         );
     }

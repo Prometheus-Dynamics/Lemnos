@@ -4,10 +4,11 @@
 //! [`ArpNeighborCache`], an optional fail-closed [`NetAclFilter`], an optional RFC 2236
 //! [`IgmpV2Client`], optional [`UdpBroadcastBeacon`] / [`UdpBroadcastBeaconRx`] endpoints, an
 //! optional IEEE 802.1AB [`LldpAdvertiser`], an optional [`LldpNeighborTable`], an optional
-//! [`WolDetector`], and an optional RFC 5227 [`AcdMonitor`] behind a single Ethernet II frame
-//! interface. It synchronizes IPv4 address changes automatically, learns ARP neighbors passively,
-//! avoids duplicate mDNS traffic, and exports [`NetStackDiagnostics`] snapshots without heap
-//! allocation, floating-point math, 64-bit division, or `unsafe` code.
+//! [`WolDetector`], an optional RFC 5227 [`AcdMonitor`], and an optional IEEE 1588v2
+//! [`PtpV2Client`] behind a single Ethernet II frame interface. It synchronizes IPv4 address
+//! changes automatically, learns ARP neighbors passively, avoids duplicate mDNS traffic, and
+//! exports [`NetStackDiagnostics`] snapshots without heap allocation, floating-point math,
+//! 64-bit division, or `unsafe` code.
 
 use crate::acd::{AcdMonitor, AcdRxEvent, AcdStats};
 use crate::acl::{AclStats, NetAclFilter};
@@ -23,6 +24,7 @@ use crate::lldp::{
 };
 use crate::mdns::{MDNS_PORT, MdnsAnnouncePhase, MdnsServiceConfig};
 use crate::mdns_peers::MdnsPeer;
+use crate::ptp::{PtpClockSample, PtpRxEvent, PtpStats, PtpV2Client, is_ptp_candidate_frame};
 use crate::responder::ResponderAction;
 use crate::udp_beacon::{BeaconRxStats, BeaconTxStats, UdpBroadcastBeacon, UdpBroadcastBeaconRx};
 use crate::wol::{ETHERTYPE_WOL, WolDetector, WolStats, WolTransport};
@@ -89,20 +91,22 @@ pub enum LanStackAction {
         /// Ethernet MAC address of the conflicting peer.
         peer_mac: MacAddr,
     },
+    /// IEEE 1588v2 PTPv2 clock offset or path delay estimate updated by [`PtpV2Client`].
+    PtpUpdated(PtpClockSample),
 }
 
 /// Zero-allocation `#![no_std]` LAN service stack uniting automatic IPv4 configuration, mDNS
 /// service discovery, ARP neighbor caching, optional fail-closed ACL filtering, optional RFC 2236
 /// IGMPv2 group management, optional UDP broadcast/multicast beacon TX/RX, optional IEEE 802.1AB
-/// LLDP advertising and neighbor tracking, optional Wake-on-LAN RX detection, and optional
-/// RFC 5227 IPv4 Address Conflict Detection.
+/// LLDP advertising and neighbor tracking, optional Wake-on-LAN RX detection, optional RFC 5227
+/// IPv4 Address Conflict Detection, and optional IEEE 1588v2 PTPv2 clock synchronization.
 ///
 /// [`AutoIpManager`] handles DHCPv4, RFC 3927 link-local fallback, ARP replies, ICMPv4 Echo,
 /// optional SNTPv4, and application UDP forwarding. [`LanDiscoveryService`] is the sole owner of
 /// mDNS announcements, goodbyes, browse queries, query replies, and peer caching so no duplicate
 /// mDNS packets are emitted. [`ArpNeighborCache`] passively learns peer IPv4-to-MAC mappings from
 /// incoming ARP traffic. When installed, [`NetAclFilter`] inspects every incoming Ethernet II
-/// frame fail-closed before LLDP RX, IGMPv2, Wake-on-LAN RX, ACD, beacon RX, ARP caching,
+/// frame fail-closed before LLDP RX, IGMPv2, Wake-on-LAN RX, ACD, PTPv2, beacon RX, ARP caching,
 /// discovery, or protocol dispatch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LanServiceStack<
@@ -121,6 +125,7 @@ pub struct LanServiceStack<
     lldp_neighbors: Option<LldpNeighborTable>,
     wol: Option<WolDetector>,
     acd: Option<AcdMonitor>,
+    ptp: Option<PtpV2Client>,
     shutting_down: bool,
 }
 
@@ -141,6 +146,7 @@ impl<'a, const MAX_PEERS: usize, const MAX_ARP: usize> LanServiceStack<'a, MAX_P
             lldp_neighbors: None,
             wol: None,
             acd: None,
+            ptp: None,
             shutting_down: false,
         }
     }
@@ -375,6 +381,29 @@ impl<'a, const MAX_PEERS: usize, const MAX_ARP: usize> LanServiceStack<'a, MAX_P
         self.acd = None;
     }
 
+    /// Installs an IEEE 1588v2 [`PtpV2Client`] evaluated on incoming Layer 2 (`0x88F7`) and IPv4
+    /// UDP (`319`/`320`) frames after any active [`NetAclFilter`] and polled for `Delay_Req`
+    /// transmissions during [`Self::poll_tx`] and [`Self::poll_ptp_tx`].
+    pub const fn with_ptp(mut self, ptp: PtpV2Client) -> Self {
+        self.ptp = Some(ptp);
+        self
+    }
+
+    /// Replaces or clears the active [`PtpV2Client`].
+    ///
+    /// Synchronizes the current active IPv4 address into `ptp` immediately when installed.
+    pub fn set_ptp(&mut self, mut ptp: Option<PtpV2Client>) {
+        if let Some(client) = ptp.as_mut() {
+            client.set_local_ip(self.auto_ip.active_ip());
+        }
+        self.ptp = ptp;
+    }
+
+    /// Removes any active [`PtpV2Client`].
+    pub fn clear_ptp(&mut self) {
+        self.ptp = None;
+    }
+
     /// Replaces the advertised and browsed DNS-SD service type (for example `"_http._tcp"`).
     ///
     /// Clears cached peers from the previous service type and re-arms announcements and browse
@@ -413,6 +442,10 @@ impl<'a, const MAX_PEERS: usize, const MAX_ARP: usize> LanServiceStack<'a, MAX_P
             }
             if let Some(acd) = self.acd.as_mut() {
                 acd.reset();
+            }
+            if let Some(ptp) = self.ptp.as_mut() {
+                ptp.reset();
+                ptp.set_local_ip(None);
             }
             self.shutting_down = false;
             return;
@@ -574,6 +607,19 @@ impl<'a, const MAX_PEERS: usize, const MAX_ARP: usize> LanServiceStack<'a, MAX_P
             }
         }
 
+        if let Some(ptp) = self.ptp.as_mut()
+            && is_ptp_candidate_frame(frame)
+        {
+            return match ptp.handle_ethernet_frame(
+                frame,
+                now_ms as u32,
+                now_unix_us.saturating_mul(1_000),
+            ) {
+                Ok(PtpRxEvent::ClockUpdated(sample)) => LanStackAction::PtpUpdated(sample),
+                Ok(PtpRxEvent::Ignored) | Err(_) => LanStackAction::None,
+            };
+        }
+
         if let Some(rx) = self.beacon_rx.as_mut() {
             let prev_rejected_magic = rx.stats().rejected_magic;
             if let Some(beacon) = rx.ingest_ethernet_frame(frame, now_ms as u32) {
@@ -655,9 +701,11 @@ impl<'a, const MAX_PEERS: usize, const MAX_ARP: usize> LanServiceStack<'a, MAX_P
     ///    queries (when link is up and an active IPv4 address is held).
     /// 4. Optional [`IgmpV2Client`] Leave Group and Membership Report frames (when link is up and
     ///    an active IPv4 address is held), emitted before multicast beacons.
-    /// 5. Optional [`UdpBroadcastBeacon`] periodic beacon frames (when link is up and an active
+    /// 5. Optional [`PtpV2Client`] `Delay_Req` frames (Layer 2 or UDPv4 once an IPv4 address is
+    ///    active).
+    /// 6. Optional [`UdpBroadcastBeacon`] periodic beacon frames (when link is up and an active
     ///    IPv4 address is held).
-    /// 6. Optional [`LldpAdvertiser`] periodic and IP-refresh Layer 2 advertisements (when link is
+    /// 7. Optional [`LldpAdvertiser`] periodic and IP-refresh Layer 2 advertisements (when link is
     ///    up, both before and after IPv4 acquisition).
     ///
     /// Returns `Ok(Some(len))` when a frame was written into `out`, `Ok(None)` when idle, or
@@ -727,7 +775,15 @@ impl<'a, const MAX_PEERS: usize, const MAX_ARP: usize> LanServiceStack<'a, MAX_P
             return Ok(Some(len));
         }
 
-        // Priority 5: Optional periodic UDP broadcast/multicast beacon once an IPv4 address is
+        // Priority 5: Optional IEEE 1588v2 PTPv2 Delay_Req frames (Layer 2 or UDPv4 once IPv4 is
+        // active).
+        if let Some(ptp) = self.ptp.as_mut()
+            && let Some(len) = ptp.poll_tx(now_ms as u32, now_ms.saturating_mul(1_000_000), out)?
+        {
+            return Ok(Some(len));
+        }
+
+        // Priority 6: Optional periodic UDP broadcast/multicast beacon once an IPv4 address is
         // active.
         if self.auto_ip.active_ip().is_some()
             && let Some(beacon) = self.beacon_tx.as_mut()
@@ -736,7 +792,7 @@ impl<'a, const MAX_PEERS: usize, const MAX_ARP: usize> LanServiceStack<'a, MAX_P
             return Ok(Some(len));
         }
 
-        // Priority 6: Optional Layer 2 LLDP advertisements (active both before and after IPv4
+        // Priority 7: Optional Layer 2 LLDP advertisements (active both before and after IPv4
         // acquisition).
         if let Some(lldp) = self.lldp.as_mut()
             && let Some(len) = lldp.poll_tx(now_ms as u32, out)?
@@ -745,6 +801,26 @@ impl<'a, const MAX_PEERS: usize, const MAX_ARP: usize> LanServiceStack<'a, MAX_P
         }
 
         Ok(None)
+    }
+
+    /// Polls only the installed [`PtpV2Client`] for a due `Delay_Req` frame using a
+    /// caller-supplied nanosecond transmit timestamp `tx_ts_ns`.
+    ///
+    /// Returns `Ok(None)` when the link is down, no [`PtpV2Client`] is installed, or no
+    /// `Delay_Req` is due.
+    pub fn poll_ptp_tx(
+        &mut self,
+        now_ms: u64,
+        tx_ts_ns: u64,
+        out: &mut [u8],
+    ) -> Result<Option<usize>> {
+        if !self.auto_ip.is_link_up() {
+            return Ok(None);
+        }
+        let Some(ptp) = self.ptp.as_mut() else {
+            return Ok(None);
+        };
+        ptp.poll_tx(now_ms as u32, tx_ts_ns, out)
     }
 
     /// Returns the earliest monotonic timestamp in milliseconds at which [`Self::poll_tx`] next
@@ -791,12 +867,22 @@ impl<'a, const MAX_PEERS: usize, const MAX_ARP: usize> LanServiceStack<'a, MAX_P
             },
             None => u64::MAX,
         };
+        let ptp_next = match self.ptp.as_ref() {
+            Some(ptp) => match ptp.next_action_ms() {
+                Some(due) => due as u64,
+                None => u64::MAX,
+            },
+            None => u64::MAX,
+        };
         earliest_ms(
             earliest_ms(
                 earliest_ms(self.auto_ip.next_action_ms(), acd_next),
                 self.discovery.next_action_ms(),
             ),
-            earliest_ms(earliest_ms(igmp_next, beacon_next), lldp_next),
+            earliest_ms(
+                earliest_ms(igmp_next, ptp_next),
+                earliest_ms(beacon_next, lldp_next),
+            ),
         )
     }
 
@@ -1063,6 +1149,33 @@ impl<'a, const MAX_PEERS: usize, const MAX_ARP: usize> LanServiceStack<'a, MAX_P
         }
     }
 
+    /// Returns a shared reference to the active IEEE 1588v2 [`PtpV2Client`], if installed.
+    pub const fn ptp(&self) -> Option<&PtpV2Client> {
+        self.ptp.as_ref()
+    }
+
+    /// Returns a mutable reference to the active IEEE 1588v2 [`PtpV2Client`], if installed.
+    pub fn ptp_mut(&mut self) -> Option<&mut PtpV2Client> {
+        self.ptp.as_mut()
+    }
+
+    /// Returns cumulative IEEE 1588v2 PTPv2 statistics, or [`PtpStats::zero`] when no
+    /// [`PtpV2Client`] is installed.
+    pub const fn ptp_stats(&self) -> PtpStats {
+        match &self.ptp {
+            Some(ptp) => ptp.stats(),
+            None => PtpStats::zero(),
+        }
+    }
+
+    /// Returns the most recent [`PtpClockSample`] from the active [`PtpV2Client`], if available.
+    pub const fn ptp_sample(&self) -> Option<PtpClockSample> {
+        match &self.ptp {
+            Some(ptp) => ptp.last_sample(),
+            None => None,
+        }
+    }
+
     /// Resolves `ip` to its cached Ethernet MAC address at `now_ms`, refreshing LRU recency.
     pub fn lookup_arp(&mut self, ip: Ipv4Addr, now_ms: u64) -> Option<MacAddr> {
         self.arp_cache.lookup(ip, now_ms as u32)
@@ -1093,6 +1206,9 @@ impl<'a, const MAX_PEERS: usize, const MAX_ARP: usize> LanServiceStack<'a, MAX_P
         }
         if let Some(lldp) = self.lldp.as_mut() {
             lldp.set_mgmt_ipv4(active, now_ms as u32);
+        }
+        if let Some(ptp) = self.ptp.as_mut() {
+            ptp.set_local_ip(active);
         }
         if self.discovery.local_ip() == active {
             return;
@@ -3118,5 +3234,198 @@ mod tests {
         stack2.clear_acd();
         assert_eq!(stack2.acd(), None);
         assert_eq!(stack2.acd_stats(), AcdStats::zero());
+    }
+
+    #[test]
+    fn ptp_l2_and_udp_two_step_sync_through_lan_stack_and_acl() {
+        use crate::ptp::{
+            PTP_FLAG_TWO_STEP, PTP_IPV4_MULTICAST_IP, PTP_IPV4_MULTICAST_MAC,
+            PTP_L2_EVENT_FRAME_LEN, PTP_L2_MULTICAST_MAC, PTP_UDP_EVENT_FRAME_LEN,
+            PTP_UDP_EVENT_PORT, PTP_UDP_GENERAL_PORT, PtpHeader, PtpMessage, PtpMessageType,
+            PtpPortIdentity, PtpStats, PtpTimestamp, PtpTransport, PtpV2Client, build_ptp_l2_frame,
+            build_ptp_udp_frame, parse_ptp_ethernet_frame,
+        };
+
+        const SVC: MdnsServiceConfig<'static> =
+            MdnsServiceConfig::new("node-ptp", "_http._tcp", 80, Ipv4Addr::UNSPECIFIED)
+                .with_ttl(60);
+        const CONST_STACK: LanServiceStack<'static> = LanServiceStack::new(DEV_MAC, SVC)
+            .with_ptp(PtpV2Client::new(DEV_MAC).with_filter_shift(0));
+        const HAS_PTP: bool = CONST_STACK.ptp().is_some();
+        const INIT_PTP_STATS: PtpStats = CONST_STACK.ptp_stats();
+
+        let has_ptp = HAS_PTP;
+        let init_ptp_stats = INIT_PTP_STATS;
+        assert!(has_ptp);
+        assert_eq!(init_ptp_stats, PtpStats::zero());
+        assert_eq!(CONST_STACK.ptp_sample(), None);
+
+        let master_port = PtpPortIdentity::from_mac(SERVER_MAC, 1);
+        let slave_port = PtpPortIdentity::from_mac(DEV_MAC, 1);
+        let server_cfg = server_offer_cfg(3_600);
+        let mut tx_buf = [0u8; 512];
+        let mut ptp_buf = [0u8; 128];
+
+        // 1. Layer 2 two-step PTPv2 through NetAclFilter::lan_only() (L2 PTP allowed by default).
+        let mut acl = NetAclFilter::lan_only();
+        acl.allow_udp_port(DHCPV4_CLIENT_PORT).unwrap();
+        let mut stack = CONST_STACK.with_acl(acl);
+        let discover_len = stack.on_link_change(true, 1_000, &mut tx_buf).unwrap();
+        complete_dhcp_handshake(&mut stack, &server_cfg, 1_020, &tx_buf[..discover_len]);
+        assert_eq!(stack.active_ip(), Some(OFFERED_IP));
+        assert_eq!(stack.ptp().unwrap().local_ip(), Some(OFFERED_IP));
+
+        // Drain initial mDNS announcement + PTR browse query at t = 1_050.
+        let _ = stack.poll_tx(1_050, &mut tx_buf).unwrap().unwrap();
+        let _ = stack.poll_tx(1_050, &mut tx_buf).unwrap().unwrap();
+
+        // Master sends L2 2-step Sync (t1 = 2.000_000 s, true offset = +40_000 ns, delay = 10_000 ns).
+        // Slave receives at t2 = 2.000_050 s = 2_000_050 us.
+        let mut sync_hdr = PtpHeader::new(PtpMessageType::Sync, 0, master_port, 1);
+        sync_hdr.flags = PTP_FLAG_TWO_STEP;
+        let sync_msg = PtpMessage::Sync {
+            header: sync_hdr,
+            origin_timestamp: PtpTimestamp::ZERO,
+        };
+        let sync_len =
+            build_ptp_l2_frame(SERVER_MAC, PTP_L2_MULTICAST_MAC, &sync_msg, &mut ptp_buf).unwrap();
+        assert_eq!(
+            stack.handle_ethernet_frame(&ptp_buf[..sync_len], 1_100, 2_000_050, &mut tx_buf),
+            LanStackAction::None
+        );
+
+        let fup_msg = PtpMessage::FollowUp {
+            header: PtpHeader::new(PtpMessageType::FollowUp, 0, master_port, 1),
+            precise_origin_timestamp: PtpTimestamp::from_total_ns(2_000_000_000),
+        };
+        let fup_len =
+            build_ptp_l2_frame(SERVER_MAC, PTP_L2_MULTICAST_MAC, &fup_msg, &mut ptp_buf).unwrap();
+        let LanStackAction::PtpUpdated(s1) =
+            stack.handle_ethernet_frame(&ptp_buf[..fup_len], 1_100, 2_000_055, &mut tx_buf)
+        else {
+            panic!("expected PtpUpdated after L2 Follow_Up");
+        };
+        assert_eq!(s1.offset_ns, 50_000);
+        assert_eq!(s1.mean_path_delay_ns, 0);
+        assert_eq!(stack.next_action_ms(), 1_100);
+
+        // Emit Delay_Req via poll_ptp_tx with precise nanosecond timestamp t3 = 2_001_000_000.
+        let req_len = stack
+            .poll_ptp_tx(1_100, 2_001_000_000, &mut tx_buf)
+            .unwrap()
+            .unwrap();
+        assert_eq!(req_len, PTP_L2_EVENT_FRAME_LEN);
+        let parsed_req = parse_ptp_ethernet_frame(&tx_buf[..req_len]).unwrap();
+        assert_eq!(parsed_req.transport, PtpTransport::Layer2);
+        assert_eq!(parsed_req.message.header().sequence_id, 0);
+
+        // Master receives Delay_Req at t4 = 2_001_000_000 - 40_000 + 10_000 = 2_000_970_000.
+        let resp_msg = PtpMessage::DelayResp {
+            header: PtpHeader::new(PtpMessageType::DelayResp, 0, master_port, 0),
+            receive_timestamp: PtpTimestamp::from_total_ns(2_000_970_000),
+            requesting_port_identity: slave_port,
+        };
+        let resp_len =
+            build_ptp_l2_frame(SERVER_MAC, PTP_L2_MULTICAST_MAC, &resp_msg, &mut ptp_buf).unwrap();
+        let LanStackAction::PtpUpdated(s2) =
+            stack.handle_ethernet_frame(&ptp_buf[..resp_len], 1_105, 2_001_050, &mut tx_buf)
+        else {
+            panic!("expected PtpUpdated after L2 Delay_Resp");
+        };
+        assert_eq!(s2.mean_path_delay_ns, 10_000);
+        assert_eq!(s2.offset_ns, 40_000);
+        assert_eq!(stack.ptp_sample(), Some(s2));
+
+        // Disabling L2 PTP in ACL blocks 0x88F7 before PtpV2Client sees it.
+        let stats_before_deny = stack.ptp_stats();
+        stack.set_acl(Some(NetAclFilter::lan_only().with_allow_ptp(false)));
+        assert_eq!(
+            stack.handle_ethernet_frame(&ptp_buf[..resp_len], 1_200, 3_000_000, &mut tx_buf),
+            LanStackAction::None
+        );
+        assert_eq!(stack.ptp_stats(), stats_before_deny);
+        assert_eq!(stack.acl_stats().denied_ip, 1);
+        assert!(stack.ptp_mut().is_some());
+
+        // 2. UDPv4 two-step PTPv2 through NetAclFilter::lan_only() + ports 319/320.
+        let mut udp_acl = NetAclFilter::lan_only();
+        udp_acl.allow_udp_port(PTP_UDP_EVENT_PORT).unwrap();
+        udp_acl.allow_udp_port(PTP_UDP_GENERAL_PORT).unwrap();
+        stack.set_acl(Some(udp_acl));
+        stack.set_ptp(Some(
+            PtpV2Client::new(DEV_MAC)
+                .with_transport(PtpTransport::UdpIpv4)
+                .with_filter_shift(0),
+        ));
+        assert_eq!(stack.ptp().unwrap().local_ip(), Some(OFFERED_IP));
+
+        let udp_sync_len = build_ptp_udp_frame(
+            SERVER_MAC,
+            SERVER_IP,
+            PTP_IPV4_MULTICAST_MAC,
+            PTP_IPV4_MULTICAST_IP,
+            &sync_msg,
+            &mut ptp_buf,
+        )
+        .unwrap();
+        assert_eq!(
+            stack.handle_ethernet_frame(&ptp_buf[..udp_sync_len], 1_300, 2_000_050, &mut tx_buf),
+            LanStackAction::None
+        );
+        let udp_fup_len = build_ptp_udp_frame(
+            SERVER_MAC,
+            SERVER_IP,
+            PTP_IPV4_MULTICAST_MAC,
+            PTP_IPV4_MULTICAST_IP,
+            &fup_msg,
+            &mut ptp_buf,
+        )
+        .unwrap();
+        let LanStackAction::PtpUpdated(u1) =
+            stack.handle_ethernet_frame(&ptp_buf[..udp_fup_len], 1_300, 2_000_055, &mut tx_buf)
+        else {
+            panic!("expected PtpUpdated after UDP Follow_Up");
+        };
+        assert_eq!(u1.offset_ns, 50_000);
+
+        // poll_tx emits UDPv4 Delay_Req with tx_ts_ns = 1_300 * 1_000_000 = 1_300_000_000.
+        let udp_req_len = stack.poll_tx(1_300, &mut tx_buf).unwrap().unwrap();
+        assert_eq!(udp_req_len, PTP_UDP_EVENT_FRAME_LEN);
+        let parsed_udp_req = parse_ptp_ethernet_frame(&tx_buf[..udp_req_len]).unwrap();
+        assert_eq!(parsed_udp_req.transport, PtpTransport::UdpIpv4);
+        assert_eq!(parsed_udp_req.src_ip, Some(OFFERED_IP));
+
+        // Master receives Delay_Req at t4 = 1_300_000_000 - 40_000 + 10_000 = 1_299_970_000.
+        let udp_resp_msg = PtpMessage::DelayResp {
+            header: PtpHeader::new(PtpMessageType::DelayResp, 0, master_port, 0),
+            receive_timestamp: PtpTimestamp::from_total_ns(1_299_970_000),
+            requesting_port_identity: slave_port,
+        };
+        let udp_resp_len = build_ptp_udp_frame(
+            SERVER_MAC,
+            SERVER_IP,
+            PTP_IPV4_MULTICAST_MAC,
+            PTP_IPV4_MULTICAST_IP,
+            &udp_resp_msg,
+            &mut ptp_buf,
+        )
+        .unwrap();
+        let LanStackAction::PtpUpdated(u2) =
+            stack.handle_ethernet_frame(&ptp_buf[..udp_resp_len], 1_305, 1_305_000, &mut tx_buf)
+        else {
+            panic!("expected PtpUpdated after UDP Delay_Resp");
+        };
+        assert_eq!(u2.mean_path_delay_ns, 10_000);
+        assert_eq!(u2.offset_ns, 40_000);
+
+        // Link-down resets PTP sample and local IP while preserving stats; clear_ptp removes it.
+        stack.set_link_up(false, 1_400);
+        assert_eq!(stack.ptp_sample(), None);
+        assert_eq!(stack.ptp().unwrap().local_ip(), None);
+        assert_eq!(stack.ptp_stats().delay_resp_received, 1);
+
+        stack.clear_ptp();
+        assert_eq!(stack.ptp(), None);
+        assert_eq!(stack.ptp_stats(), PtpStats::zero());
     }
 }

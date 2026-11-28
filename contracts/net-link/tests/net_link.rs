@@ -23,7 +23,7 @@ use lemnos_contract_net_link::{
     Dhcpv4ClientStateMachine, Dhcpv4Lease, Dhcpv4MessageType, Dhcpv4OfferConfig, Dhcpv4ReplyInfo,
     DiscoveryRxEvent, DiscoveryTxKind, DnsAQueryClient, DnsARecord, DnsCache, DnsCacheEntry,
     DnsCacheStats, DnsClientStats, ETH_IPV4_UDP_HEADER_LEN, ETHERNET_HEADER_LEN, ETHERTYPE_ARP,
-    ETHERTYPE_IPV4, ETHERTYPE_LLDP, ETHERTYPE_WOL, EthernetHeader, HostLeaseState,
+    ETHERTYPE_IPV4, ETHERTYPE_LLDP, ETHERTYPE_PTP, ETHERTYPE_WOL, EthernetHeader, HostLeaseState,
     ICMPV4_HEADER_LEN, ICMPV4_TYPE_ECHO_REPLY, ICMPV4_TYPE_ECHO_REQUEST, IGMP_ALL_ROUTERS_GROUP,
     IGMP_ALL_SYSTEMS_GROUP, IGMP_FRAME_LEN, IGMP_IPV4_HEADER_LEN, IGMP_MSG_LEAVE, IGMP_MSG_QUERY,
     IGMP_MSG_V2_REPORT, IGMP_PACKET_LEN, IP_PROTO_ICMPV4, IP_PROTO_IGMP, IP_PROTO_TCP,
@@ -42,9 +42,13 @@ use lemnos_contract_net_link::{
     MdnsAnnounceScheduler, MdnsPeer, MdnsPeerCache, MdnsQueryScheduler, MdnsServiceConfig,
     MdnsTxKind, NET_HEALTH_DEGRADED_THRESHOLD_PERMILLE, NET_HEALTH_MAX_PERMILLE, NetAclFilter,
     NetLink, NetLinkSnapshot, NetStackDiagnostics, NtpTimestamp, PING_ECHO_FRAME_LEN,
-    PeerCacheEvent, PingInflightEntry, PingReply, PingStats, ReceivedBeacon, ResponderAction,
-    Result, SNTP_FRAME_LEN, SNTP_MAX_STRATUM, SNTP_MIN_STRATUM, SNTP_PACKET_LEN, SNTP_PORT,
-    SYSLOG_MAX_FRAME_LEN, SYSLOG_MAX_PAYLOAD_LEN, SYSLOG_UDP_PORT, SntpClientStats,
+    PTP_FLAG_TWO_STEP, PTP_IPV4_MULTICAST_IP, PTP_IPV4_MULTICAST_MAC, PTP_L2_DELAY_RESP_FRAME_LEN,
+    PTP_L2_EVENT_FRAME_LEN, PTP_L2_MULTICAST_MAC, PTP_UDP_DELAY_RESP_FRAME_LEN,
+    PTP_UDP_EVENT_FRAME_LEN, PTP_UDP_EVENT_PORT, PTP_UDP_GENERAL_PORT, PeerCacheEvent,
+    PingInflightEntry, PingReply, PingStats, PtpClockSample, PtpHeader, PtpMessage, PtpMessageType,
+    PtpPortIdentity, PtpRxEvent, PtpStats, PtpTimestamp, PtpTransport, PtpV2Client, ReceivedBeacon,
+    ResponderAction, Result, SNTP_FRAME_LEN, SNTP_MAX_STRATUM, SNTP_MIN_STRATUM, SNTP_PACKET_LEN,
+    SNTP_PORT, SYSLOG_MAX_FRAME_LEN, SYSLOG_MAX_PAYLOAD_LEN, SYSLOG_UDP_PORT, SntpClientStats,
     SntpClockClient, SntpClockSample, SntpPacket, SntpPendingRequest, SntpSample,
     StaticLinkResponder, Status, SyslogEmitterStats, SyslogFacility, SyslogFormat,
     SyslogRateLimiter, SyslogSeverity, TCP_MIN_HEADER_LEN, TELEMETRY_SEQ_HEADER_LEN,
@@ -59,17 +63,18 @@ use lemnos_contract_net_link::{
     build_acd_announcement_frame, build_acd_probe_frame, build_arp_request_frame,
     build_eth_arp_frame, build_eth_ipv4_packet, build_eth_ipv4_udp, build_igmpv2_leave_frame,
     build_igmpv2_query_frame, build_igmpv2_report_frame, build_lldp_frame, build_mdns_announcement,
-    build_mdns_goodbye, build_mdns_ptr_query, build_syslog_frame, build_syslog_frame_with_format,
-    build_udp_beacon_frame, build_udp_datagram_frame, build_udp_datagram_frame_with_id,
-    build_wol_l2_frame, build_wol_magic_payload, build_wol_udp_frame, crc32c, crc32c_update,
-    encode_syslog_payload, handle_arp_for_ipv4, handle_dhcpv4_request, handle_icmpv4_echo_request,
+    build_mdns_goodbye, build_mdns_ptr_query, build_ptp_l2_frame, build_ptp_udp_frame,
+    build_syslog_frame, build_syslog_frame_with_format, build_udp_beacon_frame,
+    build_udp_datagram_frame, build_udp_datagram_frame_with_id, build_wol_l2_frame,
+    build_wol_magic_payload, build_wol_udp_frame, crc32c, crc32c_update, encode_syslog_payload,
+    handle_arp_for_ipv4, handle_dhcpv4_request, handle_icmpv4_echo_request,
     handle_icmpv4_echo_request_in_place, handle_mdns_query, handle_sntp_client_request,
     internet_checksum, ipv4_multicast_mac, is_ipv4_link_local, is_ipv4_multicast,
     is_joinable_multicast_group, is_link_local_ipv4, is_loopback_ipv4, is_private_or_link_local,
     is_rfc1918, multicast_mac_for_ipv4, parse_eth_ipv4_udp, parse_igmpv2_frame, parse_lldp_frame,
-    parse_sntp_server_reply, parse_udp_beacon_frame, parse_wol_magic_packet,
-    parse_wol_magic_packet_with_port, parse_wol_magic_payload, subnet_broadcast_ipv4,
-    verify_internet_checksum,
+    parse_ptp_ethernet_frame, parse_sntp_server_reply, parse_udp_beacon_frame,
+    parse_wol_magic_packet, parse_wol_magic_packet_with_port, parse_wol_magic_payload,
+    subnet_broadcast_ipv4, verify_internet_checksum,
 };
 use lemnos_measure::test_alloc::{Counting, allocations};
 
@@ -6183,4 +6188,263 @@ fn steady_state_acd_and_lan_stack_allocate_nothing() {
         }
     );
     assert_eq!(out.stack_post_down_state, AcdState::Idle);
+}
+
+#[test]
+fn steady_state_ptp_and_lan_stack_allocate_nothing() {
+    let dev_mac = MacAddr::new([0x02, 0x11, 0x22, 0x33, 0x44, 0x55]);
+    let master_mac = MacAddr::new([0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0x01]);
+    let master_ip = Ipv4Addr::new(192, 168, 50, 1);
+    let offered_ip = Ipv4Addr::new(192, 168, 50, 42);
+    let mask = Ipv4Addr::new(255, 255, 255, 0);
+    let master_port = PtpPortIdentity::from_mac(master_mac, 1);
+    let slave_port = PtpPortIdentity::from_mac(dev_mac, 1);
+
+    let mut l2_frame = [0u8; 128];
+    let mut udp_frame = [0u8; 128];
+    let mut out_buf = [0u8; 512];
+    let mut dhcp_reply = [0u8; DHCPV4_MIN_REPLY_LEN];
+    let mut server_frame = [0u8; 512];
+    let mut req_frame = [0u8; 512];
+
+    struct Outcome {
+        l2_sync_len: usize,
+        l2_resp_len: usize,
+        udp_sync_len: usize,
+        udp_resp_len: usize,
+        standalone_sample: PtpClockSample,
+        standalone_stats: PtpStats,
+        l2_stack_sample: PtpClockSample,
+        udp_stack_sample: PtpClockSample,
+        stack_stats: PtpStats,
+        post_down_sample: Option<PtpClockSample>,
+    }
+
+    let (res, allocs) = allocations(|| -> Result<Outcome> {
+        // 1. Direct Layer 2 and IPv4 UDP PTPv2 frame encode + decode roundtrips.
+        let mut sync_hdr = PtpHeader::new(PtpMessageType::Sync, 0, master_port, 1);
+        sync_hdr.flags = PTP_FLAG_TWO_STEP;
+        let sync_msg = PtpMessage::Sync {
+            header: sync_hdr,
+            origin_timestamp: PtpTimestamp::ZERO,
+        };
+        let fup_msg = PtpMessage::FollowUp {
+            header: PtpHeader::new(PtpMessageType::FollowUp, 0, master_port, 1),
+            precise_origin_timestamp: PtpTimestamp::from_total_ns(2_000_000_000),
+        };
+        let resp_msg = PtpMessage::DelayResp {
+            header: PtpHeader::new(PtpMessageType::DelayResp, 0, master_port, 0),
+            receive_timestamp: PtpTimestamp::from_total_ns(2_000_970_000),
+            requesting_port_identity: slave_port,
+        };
+
+        let l2_sync_len =
+            build_ptp_l2_frame(master_mac, PTP_L2_MULTICAST_MAC, &sync_msg, &mut l2_frame)?;
+        if u16::from_be_bytes([l2_frame[12], l2_frame[13]]) != ETHERTYPE_PTP {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+        let parsed_l2 = parse_ptp_ethernet_frame(&l2_frame[..l2_sync_len])?;
+        if parsed_l2.transport != PtpTransport::Layer2 || parsed_l2.message != sync_msg {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+
+        let udp_sync_len = build_ptp_udp_frame(
+            master_mac,
+            master_ip,
+            PTP_IPV4_MULTICAST_MAC,
+            PTP_IPV4_MULTICAST_IP,
+            &sync_msg,
+            &mut udp_frame,
+        )?;
+        let parsed_udp = parse_ptp_ethernet_frame(&udp_frame[..udp_sync_len])?;
+        if parsed_udp.transport != PtpTransport::UdpIpv4 || parsed_udp.message != sync_msg {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+
+        // 2. Standalone PtpV2Client two-step L2 Sync + Follow_Up + Delay_Req + Delay_Resp.
+        let mut client = PtpV2Client::new(dev_mac).with_filter_shift(0);
+        if client.handle_ethernet_frame(&l2_frame[..l2_sync_len], 1_000, 2_000_050_000)?
+            != PtpRxEvent::Ignored
+        {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+        let l2_fup_len =
+            build_ptp_l2_frame(master_mac, PTP_L2_MULTICAST_MAC, &fup_msg, &mut l2_frame)?;
+        let PtpRxEvent::ClockUpdated(_) =
+            client.handle_ethernet_frame(&l2_frame[..l2_fup_len], 1_000, 2_000_055_000)?
+        else {
+            return Err(Status::INVALID_ARGUMENT);
+        };
+        if client.poll_tx(1_000, 2_001_000_000, &mut out_buf)? != Some(PTP_L2_EVENT_FRAME_LEN) {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+        let l2_resp_len =
+            build_ptp_l2_frame(master_mac, PTP_L2_MULTICAST_MAC, &resp_msg, &mut l2_frame)?;
+        let PtpRxEvent::ClockUpdated(standalone_sample) =
+            client.handle_ethernet_frame(&l2_frame[..l2_resp_len], 1_005, 2_001_050_000)?
+        else {
+            return Err(Status::INVALID_ARGUMENT);
+        };
+        let standalone_stats = client.stats();
+
+        // 3. LanServiceStack end-to-end with NetAclFilter::lan_only() + L2 and UDPv4 PTPv2.
+        let svc = MdnsServiceConfig::new("node-ptp", "_http._tcp", 80, Ipv4Addr::UNSPECIFIED)
+            .with_ttl(60);
+        let mut acl = NetAclFilter::lan_only();
+        acl.allow_udp_port(DHCPV4_CLIENT_PORT)?;
+        acl.allow_udp_port(PTP_UDP_EVENT_PORT)?;
+        acl.allow_udp_port(PTP_UDP_GENERAL_PORT)?;
+        let mut stack: LanServiceStack<'_, 4, 8> = LanServiceStack::new(dev_mac, svc)
+            .with_acl(acl)
+            .with_ptp(PtpV2Client::new(dev_mac).with_filter_shift(0));
+        let server_cfg = Dhcpv4OfferConfig::new(master_ip, offered_ip, mask, Some(master_ip), 3600);
+
+        let discover_len = stack.on_link_change(true, 1_000, &mut out_buf)?;
+        let parsed_disc = parse_eth_ipv4_udp(&out_buf[..discover_len])?;
+        let offer_info = handle_dhcpv4_request(&server_cfg, parsed_disc.payload, &mut dhcp_reply)?;
+        let srv_params = UdpFrameParams::new(
+            master_mac,
+            MacAddr::BROADCAST,
+            master_ip,
+            Ipv4Addr::BROADCAST,
+            DHCPV4_SERVER_PORT,
+            DHCPV4_CLIENT_PORT,
+        );
+        let offer_len = build_eth_ipv4_udp(
+            &srv_params,
+            &dhcp_reply[..offer_info.reply_len],
+            &mut server_frame,
+        )?;
+        let LanStackAction::SendFrame(req_len) =
+            stack.handle_ethernet_frame(&server_frame[..offer_len], 1_020, 0, &mut req_frame)
+        else {
+            return Err(Status::INVALID_ARGUMENT);
+        };
+        let parsed_req = parse_eth_ipv4_udp(&req_frame[..req_len])?;
+        let ack_info = handle_dhcpv4_request(&server_cfg, parsed_req.payload, &mut dhcp_reply)?;
+        let ack_len = build_eth_ipv4_udp(
+            &srv_params,
+            &dhcp_reply[..ack_info.reply_len],
+            &mut server_frame,
+        )?;
+        if stack.handle_ethernet_frame(&server_frame[..ack_len], 1_030, 0, &mut out_buf)
+            != LanStackAction::None
+        {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+
+        // L2 2-step cycle through LanServiceStack.
+        let l2_sync_len =
+            build_ptp_l2_frame(master_mac, PTP_L2_MULTICAST_MAC, &sync_msg, &mut l2_frame)?;
+        if stack.handle_ethernet_frame(&l2_frame[..l2_sync_len], 1_100, 2_000_050, &mut out_buf)
+            != LanStackAction::None
+        {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+        let l2_fup_len =
+            build_ptp_l2_frame(master_mac, PTP_L2_MULTICAST_MAC, &fup_msg, &mut l2_frame)?;
+        let LanStackAction::PtpUpdated(_) =
+            stack.handle_ethernet_frame(&l2_frame[..l2_fup_len], 1_100, 2_000_055, &mut out_buf)
+        else {
+            return Err(Status::INVALID_ARGUMENT);
+        };
+        if stack.poll_ptp_tx(1_100, 2_001_000_000, &mut out_buf)? != Some(PTP_L2_EVENT_FRAME_LEN) {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+        let l2_resp_len =
+            build_ptp_l2_frame(master_mac, PTP_L2_MULTICAST_MAC, &resp_msg, &mut l2_frame)?;
+        let LanStackAction::PtpUpdated(l2_stack_sample) =
+            stack.handle_ethernet_frame(&l2_frame[..l2_resp_len], 1_105, 2_001_050, &mut out_buf)
+        else {
+            return Err(Status::INVALID_ARGUMENT);
+        };
+
+        // Switch stack to UDPv4 PTPv2 transport and run a UDP 2-step cycle.
+        stack.set_ptp(Some(
+            PtpV2Client::new(dev_mac)
+                .with_transport(PtpTransport::UdpIpv4)
+                .with_filter_shift(0),
+        ));
+        if stack.handle_ethernet_frame(&udp_frame[..udp_sync_len], 1_200, 2_000_050, &mut out_buf)
+            != LanStackAction::None
+        {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+        let udp_fup_len = build_ptp_udp_frame(
+            master_mac,
+            master_ip,
+            PTP_IPV4_MULTICAST_MAC,
+            PTP_IPV4_MULTICAST_IP,
+            &fup_msg,
+            &mut udp_frame,
+        )?;
+        let LanStackAction::PtpUpdated(_) =
+            stack.handle_ethernet_frame(&udp_frame[..udp_fup_len], 1_200, 2_000_055, &mut out_buf)
+        else {
+            return Err(Status::INVALID_ARGUMENT);
+        };
+        if stack.poll_ptp_tx(1_200, 2_001_000_000, &mut out_buf)? != Some(PTP_UDP_EVENT_FRAME_LEN) {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+        let udp_resp_len = build_ptp_udp_frame(
+            master_mac,
+            master_ip,
+            PTP_IPV4_MULTICAST_MAC,
+            PTP_IPV4_MULTICAST_IP,
+            &resp_msg,
+            &mut udp_frame,
+        )?;
+        let LanStackAction::PtpUpdated(udp_stack_sample) =
+            stack.handle_ethernet_frame(&udp_frame[..udp_resp_len], 1_205, 2_001_050, &mut out_buf)
+        else {
+            return Err(Status::INVALID_ARGUMENT);
+        };
+        let stack_stats = stack.ptp_stats();
+        stack.set_link_up(false, 1_300);
+        let post_down_sample = stack.ptp_sample();
+
+        Ok(Outcome {
+            l2_sync_len,
+            l2_resp_len,
+            udp_sync_len,
+            udp_resp_len,
+            standalone_sample,
+            standalone_stats,
+            l2_stack_sample,
+            udp_stack_sample,
+            stack_stats,
+            post_down_sample,
+        })
+    });
+
+    let out = res.unwrap();
+    assert_eq!(
+        allocs, 0,
+        "IEEE 1588v2 PTPv2 and LanServiceStack PTP paths must allocate nothing"
+    );
+    assert_eq!(out.l2_sync_len, PTP_L2_EVENT_FRAME_LEN);
+    assert_eq!(out.l2_resp_len, PTP_L2_DELAY_RESP_FRAME_LEN);
+    assert_eq!(out.udp_sync_len, PTP_UDP_EVENT_FRAME_LEN);
+    assert_eq!(out.udp_resp_len, PTP_UDP_DELAY_RESP_FRAME_LEN);
+    assert_eq!(out.standalone_sample.offset_ns, 40_000);
+    assert_eq!(out.standalone_sample.mean_path_delay_ns, 10_000);
+    assert_eq!(out.l2_stack_sample.offset_ns, 40_000);
+    assert_eq!(out.l2_stack_sample.mean_path_delay_ns, 10_000);
+    assert_eq!(out.udp_stack_sample.offset_ns, 40_000);
+    assert_eq!(out.udp_stack_sample.mean_path_delay_ns, 10_000);
+    assert_eq!(
+        out.standalone_stats,
+        PtpStats {
+            sync_received: 1,
+            follow_up_received: 1,
+            delay_req_sent: 1,
+            delay_resp_received: 1,
+            clock_updates: 2,
+            domain_mismatches: 0,
+            malformed_frames: 0,
+            max_abs_offset_ns: 50_000,
+        }
+    );
+    assert_eq!(out.stack_stats, out.standalone_stats);
+    assert_eq!(out.post_down_sample, None);
 }

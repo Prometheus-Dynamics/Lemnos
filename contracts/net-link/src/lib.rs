@@ -26,6 +26,7 @@ pub mod lldp;
 pub mod mdns;
 pub mod mdns_peers;
 pub mod mdns_query;
+pub mod ptp;
 pub mod responder;
 pub mod sntp;
 pub mod sntp_client;
@@ -127,6 +128,18 @@ pub use mdns_peers::{
 pub use mdns_query::{
     MDNS_CLASS_QU_BIT, MDNS_MAX_KNOWN_ANSWERS, MDNS_QUERY_BASE_INTERVAL_MS,
     MDNS_QUERY_MAX_INTERVAL_MS, MdnsQueryScheduler, build_mdns_ptr_query,
+};
+pub use ptp::{
+    ETHERTYPE_PTP, PTP_DEFAULT_DELAY_REQ_INTERVAL_MS, PTP_DEFAULT_DOMAIN, PTP_DEFAULT_FILTER_SHIFT,
+    PTP_DEFAULT_SYNC_TIMEOUT_MS, PTP_DELAY_REQ_MSG_LEN, PTP_DELAY_RESP_MSG_LEN, PTP_FLAG_TWO_STEP,
+    PTP_FOLLOW_UP_MSG_LEN, PTP_HEADER_LEN, PTP_IPV4_MULTICAST_IP, PTP_IPV4_MULTICAST_MAC,
+    PTP_L2_DELAY_RESP_FRAME_LEN, PTP_L2_EVENT_FRAME_LEN, PTP_L2_MIN_FRAME_LEN,
+    PTP_L2_MULTICAST_MAC, PTP_L2_PDELAY_MULTICAST_MAC, PTP_NS_PER_SEC, PTP_SYNC_MSG_LEN,
+    PTP_UDP_DELAY_RESP_FRAME_LEN, PTP_UDP_EVENT_FRAME_LEN, PTP_UDP_EVENT_PORT,
+    PTP_UDP_GENERAL_PORT, PTP_VERSION_2, ParsedPtpFrame, PtpClockSample, PtpHeader, PtpMessage,
+    PtpMessageType, PtpPortIdentity, PtpRxEvent, PtpStats, PtpTimestamp, PtpTransport, PtpV2Client,
+    build_ptp_l2_frame, build_ptp_udp_frame, encode_ptp_message, parse_ptp_ethernet_frame,
+    parse_ptp_message,
 };
 pub use responder::{ResponderAction, StaticLinkResponder};
 pub use sntp::{
