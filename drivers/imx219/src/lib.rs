@@ -347,7 +347,69 @@ impl ModeInfo {
             Some(vts as u16)
         }
     }
+
+    /// Pure-integer frame period in microseconds for a given vertical total size `vts`.
+    pub const fn frame_period_us(self, vts: u16) -> u32 {
+        self.lines_to_exposure_us(vts)
+    }
+
+    /// Computes whole exposure lines for `desired_us`, strictly capped inside the active `vts`
+    /// frame period minus `vblank_guard_us` and the IMX219 `VTS - EXPOSURE_OFFSET` hardware margin.
+    ///
+    /// Guarantees the returned line count is in `EXPOSURE_MIN..=max(vts - 4, EXPOSURE_MIN)` and
+    /// never stretches frame duration during auto-exposure updates.
+    pub const fn budget_capped_exposure_lines(
+        self,
+        vts: u16,
+        desired_us: u32,
+        vblank_guard_us: u32,
+    ) -> u16 {
+        let hw_sub = vts.saturating_sub(EXPOSURE_OFFSET);
+        let hw_max = if hw_sub < EXPOSURE_MIN {
+            EXPOSURE_MIN
+        } else {
+            hw_sub
+        };
+        let frame_us = self.frame_period_us(vts);
+        let budget_us = frame_us.saturating_sub(vblank_guard_us);
+        let capped_us = if desired_us < budget_us {
+            desired_us
+        } else {
+            budget_us
+        };
+        let mut lines = self.exposure_us_to_lines(capped_us);
+        if lines > hw_max {
+            lines = hw_max;
+        }
+        if lines > EXPOSURE_MIN && self.lines_to_exposure_us(lines) > budget_us {
+            lines -= 1;
+        }
+        if lines < EXPOSURE_MIN {
+            EXPOSURE_MIN
+        } else {
+            lines
+        }
+    }
+
+    /// Maximum safe exposure in microseconds that fits within `vts` minus `vblank_guard_us` and
+    /// the hardware `VTS - EXPOSURE_OFFSET` margin.
+    pub const fn max_exposure_us(self, vts: u16, vblank_guard_us: u32) -> u32 {
+        let lines = self.budget_capped_exposure_lines(vts, u32::MAX, vblank_guard_us);
+        self.lines_to_exposure_us(lines)
+    }
 }
+
+const _: () = {
+    let hd = Mode::Hd720pRaw8.info();
+    let vts_60 = match hd.vts_for_fps_x10(600) {
+        Some(v) => v,
+        None => 0,
+    };
+    assert!(vts_60 == 882);
+    assert!(hd.frame_rate_hz_x10(vts_60) == 600);
+    assert!(hd.max_exposure_us(vts_60, 1_000) <= hd.frame_period_us(vts_60) - 1_000);
+    assert!(hd.budget_capped_exposure_lines(vts_60, u32::MAX, 0) <= vts_60 - EXPOSURE_OFFSET);
+};
 
 /// Exact `n / 1_000_000` using only 32-bit unsigned divisions (`1_000_000 = 64 * 15_625`),
 /// avoiding 64-bit `__udivdi3` runtime helpers on 32-bit MCUs.
@@ -607,11 +669,35 @@ impl<I> Imx219<I> {
         }
     }
 
+    /// Pure-integer active frame period in microseconds, if a mode is configured.
+    pub const fn frame_period_us(&self) -> Option<u32> {
+        match self.mode {
+            Some(mode) => Some(mode.info().frame_period_us(self.vts)),
+            None => None,
+        }
+    }
+
+    /// Maximum safe exposure in microseconds inside the active `vts` frame period minus
+    /// `vblank_guard_us`, if a mode is configured.
+    pub const fn max_exposure_us(&self, vblank_guard_us: u32) -> Option<u32> {
+        match self.mode {
+            Some(mode) => Some(mode.info().max_exposure_us(self.vts, vblank_guard_us)),
+            None => None,
+        }
+    }
+
     fn clamp_exposure_us(&self, exposure_us: u32) -> Result<u16> {
         let mode = self.mode.ok_or(Status::INVALID_ARGUMENT)?;
         let lines = mode.info().exposure_us_to_lines(exposure_us);
         let max_lines = self.vts.saturating_sub(EXPOSURE_OFFSET).max(EXPOSURE_MIN);
         Ok(lines.min(max_lines))
+    }
+
+    fn budget_capped_lines(&self, desired_us: u32, vblank_guard_us: u32) -> Result<u16> {
+        let mode = self.mode.ok_or(Status::INVALID_ARGUMENT)?;
+        Ok(mode
+            .info()
+            .budget_capped_exposure_lines(self.vts, desired_us, vblank_guard_us))
     }
 
     const fn orientation_byte(&self) -> u8 {
@@ -728,6 +814,19 @@ impl<I: I2c> Imx219<I> {
     /// `INVALID_ARGUMENT` if no mode has been configured yet.
     pub fn set_exposure_us(&mut self, exposure_us: u32) -> Result<u16> {
         let lines = self.clamp_exposure_us(exposure_us)?;
+        self.set_exposure(lines)?;
+        Ok(lines)
+    }
+
+    /// Sets exposure in microseconds strictly capped inside the active `vts` frame period minus
+    /// `vblank_guard_us` and `EXPOSURE_OFFSET` so auto-exposure never slows down high-FPS modes.
+    /// Returns the programmed exposure in whole lines, or `INVALID_ARGUMENT` if no mode is active.
+    pub fn set_budget_capped_exposure_us(
+        &mut self,
+        desired_us: u32,
+        vblank_guard_us: u32,
+    ) -> Result<u16> {
+        let lines = self.budget_capped_lines(desired_us, vblank_guard_us)?;
         self.set_exposure(lines)?;
         Ok(lines)
     }
@@ -965,6 +1064,17 @@ impl<I: lemnos_hal::asynch::i2c::I2c> Imx219<I> {
     /// Async counterpart to [`set_exposure_us`](Self::set_exposure_us).
     pub async fn set_exposure_us_async(&mut self, exposure_us: u32) -> Result<u16> {
         let lines = self.clamp_exposure_us(exposure_us)?;
+        self.set_exposure_async(lines).await?;
+        Ok(lines)
+    }
+
+    /// Async counterpart to [`set_budget_capped_exposure_us`](Self::set_budget_capped_exposure_us).
+    pub async fn set_budget_capped_exposure_us_async(
+        &mut self,
+        desired_us: u32,
+        vblank_guard_us: u32,
+    ) -> Result<u16> {
+        let lines = self.budget_capped_lines(desired_us, vblank_guard_us)?;
         self.set_exposure_async(lines).await?;
         Ok(lines)
     }

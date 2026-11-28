@@ -175,3 +175,35 @@ fn async_steady_state_allocates_nothing() {
     });
     assert_eq!(allocs, 0);
 }
+
+#[test]
+fn async_budget_capped_exposure_protects_vts_and_allocates_nothing() {
+    use lemnos_driver_ov9281::EXPOSURE_MARGIN;
+
+    let mut cam = Ov9281::with_default_address(mock_ov9281(DEFAULT_ADDRESS));
+    let mut delay = MockDelay::new();
+    block_on(async {
+        cam.configure_mode_async(Mode::Binned640x400, &mut delay)
+            .await
+            .unwrap();
+        let vts = cam.vts();
+        let frame_us = cam.frame_period_us();
+        let lines = cam
+            .set_budget_capped_exposure_us_async(25_000, 400)
+            .await
+            .unwrap();
+        assert_eq!(cam.vts(), vts);
+        assert!(lines <= vts - EXPOSURE_MARGIN);
+        assert!(cam.mode_info().lines_to_exposure_us(lines) <= frame_us - 400);
+    });
+    cam.bus_mut().set_logging(false);
+
+    let (_, allocs) = allocations(|| {
+        block_on(async {
+            cam.set_budget_capped_exposure_us_async(25_000, 400)
+                .await
+                .unwrap();
+        });
+    });
+    assert_eq!(allocs, 0);
+}

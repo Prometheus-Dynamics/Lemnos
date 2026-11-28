@@ -379,3 +379,48 @@ fn generic_camera_control_trait_drives_imx219_without_alloc() {
     let (_, allocs) = allocations(|| run_generic_ae(&mut cam));
     assert_eq!(allocs, 0);
 }
+
+#[test]
+fn budget_capped_exposure_protects_high_fps_and_allocates_nothing() {
+    use lemnos_driver_imx219::{EXPOSURE_MIN, EXPOSURE_OFFSET};
+
+    let bus = mock_imx219();
+    let mut cam = Imx219::new(bus.clone(), SensorConfig::default()).unwrap();
+    let mut delay = MockDelay::new();
+    assert_eq!(cam.frame_period_us(), None);
+    assert_eq!(cam.max_exposure_us(1_000), None);
+    assert_eq!(
+        cam.set_budget_capped_exposure_us(10_000, 1_000),
+        Err(Status::INVALID_ARGUMENT)
+    );
+
+    cam.configure_mode(Mode::Hd720pRaw8, &mut delay).unwrap();
+    assert_eq!(cam.set_frame_rate_hz_x10(600).unwrap(), 600);
+    let vts = cam.vts();
+    let info = Mode::Hd720pRaw8.info();
+    let frame_us = cam.frame_period_us().unwrap();
+    let max_us = cam.max_exposure_us(1_000).unwrap();
+    assert!(max_us <= frame_us - 1_000);
+
+    let capped = cam.set_budget_capped_exposure_us(100_000, 1_000).unwrap();
+    assert_eq!(cam.vts(), vts);
+    assert!(capped >= EXPOSURE_MIN);
+    assert!(capped <= vts - EXPOSURE_OFFSET);
+    assert!(info.lines_to_exposure_us(capped) <= frame_us - 1_000);
+
+    let short = cam.set_budget_capped_exposure_us(4_000, 1_000).unwrap();
+    assert_eq!(short, info.exposure_us_to_lines(4_000));
+    assert!(short < capped);
+
+    let floored = cam
+        .set_budget_capped_exposure_us(10_000, frame_us + 5_000)
+        .unwrap();
+    assert_eq!(floored, EXPOSURE_MIN);
+
+    bus.set_logging(false);
+    let (_, allocs) = allocations(|| {
+        cam.set_budget_capped_exposure_us(80_000, 1_000).unwrap();
+        cam.set_budget_capped_exposure_us(4_000, 1_000).unwrap();
+    });
+    assert_eq!(allocs, 0);
+}

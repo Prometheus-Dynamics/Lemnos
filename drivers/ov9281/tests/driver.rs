@@ -266,3 +266,46 @@ fn steady_state_operations_allocate_nothing() {
     });
     assert_eq!(allocs, 0);
 }
+
+#[test]
+fn budget_capped_exposure_protects_high_fps_global_shutter_modes() {
+    use lemnos_driver_ov9281::EXPOSURE_MIN;
+
+    let mut cam = Ov9281::with_default_address(mock_ov9281(DEFAULT_ADDRESS));
+    let mut delay = MockDelay::new();
+
+    for (mode, guard_us) in [
+        (Mode::Full1280x800, 500u32),
+        (Mode::Hd1280x720, 500),
+        (Mode::Binned640x400, 400),
+    ] {
+        cam.configure_mode(mode, &mut delay).unwrap();
+        let vts = cam.vts();
+        let info = cam.mode_info();
+        let frame_us = cam.frame_period_us();
+        let max_us = cam.max_exposure_us(guard_us);
+        assert!(max_us <= frame_us - guard_us);
+
+        let capped = cam.set_budget_capped_exposure_us(50_000, guard_us).unwrap();
+        assert_eq!(cam.vts(), vts);
+        assert!(capped >= EXPOSURE_MIN);
+        assert!(capped <= vts - EXPOSURE_MARGIN);
+        assert!(info.lines_to_exposure_us(capped) <= frame_us - guard_us);
+
+        let short = cam.set_budget_capped_exposure_us(1_000, guard_us).unwrap();
+        assert_eq!(short, info.exposure_us_to_lines(1_000));
+        assert!(short < capped);
+
+        let floored = cam
+            .set_budget_capped_exposure_us(5_000, frame_us + 2_000)
+            .unwrap();
+        assert_eq!(floored, EXPOSURE_MIN);
+    }
+
+    cam.bus_mut().set_logging(false);
+    let (_, allocs) = allocations(|| {
+        cam.set_budget_capped_exposure_us(20_000, 500).unwrap();
+        cam.set_budget_capped_exposure_us(1_000, 500).unwrap();
+    });
+    assert_eq!(allocs, 0);
+}

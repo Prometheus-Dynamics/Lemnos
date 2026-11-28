@@ -125,3 +125,39 @@ fn generic_async_camera_control_trait_drives_imx219() {
     let (_, allocs) = allocations(|| block_on(run_generic_async_ae(&mut cam)));
     assert_eq!(allocs, 0);
 }
+
+#[test]
+fn async_budget_capped_exposure_preserves_vts_and_allocates_nothing() {
+    use lemnos_driver_imx219::EXPOSURE_OFFSET;
+
+    let bus = mock_imx219();
+    let mut cam = Imx219::new(bus.clone(), SensorConfig::default()).unwrap();
+    let mut delay = MockDelay::new();
+    let info = Mode::Hd720pRaw8.info();
+
+    block_on(async {
+        cam.configure_mode_async(Mode::Hd720pRaw8, &mut delay)
+            .await
+            .unwrap();
+        assert_eq!(cam.set_frame_rate_hz_x10_async(600).await.unwrap(), 600);
+        let vts = cam.vts();
+        let frame_us = cam.frame_period_us().unwrap();
+        let lines = cam
+            .set_budget_capped_exposure_us_async(100_000, 1_000)
+            .await
+            .unwrap();
+        assert_eq!(cam.vts(), vts);
+        assert!(lines <= vts - EXPOSURE_OFFSET);
+        assert!(info.lines_to_exposure_us(lines) <= frame_us - 1_000);
+    });
+    bus.set_logging(false);
+
+    let (_, allocs) = allocations(|| {
+        block_on(async {
+            cam.set_budget_capped_exposure_us_async(80_000, 1_000)
+                .await
+                .unwrap();
+        });
+    });
+    assert_eq!(allocs, 0);
+}

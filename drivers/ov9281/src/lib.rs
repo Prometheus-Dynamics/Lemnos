@@ -529,7 +529,75 @@ impl ModeInfo {
             Some(vts as u16)
         }
     }
+
+    /// Pure-integer frame period in microseconds for a given vertical total size `vts`.
+    pub const fn frame_period_us(self, vts: u16) -> u32 {
+        self.lines_to_exposure_us(vts)
+    }
+
+    /// Computes whole exposure lines for `desired_us`, strictly capped inside the active `vts`
+    /// frame period minus `vblank_guard_us` and the OV9281 `VTS - EXPOSURE_MARGIN` hardware margin.
+    ///
+    /// Guarantees the returned line count is in `EXPOSURE_MIN..=max(vts - 25, EXPOSURE_MIN)` and
+    /// never stretches frame duration during high-FPS auto-exposure updates.
+    pub const fn budget_capped_exposure_lines(
+        self,
+        vts: u16,
+        desired_us: u32,
+        vblank_guard_us: u32,
+    ) -> u16 {
+        let hw_sub = vts.saturating_sub(EXPOSURE_MARGIN);
+        let hw_max = if hw_sub < EXPOSURE_MIN {
+            EXPOSURE_MIN
+        } else {
+            hw_sub
+        };
+        let frame_us = self.frame_period_us(vts);
+        let budget_us = frame_us.saturating_sub(vblank_guard_us);
+        let capped_us = if desired_us < budget_us {
+            desired_us
+        } else {
+            budget_us
+        };
+        let mut lines = self.exposure_us_to_lines(capped_us);
+        if lines > hw_max {
+            lines = hw_max;
+        }
+        if lines > EXPOSURE_MIN && self.lines_to_exposure_us(lines) > budget_us {
+            lines -= 1;
+        }
+        if lines < EXPOSURE_MIN {
+            EXPOSURE_MIN
+        } else {
+            lines
+        }
+    }
+
+    /// Maximum safe exposure in microseconds that fits within `vts` minus `vblank_guard_us` and
+    /// the hardware `VTS - EXPOSURE_MARGIN` margin.
+    pub const fn max_exposure_us(self, vts: u16, vblank_guard_us: u32) -> u32 {
+        let lines = self.budget_capped_exposure_lines(vts, u32::MAX, vblank_guard_us);
+        self.lines_to_exposure_us(lines)
+    }
 }
+
+const _: () = {
+    let full = Mode::Full1280x800.info();
+    let binned = Mode::Binned640x400.info();
+    assert!(full.frame_period_us(full.default_vts) > 8_000);
+    assert!(
+        full.max_exposure_us(full.default_vts, 500) <= full.frame_period_us(full.default_vts) - 500
+    );
+    assert!(
+        full.budget_capped_exposure_lines(full.default_vts, u32::MAX, 0)
+            <= full.default_vts - EXPOSURE_MARGIN
+    );
+    assert!(binned.frame_period_us(binned.default_vts) > 4_000);
+    assert!(
+        binned.max_exposure_us(binned.default_vts, 500)
+            <= binned.frame_period_us(binned.default_vts) - 500
+    );
+};
 
 /// MIPI CSI-2 `RAW10` (`Y10_1X10`, CSI-2 data type `0x2B`) register delta transcribed from
 /// Linux v6.12 `drivers/media/i2c/ov9282.c`.
@@ -838,6 +906,17 @@ impl<I> Ov9281<I> {
         self.test_pattern
     }
 
+    /// Pure-integer active frame period in microseconds for the current `VTS`.
+    pub const fn frame_period_us(&self) -> u32 {
+        self.mode.frame_period_us(self.vts)
+    }
+
+    /// Maximum safe exposure in microseconds inside the active `VTS` frame period minus
+    /// `vblank_guard_us` and `EXPOSURE_MARGIN`.
+    pub const fn max_exposure_us(&self, vblank_guard_us: u32) -> u32 {
+        self.mode.max_exposure_us(self.vts, vblank_guard_us)
+    }
+
     /// Borrows the underlying I2C bus.
     pub fn bus(&self) -> &I {
         &self.bus
@@ -1024,6 +1103,20 @@ impl<I: I2c> Ov9281<I> {
     /// Sets exposure in microseconds, returning whole lines written.
     pub fn set_exposure_us(&mut self, exposure_us: u32) -> Result<u16> {
         let lines = self.mode.exposure_us_to_lines(exposure_us);
+        self.set_exposure_lines(lines)
+    }
+
+    /// Sets exposure in microseconds strictly capped inside the active `vts` frame period minus
+    /// `vblank_guard_us` and `EXPOSURE_MARGIN` so auto-exposure never slows down high-FPS modes.
+    /// Returns the programmed exposure in whole lines without mutating `vts`.
+    pub fn set_budget_capped_exposure_us(
+        &mut self,
+        desired_us: u32,
+        vblank_guard_us: u32,
+    ) -> Result<u16> {
+        let lines = self
+            .mode
+            .budget_capped_exposure_lines(self.vts, desired_us, vblank_guard_us);
         self.set_exposure_lines(lines)
     }
 
@@ -1415,6 +1508,18 @@ impl<I: lemnos_hal::asynch::i2c::I2c> Ov9281<I> {
     /// Async twin of [`set_exposure_us`](Self::set_exposure_us).
     pub async fn set_exposure_us_async(&mut self, exposure_us: u32) -> Result<u16> {
         let lines = self.mode.exposure_us_to_lines(exposure_us);
+        self.set_exposure_lines_async(lines).await
+    }
+
+    /// Async twin of [`set_budget_capped_exposure_us`](Self::set_budget_capped_exposure_us).
+    pub async fn set_budget_capped_exposure_us_async(
+        &mut self,
+        desired_us: u32,
+        vblank_guard_us: u32,
+    ) -> Result<u16> {
+        let lines = self
+            .mode
+            .budget_capped_exposure_lines(self.vts, desired_us, vblank_guard_us);
         self.set_exposure_lines_async(lines).await
     }
 
