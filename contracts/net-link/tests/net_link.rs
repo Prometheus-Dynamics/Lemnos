@@ -12,13 +12,15 @@ use lemnos_contract_net_link::{
     IP_PROTO_UDP, IPV4_DEFAULT_TTL, IPV4_MIN_HEADER_LEN, Icmpv4EchoInfo, Ipv4Addr, Ipv4Config,
     Ipv4Header, LinkFlapStats, LinkLocalFallback, LinkLocalState, LinkLocalStateMachine, LinkState,
     LinkTransport, MDNS_ANNOUNCE_BURST_INTERVALS_MS, MDNS_ANNOUNCE_INITIAL_DELAY_MS,
-    MDNS_DEFAULT_REFRESH_INTERVAL_MS, MDNS_DEFAULT_TTL_SECS, MDNS_HEADER_LEN, MDNS_MULTICAST_IPV4,
-    MDNS_PEER_MAX_HOST_LEN, MDNS_PEER_MAX_TXT_SUMMARY_LEN, MDNS_PORT, MacAddr, MdnsAnnouncePhase,
-    MdnsAnnounceScheduler, MdnsPeer, MdnsPeerCache, MdnsServiceConfig, MdnsTxKind, NetLink,
-    NetLinkSnapshot, NtpTimestamp, PeerCacheEvent, ResponderAction, Result, SNTP_PACKET_LEN,
-    SNTP_PORT, SntpPacket, SntpSample, StaticLinkResponder, Status, UdpFrameParams, UsbNcmAutoLink,
-    UsbNcmIdentity, build_eth_arp_frame, build_eth_ipv4_packet, build_eth_ipv4_udp,
-    build_mdns_announcement, build_mdns_goodbye, handle_arp_for_ipv4, handle_dhcpv4_request,
+    MDNS_CLASS_QU_BIT, MDNS_DEFAULT_REFRESH_INTERVAL_MS, MDNS_DEFAULT_TTL_SECS, MDNS_HEADER_LEN,
+    MDNS_MAX_KNOWN_ANSWERS, MDNS_MULTICAST_IPV4, MDNS_PEER_MAX_HOST_LEN,
+    MDNS_PEER_MAX_TXT_SUMMARY_LEN, MDNS_PORT, MDNS_QUERY_BASE_INTERVAL_MS,
+    MDNS_QUERY_MAX_INTERVAL_MS, MacAddr, MdnsAnnouncePhase, MdnsAnnounceScheduler, MdnsPeer,
+    MdnsPeerCache, MdnsQueryScheduler, MdnsServiceConfig, MdnsTxKind, NetLink, NetLinkSnapshot,
+    NtpTimestamp, PeerCacheEvent, ResponderAction, Result, SNTP_PACKET_LEN, SNTP_PORT, SntpPacket,
+    SntpSample, StaticLinkResponder, Status, UdpFrameParams, UsbNcmAutoLink, UsbNcmIdentity,
+    build_eth_arp_frame, build_eth_ipv4_packet, build_eth_ipv4_udp, build_mdns_announcement,
+    build_mdns_goodbye, build_mdns_ptr_query, handle_arp_for_ipv4, handle_dhcpv4_request,
     handle_icmpv4_echo_request, handle_icmpv4_echo_request_in_place, handle_mdns_query,
     handle_sntp_client_request, internet_checksum, is_ipv4_link_local, multicast_mac_for_ipv4,
     parse_eth_ipv4_udp, parse_sntp_server_reply, verify_internet_checksum,
@@ -1992,4 +1994,166 @@ fn steady_state_mdns_peer_cache_allocates_nothing() {
     assert_eq!(out.pruned, 1);
     assert_eq!(out.ev_goodbye1, PeerCacheEvent::Evicted(0));
     assert_eq!(out.final_len, 0);
+}
+
+#[test]
+fn steady_state_mdns_query_scheduler_allocates_nothing() {
+    struct Outcome {
+        first_query_len: usize,
+        reply_len: usize,
+        cache_event: PeerCacheEvent,
+        ka_query_len: usize,
+        raw_query_len: usize,
+        next_after_first: u64,
+        next_after_second: u64,
+        next_after_refresh: u64,
+        final_active: bool,
+        discovered_port: u16,
+        discovered_ip: Ipv4Addr,
+    }
+
+    let client_mac = MacAddr::new([0x02, 0x11, 0x22, 0x33, 0x44, 0x55]);
+    let client_ip = Ipv4Addr::new(10, 42, 7, 1);
+    let peer_mac = MacAddr::new([0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE]);
+    let peer_ip = Ipv4Addr::new(10, 42, 7, 2);
+
+    let mut query_buf = [0u8; 512];
+    let mut reply_buf = [0u8; 512];
+    let mut ka_query_buf = [0u8; 512];
+    let mut raw_query_buf = [0u8; 256];
+    let mut snap = [MdnsPeer::EMPTY; MDNS_MAX_KNOWN_ANSWERS];
+
+    let base_ms = MDNS_QUERY_BASE_INTERVAL_MS;
+    let max_ms = MDNS_QUERY_MAX_INTERVAL_MS;
+    let qu_bit = MDNS_CLASS_QU_BIT;
+    let max_ka = MDNS_MAX_KNOWN_ANSWERS;
+    assert_eq!(base_ms, 1_000);
+    assert_eq!(max_ms, 60_000);
+    assert_eq!(qu_bit, 0x8000);
+    assert_eq!(max_ka, 8);
+
+    let (res, allocs) = allocations(|| -> Result<Outcome> {
+        let mut sched = MdnsQueryScheduler::new(client_mac, Ipv4Addr::UNSPECIFIED, "_http._tcp")
+            .with_unicast_response(true);
+        let peer_cfg = MdnsServiceConfig::new("peer-01", "_http._tcp", 8080, peer_ip)
+            .with_txt(&["role=node", "api=v1"])
+            .with_ttl(120);
+        let mut responder = StaticLinkResponder::new(peer_mac, peer_ip).with_mdns(peer_cfg);
+        let mut cache = MdnsPeerCache::<4>::new("_http._tcp");
+
+        // 1. Activate and emit initial PTR query.
+        sched.set_local_ip(client_ip, 1_000);
+        let Some(first_query_len) = sched.poll_tx(1_000, &mut query_buf) else {
+            return Err(Status::FAILED_PRECONDITION);
+        };
+        let next_after_first = sched.next_action_ms();
+
+        // 2. Responder answers the PTR query with PTR + SRV + TXT + A.
+        let ResponderAction::Reply(reply_len) = responder.handle_ethernet_frame(
+            &query_buf[..first_query_len],
+            1_000_000,
+            &mut reply_buf,
+        ) else {
+            return Err(Status::FAILED_PRECONDITION);
+        };
+
+        // 3. Peer cache ingests the responder's Ethernet frame.
+        let cache_event = cache.ingest_ethernet_frame(&reply_buf[..reply_len], 1_050);
+        let peer = cache
+            .find_by_hostname("peer-01", 1_050)
+            .ok_or(Status::NOT_FOUND)?;
+        let discovered_port = peer.port;
+        let discovered_ip = peer.ipv4;
+
+        // 4. Emit follow-up PTR query with known-answer suppression from cache.
+        let Some(ka_query_len) =
+            sched.poll_tx_for_cache(next_after_first, &cache, &mut ka_query_buf)
+        else {
+            return Err(Status::FAILED_PRECONDITION);
+        };
+        let next_after_second = sched.next_action_ms();
+
+        // 5. Build raw PTR query directly from stack snapshot.
+        let snap_count = cache.snapshot(next_after_first, &mut snap);
+        let raw_query_len = build_mdns_ptr_query(
+            "_http._tcp.local",
+            true,
+            &snap[..snap_count],
+            next_after_first,
+            &mut raw_query_buf,
+        )?;
+
+        // 6. Trigger refresh and then stop cleanly.
+        sched.trigger_refresh(3_000);
+        let next_after_refresh = sched.next_action_ms();
+        sched.stop();
+        let final_active = sched.is_active();
+
+        Ok(Outcome {
+            first_query_len,
+            reply_len,
+            cache_event,
+            ka_query_len,
+            raw_query_len,
+            next_after_first,
+            next_after_second,
+            next_after_refresh,
+            final_active,
+            discovered_port,
+            discovered_ip,
+        })
+    });
+
+    let out = res.unwrap();
+    assert_eq!(
+        allocs, 0,
+        "MdnsQueryScheduler steady-state paths must allocate nothing"
+    );
+
+    assert_eq!(out.cache_event, PeerCacheEvent::Added(0));
+    assert_eq!(out.discovered_ip, peer_ip);
+    assert_eq!(out.discovered_port, 8080);
+    assert_eq!(snap[0].hostname(), "peer-01");
+    assert_eq!(snap[0].txt_summary(), "role=node,api=v1");
+    assert_eq!(out.next_after_first, 2_000);
+    assert_eq!(out.next_after_second, 4_000);
+    assert_eq!(out.next_after_refresh, 3_000);
+    assert!(!out.final_active);
+
+    let parsed_first = parse_eth_ipv4_udp(&query_buf[..out.first_query_len]).unwrap();
+    assert_eq!(parsed_first.ipv4.src_ip, client_ip);
+    assert_eq!(parsed_first.ipv4.dst_ip, MDNS_MULTICAST_IPV4);
+    assert_eq!(parsed_first.ipv4.ttl, 255);
+    assert_eq!(parsed_first.udp.src_port, MDNS_PORT);
+    assert_eq!(parsed_first.udp.dst_port, MDNS_PORT);
+    assert_eq!(
+        u16::from_be_bytes([parsed_first.payload[4], parsed_first.payload[5]]),
+        1
+    );
+    assert_eq!(
+        u16::from_be_bytes([parsed_first.payload[6], parsed_first.payload[7]]),
+        0
+    );
+    assert_eq!(
+        u16::from_be_bytes([
+            parsed_first.payload[parsed_first.payload.len() - 2],
+            parsed_first.payload[parsed_first.payload.len() - 1],
+        ]),
+        DNS_CLASS_IN | MDNS_CLASS_QU_BIT
+    );
+
+    let parsed_ka = parse_eth_ipv4_udp(&ka_query_buf[..out.ka_query_len]).unwrap();
+    assert_eq!(parsed_ka.ipv4.dst_ip, MDNS_MULTICAST_IPV4);
+    assert_eq!(parsed_ka.ipv4.ttl, 255);
+    assert_eq!(
+        u16::from_be_bytes([parsed_ka.payload[4], parsed_ka.payload[5]]),
+        1
+    );
+    assert_eq!(
+        u16::from_be_bytes([parsed_ka.payload[6], parsed_ka.payload[7]]),
+        1
+    );
+    assert!(out.reply_len > ETH_IPV4_UDP_HEADER_LEN);
+    assert_eq!(out.raw_query_len, parsed_ka.payload.len());
+    assert_eq!(&raw_query_buf[..out.raw_query_len], parsed_ka.payload);
 }

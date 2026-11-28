@@ -15,6 +15,7 @@ pub mod icmp;
 pub mod link_local;
 pub mod mdns;
 pub mod mdns_peers;
+pub mod mdns_query;
 pub mod responder;
 pub mod sntp;
 pub mod usb_ncm_link;
@@ -58,6 +59,10 @@ pub use mdns::{
 pub use mdns_peers::{
     MDNS_PEER_MAX_HOST_LEN, MDNS_PEER_MAX_TXT_SUMMARY_LEN, MdnsPeer, MdnsPeerCache, MdnsPeerIter,
     PeerCacheEvent,
+};
+pub use mdns_query::{
+    MDNS_CLASS_QU_BIT, MDNS_MAX_KNOWN_ANSWERS, MDNS_QUERY_BASE_INTERVAL_MS,
+    MDNS_QUERY_MAX_INTERVAL_MS, MdnsQueryScheduler, build_mdns_ptr_query,
 };
 pub use responder::{ResponderAction, StaticLinkResponder};
 pub use sntp::{
