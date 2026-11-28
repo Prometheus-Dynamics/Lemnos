@@ -2676,6 +2676,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "lemnos-driver-nt99141"
+version = "2.0.1-dev"
+dependencies = [
+ "lemnos-contract-camera-sensor",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
 name = "lemnos-driver-orientation"
 version = "2.0.1-dev"
 dependencies = [
