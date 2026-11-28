@@ -193,7 +193,9 @@ pub use udp_beacon::{
     is_ipv4_multicast, parse_udp_beacon_frame, subnet_broadcast_ipv4,
 };
 pub use udp_diag::{
-    DEFAULT_UDP_DIAG_PORT, LAN_FLEET_PEERS_FLAG_TRACKER_ENABLED, LAN_FLEET_PEERS_MAGIC,
+    DEFAULT_UDP_DIAG_PORT, LAN_ARP_SUMMARY_FLAG_CACHE_ENABLED, LAN_ARP_SUMMARY_FLAG_HAS_LATEST,
+    LAN_ARP_SUMMARY_FLAG_LATEST_GRATUITOUS, LAN_ARP_SUMMARY_MAGIC, LAN_ARP_SUMMARY_VERSION,
+    LAN_ARP_SUMMARY_WIRE_LEN, LAN_FLEET_PEERS_FLAG_TRACKER_ENABLED, LAN_FLEET_PEERS_MAGIC,
     LAN_FLEET_PEERS_VERSION, LAN_FLEET_PEERS_WIRE_LEN, LAN_LLDP_SUMMARY_FLAG_HAS_LATEST,
     LAN_LLDP_SUMMARY_FLAG_HAS_MGMT_IPV4, LAN_LLDP_SUMMARY_FLAG_TABLE_ENABLED,
     LAN_LLDP_SUMMARY_ID_MAX_LEN, LAN_LLDP_SUMMARY_MAGIC, LAN_LLDP_SUMMARY_VERSION,
@@ -205,16 +207,18 @@ pub use udp_diag::{
     LAN_TIME_SYNC_FLAG_PTP_LOCKED, LAN_TIME_SYNC_FLAG_PTP_TRANSPORT_UDP,
     LAN_TIME_SYNC_FLAG_SNTP_SERVER_ENABLED, LAN_TIME_SYNC_FLAG_SNTP_SYNCED,
     LAN_TIME_SYNC_SUMMARY_MAGIC, LAN_TIME_SYNC_SUMMARY_VERSION, LAN_TIME_SYNC_SUMMARY_WIRE_LEN,
-    LanFleetPeersWire, LanLldpSummarySnapshot, LanMdnsSummarySnapshot, LanStackCountersSnapshot,
-    LanTimeSyncSummarySnapshot, PtpSyncState, UDP_DIAG_CMD_HEALTH, UDP_DIAG_CMD_LLDP,
+    LanArpSummarySnapshot, LanFleetPeersWire, LanLldpSummarySnapshot, LanMdnsSummarySnapshot,
+    LanStackCountersSnapshot, LanTimeSyncSummarySnapshot, PtpSyncState,
+    UDP_DIAG_ARPS_REPLY_FRAME_LEN, UDP_DIAG_CMD_ARPS, UDP_DIAG_CMD_HEALTH, UDP_DIAG_CMD_LLDP,
     UDP_DIAG_CMD_MDNS, UDP_DIAG_CMD_PEER, UDP_DIAG_CMD_PING, UDP_DIAG_CMD_STAT, UDP_DIAG_CMD_TIME,
     UDP_DIAG_HEALTH_REPLY_FRAME_LEN, UDP_DIAG_LLDP_REPLY_FRAME_LEN, UDP_DIAG_MDNS_REPLY_FRAME_LEN,
     UDP_DIAG_PEER_REPLY_FRAME_LEN, UDP_DIAG_PING_REPLY_FRAME_LEN, UDP_DIAG_REPLY_PONG,
     UDP_DIAG_STAT_REPLY_FRAME_LEN, UDP_DIAG_TIME_REPLY_FRAME_LEN, UdpDiagContext, UdpDiagResponder,
-    UdpDiagRxEvent, UdpDiagStats, decode_lan_fleet_peers, decode_lan_lldp_summary,
-    decode_lan_mdns_summary, decode_lan_stack_counters, decode_lan_time_sync_summary,
-    encode_lan_fleet_peers, encode_lan_lldp_summary, encode_lan_mdns_summary,
-    encode_lan_stack_counters, encode_lan_time_sync_summary,
+    UdpDiagRxEvent, UdpDiagStats, decode_lan_arp_summary, decode_lan_fleet_peers,
+    decode_lan_lldp_summary, decode_lan_mdns_summary, decode_lan_stack_counters,
+    decode_lan_time_sync_summary, encode_lan_arp_summary, encode_lan_fleet_peers,
+    encode_lan_lldp_summary, encode_lan_mdns_summary, encode_lan_stack_counters,
+    encode_lan_time_sync_summary,
 };
 pub use usb_ncm_link::{HostLeaseState, UsbNcmAutoLink};
 pub use wol::{

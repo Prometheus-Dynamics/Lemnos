@@ -1,5 +1,5 @@
 //! Zero-allocation `#![no_std]` UDP diagnostic responder for `"PING"`, `"HLTH"`, `"PEER"`,
-//! `"STAT"`, `"LLDP"`, `"TIME"`, and `"MDNS"` probes.
+//! `"STAT"`, `"LLDP"`, `"TIME"`, `"MDNS"`, and `"ARPS"` probes.
 //!
 //! [`UdpDiagResponder`] inspects incoming Ethernet II + IPv4 + UDP frames addressed to a
 //! configured diagnostic port (default [`DEFAULT_UDP_DIAG_PORT`], `5811`) and writes unicast
@@ -18,16 +18,19 @@
 //!   optional PTPv2/SNTP clock-sync summary (or fallback derived from [`LanHealthSnapshot`]).
 //! - `"MDNS"` (`4` bytes) -> 128-byte `"NLM1"` [`LanMdnsSummarySnapshot`] encoded from an
 //!   optional mDNS peer-table summary (or fallback derived from [`LanHealthSnapshot`]).
+//! - `"ARPS"` (`4` bytes) -> 48-byte `"NLA1"` [`LanArpSummarySnapshot`] encoded from an
+//!   optional ARP neighbor-table summary (or fallback derived from [`LanHealthSnapshot`]).
 //!
 //! Uses no heap allocation, `core::fmt`, floating-point math, 64-bit division, variable 64-bit
 //! shifts, or `unsafe` code.
 
+use crate::arp_cache::ArpNeighborCache;
 use crate::frame::{
     ETH_IPV4_UDP_HEADER_LEN, UdpFrameParams, build_eth_ipv4_udp, parse_eth_ipv4_udp,
 };
 use crate::health::{
-    LAN_HEALTH_BEACON_LEN, LAN_SUBSYSTEM_MDNS, LAN_SUBSYSTEM_PTP, LAN_SUBSYSTEM_SNTP,
-    LanHealthSnapshot, encode_lan_health_beacon,
+    LAN_HEALTH_BEACON_LEN, LAN_SUBSYSTEM_ARP, LAN_SUBSYSTEM_MDNS, LAN_SUBSYSTEM_PTP,
+    LAN_SUBSYSTEM_SNTP, LanHealthSnapshot, encode_lan_health_beacon,
 };
 use crate::health_peers::LanHealthFleetSummary;
 use crate::lldp::{LldpNeighbor, LldpNeighborTable};
@@ -67,6 +70,9 @@ pub const UDP_DIAG_CMD_TIME: [u8; 4] = *b"TIME";
 
 /// Four-byte ASCII command payload requesting a 128-byte `"NLM1"` mDNS peer-table summary reply.
 pub const UDP_DIAG_CMD_MDNS: [u8; 4] = *b"MDNS";
+
+/// Four-byte ASCII command payload requesting a 48-byte `"NLA1"` ARP neighbor-table summary reply.
+pub const UDP_DIAG_CMD_ARPS: [u8; 4] = *b"ARPS";
 
 /// Four-byte magic prefix for compact binary LAN fleet-peer summary payloads (`"NLP1"`).
 pub const LAN_FLEET_PEERS_MAGIC: [u8; 4] = *b"NLP1";
@@ -178,6 +184,29 @@ pub const LAN_MDNS_SUMMARY_FLAG_HAS_LATEST: u8 = 1 << 1;
 const LAN_MDNS_SUMMARY_VALID_FLAGS: u8 =
     LAN_MDNS_SUMMARY_FLAG_DISCOVERY_ENABLED | LAN_MDNS_SUMMARY_FLAG_HAS_LATEST;
 
+/// Four-byte magic prefix for compact binary ARP neighbor-table summary payloads (`"NLA1"`).
+pub const LAN_ARP_SUMMARY_MAGIC: [u8; 4] = *b"NLA1";
+
+/// Wire format version for `"NLA1"` ARP neighbor-table summary payloads (`1`).
+pub const LAN_ARP_SUMMARY_VERSION: u8 = 1;
+
+/// Fixed wire length in bytes of an `"NLA1"` ARP neighbor-table summary payload (`48`).
+pub const LAN_ARP_SUMMARY_WIRE_LEN: usize = 48;
+
+/// Flag bit indicating that an [`ArpNeighborCache`] is enabled on the sender.
+pub const LAN_ARP_SUMMARY_FLAG_CACHE_ENABLED: u8 = 1 << 0;
+
+/// Flag bit indicating that an active ARP neighbor is populated in the `latest_*` fields.
+pub const LAN_ARP_SUMMARY_FLAG_HAS_LATEST: u8 = 1 << 1;
+
+/// Flag bit indicating that the latest active ARP neighbor was learned from a gratuitous ARP frame.
+pub const LAN_ARP_SUMMARY_FLAG_LATEST_GRATUITOUS: u8 = 1 << 2;
+
+/// Bitmask of all defined `"NLA1"` flag bits (bits `0..=2`; bits `3..=7` must be zero).
+const LAN_ARP_SUMMARY_VALID_FLAGS: u8 = LAN_ARP_SUMMARY_FLAG_CACHE_ENABLED
+    | LAN_ARP_SUMMARY_FLAG_HAS_LATEST
+    | LAN_ARP_SUMMARY_FLAG_LATEST_GRATUITOUS;
+
 /// Fixed wire length in bytes of an Ethernet II + IPv4 + UDP `"PONG"` reply frame (`46`).
 pub const UDP_DIAG_PING_REPLY_FRAME_LEN: usize = ETH_IPV4_UDP_HEADER_LEN + 4;
 
@@ -207,6 +236,10 @@ pub const UDP_DIAG_TIME_REPLY_FRAME_LEN: usize =
 /// reply frame (`170`).
 pub const UDP_DIAG_MDNS_REPLY_FRAME_LEN: usize =
     ETH_IPV4_UDP_HEADER_LEN + LAN_MDNS_SUMMARY_WIRE_LEN;
+
+/// Fixed wire length in bytes of an Ethernet II + IPv4 + UDP `"NLA1"` ARP neighbor-table summary
+/// reply frame (`90`).
+pub const UDP_DIAG_ARPS_REPLY_FRAME_LEN: usize = ETH_IPV4_UDP_HEADER_LEN + LAN_ARP_SUMMARY_WIRE_LEN;
 
 /// Mask covering the IPv4 More Fragments (MF) bit and 13-bit fragment offset field.
 const IPV4_FRAG_MASK: u16 = 0x3FFF;
@@ -1494,12 +1527,248 @@ const fn fallback_mdns_from_health(
     snap
 }
 
+/// Point-in-time `Copy` summary of ARP neighbor-cache state and the most recently observed active
+/// neighbor, serialized into the fixed 48-byte `"NLA1"` wire payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct LanArpSummarySnapshot {
+    /// `true` when an [`ArpNeighborCache`] is enabled on the sender.
+    pub cache_enabled: bool,
+    /// Sender-side monotonic timestamp in milliseconds when this summary was captured.
+    pub now_ms: u32,
+    /// Count of active (non-expired) ARP neighbors at [`Self::now_ms`].
+    pub active_neighbors: u16,
+    /// Count of active ARP neighbors in the final 25% of their TTL window.
+    pub stale_neighbors: u16,
+    /// Count of expired ARP neighbors still occupying cache slots prior to pruning.
+    pub expired_neighbors: u16,
+    /// Fixed slot capacity of the sender's ARP neighbor cache.
+    pub capacity: u16,
+    /// `true` when an active ARP neighbor is populated in the `latest_*` fields.
+    pub has_latest: bool,
+    /// `true` when the latest active ARP neighbor was learned from a gratuitous ARP frame.
+    pub latest_is_gratuitous: bool,
+    /// IPv4 address of the most recently observed active ARP neighbor (`0.0.0.0` if none).
+    pub latest_ipv4: Ipv4Addr,
+    /// Ethernet MAC address of the most recently observed active ARP neighbor (`00:..:00` if none).
+    pub latest_mac: MacAddr,
+    /// Wrap-safe age in milliseconds since the latest active neighbor was last seen (`0` if none).
+    pub latest_age_ms: u32,
+    /// Remaining TTL in milliseconds of the latest active neighbor (`0` if none).
+    pub latest_remaining_ttl_ms: u32,
+    /// Configured default TTL in milliseconds of the sender's ARP neighbor cache.
+    pub default_ttl_ms: u32,
+}
+
+impl Default for LanArpSummarySnapshot {
+    fn default() -> Self {
+        Self::zero()
+    }
+}
+
+impl LanArpSummarySnapshot {
+    /// Returns a zeroed ARP neighbor-table summary usable in `const` and `static` contexts.
+    pub const fn zero() -> Self {
+        Self {
+            cache_enabled: false,
+            now_ms: 0,
+            active_neighbors: 0,
+            stale_neighbors: 0,
+            expired_neighbors: 0,
+            capacity: 0,
+            has_latest: false,
+            latest_is_gratuitous: false,
+            latest_ipv4: Ipv4Addr::UNSPECIFIED,
+            latest_mac: MacAddr::ZERO,
+            latest_age_ms: 0,
+            latest_remaining_ttl_ms: 0,
+            default_ttl_ms: 0,
+        }
+    }
+
+    /// Packs the boolean state fields into the `"NLA1"` wire flag byte.
+    pub const fn flags(&self) -> u8 {
+        let mut flags = 0u8;
+        if self.cache_enabled {
+            flags |= LAN_ARP_SUMMARY_FLAG_CACHE_ENABLED;
+        }
+        if self.has_latest {
+            flags |= LAN_ARP_SUMMARY_FLAG_HAS_LATEST;
+        }
+        if self.latest_is_gratuitous {
+            flags |= LAN_ARP_SUMMARY_FLAG_LATEST_GRATUITOUS;
+        }
+        flags
+    }
+
+    /// Captures a deterministic summary of `cache` at wrap-safe monotonic time `now_ms` without
+    /// allocating.
+    pub fn from_cache<const MAX_ENTRIES: usize>(
+        cache: &ArpNeighborCache<MAX_ENTRIES>,
+        now_ms: u32,
+    ) -> Self {
+        let mut snap = Self::zero();
+        snap.cache_enabled = true;
+        snap.now_ms = now_ms;
+        let (active, stale, expired) = cache.count_states(now_ms);
+        snap.active_neighbors = u16::try_from(active).unwrap_or(u16::MAX);
+        snap.stale_neighbors = u16::try_from(stale).unwrap_or(u16::MAX);
+        snap.expired_neighbors = u16::try_from(expired).unwrap_or(u16::MAX);
+        snap.capacity = u16::try_from(cache.capacity()).unwrap_or(u16::MAX);
+        snap.default_ttl_ms = cache.default_ttl_ms();
+
+        if let Some(entry) = cache.latest_active(now_ms) {
+            snap.has_latest = true;
+            snap.latest_is_gratuitous = entry.is_gratuitous;
+            snap.latest_ipv4 = entry.ip;
+            snap.latest_mac = entry.mac;
+            snap.latest_age_ms = entry.age_ms(now_ms);
+            snap.latest_remaining_ttl_ms = entry.remaining_ttl_ms(now_ms);
+        }
+
+        snap
+    }
+}
+
+const fn validate_arp_summary(summary: &LanArpSummarySnapshot) -> Result<()> {
+    if summary.stale_neighbors > summary.active_neighbors {
+        return Err(Status::INVALID_ARGUMENT);
+    }
+    if !summary.cache_enabled
+        && (summary.has_latest
+            || summary.latest_is_gratuitous
+            || summary.active_neighbors != 0
+            || summary.stale_neighbors != 0
+            || summary.expired_neighbors != 0
+            || summary.capacity != 0)
+    {
+        return Err(Status::INVALID_ARGUMENT);
+    }
+    if summary.has_latest {
+        if !summary.cache_enabled || summary.active_neighbors == 0 {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+    } else {
+        let mac = summary.latest_mac.octets();
+        let mac_is_zero =
+            mac[0] == 0 && mac[1] == 0 && mac[2] == 0 && mac[3] == 0 && mac[4] == 0 && mac[5] == 0;
+        if summary.latest_is_gratuitous
+            || !summary.latest_ipv4.is_unspecified()
+            || !mac_is_zero
+            || summary.latest_age_ms != 0
+            || summary.latest_remaining_ttl_ms != 0
+        {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+    }
+    Ok(())
+}
+
+/// Encodes `summary` into a fixed 48-byte little-endian `"NLA1"` ARP neighbor-table summary
+/// payload with a trailing Castagnoli CRC-32C checksum over `out[0..44]`.
+///
+/// Returns `Err(Status::BUFFER_TOO_SMALL)` when `out.len() < LAN_ARP_SUMMARY_WIRE_LEN`,
+/// `Err(Status::INVALID_ARGUMENT)` when `summary` fails coherence validation, or
+/// `Ok(LAN_ARP_SUMMARY_WIRE_LEN)` on success.
+pub fn encode_lan_arp_summary(summary: &LanArpSummarySnapshot, out: &mut [u8]) -> Result<usize> {
+    if out.len() < LAN_ARP_SUMMARY_WIRE_LEN {
+        return Err(Status::BUFFER_TOO_SMALL);
+    }
+    validate_arp_summary(summary)?;
+
+    out[0..4].copy_from_slice(&LAN_ARP_SUMMARY_MAGIC);
+    out[4] = LAN_ARP_SUMMARY_VERSION;
+    out[5] = summary.flags();
+    out[6..8].copy_from_slice(&0u16.to_le_bytes());
+    out[8..12].copy_from_slice(&summary.now_ms.to_le_bytes());
+    out[12..14].copy_from_slice(&summary.active_neighbors.to_le_bytes());
+    out[14..16].copy_from_slice(&summary.stale_neighbors.to_le_bytes());
+    out[16..18].copy_from_slice(&summary.expired_neighbors.to_le_bytes());
+    out[18..20].copy_from_slice(&summary.capacity.to_le_bytes());
+    out[20..24].copy_from_slice(&summary.latest_ipv4.octets());
+    out[24..30].copy_from_slice(&summary.latest_mac.octets());
+    out[30..32].copy_from_slice(&0u16.to_le_bytes());
+    out[32..36].copy_from_slice(&summary.latest_age_ms.to_le_bytes());
+    out[36..40].copy_from_slice(&summary.latest_remaining_ttl_ms.to_le_bytes());
+    out[40..44].copy_from_slice(&summary.default_ttl_ms.to_le_bytes());
+
+    let checksum = crc32c(&out[..44]);
+    out[44..48].copy_from_slice(&checksum.to_le_bytes());
+    Ok(LAN_ARP_SUMMARY_WIRE_LEN)
+}
+
+/// Decodes and validates an untrusted 48-byte `"NLA1"` ARP neighbor-table summary payload
+/// fail-closed.
+///
+/// Returns `Err(Status::BUFFER_TOO_SMALL)` when `buf.len() < LAN_ARP_SUMMARY_WIRE_LEN`.
+/// Rejects trailing bytes, unknown magic or version, unknown flag bits, non-zero reserved bytes
+/// (`[6..8]` or `[30..32]`), incoherent flags/counts/latest fields, or Castagnoli CRC-32C
+/// mismatches with `Err(Status::INVALID_ARGUMENT)`.
+pub fn decode_lan_arp_summary(buf: &[u8]) -> Result<LanArpSummarySnapshot> {
+    if buf.len() < LAN_ARP_SUMMARY_WIRE_LEN {
+        return Err(Status::BUFFER_TOO_SMALL);
+    }
+    if buf.len() != LAN_ARP_SUMMARY_WIRE_LEN {
+        return Err(Status::INVALID_ARGUMENT);
+    }
+    if buf[0..4] != LAN_ARP_SUMMARY_MAGIC || buf[4] != LAN_ARP_SUMMARY_VERSION {
+        return Err(Status::INVALID_ARGUMENT);
+    }
+
+    let flags = buf[5];
+    if (flags & !LAN_ARP_SUMMARY_VALID_FLAGS) != 0 {
+        return Err(Status::INVALID_ARGUMENT);
+    }
+    if buf[6] != 0 || buf[7] != 0 || buf[30] != 0 || buf[31] != 0 {
+        return Err(Status::INVALID_ARGUMENT);
+    }
+
+    let expected_crc = u32::from_le_bytes([buf[44], buf[45], buf[46], buf[47]]);
+    if crc32c(&buf[..44]) != expected_crc {
+        return Err(Status::INVALID_ARGUMENT);
+    }
+
+    let summary = LanArpSummarySnapshot {
+        cache_enabled: (flags & LAN_ARP_SUMMARY_FLAG_CACHE_ENABLED) != 0,
+        now_ms: u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]),
+        active_neighbors: u16::from_le_bytes([buf[12], buf[13]]),
+        stale_neighbors: u16::from_le_bytes([buf[14], buf[15]]),
+        expired_neighbors: u16::from_le_bytes([buf[16], buf[17]]),
+        capacity: u16::from_le_bytes([buf[18], buf[19]]),
+        has_latest: (flags & LAN_ARP_SUMMARY_FLAG_HAS_LATEST) != 0,
+        latest_is_gratuitous: (flags & LAN_ARP_SUMMARY_FLAG_LATEST_GRATUITOUS) != 0,
+        latest_ipv4: Ipv4Addr::new(buf[20], buf[21], buf[22], buf[23]),
+        latest_mac: MacAddr::new([buf[24], buf[25], buf[26], buf[27], buf[28], buf[29]]),
+        latest_age_ms: u32::from_le_bytes([buf[32], buf[33], buf[34], buf[35]]),
+        latest_remaining_ttl_ms: u32::from_le_bytes([buf[36], buf[37], buf[38], buf[39]]),
+        default_ttl_ms: u32::from_le_bytes([buf[40], buf[41], buf[42], buf[43]]),
+    };
+
+    validate_arp_summary(&summary)?;
+    Ok(summary)
+}
+
+const fn fallback_arp_from_health(
+    health: &LanHealthSnapshot,
+    now_ms: u32,
+) -> LanArpSummarySnapshot {
+    let cache_enabled = (health.active_subsystems & LAN_SUBSYSTEM_ARP) != 0;
+    let mut snap = LanArpSummarySnapshot::zero();
+    snap.cache_enabled = cache_enabled;
+    snap.now_ms = now_ms;
+    snap.active_neighbors = if cache_enabled {
+        health.arp_neighbors
+    } else {
+        0
+    };
+    snap
+}
+
 /// Borrowed diagnostic context passed to
 /// [`UdpDiagResponder::handle_ethernet_frame_with_diag_context`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UdpDiagContext<'a> {
-    /// Required node health snapshot used for `"HLTH"` replies and `"STAT"`/`"TIME"`/`"MDNS"`
-    /// fallbacks.
+    /// Required node health snapshot used for `"HLTH"` replies and `"STAT"`/`"TIME"`/`"MDNS"`/
+    /// `"ARPS"` fallbacks.
     pub health: &'a LanHealthSnapshot,
     /// Optional fleet peer summary used for `"PEER"` replies.
     pub fleet: Option<&'a LanHealthFleetSummary>,
@@ -1511,6 +1780,8 @@ pub struct UdpDiagContext<'a> {
     pub time_sync: Option<&'a LanTimeSyncSummarySnapshot>,
     /// Optional mDNS peer-table summary used for `"MDNS"` replies.
     pub mdns: Option<&'a LanMdnsSummarySnapshot>,
+    /// Optional ARP neighbor-table summary used for `"ARPS"` replies.
+    pub arp: Option<&'a LanArpSummarySnapshot>,
 }
 
 impl<'a> UdpDiagContext<'a> {
@@ -1523,6 +1794,7 @@ impl<'a> UdpDiagContext<'a> {
             lldp: None,
             time_sync: None,
             mdns: None,
+            arp: None,
         }
     }
 
@@ -1555,6 +1827,12 @@ impl<'a> UdpDiagContext<'a> {
         self.mdns = Some(mdns);
         self
     }
+
+    /// Attaches an ARP neighbor-table summary for `"ARPS"` replies.
+    pub const fn with_arp(mut self, arp: &'a LanArpSummarySnapshot) -> Self {
+        self.arp = Some(arp);
+        self
+    }
 }
 
 /// Saturating counters recorded by [`UdpDiagResponder`].
@@ -1576,6 +1854,9 @@ pub struct UdpDiagStats {
     pub time_replies_sent: u32,
     /// Total `"NLM1"` mDNS peer-table summary reply frames emitted in response to `"MDNS"` probes.
     pub mdns_replies_sent: u32,
+    /// Total `"NLA1"` ARP neighbor-table summary reply frames emitted in response to `"ARPS"`
+    /// probes.
+    pub arps_replies_sent: u32,
     /// Total 4-byte requests carrying an unrecognized diagnostic command.
     pub unknown_commands: u32,
     /// Total requests rejected due to invalid headers, addresses, ports, or payload lengths.
@@ -1595,6 +1876,7 @@ impl UdpDiagStats {
             lldp_replies_sent: 0,
             time_replies_sent: 0,
             mdns_replies_sent: 0,
+            arps_replies_sent: 0,
             unknown_commands: 0,
             malformed_requests: 0,
             buffer_too_small: 0,
@@ -1603,7 +1885,7 @@ impl UdpDiagStats {
 
     /// Returns the saturating sum of [`Self::ping_replies_sent`], [`Self::health_replies_sent`],
     /// [`Self::peer_replies_sent`], [`Self::stat_replies_sent`], [`Self::lldp_replies_sent`],
-    /// [`Self::time_replies_sent`], and [`Self::mdns_replies_sent`].
+    /// [`Self::time_replies_sent`], [`Self::mdns_replies_sent`], and [`Self::arps_replies_sent`].
     pub const fn total_replies_sent(&self) -> u32 {
         self.ping_replies_sent
             .saturating_add(self.health_replies_sent)
@@ -1612,6 +1894,7 @@ impl UdpDiagStats {
             .saturating_add(self.lldp_replies_sent)
             .saturating_add(self.time_replies_sent)
             .saturating_add(self.mdns_replies_sent)
+            .saturating_add(self.arps_replies_sent)
     }
 }
 
@@ -1642,6 +1925,9 @@ pub enum UdpDiagRxEvent {
     /// Encoded a unicast `"NLM1"` mDNS peer-table summary reply frame of `len` bytes into
     /// `out[..len]`.
     MdnsReply(usize),
+    /// Encoded a unicast `"NLA1"` ARP neighbor-table summary reply frame of `len` bytes into
+    /// `out[..len]`.
+    ArpsReply(usize),
     /// Received a valid 4-byte request carrying an unknown command.
     UnknownCommand,
     /// Received a request on this responder's port with invalid IPv4/UDP fields or payload length.
@@ -1649,7 +1935,7 @@ pub enum UdpDiagRxEvent {
 }
 
 /// Zero-allocation `#![no_std]` UDP diagnostic responder answering `"PING"`, `"HLTH"`, `"PEER"`,
-/// `"STAT"`, `"LLDP"`, `"TIME"`, and `"MDNS"` requests.
+/// `"STAT"`, `"LLDP"`, `"TIME"`, `"MDNS"`, and `"ARPS"` requests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UdpDiagResponder {
     port: u16,
@@ -1760,6 +2046,7 @@ impl UdpDiagResponder {
             lldp: None,
             time_sync: None,
             mdns: None,
+            arp: None,
         };
         self.handle_ethernet_frame_with_diag_context(frame, local_mac, local_ip, now_ms, &ctx, out)
     }
@@ -1787,6 +2074,7 @@ impl UdpDiagResponder {
             lldp: None,
             time_sync: None,
             mdns: None,
+            arp: None,
         };
         self.handle_ethernet_frame_with_diag_context(frame, local_mac, local_ip, now_ms, &ctx, out)
     }
@@ -1795,8 +2083,8 @@ impl UdpDiagResponder {
     /// LAN-stack counter snapshot, and LLDP neighbor-table summary context, writing any unicast
     /// reply into `out`.
     ///
-    /// Delegates to [`Self::handle_ethernet_frame_with_diag_context`] with `time_sync = None` and
-    /// `mdns = None`.
+    /// Delegates to [`Self::handle_ethernet_frame_with_diag_context`] with `time_sync = None`,
+    /// `mdns = None`, and `arp = None`.
     #[allow(clippy::too_many_arguments)]
     pub fn handle_ethernet_frame_full(
         &mut self,
@@ -1817,6 +2105,7 @@ impl UdpDiagResponder {
             lldp,
             time_sync: None,
             mdns: None,
+            arp: None,
         };
         self.handle_ethernet_frame_with_diag_context(frame, local_mac, local_ip, now_ms, &ctx, out)
     }
@@ -1840,8 +2129,10 @@ impl UdpDiagResponder {
     ///   written to `out[..len]`.
     /// - `Ok(UdpDiagRxEvent::MdnsReply(len))` when an `"NLM1"` mDNS peer-table summary reply was
     ///   written to `out[..len]`.
+    /// - `Ok(UdpDiagRxEvent::ArpsReply(len))` when an `"NLA1"` ARP neighbor-table summary reply
+    ///   was written to `out[..len]`.
     /// - `Ok(UdpDiagRxEvent::UnknownCommand)` for valid 4-byte payloads other than `"PING"`,
-    ///   `"HLTH"`, `"PEER"`, `"STAT"`, `"LLDP"`, `"TIME"`, or `"MDNS"`.
+    ///   `"HLTH"`, `"PEER"`, `"STAT"`, `"LLDP"`, `"TIME"`, `"MDNS"`, or `"ARPS"`.
     /// - `Ok(UdpDiagRxEvent::Malformed)` for fragmented packets, invalid source ports/IPs, or
     ///   non-4-byte payloads.
     /// - `Err(Status::BUFFER_TOO_SMALL)` when a valid reply does not fit in `out`.
@@ -2090,6 +2381,34 @@ impl UdpDiagResponder {
                     self.ip_id = self.ip_id.wrapping_add(1);
                     self.stats.mdns_replies_sent = self.stats.mdns_replies_sent.saturating_add(1);
                     Ok(UdpDiagRxEvent::MdnsReply(len))
+                }
+                Err(Status::BUFFER_TOO_SMALL) => {
+                    self.stats.buffer_too_small = self.stats.buffer_too_small.saturating_add(1);
+                    Err(Status::BUFFER_TOO_SMALL)
+                }
+                Err(err) => Err(err),
+            }
+        } else if parsed.payload == UDP_DIAG_CMD_ARPS {
+            let summary = match ctx.arp {
+                Some(s) => *s,
+                None => fallback_arp_from_health(health, now_ms),
+            };
+            let mut buf = [0u8; LAN_ARP_SUMMARY_WIRE_LEN];
+            let payload_len = encode_lan_arp_summary(&summary, &mut buf)?;
+            let mut params = UdpFrameParams::new(
+                local_mac,
+                parsed.eth.src_mac,
+                local_ip,
+                parsed.ipv4.src_ip,
+                self.port,
+                parsed.udp.src_port,
+            );
+            params.identification = self.ip_id;
+            match build_eth_ipv4_udp(&params, &buf[..payload_len], out) {
+                Ok(len) => {
+                    self.ip_id = self.ip_id.wrapping_add(1);
+                    self.stats.arps_replies_sent = self.stats.arps_replies_sent.saturating_add(1);
+                    Ok(UdpDiagRxEvent::ArpsReply(len))
                 }
                 Err(Status::BUFFER_TOO_SMALL) => {
                     self.stats.buffer_too_small = self.stats.buffer_too_small.saturating_add(1);
@@ -5172,5 +5491,544 @@ mod tests {
         assert_eq!(resp.stats().time_replies_sent, 1);
         assert_eq!(resp.stats().mdns_replies_sent, 4);
         assert_eq!(resp.stats().total_replies_sent(), 10);
+    }
+
+    #[test]
+    fn lan_arp_summary_from_cache_and_nla1_wire_roundtrip() {
+        const ZERO: LanArpSummarySnapshot = LanArpSummarySnapshot::zero();
+        const ZERO_FLAGS: u8 = ZERO.flags();
+        assert_eq!(UDP_DIAG_CMD_ARPS, *b"ARPS");
+        assert_eq!(LAN_ARP_SUMMARY_MAGIC, *b"NLA1");
+        assert_eq!(LAN_ARP_SUMMARY_VERSION, 1);
+        assert_eq!(LAN_ARP_SUMMARY_WIRE_LEN, 48);
+        assert_eq!(UDP_DIAG_ARPS_REPLY_FRAME_LEN, 90);
+        assert_eq!(ZERO, LanArpSummarySnapshot::default());
+        assert_eq!(ZERO_FLAGS, 0);
+
+        // 1. Disabled zero snapshot encodes and decodes cleanly.
+        let mut wire = [0xAAu8; LAN_ARP_SUMMARY_WIRE_LEN];
+        assert_eq!(
+            encode_lan_arp_summary(&ZERO, &mut wire),
+            Ok(LAN_ARP_SUMMARY_WIRE_LEN)
+        );
+        assert_eq!(&wire[0..4], b"NLA1");
+        assert_eq!(wire[4], 1);
+        assert_eq!(wire[5], 0);
+        assert_eq!(&wire[6..8], &[0, 0]);
+        assert_eq!(&wire[30..32], &[0, 0]);
+        assert_eq!(decode_lan_arp_summary(&wire), Ok(ZERO));
+
+        // 2. Empty cache summary.
+        let mut cache: ArpNeighborCache<4> = ArpNeighborCache::with_ttl_ms(60_000);
+        let empty_snap = LanArpSummarySnapshot::from_cache(&cache, 1_234);
+        assert!(empty_snap.cache_enabled);
+        assert!(!empty_snap.has_latest);
+        assert!(!empty_snap.latest_is_gratuitous);
+        assert_eq!(empty_snap.now_ms, 1_234);
+        assert_eq!(empty_snap.active_neighbors, 0);
+        assert_eq!(empty_snap.stale_neighbors, 0);
+        assert_eq!(empty_snap.expired_neighbors, 0);
+        assert_eq!(empty_snap.capacity, 4);
+        assert_eq!(empty_snap.default_ttl_ms, 60_000);
+        assert_eq!(empty_snap.flags(), LAN_ARP_SUMMARY_FLAG_CACHE_ENABLED);
+        assert_eq!(
+            encode_lan_arp_summary(&empty_snap, &mut wire),
+            Ok(LAN_ARP_SUMMARY_WIRE_LEN)
+        );
+        assert_eq!(decode_lan_arp_summary(&wire), Ok(empty_snap));
+
+        // 3. Populated cache with active (fresh + stale), expired, and gratuitous latest entry.
+        let _ = cache.upsert_with_ttl(PEER_IP, PEER_MAC, 1_000, 1_000, false); // stale at 1_800
+        let _ = cache.upsert_with_ttl(OTHER_IP, OTHER_MAC, 1_000, 700, false); // expired at 1_800
+        let latest_ip = Ipv4Addr::new(192, 168, 50, 88);
+        let latest_mac = MacAddr::new([0x02, 0x33, 0x44, 0x55, 0x66, 0x77]);
+        let _ = cache.upsert_with_ttl(latest_ip, latest_mac, 1_650, 2_000, true); // fresh + garp
+
+        let live_snap = LanArpSummarySnapshot::from_cache(&cache, 1_800);
+        assert!(live_snap.cache_enabled);
+        assert!(live_snap.has_latest);
+        assert!(live_snap.latest_is_gratuitous);
+        assert_eq!(live_snap.now_ms, 1_800);
+        assert_eq!(live_snap.active_neighbors, 2);
+        assert_eq!(live_snap.stale_neighbors, 1);
+        assert_eq!(live_snap.expired_neighbors, 1);
+        assert_eq!(live_snap.capacity, 4);
+        assert_eq!(live_snap.latest_ipv4, latest_ip);
+        assert_eq!(live_snap.latest_mac, latest_mac);
+        assert_eq!(live_snap.latest_age_ms, 150);
+        assert_eq!(live_snap.latest_remaining_ttl_ms, 1_850);
+        assert_eq!(live_snap.default_ttl_ms, 60_000);
+        assert_eq!(
+            live_snap.flags(),
+            LAN_ARP_SUMMARY_FLAG_CACHE_ENABLED
+                | LAN_ARP_SUMMARY_FLAG_HAS_LATEST
+                | LAN_ARP_SUMMARY_FLAG_LATEST_GRATUITOUS
+        );
+
+        assert_eq!(
+            encode_lan_arp_summary(&live_snap, &mut wire),
+            Ok(LAN_ARP_SUMMARY_WIRE_LEN)
+        );
+        assert_eq!(&wire[0..4], b"NLA1");
+        assert_eq!(wire[4], LAN_ARP_SUMMARY_VERSION);
+        assert_eq!(wire[5], live_snap.flags());
+        assert_eq!(&wire[6..8], &[0, 0]);
+        assert_eq!(
+            u32::from_le_bytes([wire[8], wire[9], wire[10], wire[11]]),
+            1_800
+        );
+        assert_eq!(u16::from_le_bytes([wire[12], wire[13]]), 2);
+        assert_eq!(u16::from_le_bytes([wire[14], wire[15]]), 1);
+        assert_eq!(u16::from_le_bytes([wire[16], wire[17]]), 1);
+        assert_eq!(u16::from_le_bytes([wire[18], wire[19]]), 4);
+        assert_eq!(&wire[20..24], &latest_ip.octets());
+        assert_eq!(&wire[24..30], &latest_mac.octets());
+        assert_eq!(&wire[30..32], &[0, 0]);
+        assert_eq!(
+            u32::from_le_bytes([wire[32], wire[33], wire[34], wire[35]]),
+            150
+        );
+        assert_eq!(
+            u32::from_le_bytes([wire[36], wire[37], wire[38], wire[39]]),
+            1_850
+        );
+        assert_eq!(
+            u32::from_le_bytes([wire[40], wire[41], wire[42], wire[43]]),
+            60_000
+        );
+        assert_eq!(
+            u32::from_le_bytes([wire[44], wire[45], wire[46], wire[47]]),
+            crc32c(&wire[..44])
+        );
+        assert_eq!(decode_lan_arp_summary(&wire), Ok(live_snap));
+    }
+
+    #[test]
+    fn lan_arp_summary_fail_closed_rejections() {
+        let resign_crc = |wire: &mut [u8; LAN_ARP_SUMMARY_WIRE_LEN]| {
+            let crc = crc32c(&wire[..44]);
+            wire[44..48].copy_from_slice(&crc.to_le_bytes());
+        };
+
+        let valid = LanArpSummarySnapshot {
+            cache_enabled: true,
+            now_ms: 9_000,
+            active_neighbors: 2,
+            stale_neighbors: 1,
+            expired_neighbors: 1,
+            capacity: 8,
+            has_latest: true,
+            latest_is_gratuitous: true,
+            latest_ipv4: PEER_IP,
+            latest_mac: PEER_MAC,
+            latest_age_ms: 250,
+            latest_remaining_ttl_ms: 299_750,
+            default_ttl_ms: 300_000,
+        };
+
+        let mut wire = [0u8; LAN_ARP_SUMMARY_WIRE_LEN];
+        assert_eq!(
+            encode_lan_arp_summary(&valid, &mut wire),
+            Ok(LAN_ARP_SUMMARY_WIRE_LEN)
+        );
+        assert_eq!(decode_lan_arp_summary(&wire), Ok(valid));
+
+        // Encode buffer too small.
+        let mut small = [0u8; LAN_ARP_SUMMARY_WIRE_LEN - 1];
+        assert_eq!(
+            encode_lan_arp_summary(&valid, &mut small),
+            Err(Status::BUFFER_TOO_SMALL)
+        );
+
+        // Encode coherence rejections.
+        let mut bad = valid;
+        bad.stale_neighbors = 3; // stale > active
+        assert_eq!(
+            encode_lan_arp_summary(&bad, &mut wire),
+            Err(Status::INVALID_ARGUMENT)
+        );
+
+        // !cache_enabled rejects any enabled/populated count/flag.
+        for mutate in [
+            |s: &mut LanArpSummarySnapshot| s.has_latest = true,
+            |s: &mut LanArpSummarySnapshot| s.latest_is_gratuitous = true,
+            |s: &mut LanArpSummarySnapshot| s.active_neighbors = 1,
+            |s: &mut LanArpSummarySnapshot| s.stale_neighbors = 1,
+            |s: &mut LanArpSummarySnapshot| s.expired_neighbors = 1,
+            |s: &mut LanArpSummarySnapshot| s.capacity = 4,
+        ] {
+            let mut m = LanArpSummarySnapshot::zero();
+            mutate(&mut m);
+            assert_eq!(
+                encode_lan_arp_summary(&m, &mut wire),
+                Err(Status::INVALID_ARGUMENT)
+            );
+        }
+
+        // has_latest requires cache_enabled && active_neighbors > 0.
+        let mut bad = valid;
+        bad.cache_enabled = false;
+        assert_eq!(
+            encode_lan_arp_summary(&bad, &mut wire),
+            Err(Status::INVALID_ARGUMENT)
+        );
+
+        let mut bad = valid;
+        bad.active_neighbors = 0;
+        bad.stale_neighbors = 0;
+        assert_eq!(
+            encode_lan_arp_summary(&bad, &mut wire),
+            Err(Status::INVALID_ARGUMENT)
+        );
+
+        // !has_latest requires latest_is_gratuitous == false and latest_* fields zero/unspecified.
+        let base_no_latest = LanArpSummarySnapshot {
+            cache_enabled: true,
+            now_ms: 5_000,
+            capacity: 4,
+            ..LanArpSummarySnapshot::zero()
+        };
+        assert_eq!(
+            encode_lan_arp_summary(&base_no_latest, &mut wire),
+            Ok(LAN_ARP_SUMMARY_WIRE_LEN)
+        );
+        for mutate in [
+            |s: &mut LanArpSummarySnapshot| s.latest_is_gratuitous = true,
+            |s: &mut LanArpSummarySnapshot| s.latest_ipv4 = PEER_IP,
+            |s: &mut LanArpSummarySnapshot| s.latest_mac = PEER_MAC,
+            |s: &mut LanArpSummarySnapshot| s.latest_age_ms = 1,
+            |s: &mut LanArpSummarySnapshot| s.latest_remaining_ttl_ms = 1,
+        ] {
+            let mut m = base_no_latest;
+            mutate(&mut m);
+            assert_eq!(
+                encode_lan_arp_summary(&m, &mut wire),
+                Err(Status::INVALID_ARGUMENT)
+            );
+        }
+
+        // Re-encode valid payload for decode mutation checks.
+        encode_lan_arp_summary(&valid, &mut wire).unwrap();
+
+        // Decode length checks.
+        assert_eq!(
+            decode_lan_arp_summary(&wire[..LAN_ARP_SUMMARY_WIRE_LEN - 1]),
+            Err(Status::BUFFER_TOO_SMALL)
+        );
+        let mut oversized = [0u8; LAN_ARP_SUMMARY_WIRE_LEN + 1];
+        oversized[..LAN_ARP_SUMMARY_WIRE_LEN].copy_from_slice(&wire);
+        assert_eq!(
+            decode_lan_arp_summary(&oversized),
+            Err(Status::INVALID_ARGUMENT)
+        );
+
+        // Bad magic.
+        let mut bad_wire = wire;
+        bad_wire[0] = b'X';
+        resign_crc(&mut bad_wire);
+        assert_eq!(
+            decode_lan_arp_summary(&bad_wire),
+            Err(Status::INVALID_ARGUMENT)
+        );
+
+        // Bad version.
+        let mut bad_wire = wire;
+        bad_wire[4] = 2;
+        resign_crc(&mut bad_wire);
+        assert_eq!(
+            decode_lan_arp_summary(&bad_wire),
+            Err(Status::INVALID_ARGUMENT)
+        );
+
+        // Unknown flag bits (bits 3..=7).
+        for bit in 3..8 {
+            let mut bad_wire = wire;
+            bad_wire[5] |= 1 << bit;
+            resign_crc(&mut bad_wire);
+            assert_eq!(
+                decode_lan_arp_summary(&bad_wire),
+                Err(Status::INVALID_ARGUMENT)
+            );
+        }
+
+        // Non-zero reserved bytes [6..8] and [30..32].
+        for reserved_idx in [6usize, 7, 30, 31] {
+            let mut bad_wire = wire;
+            bad_wire[reserved_idx] = 0x01;
+            resign_crc(&mut bad_wire);
+            assert_eq!(
+                decode_lan_arp_summary(&bad_wire),
+                Err(Status::INVALID_ARGUMENT)
+            );
+        }
+
+        // Incoherent counts/flags with valid CRC.
+        let mut bad_wire = wire;
+        bad_wire[14..16].copy_from_slice(&3u16.to_le_bytes()); // stale > active
+        resign_crc(&mut bad_wire);
+        assert_eq!(
+            decode_lan_arp_summary(&bad_wire),
+            Err(Status::INVALID_ARGUMENT)
+        );
+
+        let mut bad_wire = wire;
+        bad_wire[5] = LAN_ARP_SUMMARY_FLAG_HAS_LATEST; // has_latest without cache_enabled
+        resign_crc(&mut bad_wire);
+        assert_eq!(
+            decode_lan_arp_summary(&bad_wire),
+            Err(Status::INVALID_ARGUMENT)
+        );
+
+        let mut bad_wire = wire;
+        bad_wire[5] = LAN_ARP_SUMMARY_FLAG_CACHE_ENABLED | LAN_ARP_SUMMARY_FLAG_LATEST_GRATUITOUS; // gratuitous without has_latest
+        resign_crc(&mut bad_wire);
+        assert_eq!(
+            decode_lan_arp_summary(&bad_wire),
+            Err(Status::INVALID_ARGUMENT)
+        );
+
+        let mut bad_wire = wire;
+        bad_wire[5] = LAN_ARP_SUMMARY_FLAG_CACHE_ENABLED; // !has_latest with populated latest_*
+        resign_crc(&mut bad_wire);
+        assert_eq!(
+            decode_lan_arp_summary(&bad_wire),
+            Err(Status::INVALID_ARGUMENT)
+        );
+
+        // CRC-32C mismatch.
+        let mut bad_wire = wire;
+        bad_wire[47] ^= 0x01;
+        assert_eq!(
+            decode_lan_arp_summary(&bad_wire),
+            Err(Status::INVALID_ARGUMENT)
+        );
+    }
+
+    #[test]
+    fn udp_diag_arps_unicast_broadcast_fallback_and_all_commands() {
+        let mut resp = UdpDiagResponder::with_default_port();
+        let snap = sample_health();
+
+        let explicit_arp = LanArpSummarySnapshot {
+            cache_enabled: true,
+            now_ms: 55_555,
+            active_neighbors: 3,
+            stale_neighbors: 1,
+            expired_neighbors: 1,
+            capacity: 16,
+            has_latest: true,
+            latest_is_gratuitous: true,
+            latest_ipv4: PEER_IP,
+            latest_mac: PEER_MAC,
+            latest_age_ms: 420,
+            latest_remaining_ttl_ms: 299_580,
+            default_ttl_ms: 300_000,
+        };
+
+        let mut req = [0u8; 128];
+        let mut out = [0u8; 256];
+
+        // 1. Unicast ARPS with explicit UdpDiagContext -> ArpsReply(90).
+        let unicast_len = build_req(
+            PEER_MAC,
+            LOCAL_MAC,
+            PEER_IP,
+            LOCAL_IP,
+            48_201,
+            DEFAULT_UDP_DIAG_PORT,
+            &UDP_DIAG_CMD_ARPS,
+            &mut req,
+        );
+        assert!(resp.is_candidate_frame(&req[..unicast_len]));
+        let ctx_explicit = UdpDiagContext::new(&snap).with_arp(&explicit_arp);
+        let ev = resp
+            .handle_ethernet_frame_with_diag_context(
+                &req[..unicast_len],
+                LOCAL_MAC,
+                LOCAL_IP,
+                55_555,
+                &ctx_explicit,
+                &mut out,
+            )
+            .unwrap();
+        assert_eq!(ev, UdpDiagRxEvent::ArpsReply(UDP_DIAG_ARPS_REPLY_FRAME_LEN));
+        let parsed = parse_eth_ipv4_udp(&out[..UDP_DIAG_ARPS_REPLY_FRAME_LEN]).unwrap();
+        assert_eq!(parsed.eth.src_mac, LOCAL_MAC);
+        assert_eq!(parsed.eth.dst_mac, PEER_MAC);
+        assert_eq!(parsed.ipv4.src_ip, LOCAL_IP);
+        assert_eq!(parsed.ipv4.dst_ip, PEER_IP);
+        assert_eq!(parsed.ipv4.identification, 0);
+        assert_eq!(parsed.udp.src_port, DEFAULT_UDP_DIAG_PORT);
+        assert_eq!(parsed.udp.dst_port, 48_201);
+        assert_eq!(parsed.payload.len(), LAN_ARP_SUMMARY_WIRE_LEN);
+        assert_eq!(&parsed.payload[..4], &LAN_ARP_SUMMARY_MAGIC);
+        assert_eq!(
+            decode_lan_arp_summary(parsed.payload).unwrap(),
+            explicit_arp
+        );
+
+        // 2. Broadcast ARPS with arp = None -> coherent fallback from health.
+        let bcast_len = build_req(
+            PEER_MAC,
+            MacAddr::BROADCAST,
+            PEER_IP,
+            Ipv4Addr::BROADCAST,
+            48_202,
+            DEFAULT_UDP_DIAG_PORT,
+            &UDP_DIAG_CMD_ARPS,
+            &mut req,
+        );
+        let ctx_fallback = UdpDiagContext::new(&snap);
+        let ev = resp
+            .handle_ethernet_frame_with_diag_context(
+                &req[..bcast_len],
+                LOCAL_MAC,
+                LOCAL_IP,
+                66_666,
+                &ctx_fallback,
+                &mut out,
+            )
+            .unwrap();
+        assert_eq!(ev, UdpDiagRxEvent::ArpsReply(UDP_DIAG_ARPS_REPLY_FRAME_LEN));
+        let parsed_fb = parse_eth_ipv4_udp(&out[..UDP_DIAG_ARPS_REPLY_FRAME_LEN]).unwrap();
+        assert_eq!(parsed_fb.eth.dst_mac, PEER_MAC);
+        assert_eq!(parsed_fb.ipv4.dst_ip, PEER_IP);
+        assert_eq!(parsed_fb.ipv4.identification, 1);
+        let decoded_fb = decode_lan_arp_summary(parsed_fb.payload).unwrap();
+        assert!(decoded_fb.cache_enabled);
+        assert!(!decoded_fb.has_latest);
+        assert!(!decoded_fb.latest_is_gratuitous);
+        assert_eq!(decoded_fb.now_ms, 66_666);
+        assert_eq!(decoded_fb.active_neighbors, snap.arp_neighbors);
+        assert_eq!(decoded_fb.stale_neighbors, 0);
+        assert_eq!(decoded_fb.expired_neighbors, 0);
+
+        // 3. Fallback via backwards-compatible handle_ethernet_frame when ARP subsystem is off.
+        let mut no_arp_snap = snap;
+        no_arp_snap.active_subsystems &= !LAN_SUBSYSTEM_ARP;
+        let ev_compat = resp
+            .handle_ethernet_frame(
+                &req[..unicast_len],
+                LOCAL_MAC,
+                LOCAL_IP,
+                &no_arp_snap,
+                &mut out,
+            )
+            .unwrap();
+        assert_eq!(
+            ev_compat,
+            UdpDiagRxEvent::ArpsReply(UDP_DIAG_ARPS_REPLY_FRAME_LEN)
+        );
+        let parsed_off = parse_eth_ipv4_udp(&out[..UDP_DIAG_ARPS_REPLY_FRAME_LEN]).unwrap();
+        let decoded_off = decode_lan_arp_summary(parsed_off.payload).unwrap();
+        assert!(!decoded_off.cache_enabled);
+        assert!(!decoded_off.has_latest);
+        assert_eq!(decoded_off.active_neighbors, 0);
+        assert_eq!(decoded_off.now_ms, no_arp_snap.captured_ms as u32);
+
+        // 4. BUFFER_TOO_SMALL increments buffer_too_small without advancing arps_replies_sent.
+        let mut small = [0u8; UDP_DIAG_ARPS_REPLY_FRAME_LEN - 1];
+        assert_eq!(
+            resp.handle_ethernet_frame_with_diag_context(
+                &req[..unicast_len],
+                LOCAL_MAC,
+                LOCAL_IP,
+                77_000,
+                &ctx_explicit,
+                &mut small,
+            ),
+            Err(Status::BUFFER_TOO_SMALL)
+        );
+        assert_eq!(resp.stats().arps_replies_sent, 3);
+        assert_eq!(resp.stats().buffer_too_small, 1);
+
+        // 5. All 8 commands through UdpDiagContext builders verify stats and ip_id.
+        let fleet = LanHealthFleetSummary::zero();
+        let counters = LanStackCountersSnapshot::zero();
+        let lldp = LanLldpSummarySnapshot::zero();
+        let time_sync = LanTimeSyncSummarySnapshot::zero();
+        let mdns = LanMdnsSummarySnapshot::zero();
+        let ctx_all = UdpDiagContext::new(&snap)
+            .with_fleet(&fleet)
+            .with_counters(&counters)
+            .with_lldp(&lldp)
+            .with_time_sync(&time_sync)
+            .with_mdns(&mdns)
+            .with_arp(&explicit_arp);
+        for (port_off, cmd, expected_ev) in [
+            (
+                30u16,
+                UDP_DIAG_CMD_PING,
+                UdpDiagRxEvent::PingReply(UDP_DIAG_PING_REPLY_FRAME_LEN),
+            ),
+            (
+                31u16,
+                UDP_DIAG_CMD_HEALTH,
+                UdpDiagRxEvent::HealthReply(UDP_DIAG_HEALTH_REPLY_FRAME_LEN),
+            ),
+            (
+                32u16,
+                UDP_DIAG_CMD_PEER,
+                UdpDiagRxEvent::PeerReply(UDP_DIAG_PEER_REPLY_FRAME_LEN),
+            ),
+            (
+                33u16,
+                UDP_DIAG_CMD_STAT,
+                UdpDiagRxEvent::StatReply(UDP_DIAG_STAT_REPLY_FRAME_LEN),
+            ),
+            (
+                34u16,
+                UDP_DIAG_CMD_LLDP,
+                UdpDiagRxEvent::LldpReply(UDP_DIAG_LLDP_REPLY_FRAME_LEN),
+            ),
+            (
+                35u16,
+                UDP_DIAG_CMD_TIME,
+                UdpDiagRxEvent::TimeReply(UDP_DIAG_TIME_REPLY_FRAME_LEN),
+            ),
+            (
+                36u16,
+                UDP_DIAG_CMD_MDNS,
+                UdpDiagRxEvent::MdnsReply(UDP_DIAG_MDNS_REPLY_FRAME_LEN),
+            ),
+            (
+                37u16,
+                UDP_DIAG_CMD_ARPS,
+                UdpDiagRxEvent::ArpsReply(UDP_DIAG_ARPS_REPLY_FRAME_LEN),
+            ),
+        ] {
+            let len = build_req(
+                PEER_MAC,
+                LOCAL_MAC,
+                PEER_IP,
+                LOCAL_IP,
+                48_200 + port_off,
+                DEFAULT_UDP_DIAG_PORT,
+                &cmd,
+                &mut req,
+            );
+            assert_eq!(
+                resp.handle_ethernet_frame_with_diag_context(
+                    &req[..len],
+                    LOCAL_MAC,
+                    LOCAL_IP,
+                    77_100,
+                    &ctx_all,
+                    &mut out,
+                ),
+                Ok(expected_ev)
+            );
+        }
+        let parsed_last = parse_eth_ipv4_udp(&out[..UDP_DIAG_ARPS_REPLY_FRAME_LEN]).unwrap();
+        assert_eq!(parsed_last.ipv4.identification, 10);
+        assert_eq!(resp.stats().ping_replies_sent, 1);
+        assert_eq!(resp.stats().health_replies_sent, 1);
+        assert_eq!(resp.stats().peer_replies_sent, 1);
+        assert_eq!(resp.stats().stat_replies_sent, 1);
+        assert_eq!(resp.stats().lldp_replies_sent, 1);
+        assert_eq!(resp.stats().time_replies_sent, 1);
+        assert_eq!(resp.stats().mdns_replies_sent, 1);
+        assert_eq!(resp.stats().arps_replies_sent, 4);
+        assert_eq!(resp.stats().total_replies_sent(), 11);
     }
 }

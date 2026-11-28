@@ -40,8 +40,9 @@ use crate::responder::ResponderAction;
 use crate::sntp_client::SntpClockSample;
 use crate::udp_beacon::{BeaconRxStats, BeaconTxStats, UdpBroadcastBeacon, UdpBroadcastBeaconRx};
 use crate::udp_diag::{
-    LanLldpSummarySnapshot, LanMdnsSummarySnapshot, LanStackCountersSnapshot,
-    LanTimeSyncSummarySnapshot, UdpDiagContext, UdpDiagResponder, UdpDiagRxEvent, UdpDiagStats,
+    LanArpSummarySnapshot, LanLldpSummarySnapshot, LanMdnsSummarySnapshot,
+    LanStackCountersSnapshot, LanTimeSyncSummarySnapshot, UdpDiagContext, UdpDiagResponder,
+    UdpDiagRxEvent, UdpDiagStats,
 };
 use crate::wol::{ETHERTYPE_WOL, WolDetector, WolStats, WolTransport};
 use crate::{Ipv4Addr, LinkTransport, MacAddr, NetLinkSnapshot};
@@ -739,12 +740,14 @@ impl<'a, const MAX_PEERS: usize, const MAX_ARP: usize> LanServiceStack<'a, MAX_P
             let lldp_sum = self.lldp_summary_snapshot(now_ms);
             let time_sync = self.time_sync_summary_snapshot(now_ms);
             let mdns_sum = self.mdns_summary_snapshot(now_ms);
+            let arp_sum = self.arp_summary_snapshot(now_ms);
             let local_mac = self.auto_ip.mac();
             let mut ctx = UdpDiagContext::new(&health)
                 .with_counters(&counters)
                 .with_lldp(&lldp_sum)
                 .with_time_sync(&time_sync)
-                .with_mdns(&mdns_sum);
+                .with_mdns(&mdns_sum)
+                .with_arp(&arp_sum);
             if let Some(f) = fleet.as_ref() {
                 ctx = ctx.with_fleet(f);
             }
@@ -764,7 +767,8 @@ impl<'a, const MAX_PEERS: usize, const MAX_ARP: usize> LanServiceStack<'a, MAX_P
                         | UdpDiagRxEvent::StatReply(len)
                         | UdpDiagRxEvent::LldpReply(len)
                         | UdpDiagRxEvent::TimeReply(len)
-                        | UdpDiagRxEvent::MdnsReply(len),
+                        | UdpDiagRxEvent::MdnsReply(len)
+                        | UdpDiagRxEvent::ArpsReply(len),
                     ) => {
                         return LanStackAction::SendFrame(len);
                     }
@@ -1298,6 +1302,12 @@ impl<'a, const MAX_PEERS: usize, const MAX_ARP: usize> LanServiceStack<'a, MAX_P
     /// `now_ms`.
     pub fn mdns_summary_snapshot(&self, now_ms: u64) -> LanMdnsSummarySnapshot {
         LanMdnsSummarySnapshot::from_cache(self.discovery.peers(), now_ms)
+    }
+
+    /// Captures a deterministic [`LanArpSummarySnapshot`] from the embedded ARP neighbor cache at
+    /// `now_ms`.
+    pub fn arp_summary_snapshot(&self, now_ms: u64) -> LanArpSummarySnapshot {
+        LanArpSummarySnapshot::from_cache(&self.arp_cache, now_ms as u32)
     }
 
     /// Captures [`Self::health_snapshot`] at `now_ms`, encodes the 64-byte `"NLH1"` health beacon
@@ -6281,5 +6291,165 @@ mod tests {
         assert_eq!(down_snap.active_peers, 0);
         assert_eq!(down_snap.stale_peers, 0);
         assert_eq!(down_snap.expired_peers, 0);
+    }
+
+    #[test]
+    fn lan_service_stack_udp_diag_arps_and_acl_gate() {
+        use crate::frame::{UdpFrameParams, build_eth_arp_frame, build_eth_ipv4_udp};
+        use crate::link_local::{ArpOpcode, ArpPacket};
+        use crate::udp_diag::{
+            DEFAULT_UDP_DIAG_PORT, LAN_ARP_SUMMARY_MAGIC, LAN_ARP_SUMMARY_WIRE_LEN,
+            UDP_DIAG_ARPS_REPLY_FRAME_LEN, UDP_DIAG_CMD_ARPS, decode_lan_arp_summary,
+        };
+
+        let svc = MdnsServiceConfig::new("node-diag-arps", "_http._tcp", 80, Ipv4Addr::UNSPECIFIED)
+            .with_ttl(60);
+        let mut stack: LanServiceStack<'_, 4, 8> = LanServiceStack::new(DEV_MAC, svc)
+            .with_arp_ttl_ms(10_000)
+            .with_udp_diag(UdpDiagResponder::with_default_port());
+
+        let server_cfg = server_offer_cfg(3_600);
+        let mut tx_buf = [0u8; 512];
+        let mut rx_buf = [0u8; 512];
+
+        let disc_len = stack.on_link_change(true, 1_000, &mut tx_buf).unwrap();
+        complete_dhcp_handshake(&mut stack, &server_cfg, 1_020, &tx_buf[..disc_len]);
+
+        // 1. Query ARPS before any ARP frames are learned -> empty ARP summary.
+        let arps_req_params = UdpFrameParams::new(
+            PEER_MAC,
+            DEV_MAC,
+            PEER_IP,
+            OFFERED_IP,
+            49_701,
+            DEFAULT_UDP_DIAG_PORT,
+        );
+        let req_len =
+            build_eth_ipv4_udp(&arps_req_params, &UDP_DIAG_CMD_ARPS, &mut rx_buf).unwrap();
+        assert_eq!(
+            stack.handle_ethernet_frame(&rx_buf[..req_len], 1_100, 0, &mut tx_buf),
+            LanStackAction::SendFrame(UDP_DIAG_ARPS_REPLY_FRAME_LEN)
+        );
+        let parsed = parse_eth_ipv4_udp(&tx_buf[..UDP_DIAG_ARPS_REPLY_FRAME_LEN]).unwrap();
+        assert_eq!(parsed.payload.len(), LAN_ARP_SUMMARY_WIRE_LEN);
+        assert_eq!(&parsed.payload[..4], &LAN_ARP_SUMMARY_MAGIC);
+        let decoded = decode_lan_arp_summary(parsed.payload).unwrap();
+        assert_eq!(decoded, stack.arp_summary_snapshot(1_100));
+        assert!(decoded.cache_enabled);
+        assert!(!decoded.has_latest);
+        assert!(!decoded.latest_is_gratuitous);
+        assert_eq!(decoded.active_neighbors, 0);
+        assert_eq!(decoded.stale_neighbors, 0);
+        assert_eq!(decoded.expired_neighbors, 0);
+        assert_eq!(decoded.capacity, 8);
+        assert_eq!(decoded.default_ttl_ms, 10_000);
+
+        // 2. Learn three neighbors (one expired, one stale, one fresh gratuitous) at t=12_500.
+        let mac_a = MacAddr::new([0x02, 0x10, 0x20, 0x30, 0x40, 0x01]);
+        let ip_a = Ipv4Addr::new(192, 168, 50, 111);
+        let mac_b = MacAddr::new([0x02, 0x10, 0x20, 0x30, 0x40, 0x02]);
+        let ip_b = Ipv4Addr::new(192, 168, 50, 112);
+        let mac_c = MacAddr::new([0x02, 0x10, 0x20, 0x30, 0x40, 0x03]);
+        let ip_c = Ipv4Addr::new(192, 168, 50, 113);
+
+        // Neighbor A at t=2_000 (ttl=10_000) -> expired at t=12_500.
+        let arp_a = ArpPacket {
+            opcode: ArpOpcode::Request,
+            sender_mac: mac_a,
+            sender_ip: ip_a,
+            target_mac: MacAddr::ZERO,
+            target_ip: Ipv4Addr::new(192, 168, 50, 250),
+        };
+        let len_a = build_eth_arp_frame(mac_a, MacAddr::BROADCAST, &arp_a, &mut rx_buf).unwrap();
+        assert_eq!(
+            stack.handle_ethernet_frame(&rx_buf[..len_a], 2_000, 0, &mut tx_buf),
+            LanStackAction::None
+        );
+
+        // Neighbor B at t=4_500 (ttl=10_000) -> stale at t=12_500 (rem=2_000 <= 2_500).
+        let arp_b = ArpPacket {
+            opcode: ArpOpcode::Request,
+            sender_mac: mac_b,
+            sender_ip: ip_b,
+            target_mac: MacAddr::ZERO,
+            target_ip: Ipv4Addr::new(192, 168, 50, 250),
+        };
+        let len_b = build_eth_arp_frame(mac_b, MacAddr::BROADCAST, &arp_b, &mut rx_buf).unwrap();
+        assert_eq!(
+            stack.handle_ethernet_frame(&rx_buf[..len_b], 4_500, 0, &mut tx_buf),
+            LanStackAction::None
+        );
+
+        // Neighbor C at t=11_500 (gratuitous ARP, ttl=10_000) -> latest active & fresh at t=12_500.
+        let arp_c = ArpPacket::announce(mac_c, ip_c);
+        let len_c = build_eth_arp_frame(mac_c, MacAddr::BROADCAST, &arp_c, &mut rx_buf).unwrap();
+        assert_eq!(
+            stack.handle_ethernet_frame(&rx_buf[..len_c], 11_500, 0, &mut tx_buf),
+            LanStackAction::None
+        );
+
+        // 3. Query ARPS at t=12_500 -> 2 active, 1 stale, 1 expired, latest = neighbor C (garp).
+        let req_len =
+            build_eth_ipv4_udp(&arps_req_params, &UDP_DIAG_CMD_ARPS, &mut rx_buf).unwrap();
+        assert_eq!(
+            stack.handle_ethernet_frame(&rx_buf[..req_len], 12_500, 0, &mut tx_buf),
+            LanStackAction::SendFrame(UDP_DIAG_ARPS_REPLY_FRAME_LEN)
+        );
+        let parsed_live = parse_eth_ipv4_udp(&tx_buf[..UDP_DIAG_ARPS_REPLY_FRAME_LEN]).unwrap();
+        let decoded_live = decode_lan_arp_summary(parsed_live.payload).unwrap();
+        assert_eq!(decoded_live, stack.arp_summary_snapshot(12_500));
+        assert!(decoded_live.cache_enabled);
+        assert!(decoded_live.has_latest);
+        assert!(decoded_live.latest_is_gratuitous);
+        assert_eq!(decoded_live.now_ms, 12_500);
+        assert_eq!(decoded_live.active_neighbors, 2);
+        assert_eq!(decoded_live.stale_neighbors, 1);
+        assert_eq!(decoded_live.expired_neighbors, 1);
+        assert_eq!(decoded_live.capacity, 8);
+        assert_eq!(decoded_live.latest_ipv4, ip_c);
+        assert_eq!(decoded_live.latest_mac, mac_c);
+        assert_eq!(decoded_live.latest_age_ms, 1_000);
+        assert_eq!(decoded_live.latest_remaining_ttl_ms, 9_000);
+        assert_eq!(decoded_live.default_ttl_ms, 10_000);
+
+        // 4. Fail-closed ACL blocks external ARPS probes while allowing LAN ARPS probes.
+        let mut acl = NetAclFilter::lan_only();
+        acl.allow_udp_port(DEFAULT_UDP_DIAG_PORT).unwrap();
+        stack.set_acl(Some(acl));
+
+        let ext_params = UdpFrameParams::new(
+            PEER_MAC,
+            DEV_MAC,
+            Ipv4Addr::new(198, 51, 100, 42),
+            OFFERED_IP,
+            49_702,
+            DEFAULT_UDP_DIAG_PORT,
+        );
+        let ext_len = build_eth_ipv4_udp(&ext_params, &UDP_DIAG_CMD_ARPS, &mut rx_buf).unwrap();
+        assert_eq!(
+            stack.handle_ethernet_frame(&rx_buf[..ext_len], 12_600, 0, &mut tx_buf),
+            LanStackAction::None
+        );
+        assert_eq!(stack.acl_stats().total_denied(), 1);
+        assert_eq!(stack.udp_diag_stats().arps_replies_sent, 2);
+
+        let lan_len =
+            build_eth_ipv4_udp(&arps_req_params, &UDP_DIAG_CMD_ARPS, &mut rx_buf).unwrap();
+        assert_eq!(
+            stack.handle_ethernet_frame(&rx_buf[..lan_len], 12_700, 0, &mut tx_buf),
+            LanStackAction::SendFrame(UDP_DIAG_ARPS_REPLY_FRAME_LEN)
+        );
+        assert_eq!(stack.udp_diag_stats().arps_replies_sent, 3);
+        assert_eq!(stack.udp_diag_stats().total_replies_sent(), 3);
+
+        // 5. Link down clears ARP neighbors in arp_summary_snapshot.
+        stack.set_link_up(false, 13_000);
+        let down_snap = stack.arp_summary_snapshot(13_000);
+        assert!(down_snap.cache_enabled);
+        assert!(!down_snap.has_latest);
+        assert!(!down_snap.latest_is_gratuitous);
+        assert_eq!(down_snap.active_neighbors, 0);
+        assert_eq!(down_snap.stale_neighbors, 0);
+        assert_eq!(down_snap.expired_neighbors, 0);
     }
 }

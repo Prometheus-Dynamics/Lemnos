@@ -89,6 +89,17 @@ impl ArpNeighborEntry {
         let elapsed = now_ms.wrapping_sub(self.last_seen_ms);
         self.ttl_ms.saturating_sub(elapsed)
     }
+
+    /// Returns the wrap-safe elapsed age in milliseconds since [`Self::last_seen_ms`] at `now_ms`.
+    pub const fn age_ms(&self, now_ms: u32) -> u32 {
+        now_ms.wrapping_sub(self.last_seen_ms)
+    }
+
+    /// Returns `true` when this entry is active and within the final 25% of its TTL window at
+    /// wrap-safe monotonic timestamp `now_ms`.
+    pub const fn is_stale(&self, now_ms: u32) -> bool {
+        !self.is_expired(now_ms) && self.remaining_ttl_ms(now_ms) <= (self.ttl_ms >> 2)
+    }
 }
 
 impl Default for ArpNeighborEntry {
@@ -233,6 +244,47 @@ impl<const MAX_ENTRIES: usize> ArpNeighborCache<MAX_ENTRIES> {
             }
         }
         count
+    }
+
+    /// Counts `(active, stale, expired)` occupied slots at wrap-safe monotonic timestamp `now_ms`.
+    ///
+    /// `stale` is the subset of `active` entries where [`ArpNeighborEntry::is_stale`] is `true`.
+    pub fn count_states(&self, now_ms: u32) -> (usize, usize, usize) {
+        let mut active = 0usize;
+        let mut stale = 0usize;
+        let mut expired = 0usize;
+        for entry in self.slots.iter().flatten() {
+            if entry.is_expired(now_ms) {
+                expired += 1;
+            } else {
+                active += 1;
+                if entry.is_stale(now_ms) {
+                    stale += 1;
+                }
+            }
+        }
+        (active, stale, expired)
+    }
+
+    /// Returns the active (non-expired) entry with the smallest wrap-safe
+    /// [`ArpNeighborEntry::age_ms`] at `now_ms`.
+    ///
+    /// Ties favor the lowest slot index deterministically.
+    pub fn latest_active(&self, now_ms: u32) -> Option<&ArpNeighborEntry> {
+        let mut best: Option<(&ArpNeighborEntry, u32)> = None;
+        for slot in &self.slots {
+            if let Some(entry) = slot.as_ref()
+                && !entry.is_expired(now_ms)
+            {
+                let age = entry.age_ms(now_ms);
+                match best {
+                    None => best = Some((entry, age)),
+                    Some((_, best_age)) if age < best_age => best = Some((entry, age)),
+                    _ => {}
+                }
+            }
+        }
+        best.map(|(entry, _)| entry)
     }
 
     /// Removes every entry from the cache.
@@ -1153,5 +1205,124 @@ mod tests {
         assert_eq!(partial[0], first);
 
         assert_eq!(cache.snapshot(2_000, &mut []), 0);
+    }
+
+    #[test]
+    fn entry_age_and_stale_classification_including_wraparound() {
+        const ENTRY: ArpNeighborEntry = ArpNeighborEntry {
+            ip: IP_A,
+            mac: MAC_A,
+            learned_at_ms: 1_000,
+            last_seen_ms: 1_000,
+            last_used_ms: 1_000,
+            ttl_ms: 1_000,
+            is_gratuitous: false,
+        };
+        const CONST_AGE: u32 = ENTRY.age_ms(1_750);
+        const CONST_STALE: bool = ENTRY.is_stale(1_750);
+        let const_age = CONST_AGE;
+        let const_stale = CONST_STALE;
+        assert_eq!(const_age, 750);
+        assert!(const_stale);
+
+        // Fresh before 75% elapsed (remaining > 250 ms).
+        assert_eq!(ENTRY.age_ms(1_000), 0);
+        assert!(!ENTRY.is_stale(1_000));
+        assert_eq!(ENTRY.age_ms(1_749), 749);
+        assert!(!ENTRY.is_stale(1_749));
+
+        // Stale at final 25% of TTL (remaining <= 250 ms and not expired).
+        assert!(ENTRY.is_stale(1_750));
+        assert!(ENTRY.is_stale(1_999));
+
+        // Expired at elapsed >= ttl_ms is not stale.
+        assert!(ENTRY.is_expired(2_000));
+        assert!(!ENTRY.is_stale(2_000));
+
+        // Zero-TTL entry is expired and never stale.
+        assert!(!ArpNeighborEntry::EMPTY.is_stale(0));
+        assert_eq!(ArpNeighborEntry::EMPTY.age_ms(42), 42);
+
+        // 1 ms TTL entry has ttl_ms >> 2 == 0, so it is never stale while active.
+        let one_ms = ArpNeighborEntry { ttl_ms: 1, ..ENTRY };
+        assert!(!one_ms.is_expired(1_000));
+        assert!(!one_ms.is_stale(1_000));
+        assert!(one_ms.is_expired(1_001));
+        assert!(!one_ms.is_stale(1_001));
+
+        // Wraparound across u32::MAX -> 0.
+        let wrapped = ArpNeighborEntry {
+            ip: IP_B,
+            mac: MAC_B,
+            learned_at_ms: u32::MAX - 99,
+            last_seen_ms: u32::MAX - 99,
+            last_used_ms: u32::MAX - 99,
+            ttl_ms: 200,
+            is_gratuitous: true,
+        };
+        // At now_ms = 49: age = 149, remaining = 51 > 50 -> fresh.
+        assert_eq!(wrapped.age_ms(49), 149);
+        assert!(!wrapped.is_stale(49));
+        // At now_ms = 50: age = 150, remaining = 50 <= 50 -> stale.
+        assert_eq!(wrapped.age_ms(50), 150);
+        assert!(wrapped.is_stale(50));
+        // At now_ms = 100: age = 200 -> expired.
+        assert_eq!(wrapped.age_ms(100), 200);
+        assert!(wrapped.is_expired(100));
+        assert!(!wrapped.is_stale(100));
+    }
+
+    #[test]
+    fn count_states_and_latest_active_selection() {
+        let mut empty_zero: ArpNeighborCache<0> = ArpNeighborCache::new();
+        assert_eq!(empty_zero.count_states(1_000), (0, 0, 0));
+        assert_eq!(empty_zero.latest_active(1_000), None);
+        assert_eq!(
+            empty_zero.upsert(IP_A, MAC_A, 1_000, false),
+            ArpCacheEvent::Ignored
+        );
+
+        let mut cache: ArpNeighborCache<4> = ArpNeighborCache::with_ttl_ms(1_000);
+        assert_eq!(cache.count_states(1_000), (0, 0, 0));
+        assert_eq!(cache.latest_active(1_000), None);
+
+        // Slot 0: IP_A at t=1_000, ttl=1_000 -> stale at t=1_800 (rem=200 <= 250).
+        let _ = cache.upsert_with_ttl(IP_A, MAC_A, 1_000, 1_000, false);
+        // Slot 1: IP_B at t=1_000, ttl=700 -> still active at t=1_600, expired at t=1_800.
+        let _ = cache.upsert_with_ttl(IP_B, MAC_B, 1_000, 700, false);
+        // Slot 2: IP_C at t=1_600, ttl=1_000 -> fresh at t=1_800 (age=200, rem=800).
+        let _ = cache.upsert_with_ttl(IP_C, MAC_C, 1_600, 1_000, true);
+
+        assert_eq!(cache.count_states(1_800), (2, 1, 1));
+        let latest = cache.latest_active(1_800).unwrap();
+        assert_eq!(latest.ip, IP_C);
+        assert_eq!(latest.mac, MAC_C);
+        assert!(latest.is_gratuitous);
+
+        // Insert IP_D at t=1_600 into slot 3 (while IP_B is still live at t=1_600); tie-break
+        // favors lowest slot index (slot 2 = IP_C < slot 3 = IP_D).
+        let _ = cache.upsert_with_ttl(IP_D, MAC_D, 1_600, 1_000, false);
+        assert_eq!(cache.count_states(1_800), (3, 1, 1));
+        assert_eq!(cache.latest_active(1_800).unwrap().ip, IP_C);
+
+        // Insert another entry at the same timestamp into a strictly higher slot to verify lowest
+        // slot wins in both orders.
+        let mut tie_cache: ArpNeighborCache<4> = ArpNeighborCache::with_ttl_ms(10_000);
+        let _ = tie_cache.upsert(IP_A, MAC_A, 5_000, false); // slot 0
+        let _ = tie_cache.upsert(IP_B, MAC_B, 5_000, true); // slot 1
+        assert_eq!(tie_cache.count_states(5_100), (2, 0, 0));
+        assert_eq!(tie_cache.latest_active(5_100).unwrap().ip, IP_A);
+
+        // Wraparound latest_active: u32::MAX - 5 vs 10 at now_ms = 20 -> age 26 vs age 10.
+        let mut wrap_cache: ArpNeighborCache<4> = ArpNeighborCache::with_ttl_ms(100);
+        let _ = wrap_cache.upsert(IP_A, MAC_A, u32::MAX - 5, false);
+        let _ = wrap_cache.upsert(IP_B, MAC_B, 10, true);
+        assert_eq!(wrap_cache.count_states(20), (2, 0, 0));
+        assert_eq!(wrap_cache.latest_active(20).unwrap().ip, IP_B);
+        assert_eq!(wrap_cache.latest_active(20).unwrap().age_ms(20), 10);
+
+        // All expired returns None.
+        assert_eq!(wrap_cache.count_states(500), (0, 0, 2));
+        assert_eq!(wrap_cache.latest_active(500), None);
     }
 }
