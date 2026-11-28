@@ -477,3 +477,70 @@ fn high_fps_audit_720p_960p_and_vga_vts_vblank_margins() {
     assert_eq!(cam.vts(), 484);
     assert_eq!(cam.vblank(), Some(VBLANK_MIN));
 }
+
+#[test]
+fn hd720p_vts_presets_and_budget_capped_exposure_protect_fps() {
+    use lemnos_driver_ov5647::{
+        EXPOSURE_MIN, VBLANK_MIN, VTS_720P_40HZ, VTS_720P_45HZ, VTS_720P_50HZ, VTS_720P_60HZ,
+    };
+
+    let bus = mock_sensor(DEFAULT_ADDRESS);
+    let mut cam = Ov5647::new(bus.clone(), SensorConfig::default()).unwrap();
+    let mut delay = MockDelay::new();
+    assert_eq!(
+        cam.set_budget_capped_exposure_us(10_000, 1_000),
+        Err(Status::INVALID_ARGUMENT)
+    );
+    assert_eq!(cam.frame_period_us(), None);
+    assert_eq!(cam.max_exposure_us(1_000), None);
+
+    cam.configure_mode(Mode::Hd720pRaw8, &mut delay).unwrap();
+    let hd = Mode::Hd720pRaw8.info();
+    assert_eq!(VTS_720P_40HZ, 1_134);
+    assert_eq!(VTS_720P_45HZ, 1_008);
+    assert_eq!(VTS_720P_50HZ, 907);
+    assert_eq!(VTS_720P_60HZ, 756);
+
+    for (vts_preset, expected_fps_x10, guard_us) in [
+        (VTS_720P_40HZ, 400u32, 1_500u32),
+        (VTS_720P_45HZ, 450, 1_000),
+        (VTS_720P_50HZ, 500, 1_000),
+        (VTS_720P_60HZ, 600, 500),
+    ] {
+        cam.set_vts(vts_preset).unwrap();
+        assert_eq!(cam.frame_rate_hz_x10(), Some(expected_fps_x10));
+        let frame_us = cam.frame_period_us().unwrap();
+        let max_exp_us = cam.max_exposure_us(guard_us).unwrap();
+        assert!(max_exp_us <= frame_us - guard_us);
+
+        // Requesting an enormous AE exposure must clamp strictly inside budget and never touch VTS.
+        let capped_lines = cam
+            .set_budget_capped_exposure_us(100_000, guard_us)
+            .unwrap();
+        assert_eq!(cam.vts(), vts_preset);
+        assert!(capped_lines >= EXPOSURE_MIN);
+        assert!(capped_lines <= vts_preset - VBLANK_MIN);
+        assert!(hd.lines_to_exposure_us(capped_lines) <= frame_us - guard_us);
+        assert_eq!(cam.read_exposure_lines().unwrap(), capped_lines);
+
+        // Requesting a short exposure below budget programs the requested exposure cleanly.
+        let short_lines = cam.set_budget_capped_exposure_us(4_000, guard_us).unwrap();
+        assert_eq!(short_lines, hd.exposure_us_to_lines(4_000));
+        assert!(short_lines < capped_lines);
+
+        // Excessive guard larger than frame period safely floors at EXPOSURE_MIN.
+        let min_lines = cam
+            .set_budget_capped_exposure_us(10_000, frame_us + 5_000)
+            .unwrap();
+        assert_eq!(min_lines, EXPOSURE_MIN);
+    }
+
+    // Zero-allocation steady-state proof.
+    bus.set_logging(false);
+    let (_, allocs) = allocations(|| {
+        cam.set_vts(VTS_720P_45HZ).unwrap();
+        cam.set_budget_capped_exposure_us(50_000, 1_000).unwrap();
+        cam.set_budget_capped_exposure_us(5_000, 1_000).unwrap();
+    });
+    assert_eq!(allocs, 0);
+}

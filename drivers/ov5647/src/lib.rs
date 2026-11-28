@@ -46,6 +46,31 @@ pub const GAIN_MAX: u16 = 0x03FF;
 /// Maximum 15-bit vertical total size (`VTS`) register value.
 pub const VTS_MAX: u16 = 0x7FFF;
 
+/// Verified `VTS` preset for `Mode::Hd720pRaw8` / `Mode::Hd720pRaw10` at `40.0 Hz`
+/// (`81.6667 MHz`, `HTS = 1800`, `VTS = 1134 = 0x046E`, `vblank = 414` lines).
+pub const VTS_720P_40HZ: u16 = 1_134;
+/// Verified `VTS` preset for `Mode::Hd720pRaw8` / `Mode::Hd720pRaw10` at `45.0 Hz`
+/// (`81.6667 MHz`, `HTS = 1800`, `VTS = 1008 = 0x03F0`, `vblank = 288` lines).
+pub const VTS_720P_45HZ: u16 = 1_008;
+/// Verified `VTS` preset for `Mode::Hd720pRaw8` / `Mode::Hd720pRaw10` at `50.0 Hz`
+/// (`81.6667 MHz`, `HTS = 1800`, `VTS = 907 = 0x038B`, `vblank = 187` lines).
+pub const VTS_720P_50HZ: u16 = 907;
+/// Verified `VTS` preset for `Mode::Hd720pRaw8` / `Mode::Hd720pRaw10` at `60.0 Hz`
+/// (`81.6667 MHz`, `HTS = 1800`, `VTS = 756 = 0x02F4`, `vblank = 36` lines).
+pub const VTS_720P_60HZ: u16 = 756;
+
+const _: () = {
+    let hd = Mode::Hd720pRaw8.info();
+    assert!(matches!(hd.vts_for_fps_x10(400), Some(VTS_720P_40HZ)));
+    assert!(matches!(hd.vts_for_fps_x10(450), Some(VTS_720P_45HZ)));
+    assert!(matches!(hd.vts_for_fps_x10(500), Some(VTS_720P_50HZ)));
+    assert!(matches!(hd.vts_for_fps_x10(600), Some(VTS_720P_60HZ)));
+    assert!(hd.frame_rate_hz_x10(VTS_720P_40HZ) == 400);
+    assert!(hd.frame_rate_hz_x10(VTS_720P_45HZ) == 450);
+    assert!(hd.frame_rate_hz_x10(VTS_720P_50HZ) == 500);
+    assert!(hd.frame_rate_hz_x10(VTS_720P_60HZ) == 600);
+};
+
 /// Software reset settle time in milliseconds.
 const SW_RESET_WAIT_MS: u32 = 5;
 
@@ -264,6 +289,57 @@ impl ModeInfo {
         } else {
             Some(vts as u16)
         }
+    }
+
+    /// Pure-integer frame period in microseconds for a given vertical total size `vts`.
+    pub const fn frame_period_us(self, vts: u16) -> u32 {
+        self.lines_to_exposure_us(vts)
+    }
+
+    /// Computes whole exposure lines for `desired_us`, strictly capped inside the active `vts`
+    /// frame period minus `vblank_guard_us` and the OV5647 `VTS - 4` hardware margin.
+    ///
+    /// Guarantees the returned line count is in `EXPOSURE_MIN..=max(vts - 4, EXPOSURE_MIN)` and
+    /// never stretches frame duration during auto-exposure updates.
+    pub const fn budget_capped_exposure_lines(
+        self,
+        vts: u16,
+        desired_us: u32,
+        vblank_guard_us: u32,
+    ) -> u16 {
+        let hw_sub = vts.saturating_sub(VBLANK_MIN);
+        let hw_max = if hw_sub < EXPOSURE_MIN {
+            EXPOSURE_MIN
+        } else {
+            hw_sub
+        };
+        let frame_us = self.frame_period_us(vts);
+        let budget_us = frame_us.saturating_sub(vblank_guard_us);
+        let capped_us = if desired_us < budget_us {
+            desired_us
+        } else {
+            budget_us
+        };
+        let mut lines = self.exposure_us_to_lines(capped_us);
+        if lines > hw_max {
+            lines = hw_max;
+        }
+        // Step down at most once if rounding pushed the line duration above `budget_us`.
+        if lines > EXPOSURE_MIN && self.lines_to_exposure_us(lines) > budget_us {
+            lines -= 1;
+        }
+        if lines < EXPOSURE_MIN {
+            EXPOSURE_MIN
+        } else {
+            lines
+        }
+    }
+
+    /// Maximum safe exposure in microseconds that fits within `vts` minus `vblank_guard_us` and
+    /// the hardware `VTS - 4` margin.
+    pub const fn max_exposure_us(self, vts: u16, vblank_guard_us: u32) -> u32 {
+        let lines = self.budget_capped_exposure_lines(vts, u32::MAX, vblank_guard_us);
+        self.lines_to_exposure_us(lines)
     }
 }
 
@@ -637,11 +713,35 @@ impl<I> Ov5647<I> {
         }
     }
 
+    /// Pure-integer active frame period in microseconds, if a mode is configured.
+    pub const fn frame_period_us(&self) -> Option<u32> {
+        match self.mode {
+            Some(mode) => Some(mode.info().frame_period_us(self.vts)),
+            None => None,
+        }
+    }
+
+    /// Maximum safe exposure in microseconds inside the active `vts` frame period minus
+    /// `vblank_guard_us`, if a mode is configured.
+    pub const fn max_exposure_us(&self, vblank_guard_us: u32) -> Option<u32> {
+        match self.mode {
+            Some(mode) => Some(mode.info().max_exposure_us(self.vts, vblank_guard_us)),
+            None => None,
+        }
+    }
+
     fn clamp_exposure_us(&self, exposure_us: u32) -> Result<u16> {
         let mode = self.mode.ok_or(Status::INVALID_ARGUMENT)?;
         let lines = mode.info().exposure_us_to_lines(exposure_us);
         let max_lines = self.vts.saturating_sub(4).max(EXPOSURE_MIN);
         Ok(lines.min(max_lines))
+    }
+
+    fn budget_capped_lines(&self, desired_us: u32, vblank_guard_us: u32) -> Result<u16> {
+        let mode = self.mode.ok_or(Status::INVALID_ARGUMENT)?;
+        Ok(mode
+            .info()
+            .budget_capped_exposure_lines(self.vts, desired_us, vblank_guard_us))
     }
 
     /// The underlying I2C bus.
@@ -778,6 +878,20 @@ impl<I: I2c> Ov5647<I> {
     /// `INVALID_ARGUMENT` if no mode has been configured yet.
     pub fn set_exposure_us(&mut self, exposure_us: u32) -> Result<u16> {
         let lines = self.clamp_exposure_us(exposure_us)?;
+        self.set_exposure(lines)?;
+        Ok(lines)
+    }
+
+    /// Sets exposure in microseconds strictly capped inside the active `vts` frame period minus
+    /// `vblank_guard_us` and the OV5647 `VTS - 4` margin so auto-exposure never slows down
+    /// high-FPS modes. Returns the programmed exposure in whole lines, or `INVALID_ARGUMENT` if
+    /// no mode has been configured yet.
+    pub fn set_budget_capped_exposure_us(
+        &mut self,
+        desired_us: u32,
+        vblank_guard_us: u32,
+    ) -> Result<u16> {
+        let lines = self.budget_capped_lines(desired_us, vblank_guard_us)?;
         self.set_exposure(lines)?;
         Ok(lines)
     }
@@ -1021,6 +1135,17 @@ impl<I: lemnos_hal::asynch::i2c::I2c> Ov5647<I> {
     /// Async twin of [`set_exposure_us`](Self::set_exposure_us).
     pub async fn set_exposure_us_async(&mut self, exposure_us: u32) -> Result<u16> {
         let lines = self.clamp_exposure_us(exposure_us)?;
+        self.set_exposure_async(lines).await?;
+        Ok(lines)
+    }
+
+    /// Async twin of [`set_budget_capped_exposure_us`](Self::set_budget_capped_exposure_us).
+    pub async fn set_budget_capped_exposure_us_async(
+        &mut self,
+        desired_us: u32,
+        vblank_guard_us: u32,
+    ) -> Result<u16> {
+        let lines = self.budget_capped_lines(desired_us, vblank_guard_us)?;
         self.set_exposure_async(lines).await?;
         Ok(lines)
     }
