@@ -164,6 +164,11 @@ fn async_steady_state_allocates_nothing() {
                     .is_ok()
             );
             assert!(
+                cam.set_budget_capped_exposure_us_async(40_000, 1_500)
+                    .await
+                    .is_ok()
+            );
+            assert!(
                 AsyncCameraControl::set_gain_q8_async(&mut cam, 512)
                     .await
                     .is_ok()
@@ -187,4 +192,25 @@ fn async_steady_state_allocates_nothing() {
         });
     });
     assert_eq!(allocs, 0);
+}
+
+#[test]
+fn async_budget_capped_exposure_respects_vblank_guard() {
+    let mut cam = Mt9v034::with_default_address(MockAsyncMt9v034Bus::new(DEFAULT_ADDRESS));
+    let mut delay = MockDelay::new();
+    block_on(async {
+        cam.configure_mode_async(Mode::Wvga752x480, &mut delay)
+            .await
+            .unwrap();
+        assert_eq!(cam.frame_period_us(), 16_697);
+        let max_guarded = cam.max_exposure_us(1_500);
+        assert!(max_guarded <= 15_197);
+
+        let lines = cam
+            .set_budget_capped_exposure_us_async(50_000, 1_500)
+            .await
+            .unwrap();
+        assert_eq!(cam.exposure_lines(), lines);
+        assert_eq!(cam.mode_info().lines_to_exposure_us(lines), max_guarded);
+    });
 }

@@ -39,6 +39,9 @@ pub const FULL_HEIGHT: u16 = 244;
 /// Minimum manual exposure in whole sensor lines (`2` per HM01B0 datasheet).
 pub const MIN_EXPOSURE_LINES: u16 = 2;
 
+/// Hardware exposure margin below vertical total lines (`max_exposure = vts - EXPOSURE_MARGIN`).
+pub const EXPOSURE_MARGIN: u16 = 2;
+
 /// Minimum Q8.8 fixed-point gain (`1.0x` = `256`).
 pub const MIN_GAIN_Q8: u16 = 256;
 
@@ -206,7 +209,7 @@ pub struct ModeInfo {
 }
 
 impl ModeInfo {
-    /// Converts `exposure_us` to whole sensor lines clamped to `[2, vts - 2]`.
+    /// Converts `exposure_us` to whole sensor lines clamped to `[2, vts - EXPOSURE_MARGIN]`.
     pub const fn exposure_us_to_lines(self, exposure_us: u32, vts: u16) -> u16 {
         let clamped_us = if exposure_us > 1_000_000 {
             1_000_000
@@ -215,7 +218,11 @@ impl ModeInfo {
         };
         let num = clamped_us * 10 + (self.line_time_100ns / 2);
         let lines = num / self.line_time_100ns;
-        let max_lines = if vts > 2 { vts - 2 } else { MIN_EXPOSURE_LINES };
+        let max_lines = if vts > EXPOSURE_MARGIN {
+            vts - EXPOSURE_MARGIN
+        } else {
+            MIN_EXPOSURE_LINES
+        };
         if lines < MIN_EXPOSURE_LINES as u32 {
             MIN_EXPOSURE_LINES
         } else if lines > max_lines as u32 {
@@ -229,7 +236,78 @@ impl ModeInfo {
     pub const fn lines_to_exposure_us(self, lines: u16) -> u32 {
         ((lines as u32) * self.line_time_100ns + 5) / 10
     }
+
+    /// Pure-integer frame period in microseconds for a given vertical total size `vts`.
+    pub const fn frame_period_us(self, vts: u16) -> u32 {
+        self.lines_to_exposure_us(vts)
+    }
+
+    /// Computes whole exposure lines for `desired_us`, strictly capped inside the active `vts`
+    /// frame period minus `vblank_guard_us` and the `VTS - EXPOSURE_MARGIN` hardware margin.
+    ///
+    /// Guarantees the returned line count is in `MIN_EXPOSURE_LINES..=max(vts - 2, 2)` and never
+    /// stretches frame duration during auto-exposure updates.
+    pub const fn budget_capped_exposure_lines(
+        self,
+        vts: u16,
+        desired_us: u32,
+        vblank_guard_us: u32,
+    ) -> u16 {
+        let hw_sub = vts.saturating_sub(EXPOSURE_MARGIN);
+        let hw_max = if hw_sub < MIN_EXPOSURE_LINES {
+            MIN_EXPOSURE_LINES
+        } else {
+            hw_sub
+        };
+        let frame_us = self.frame_period_us(vts);
+        let budget_us = frame_us.saturating_sub(vblank_guard_us);
+        let capped_us = if desired_us < budget_us {
+            desired_us
+        } else {
+            budget_us
+        };
+        let mut lines = self.exposure_us_to_lines(capped_us, vts);
+        if lines > hw_max {
+            lines = hw_max;
+        }
+        while lines > MIN_EXPOSURE_LINES && self.lines_to_exposure_us(lines) > budget_us {
+            lines -= 1;
+        }
+        if lines < MIN_EXPOSURE_LINES {
+            MIN_EXPOSURE_LINES
+        } else {
+            lines
+        }
+    }
+
+    /// Maximum safe exposure in microseconds that fits within `vts` minus `vblank_guard_us` and
+    /// the hardware `VTS - EXPOSURE_MARGIN` margin.
+    pub const fn max_exposure_us(self, vts: u16, vblank_guard_us: u32) -> u32 {
+        let lines = self.budget_capped_exposure_lines(vts, u32::MAX, vblank_guard_us);
+        self.lines_to_exposure_us(lines)
+    }
 }
+
+const _: () = {
+    let qqvga = Mode::Qqvga160x120.info();
+    assert!(qqvga.frame_period_us(qqvga.vts_default) == 33_317);
+    assert!(qqvga.budget_capped_exposure_lines(qqvga.vts_default, u32::MAX, 0) == 262);
+    assert!(qqvga.max_exposure_us(qqvga.vts_default, 0) == 33_064);
+    assert!(qqvga.max_exposure_us(qqvga.vts_default, 2_000) <= 31_317);
+    assert!(
+        qqvga.budget_capped_exposure_lines(qqvga.vts_default, 10_000, u32::MAX)
+            == MIN_EXPOSURE_LINES
+    );
+
+    let qvga = Mode::Qvga324x244.info();
+    assert!(qvga.frame_period_us(qvga.vts_default) == 33_331);
+    assert!(qvga.budget_capped_exposure_lines(qvga.vts_default, u32::MAX, 0) == 370);
+    assert!(qvga.max_exposure_us(qvga.vts_default, 0) == 33_152);
+    assert!(qvga.max_exposure_us(qvga.vts_default, 2_000) <= 31_331);
+    assert!(
+        qvga.budget_capped_exposure_lines(qvga.vts_default, 10_000, u32::MAX) == MIN_EXPOSURE_LINES
+    );
+};
 
 impl Mode {
     /// Returns static window and timing descriptors for `self`.
@@ -380,6 +458,22 @@ impl<I> Hm01b0<I> {
         self.streaming
     }
 
+    /// Returns the active frame length in lines (`VTS`).
+    pub const fn vts(&self) -> u16 {
+        self.vts
+    }
+
+    /// Pure-integer active frame period in microseconds for the current mode and `VTS`.
+    pub const fn frame_period_us(&self) -> u32 {
+        self.mode.info().frame_period_us(self.vts)
+    }
+
+    /// Maximum safe exposure in microseconds that fits within the active frame period minus
+    /// `vblank_guard_us` and the hardware `VTS - EXPOSURE_MARGIN` margin.
+    pub const fn max_exposure_us(&self, vblank_guard_us: u32) -> u32 {
+        self.mode.info().max_exposure_us(self.vts, vblank_guard_us)
+    }
+
     /// Releases the underlying I2C bus handle.
     pub fn free(self) -> I {
         self.i2c
@@ -519,6 +613,32 @@ impl<I: I2c> Hm01b0<I> {
     /// Captures exactly one frame (`StreamingNFrames`, `frame_count = 1`) then returns to standby.
     pub fn trigger_one_shot(&mut self) -> Result<()> {
         self.trigger_n_frames(1)
+    }
+
+    /// Sets manual exposure directly in whole sensor lines, clamped to `[2, vts - EXPOSURE_MARGIN]`.
+    pub fn set_exposure_lines(&mut self, lines: u16) -> Result<u16> {
+        let max_lines = self
+            .vts
+            .saturating_sub(EXPOSURE_MARGIN)
+            .max(MIN_EXPOSURE_LINES);
+        let clamped = lines.clamp(MIN_EXPOSURE_LINES, max_lines);
+        self.write_u16_be(reg::INTEGRATION_H, clamped)?;
+        self.commit_group_params()?;
+        Ok(clamped)
+    }
+
+    /// Sets manual exposure in microseconds, strictly capped inside the active frame period minus
+    /// `vblank_guard_us` and the hardware `VTS - EXPOSURE_MARGIN` margin. Returns written lines.
+    pub fn set_budget_capped_exposure_us(
+        &mut self,
+        desired_us: u32,
+        vblank_guard_us: u32,
+    ) -> Result<u16> {
+        let lines =
+            self.mode
+                .info()
+                .budget_capped_exposure_lines(self.vts, desired_us, vblank_guard_us);
+        self.set_exposure_lines(lines)
     }
 
     /// Reads the live 16-bit exposure line count (`0x0202:0x0203`).
@@ -739,6 +859,31 @@ impl<I: lemnos_hal::asynch::i2c::I2c> Hm01b0<I> {
         self.trigger_n_frames_async(1).await
     }
 
+    /// Async twin of [`Hm01b0::set_exposure_lines`].
+    pub async fn set_exposure_lines_async(&mut self, lines: u16) -> Result<u16> {
+        let max_lines = self
+            .vts
+            .saturating_sub(EXPOSURE_MARGIN)
+            .max(MIN_EXPOSURE_LINES);
+        let clamped = lines.clamp(MIN_EXPOSURE_LINES, max_lines);
+        self.write_u16_be_async(reg::INTEGRATION_H, clamped).await?;
+        self.commit_group_params_async().await?;
+        Ok(clamped)
+    }
+
+    /// Async twin of [`Hm01b0::set_budget_capped_exposure_us`].
+    pub async fn set_budget_capped_exposure_us_async(
+        &mut self,
+        desired_us: u32,
+        vblank_guard_us: u32,
+    ) -> Result<u16> {
+        let lines =
+            self.mode
+                .info()
+                .budget_capped_exposure_lines(self.vts, desired_us, vblank_guard_us);
+        self.set_exposure_lines_async(lines).await
+    }
+
     /// Async twin of [`Hm01b0::read_exposure_lines`].
     pub async fn read_exposure_lines_async(&mut self) -> Result<u16> {
         let hi = self.read_reg_async(reg::INTEGRATION_H).await?;
@@ -858,5 +1003,48 @@ impl<I: lemnos_hal::asynch::i2c::I2c> AsyncCameraControl for Hm01b0<I> {
         self.write_reg_async(reg::IMAGE_ORIENTATION, self.orientation_value())
             .await?;
         self.commit_group_params_async().await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frame_period_and_budget_capped_exposure_cover_both_modes() {
+        for mode in [Mode::Qqvga160x120, Mode::Qvga324x244] {
+            let info = mode.info();
+            let vts = info.vts_default;
+            let period_us = info.frame_period_us(vts);
+            assert!((33_200..=33_400).contains(&period_us));
+
+            let lines_0 = info.budget_capped_exposure_lines(vts, u32::MAX, 0);
+            assert_eq!(lines_0, vts - EXPOSURE_MARGIN);
+            assert_eq!(
+                info.max_exposure_us(vts, 0),
+                info.lines_to_exposure_us(lines_0)
+            );
+
+            let guard_us = 2_000;
+            let lines_guarded = info.budget_capped_exposure_lines(vts, 60_000, guard_us);
+            let actual_us = info.lines_to_exposure_us(lines_guarded);
+            assert!(actual_us <= period_us - guard_us);
+            assert_eq!(info.max_exposure_us(vts, guard_us), actual_us);
+
+            // Under-budget request passes through untouched.
+            let small_lines = info.budget_capped_exposure_lines(vts, 8_000, guard_us);
+            assert_eq!(small_lines, info.exposure_us_to_lines(8_000, vts));
+
+            // Guard larger than frame period clamps cleanly to MIN_EXPOSURE_LINES.
+            assert_eq!(
+                info.budget_capped_exposure_lines(vts, 10_000, period_us + 500),
+                MIN_EXPOSURE_LINES
+            );
+            // Degenerate tiny VTS stays safe.
+            assert_eq!(
+                info.budget_capped_exposure_lines(2, 10_000, 0),
+                MIN_EXPOSURE_LINES
+            );
+        }
     }
 }

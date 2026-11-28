@@ -231,6 +231,7 @@ fn steady_state_operations_allocate_nothing() {
     let ((), allocs) = allocations(|| {
         assert!(CameraControl::stream_on(&mut cam).is_ok());
         assert!(CameraControl::set_exposure_us(&mut cam, 3_180).is_ok());
+        assert!(cam.set_budget_capped_exposure_us(40_000, 1_500).is_ok());
         assert!(CameraControl::set_gain_q8(&mut cam, 512).is_ok());
         assert!(CameraControl::set_frame_rate_hz_x10(&mut cam, 300).is_ok());
         assert!(cam.set_trigger_mode(TriggerMode::Snapshot).is_ok());
@@ -238,4 +239,29 @@ fn steady_state_operations_allocate_nothing() {
         assert!(CameraControl::stream_off(&mut cam).is_ok());
     });
     assert_eq!(allocs, 0);
+}
+
+#[test]
+fn budget_capped_exposure_tracks_vblank_and_fps() {
+    let mut cam = Mt9v034::with_default_address(MockMt9v034Bus::new(DEFAULT_ADDRESS));
+    let mut delay = MockDelay::new();
+    cam.configure_mode(Mode::Wvga752x480, &mut delay).unwrap();
+
+    assert_eq!(cam.frame_period_us(), 16_697);
+    let max_guarded = cam.max_exposure_us(1_500);
+    assert!(max_guarded <= 15_197);
+
+    let lines = cam.set_budget_capped_exposure_us(50_000, 1_500).unwrap();
+    assert_eq!(cam.exposure_lines(), lines);
+    assert_eq!(cam.mode_info().lines_to_exposure_us(lines), max_guarded);
+
+    // Dropping to 30 fps expands VTS and frame period (~33_331 us).
+    assert_eq!(cam.set_frame_rate_hz_x10(300), Ok(300));
+    let period_30 = cam.frame_period_us();
+    assert!((33_200..=33_500).contains(&period_30));
+    let lines_30 = cam.set_budget_capped_exposure_us(25_000, 1_500).unwrap();
+    assert_eq!(cam.exposure_lines(), lines_30);
+    let actual_30 = cam.mode_info().lines_to_exposure_us(lines_30);
+    assert!(actual_30 <= period_30 - 1_500);
+    assert!((24_900..=25_100).contains(&actual_30));
 }
