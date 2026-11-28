@@ -9,7 +9,7 @@
 use crate::frame::{
     ETH_IPV4_UDP_HEADER_LEN, ETHERNET_HEADER_LEN, ETHERTYPE_IPV4, EthernetHeader, IP_PROTO_UDP,
     IPV4_MIN_HEADER_LEN, Ipv4Header, UDP_HEADER_LEN, UdpFrameParams, build_eth_arp_frame,
-    build_eth_ipv4_udp, ipv4_udp_checksum, multicast_mac_for_ipv4, parse_udp_ipv4,
+    build_eth_ipv4_udp, encode_eth_ipv4_udp_in_place, multicast_mac_for_ipv4, parse_udp_ipv4,
 };
 use crate::icmp::{IP_PROTO_ICMPV4, handle_icmpv4_echo_request};
 use crate::link_local::{ARP_PACKET_LEN, ArpAction, ArpPacket, ETHERTYPE_ARP, handle_arp_for_ipv4};
@@ -508,54 +508,6 @@ impl<'a> StaticLinkResponder<'a> {
             Err(_) => ResponderAction::Ignored,
         }
     }
-}
-
-/// Encodes Ethernet II, IPv4, and UDP headers in place around a payload already written at
-/// `out[ETH_IPV4_UDP_HEADER_LEN..ETH_IPV4_UDP_HEADER_LEN + payload_len]`.
-fn encode_eth_ipv4_udp_in_place(
-    params: &UdpFrameParams,
-    payload_len: usize,
-    out: &mut [u8],
-) -> Result<usize> {
-    let Some(udp_len) = UDP_HEADER_LEN.checked_add(payload_len) else {
-        return Err(Status::INVALID_ARGUMENT);
-    };
-    if udp_len > (u16::MAX as usize - IPV4_MIN_HEADER_LEN) {
-        return Err(Status::INVALID_ARGUMENT);
-    }
-    let Some(frame_len) = ETH_IPV4_UDP_HEADER_LEN.checked_add(payload_len) else {
-        return Err(Status::INVALID_ARGUMENT);
-    };
-    if out.len() < frame_len {
-        return Err(Status::BUFFER_TOO_SMALL);
-    }
-
-    let eth = EthernetHeader {
-        dst_mac: params.dst_mac,
-        src_mac: params.src_mac,
-        ethertype: ETHERTYPE_IPV4,
-    };
-    eth.encode(&mut out[..ETHERNET_HEADER_LEN])?;
-
-    let ip_end = ETHERNET_HEADER_LEN + IPV4_MIN_HEADER_LEN;
-    let mut ipv4 = Ipv4Header::new(params.src_ip, params.dst_ip, IP_PROTO_UDP, udp_len as u16)?;
-    ipv4.ttl = params.ttl;
-    ipv4.identification = params.identification;
-    ipv4.encode(&mut out[ETHERNET_HEADER_LEN..ip_end])?;
-
-    let udp_len_u16 = udp_len as u16;
-    out[ip_end..ip_end + 2].copy_from_slice(&params.src_port.to_be_bytes());
-    out[ip_end + 2..ip_end + 4].copy_from_slice(&params.dst_port.to_be_bytes());
-    out[ip_end + 4..ip_end + 6].copy_from_slice(&udp_len_u16.to_be_bytes());
-    out[ip_end + 6] = 0;
-    out[ip_end + 7] = 0;
-
-    let csum =
-        ipv4_udp_checksum(params.src_ip, params.dst_ip, &out[ip_end..frame_len]).to_be_bytes();
-    out[ip_end + 6] = csum[0];
-    out[ip_end + 7] = csum[1];
-
-    Ok(frame_len)
 }
 
 #[cfg(test)]

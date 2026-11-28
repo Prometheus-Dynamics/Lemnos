@@ -49,8 +49,10 @@ pub use link_local::{
 };
 pub use mdns::{
     DNS_CLASS_IN, DNS_TYPE_A, DNS_TYPE_ANY, DNS_TYPE_PTR, DNS_TYPE_SRV, DNS_TYPE_TXT,
-    MDNS_CLASS_CACHE_FLUSH, MDNS_CLASS_IN_FLUSH, MDNS_DEFAULT_TTL_SECS, MDNS_HEADER_LEN,
-    MDNS_MULTICAST_IPV4, MDNS_PORT, MdnsServiceConfig, build_mdns_announcement, handle_mdns_query,
+    MDNS_ANNOUNCE_BURST_INTERVALS_MS, MDNS_ANNOUNCE_INITIAL_DELAY_MS, MDNS_CLASS_CACHE_FLUSH,
+    MDNS_CLASS_IN_FLUSH, MDNS_DEFAULT_REFRESH_INTERVAL_MS, MDNS_DEFAULT_TTL_SECS, MDNS_HEADER_LEN,
+    MDNS_MULTICAST_IPV4, MDNS_PORT, MdnsAnnouncePhase, MdnsAnnounceScheduler, MdnsServiceConfig,
+    MdnsTxKind, build_mdns_announcement, build_mdns_goodbye, handle_mdns_query,
 };
 pub use responder::{ResponderAction, StaticLinkResponder};
 pub use sntp::{
@@ -340,6 +342,127 @@ impl NetLinkSnapshot {
     pub fn sync_to_registry<const N: usize>(&self, reg: &mut McuDeviceRegistry<N>) -> Result<()> {
         let entry = reg.get_mut(self.id).ok_or(Status::NOT_FOUND)?;
         self.sync_to_entry(entry)
+    }
+}
+
+/// Saturating link-flap, uptime, and traffic counter telemetry for a network link.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct LinkFlapStats {
+    /// Number of carrier down-to-up transitions recorded.
+    pub up_transitions: u32,
+    /// Number of carrier up-to-down transitions recorded.
+    pub down_transitions: u32,
+    /// Current carrier state (`true` when up).
+    pub link_up: bool,
+    /// Monotonic timestamp in milliseconds of the most recent carrier transition or reset.
+    pub last_change_ms: u64,
+    /// Accumulated uptime in milliseconds across completed up intervals.
+    pub total_uptime_ms: u64,
+    /// Cumulative traffic and error counters associated with the link.
+    pub counters: NetLinkCounters,
+}
+
+impl LinkFlapStats {
+    /// Creates zeroed flap and uptime statistics starting in the link-down state.
+    pub const fn new() -> Self {
+        Self {
+            up_transitions: 0,
+            down_transitions: 0,
+            link_up: false,
+            last_change_ms: 0,
+            total_uptime_ms: 0,
+            counters: NetLinkCounters::zero(),
+        }
+    }
+
+    /// Records a carrier state observation at monotonic timestamp `now_ms`.
+    ///
+    /// Duplicate observations matching [`Self::link_up`] are ignored. A down-to-up transition
+    /// increments [`Self::up_transitions`] and updates [`Self::last_change_ms`]; an up-to-down
+    /// transition adds `now_ms.saturating_sub(self.last_change_ms)` into
+    /// [`Self::total_uptime_ms`], increments [`Self::down_transitions`], and updates
+    /// [`Self::last_change_ms`].
+    pub fn record_state(&mut self, up: bool, now_ms: u64) {
+        if self.link_up == up {
+            return;
+        }
+        if up {
+            self.up_transitions = self.up_transitions.saturating_add(1);
+            self.link_up = true;
+            self.last_change_ms = now_ms;
+        } else {
+            self.total_uptime_ms = self
+                .total_uptime_ms
+                .saturating_add(now_ms.saturating_sub(self.last_change_ms));
+            self.down_transitions = self.down_transitions.saturating_add(1);
+            self.link_up = false;
+            self.last_change_ms = now_ms;
+        }
+    }
+
+    /// Returns total accumulated uptime in milliseconds, including elapsed time in the current up
+    /// interval when [`Self::link_up`] is `true`.
+    pub const fn total_uptime_ms(&self, now_ms: u64) -> u64 {
+        if self.link_up {
+            self.total_uptime_ms
+                .saturating_add(now_ms.saturating_sub(self.last_change_ms))
+        } else {
+            self.total_uptime_ms
+        }
+    }
+
+    /// Returns elapsed uptime in milliseconds for the current up interval, or `0` when down.
+    pub const fn current_uptime_ms(&self, now_ms: u64) -> u64 {
+        if self.link_up {
+            now_ms.saturating_sub(self.last_change_ms)
+        } else {
+            0
+        }
+    }
+
+    /// Returns `up_transitions + down_transitions` using saturating arithmetic.
+    pub const fn flap_count(&self) -> u32 {
+        self.up_transitions.saturating_add(self.down_transitions)
+    }
+
+    /// Records one transmitted frame of `bytes` octets into [`Self::counters`].
+    pub fn record_tx(&mut self, bytes: u32) {
+        self.counters.record_tx(bytes);
+    }
+
+    /// Records one received frame of `bytes` octets into [`Self::counters`].
+    pub fn record_rx(&mut self, bytes: u32) {
+        self.counters.record_rx(bytes);
+    }
+
+    /// Increments the transmit error counter in [`Self::counters`].
+    pub fn record_tx_error(&mut self) {
+        self.counters.record_tx_error();
+    }
+
+    /// Increments the receive error counter in [`Self::counters`].
+    pub fn record_rx_error(&mut self) {
+        self.counters.record_rx_error();
+    }
+
+    /// Copies traffic and error counters from `snapshot` into [`Self::counters`].
+    pub fn sync_counters_from_snapshot(&mut self, snapshot: &NetLinkSnapshot) {
+        self.counters = snapshot.counters;
+    }
+
+    /// Writes [`Self::counters`] into `snapshot.counters`.
+    pub fn apply_counters_to_snapshot(&self, snapshot: &mut NetLinkSnapshot) {
+        snapshot.counters = self.counters;
+    }
+
+    /// Resets transition counts, accumulated uptime, and traffic counters at `now_ms` while
+    /// preserving the current [`Self::link_up`] state and setting `last_change_ms = now_ms`.
+    pub fn reset(&mut self, now_ms: u64) {
+        self.up_transitions = 0;
+        self.down_transitions = 0;
+        self.last_change_ms = now_ms;
+        self.total_uptime_ms = 0;
+        self.counters = NetLinkCounters::zero();
     }
 }
 
@@ -1131,6 +1254,103 @@ mod tests {
         assert_eq!(c.tx_errors, u32::MAX);
         assert_eq!(c.rx_errors, 11);
         assert_eq!(c.total_errors(), u32::MAX);
+    }
+
+    #[test]
+    fn link_flap_stats_transitions_uptime_saturation_and_snapshot_sync() {
+        const INITIAL: LinkFlapStats = LinkFlapStats::new();
+        let mut stats = INITIAL;
+        assert_eq!(stats, LinkFlapStats::default());
+        assert!(!stats.link_up);
+        assert_eq!(stats.up_transitions, 0);
+        assert_eq!(stats.down_transitions, 0);
+        assert_eq!(stats.flap_count(), 0);
+        assert_eq!(stats.current_uptime_ms(500), 0);
+        assert_eq!(stats.total_uptime_ms(500), 0);
+
+        // Duplicate down observation is ignored.
+        stats.record_state(false, 250);
+        assert_eq!(stats, INITIAL);
+
+        // Down -> Up at t = 1_000 ms.
+        stats.record_state(true, 1_000);
+        assert!(stats.link_up);
+        assert_eq!(stats.up_transitions, 1);
+        assert_eq!(stats.down_transitions, 0);
+        assert_eq!(stats.flap_count(), 1);
+        assert_eq!(stats.last_change_ms, 1_000);
+        assert_eq!(stats.current_uptime_ms(1_750), 750);
+        assert_eq!(stats.total_uptime_ms(1_750), 750);
+
+        // Duplicate up observation is ignored and does not disturb last_change_ms.
+        stats.record_state(true, 2_000);
+        assert_eq!(stats.up_transitions, 1);
+        assert_eq!(stats.last_change_ms, 1_000);
+
+        // Backwards timestamp saturates to 0 elapsed.
+        assert_eq!(stats.current_uptime_ms(900), 0);
+        assert_eq!(stats.total_uptime_ms(900), 0);
+
+        // Up -> Down at t = 3_500 ms accumulates 2_500 ms.
+        stats.record_state(false, 3_500);
+        assert!(!stats.link_up);
+        assert_eq!(stats.up_transitions, 1);
+        assert_eq!(stats.down_transitions, 1);
+        assert_eq!(stats.flap_count(), 2);
+        assert_eq!(stats.last_change_ms, 3_500);
+        assert_eq!(stats.total_uptime_ms, 2_500);
+        assert_eq!(stats.current_uptime_ms(5_000), 0);
+        assert_eq!(stats.total_uptime_ms(5_000), 2_500);
+
+        // Second up window at t = 5_000 ms; live total includes previous 2_500 ms.
+        stats.record_state(true, 5_000);
+        assert_eq!(stats.up_transitions, 2);
+        assert_eq!(stats.flap_count(), 3);
+        assert_eq!(stats.current_uptime_ms(6_200), 1_200);
+        assert_eq!(stats.total_uptime_ms(6_200), 3_700);
+
+        // Traffic & error counters and snapshot synchronization.
+        stats.record_tx(1514);
+        stats.record_rx(64);
+        stats.record_tx_error();
+        stats.record_rx_error();
+        assert_eq!(stats.counters.tx_bytes, 1514);
+        assert_eq!(stats.counters.tx_frames, 1);
+        assert_eq!(stats.counters.rx_bytes, 64);
+        assert_eq!(stats.counters.rx_frames, 1);
+        assert_eq!(stats.counters.tx_errors, 1);
+        assert_eq!(stats.counters.rx_errors, 1);
+
+        let mut snap = NetLinkSnapshot::new("eth0", LinkTransport::EthernetRmii);
+        stats.apply_counters_to_snapshot(&mut snap);
+        assert_eq!(snap.counters, stats.counters);
+
+        snap.counters.record_rx(128);
+        stats.sync_counters_from_snapshot(&snap);
+        assert_eq!(stats.counters.rx_bytes, 192);
+        assert_eq!(stats.counters.rx_frames, 2);
+
+        // Reset preserves link_up and anchors last_change_ms at reset time.
+        stats.reset(10_000);
+        assert!(stats.link_up);
+        assert_eq!(stats.up_transitions, 0);
+        assert_eq!(stats.down_transitions, 0);
+        assert_eq!(stats.flap_count(), 0);
+        assert_eq!(stats.last_change_ms, 10_000);
+        assert_eq!(stats.total_uptime_ms, 0);
+        assert_eq!(stats.counters, NetLinkCounters::zero());
+        assert_eq!(stats.current_uptime_ms(10_400), 400);
+        assert_eq!(stats.total_uptime_ms(10_400), 400);
+
+        // Saturation guards for u32 flap counts and u64 uptime.
+        stats.up_transitions = u32::MAX;
+        stats.down_transitions = u32::MAX;
+        assert_eq!(stats.flap_count(), u32::MAX);
+        stats.total_uptime_ms = u64::MAX - 10;
+        assert_eq!(stats.total_uptime_ms(10_100), u64::MAX);
+        stats.record_state(false, 10_100);
+        assert_eq!(stats.down_transitions, u32::MAX);
+        assert_eq!(stats.total_uptime_ms, u64::MAX);
     }
 
     #[test]

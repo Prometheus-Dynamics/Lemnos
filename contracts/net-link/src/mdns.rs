@@ -6,7 +6,10 @@
 //! responses or unsolicited link-up announcements directly into caller-provided buffers with zero
 //! heap allocations and zero `unsafe` code.
 
-use crate::Ipv4Addr;
+use crate::frame::{
+    ETH_IPV4_UDP_HEADER_LEN, UdpFrameParams, encode_eth_ipv4_udp_in_place, multicast_mac_for_ipv4,
+};
+use crate::{Ipv4Addr, MacAddr};
 use lemnos_core::{Result, Status};
 
 /// Standard IPv4 mDNS multicast group (`224.0.0.251`, RFC 6762 §3).
@@ -17,6 +20,32 @@ pub const MDNS_PORT: u16 = 5353;
 
 /// Default resource record TTL in seconds (`120 s`, RFC 6762 §10).
 pub const MDNS_DEFAULT_TTL_SECS: u32 = 120;
+
+/// Initial RFC 6762 §8.3 startup announcement backoff delay in milliseconds (`1_000` ms).
+pub const MDNS_ANNOUNCE_INITIAL_DELAY_MS: u64 = 1_000;
+
+/// Exponential RFC 6762 §8.3 startup announcement intervals in milliseconds (`1 s`, `2 s`, `4 s`)
+/// separating the four startup burst packets before steady refresh.
+pub const MDNS_ANNOUNCE_BURST_INTERVALS_MS: [u64; 3] = [
+    MDNS_ANNOUNCE_INITIAL_DELAY_MS,
+    MDNS_ANNOUNCE_INITIAL_DELAY_MS << 1,
+    MDNS_ANNOUNCE_INITIAL_DELAY_MS << 2,
+];
+
+/// Default periodic mDNS announcement refresh interval in milliseconds (`60_000` ms).
+pub const MDNS_DEFAULT_REFRESH_INTERVAL_MS: u64 = 60_000;
+
+/// Minimum allowed periodic mDNS announcement refresh interval in milliseconds (`5_000` ms).
+const MDNS_MIN_REFRESH_INTERVAL_MS: u64 = 5_000;
+
+/// IPv4 Time-To-Live required for RFC 6762 §11 mDNS frames (`255`).
+const MDNS_IPV4_TTL: u8 = 255;
+
+/// RFC 1112 Ethernet multicast MAC address for `224.0.0.251` (`01:00:5e:00:00:fb`).
+const MDNS_MULTICAST_MAC: MacAddr = match multicast_mac_for_ipv4(MDNS_MULTICAST_IPV4) {
+    Some(mac) => mac,
+    None => MacAddr::ZERO,
+};
 
 /// Fixed DNS/mDNS wire header size in bytes (RFC 1035 §4.1.1).
 pub const MDNS_HEADER_LEN: usize = 12;
@@ -101,13 +130,20 @@ impl<'a> MdnsServiceConfig<'a> {
     ///
     /// Rejects invalid inputs with `Err(Status::INVALID_ARGUMENT)`.
     pub const fn validate(self) -> Result<Self> {
+        if self.ttl_secs == 0 {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+        self.validate_without_ttl()
+    }
+
+    const fn validate_without_ttl(self) -> Result<Self> {
         if !is_valid_host_label(self.hostname.as_bytes()) {
             return Err(Status::INVALID_ARGUMENT);
         }
         if parse_service_type_labels(self.service_type.as_bytes()).is_none() {
             return Err(Status::INVALID_ARGUMENT);
         }
-        if self.port == 0 || self.ipv4.is_unspecified() || self.ttl_secs == 0 {
+        if self.port == 0 || self.ipv4.is_unspecified() {
             return Err(Status::INVALID_ARGUMENT);
         }
         let mut total_txt = 0usize;
@@ -315,6 +351,39 @@ pub fn handle_mdns_query(
     Ok(Some(w.len()))
 }
 
+fn build_mdns_announcement_with_ttl(
+    config: &MdnsServiceConfig<'_>,
+    wire_ttl: u32,
+    out: &mut [u8],
+) -> Result<usize> {
+    config.validate_without_ttl()?;
+    let (svc_label, proto_label) = parse_service_type_labels(config.service_type.as_bytes())
+        .ok_or(Status::INVALID_ARGUMENT)?;
+    let host_bytes = config.hostname.as_bytes();
+
+    let mut w = Writer::new(out);
+    write_header(&mut w, 0, MDNS_RESPONSE_FLAGS, 0, 4, 0, 0)?;
+    write_ptr_record(&mut w, host_bytes, svc_label, proto_label, wire_ttl)?;
+    write_srv_record(
+        &mut w,
+        host_bytes,
+        svc_label,
+        proto_label,
+        config.port,
+        wire_ttl,
+    )?;
+    write_txt_record(
+        &mut w,
+        host_bytes,
+        svc_label,
+        proto_label,
+        config.txt,
+        wire_ttl,
+    )?;
+    write_a_record(&mut w, host_bytes, config.ipv4, wire_ttl)?;
+    Ok(w.len())
+}
+
 /// Builds an unsolicited gratuitous mDNS announcement (`PTR` + `SRV` + `TXT` + `A`) directly into
 /// `out` for transmission to `224.0.0.251:5353` on link-up (RFC 6762 §8.3).
 ///
@@ -322,31 +391,285 @@ pub fn handle_mdns_query(
 /// or `Err(Status::BUFFER_TOO_SMALL)` if `out` cannot hold the packet.
 pub fn build_mdns_announcement(cfg: &MdnsServiceConfig<'_>, out: &mut [u8]) -> Result<usize> {
     cfg.validate()?;
-    let (svc_label, proto_label) =
-        parse_service_type_labels(cfg.service_type.as_bytes()).ok_or(Status::INVALID_ARGUMENT)?;
-    let host_bytes = cfg.hostname.as_bytes();
+    build_mdns_announcement_with_ttl(cfg, cfg.ttl_secs, out)
+}
 
-    let mut w = Writer::new(out);
-    write_header(&mut w, 0, MDNS_RESPONSE_FLAGS, 0, 4, 0, 0)?;
-    write_ptr_record(&mut w, host_bytes, svc_label, proto_label, cfg.ttl_secs)?;
-    write_srv_record(
-        &mut w,
-        host_bytes,
-        svc_label,
-        proto_label,
-        cfg.port,
-        cfg.ttl_secs,
-    )?;
-    write_txt_record(
-        &mut w,
-        host_bytes,
-        svc_label,
-        proto_label,
-        cfg.txt,
-        cfg.ttl_secs,
-    )?;
-    write_a_record(&mut w, host_bytes, cfg.ipv4, cfg.ttl_secs)?;
-    Ok(w.len())
+/// Builds an RFC 6762 §10.1 graceful mDNS goodbye packet (`PTR` + `SRV` + `TXT` + `A` with
+/// `TTL = 0` on every resource record) directly into `out` for transmission to `224.0.0.251:5353`.
+///
+/// Validates `hostname`, `service_type`, `port != 0`, `!ipv4.is_unspecified()`, and `txt` entries,
+/// while permitting any `ttl_secs` value because the wire TTL is always encoded as `0`. Returns
+/// the exact number of bytes written, `Err(Status::INVALID_ARGUMENT)` if `config` is invalid, or
+/// `Err(Status::BUFFER_TOO_SMALL)` if `out` cannot hold the packet.
+pub fn build_mdns_goodbye(config: &MdnsServiceConfig<'_>, out: &mut [u8]) -> Result<usize> {
+    build_mdns_announcement_with_ttl(config, 0, out)
+}
+
+/// Lifecycle phase of [`MdnsAnnounceScheduler`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MdnsAnnouncePhase {
+    /// Link is down or no valid IPv4 address is configured; no goodbye packet is pending.
+    Idle,
+    /// Sending RFC 6762 §8.3 startup announcements spaced by [`MDNS_ANNOUNCE_BURST_INTERVALS_MS`].
+    StartupBurst {
+        /// Number of startup burst announcements already transmitted (`0..=3`).
+        sent: u8,
+    },
+    /// Sending periodic announcements every configured refresh interval.
+    SteadyRefresh,
+    /// One RFC 6762 §10.1 `TTL = 0` goodbye packet is queued for the previously announced IPv4
+    /// address.
+    GoodbyePending,
+}
+
+/// Kind of mDNS multicast Ethernet frame emitted by [`MdnsAnnounceScheduler::poll_tx`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MdnsTxKind {
+    /// Authoritative announcement carrying the configured resource record TTL.
+    Announcement,
+    /// RFC 6762 §10.1 goodbye packet with `TTL = 0` on every resource record.
+    Goodbye,
+}
+
+/// Zero-allocation `#![no_std]` scheduler for unsolicited RFC 6762 §8.3 mDNS startup bursts,
+/// periodic refreshes, and §10.1 `TTL = 0` graceful goodbye frames.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MdnsAnnounceScheduler<'a> {
+    mac: MacAddr,
+    config: MdnsServiceConfig<'a>,
+    phase: MdnsAnnouncePhase,
+    next_action_ms: u64,
+    refresh_interval_ms: u64,
+    announced_ip: Option<Ipv4Addr>,
+    pending_goodbye_ip: Option<Ipv4Addr>,
+    active_ip: Option<Ipv4Addr>,
+    next_ip_id: u16,
+}
+
+impl<'a> MdnsAnnounceScheduler<'a> {
+    /// Creates a new scheduler in [`MdnsAnnouncePhase::Idle`] with
+    /// [`MDNS_DEFAULT_REFRESH_INTERVAL_MS`] and `next_action_ms == u64::MAX`.
+    pub const fn new(mac: MacAddr, config: MdnsServiceConfig<'a>) -> Self {
+        Self {
+            mac,
+            config,
+            phase: MdnsAnnouncePhase::Idle,
+            next_action_ms: u64::MAX,
+            refresh_interval_ms: MDNS_DEFAULT_REFRESH_INTERVAL_MS,
+            announced_ip: None,
+            pending_goodbye_ip: None,
+            active_ip: None,
+            next_ip_id: 1,
+        }
+    }
+
+    /// Configures the steady-state refresh interval in milliseconds (clamped to at least
+    /// `5_000` ms).
+    pub const fn with_refresh_interval_ms(mut self, interval_ms: u64) -> Self {
+        self.refresh_interval_ms = if interval_ms < MDNS_MIN_REFRESH_INTERVAL_MS {
+            MDNS_MIN_REFRESH_INTERVAL_MS
+        } else {
+            interval_ms
+        };
+        self
+    }
+
+    /// Returns the current scheduler lifecycle phase.
+    pub const fn phase(&self) -> MdnsAnnouncePhase {
+        self.phase
+    }
+
+    /// Returns the monotonic timestamp in milliseconds when [`Self::poll_tx`] next expects to emit
+    /// a frame (`u64::MAX` when idle).
+    pub const fn next_action_ms(&self) -> u64 {
+        self.next_action_ms
+    }
+
+    /// Returns the IPv4 address most recently announced on the wire, if any.
+    pub const fn announced_ip(&self) -> Option<Ipv4Addr> {
+        self.announced_ip
+    }
+
+    /// Returns the current mDNS service configuration.
+    pub const fn config(&self) -> &MdnsServiceConfig<'a> {
+        &self.config
+    }
+
+    /// Notifies the scheduler that a valid local IPv4 address is ready at monotonic timestamp
+    /// `now_ms`.
+    ///
+    /// - Passing [`Ipv4Addr::UNSPECIFIED`] delegates to [`Self::on_link_down`].
+    /// - Passing the already-active IPv4 address while announcing, refreshing, or waiting to emit
+    ///   a goodbye for a superseded address is an idempotent no-op.
+    /// - Changing from a previously announced IPv4 address queues one `TTL = 0` goodbye packet for
+    ///   the old address at `now_ms`, immediately followed by a fresh startup burst for `ipv4`.
+    pub fn on_ipv4_ready(&mut self, ipv4: Ipv4Addr, now_ms: u64) {
+        if ipv4.is_unspecified() {
+            self.on_link_down(now_ms);
+            return;
+        }
+        if self.active_ip == Some(ipv4)
+            && matches!(
+                self.phase,
+                MdnsAnnouncePhase::StartupBurst { .. }
+                    | MdnsAnnouncePhase::SteadyRefresh
+                    | MdnsAnnouncePhase::GoodbyePending
+            )
+        {
+            return;
+        }
+
+        self.active_ip = Some(ipv4);
+        self.config.ipv4 = ipv4;
+
+        let goodbye_ip = self
+            .pending_goodbye_ip
+            .or(self.announced_ip)
+            .filter(|&prev| prev != ipv4);
+        if let Some(old_ip) = goodbye_ip {
+            self.pending_goodbye_ip = Some(old_ip);
+            self.phase = MdnsAnnouncePhase::GoodbyePending;
+            self.next_action_ms = now_ms;
+        } else {
+            self.pending_goodbye_ip = None;
+            self.phase = MdnsAnnouncePhase::StartupBurst { sent: 0 };
+            self.next_action_ms = now_ms;
+        }
+    }
+
+    /// Notifies the scheduler that the link went down at monotonic timestamp `now_ms`.
+    ///
+    /// If an IPv4 address was previously announced, queues one RFC 6762 §10.1 `TTL = 0` goodbye
+    /// packet at `now_ms` before transitioning to [`MdnsAnnouncePhase::Idle`].
+    pub fn on_link_down(&mut self, now_ms: u64) {
+        self.active_ip = None;
+        if let Some(old_ip) = self.announced_ip.take() {
+            self.pending_goodbye_ip = Some(old_ip);
+            self.phase = MdnsAnnouncePhase::GoodbyePending;
+            self.next_action_ms = now_ms;
+        } else if self.pending_goodbye_ip.is_some() {
+            self.phase = MdnsAnnouncePhase::GoodbyePending;
+            self.next_action_ms = now_ms;
+        } else {
+            self.phase = MdnsAnnouncePhase::Idle;
+            self.next_action_ms = u64::MAX;
+        }
+    }
+
+    /// Alias for [`Self::on_link_down`] used during graceful service shutdown.
+    pub fn on_shutdown(&mut self, now_ms: u64) {
+        self.on_link_down(now_ms);
+    }
+
+    /// Emits the next due multicast mDNS Ethernet II + IPv4 (TTL `255`, dst `224.0.0.251`) + UDP
+    /// (`5353 -> 5353`) frame into `eth_reply_buf`.
+    ///
+    /// Returns `None` without mutating scheduler state when idle, when `now_ms < next_action_ms`,
+    /// when `eth_reply_buf` is too small, or when the service configuration is invalid.
+    pub fn poll_tx(
+        &mut self,
+        now_ms: u64,
+        eth_reply_buf: &mut [u8],
+    ) -> Option<(MdnsTxKind, usize)> {
+        if now_ms < self.next_action_ms {
+            return None;
+        }
+        if eth_reply_buf.len() <= ETH_IPV4_UDP_HEADER_LEN {
+            return None;
+        }
+
+        match self.phase {
+            MdnsAnnouncePhase::Idle => None,
+            MdnsAnnouncePhase::GoodbyePending => {
+                let old_ip = self.pending_goodbye_ip?;
+                let mut goodbye_cfg = self.config;
+                goodbye_cfg.ipv4 = old_ip;
+                let mdns_len =
+                    build_mdns_goodbye(&goodbye_cfg, &mut eth_reply_buf[ETH_IPV4_UDP_HEADER_LEN..])
+                        .ok()?;
+                let frame_len = self.wrap_mdns_frame(old_ip, mdns_len, eth_reply_buf).ok()?;
+
+                self.advance_ip_id();
+                self.pending_goodbye_ip = None;
+                self.announced_ip = None;
+                if self.active_ip.is_some() {
+                    self.phase = MdnsAnnouncePhase::StartupBurst { sent: 0 };
+                    self.next_action_ms = now_ms;
+                } else {
+                    self.phase = MdnsAnnouncePhase::Idle;
+                    self.next_action_ms = u64::MAX;
+                }
+                Some((MdnsTxKind::Goodbye, frame_len))
+            }
+            MdnsAnnouncePhase::StartupBurst { sent } => {
+                let active_ip = self.active_ip?;
+                let mut ann_cfg = self.config;
+                ann_cfg.ipv4 = active_ip;
+                let mdns_len = build_mdns_announcement(
+                    &ann_cfg,
+                    &mut eth_reply_buf[ETH_IPV4_UDP_HEADER_LEN..],
+                )
+                .ok()?;
+                let frame_len = self
+                    .wrap_mdns_frame(active_ip, mdns_len, eth_reply_buf)
+                    .ok()?;
+
+                self.advance_ip_id();
+                self.announced_ip = Some(active_ip);
+                let idx = sent as usize;
+                if idx < MDNS_ANNOUNCE_BURST_INTERVALS_MS.len() {
+                    self.phase = MdnsAnnouncePhase::StartupBurst {
+                        sent: sent.saturating_add(1),
+                    };
+                    self.next_action_ms =
+                        now_ms.saturating_add(MDNS_ANNOUNCE_BURST_INTERVALS_MS[idx]);
+                } else {
+                    self.phase = MdnsAnnouncePhase::SteadyRefresh;
+                    self.next_action_ms = now_ms.saturating_add(self.refresh_interval_ms);
+                }
+                Some((MdnsTxKind::Announcement, frame_len))
+            }
+            MdnsAnnouncePhase::SteadyRefresh => {
+                let active_ip = self.active_ip?;
+                let mut ann_cfg = self.config;
+                ann_cfg.ipv4 = active_ip;
+                let mdns_len = build_mdns_announcement(
+                    &ann_cfg,
+                    &mut eth_reply_buf[ETH_IPV4_UDP_HEADER_LEN..],
+                )
+                .ok()?;
+                let frame_len = self
+                    .wrap_mdns_frame(active_ip, mdns_len, eth_reply_buf)
+                    .ok()?;
+
+                self.advance_ip_id();
+                self.announced_ip = Some(active_ip);
+                self.next_action_ms = now_ms.saturating_add(self.refresh_interval_ms);
+                Some((MdnsTxKind::Announcement, frame_len))
+            }
+        }
+    }
+
+    fn wrap_mdns_frame(&self, src_ip: Ipv4Addr, mdns_len: usize, out: &mut [u8]) -> Result<usize> {
+        let mut params = UdpFrameParams::new(
+            self.mac,
+            MDNS_MULTICAST_MAC,
+            src_ip,
+            MDNS_MULTICAST_IPV4,
+            MDNS_PORT,
+            MDNS_PORT,
+        );
+        params.ttl = MDNS_IPV4_TTL;
+        params.identification = self.next_ip_id;
+        encode_eth_ipv4_udp_in_place(&params, mdns_len, out)
+    }
+
+    fn advance_ip_id(&mut self) {
+        self.next_ip_id = self.next_ip_id.wrapping_add(1);
+        if self.next_ip_id == 0 {
+            self.next_ip_id = 1;
+        }
+    }
 }
 
 struct ParsedName<'a> {
@@ -712,6 +1035,7 @@ fn write_a_record(w: &mut Writer<'_>, host: &[u8], ipv4: Ipv4Addr, ttl_secs: u32
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::frame::parse_eth_ipv4_udp;
 
     fn build_query(id: u16, labels: &[&[u8]], qtype: u16, qclass: u16, out: &mut [u8]) -> usize {
         let mut w = Writer::new(out);
@@ -1074,5 +1398,362 @@ mod tests {
             build_mdns_announcement(&cfg, &mut small),
             Err(Status::BUFFER_TOO_SMALL)
         );
+    }
+
+    fn verify_announcement_or_goodbye_payload(
+        pkt: &[u8],
+        expected_ttl: u32,
+        expected_ip: Ipv4Addr,
+    ) {
+        assert!(pkt.len() > MDNS_HEADER_LEN);
+        assert_eq!(read_u16(pkt, 0), 0);
+        assert_eq!(read_u16(pkt, 2), MDNS_RESPONSE_FLAGS);
+        assert_eq!(read_u16(pkt, 4), 0);
+        assert_eq!(read_u16(pkt, 6), 4);
+        assert_eq!(read_u16(pkt, 8), 0);
+        assert_eq!(read_u16(pkt, 10), 0);
+
+        let mut off = MDNS_HEADER_LEN;
+        let expected_types = [DNS_TYPE_PTR, DNS_TYPE_SRV, DNS_TYPE_TXT, DNS_TYPE_A];
+        for expected in expected_types {
+            let (_, next) = parse_dns_name(pkt, off).unwrap();
+            assert_eq!(read_u16(pkt, next), expected);
+            assert_eq!(read_u32(pkt, next + 4), expected_ttl);
+            let rdlen = read_u16(pkt, next + 8) as usize;
+            if expected == DNS_TYPE_A {
+                assert_eq!(rdlen, 4);
+                assert_eq!(&pkt[next + 10..next + 14], &expected_ip.octets());
+            }
+            off = next + 10 + rdlen;
+        }
+        assert_eq!(off, pkt.len());
+    }
+
+    #[test]
+    fn builds_goodbye_packet_with_zero_ttl_and_validates_config() {
+        let ip = Ipv4Addr::new(10, 42, 77, 1);
+        let cfg = MdnsServiceConfig::new("node-cafe01", "_http._tcp", 8080, ip)
+            .with_txt(&["path=/", "ver=1"])
+            .with_ttl(120);
+        let mut buf = [0u8; 512];
+        let len = build_mdns_goodbye(&cfg, &mut buf).unwrap();
+        verify_announcement_or_goodbye_payload(&buf[..len], 0, ip);
+
+        // Goodbye permits ttl_secs == 0 because wire TTL is always forced to 0.
+        let zero_ttl_cfg = cfg.with_ttl(0);
+        let mut buf2 = [0u8; 512];
+        let len2 = build_mdns_goodbye(&zero_ttl_cfg, &mut buf2).unwrap();
+        assert_eq!(len2, len);
+        assert_eq!(&buf2[..len2], &buf[..len]);
+
+        // Invalid hostname, service_type, port, ipv4, and txt are rejected.
+        assert_eq!(
+            build_mdns_goodbye(&MdnsServiceConfig::new("", "_http._tcp", 80, ip), &mut buf),
+            Err(Status::INVALID_ARGUMENT)
+        );
+        assert_eq!(
+            build_mdns_goodbye(&MdnsServiceConfig::new("node-1", "_http", 80, ip), &mut buf),
+            Err(Status::INVALID_ARGUMENT)
+        );
+        assert_eq!(
+            build_mdns_goodbye(
+                &MdnsServiceConfig::new("node-1", "_http._tcp", 0, ip),
+                &mut buf
+            ),
+            Err(Status::INVALID_ARGUMENT)
+        );
+        assert_eq!(
+            build_mdns_goodbye(
+                &MdnsServiceConfig::new("node-1", "_http._tcp", 80, Ipv4Addr::UNSPECIFIED),
+                &mut buf
+            ),
+            Err(Status::INVALID_ARGUMENT)
+        );
+        assert_eq!(
+            build_mdns_goodbye(&cfg.with_txt(&[""]), &mut buf),
+            Err(Status::INVALID_ARGUMENT)
+        );
+
+        let mut small = [0u8; 32];
+        assert_eq!(
+            build_mdns_goodbye(&cfg, &mut small),
+            Err(Status::BUFFER_TOO_SMALL)
+        );
+    }
+
+    #[test]
+    fn scheduler_startup_burst_exponential_spacing_and_steady_refresh() {
+        const DEV_MAC: MacAddr = MacAddr::new([0x02, 0x11, 0x22, 0x33, 0x44, 0x55]);
+        const IP: Ipv4Addr = Ipv4Addr::new(10, 42, 7, 1);
+        const CFG: MdnsServiceConfig<'static> =
+            MdnsServiceConfig::new("node-334455", "_http._tcp", 80, Ipv4Addr::UNSPECIFIED)
+                .with_txt(&["path=/"])
+                .with_ttl(120);
+        const SCHED_INIT: MdnsAnnounceScheduler<'static> =
+            MdnsAnnounceScheduler::new(DEV_MAC, CFG).with_refresh_interval_ms(1_000);
+
+        let init_delay = MDNS_ANNOUNCE_INITIAL_DELAY_MS;
+        let intervals = MDNS_ANNOUNCE_BURST_INTERVALS_MS;
+        let default_refresh = MDNS_DEFAULT_REFRESH_INTERVAL_MS;
+        assert_eq!(init_delay, 1_000);
+        assert_eq!(intervals, [1_000, 2_000, 4_000]);
+        assert_eq!(default_refresh, 60_000);
+
+        // Refresh interval below 5_000 ms clamps to 5_000 ms.
+        let mut sched = SCHED_INIT;
+        assert_eq!(sched.phase(), MdnsAnnouncePhase::Idle);
+        assert_eq!(sched.next_action_ms(), u64::MAX);
+        assert_eq!(sched.announced_ip(), None);
+
+        let mut frame = [0u8; 512];
+        assert_eq!(sched.poll_tx(0, &mut frame), None);
+
+        // Link up with IP at t = 10_000 ms.
+        sched.on_ipv4_ready(IP, 10_000);
+        assert_eq!(sched.phase(), MdnsAnnouncePhase::StartupBurst { sent: 0 });
+        assert_eq!(sched.next_action_ms(), 10_000);
+        assert_eq!(sched.config().ipv4, IP);
+
+        // Not due before 10_000 ms.
+        assert_eq!(sched.poll_tx(9_999, &mut frame), None);
+
+        // Send 0 at t = 10_000 -> next due at +1_000 ms (11_000).
+        let (kind, len) = sched.poll_tx(10_000, &mut frame).unwrap();
+        assert_eq!(kind, MdnsTxKind::Announcement);
+        let parsed = parse_eth_ipv4_udp(&frame[..len]).unwrap();
+        assert_eq!(parsed.eth.src_mac, DEV_MAC);
+        assert_eq!(parsed.eth.dst_mac, MDNS_MULTICAST_MAC);
+        assert_eq!(parsed.ipv4.src_ip, IP);
+        assert_eq!(parsed.ipv4.dst_ip, MDNS_MULTICAST_IPV4);
+        assert_eq!(parsed.ipv4.ttl, 255);
+        assert_eq!(parsed.ipv4.identification, 1);
+        assert_eq!(parsed.udp.src_port, MDNS_PORT);
+        assert_eq!(parsed.udp.dst_port, MDNS_PORT);
+        verify_announcement_or_goodbye_payload(parsed.payload, 120, IP);
+        assert_eq!(sched.announced_ip(), Some(IP));
+        assert_eq!(sched.phase(), MdnsAnnouncePhase::StartupBurst { sent: 1 });
+        assert_eq!(sched.next_action_ms(), 11_000);
+
+        // Duplicate on_ipv4_ready with same IP is an idempotent no-op.
+        sched.on_ipv4_ready(IP, 10_500);
+        assert_eq!(sched.phase(), MdnsAnnouncePhase::StartupBurst { sent: 1 });
+        assert_eq!(sched.next_action_ms(), 11_000);
+
+        // Send 1 at t = 11_000 -> next due at +2_000 ms (13_000).
+        assert_eq!(sched.poll_tx(10_999, &mut frame), None);
+        let (kind, len) = sched.poll_tx(11_000, &mut frame).unwrap();
+        assert_eq!(kind, MdnsTxKind::Announcement);
+        assert_eq!(
+            parse_eth_ipv4_udp(&frame[..len])
+                .unwrap()
+                .ipv4
+                .identification,
+            2
+        );
+        assert_eq!(sched.phase(), MdnsAnnouncePhase::StartupBurst { sent: 2 });
+        assert_eq!(sched.next_action_ms(), 13_000);
+
+        // Send 2 at t = 13_000 -> next due at +4_000 ms (17_000).
+        assert_eq!(sched.poll_tx(12_999, &mut frame), None);
+        let (kind, len) = sched.poll_tx(13_000, &mut frame).unwrap();
+        assert_eq!(kind, MdnsTxKind::Announcement);
+        assert_eq!(
+            parse_eth_ipv4_udp(&frame[..len])
+                .unwrap()
+                .ipv4
+                .identification,
+            3
+        );
+        assert_eq!(sched.phase(), MdnsAnnouncePhase::StartupBurst { sent: 3 });
+        assert_eq!(sched.next_action_ms(), 17_000);
+
+        // Send 3 at t = 17_000 finishes burst -> SteadyRefresh at +5_000 ms (clamped).
+        assert_eq!(sched.poll_tx(16_999, &mut frame), None);
+        let (kind, len) = sched.poll_tx(17_000, &mut frame).unwrap();
+        assert_eq!(kind, MdnsTxKind::Announcement);
+        assert_eq!(
+            parse_eth_ipv4_udp(&frame[..len])
+                .unwrap()
+                .ipv4
+                .identification,
+            4
+        );
+        assert_eq!(sched.phase(), MdnsAnnouncePhase::SteadyRefresh);
+        assert_eq!(sched.next_action_ms(), 22_000);
+
+        // Idempotent no-op in SteadyRefresh too.
+        sched.on_ipv4_ready(IP, 20_000);
+        assert_eq!(sched.phase(), MdnsAnnouncePhase::SteadyRefresh);
+        assert_eq!(sched.next_action_ms(), 22_000);
+
+        // Steady refresh emits at t = 22_000 -> next due at 27_000.
+        assert_eq!(sched.poll_tx(21_999, &mut frame), None);
+        let (kind, len) = sched.poll_tx(22_000, &mut frame).unwrap();
+        assert_eq!(kind, MdnsTxKind::Announcement);
+        let parsed = parse_eth_ipv4_udp(&frame[..len]).unwrap();
+        verify_announcement_or_goodbye_payload(parsed.payload, 120, IP);
+        assert_eq!(sched.phase(), MdnsAnnouncePhase::SteadyRefresh);
+        assert_eq!(sched.next_action_ms(), 27_000);
+    }
+
+    #[test]
+    fn scheduler_ip_change_emits_goodbye_then_reannounces_new_ip() {
+        let mac = MacAddr::new([0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE]);
+        let old_ip = Ipv4Addr::new(169, 254, 10, 5);
+        let new_ip = Ipv4Addr::new(192, 168, 1, 42);
+        let cfg = MdnsServiceConfig::new("node-ccddee", "_http._tcp", 80, Ipv4Addr::UNSPECIFIED);
+        let mut sched = MdnsAnnounceScheduler::new(mac, cfg);
+        let mut frame = [0u8; 512];
+
+        sched.on_ipv4_ready(old_ip, 1_000);
+        let (kind, _) = sched.poll_tx(1_000, &mut frame).unwrap();
+        assert_eq!(kind, MdnsTxKind::Announcement);
+        assert_eq!(sched.announced_ip(), Some(old_ip));
+
+        // Switch to new_ip -> queues Goodbye for old_ip first.
+        sched.on_ipv4_ready(new_ip, 1_500);
+        assert_eq!(sched.phase(), MdnsAnnouncePhase::GoodbyePending);
+        assert_eq!(sched.next_action_ms(), 1_500);
+        assert_eq!(sched.config().ipv4, new_ip);
+
+        // First poll emits Goodbye (TTL = 0, src_ip = old_ip, A = old_ip), then immediately
+        // schedules StartupBurst { sent: 0 } for new_ip at 1_500 ms.
+        let (kind, len) = sched.poll_tx(1_500, &mut frame).unwrap();
+        assert_eq!(kind, MdnsTxKind::Goodbye);
+        let parsed_gb = parse_eth_ipv4_udp(&frame[..len]).unwrap();
+        assert_eq!(parsed_gb.eth.src_mac, mac);
+        assert_eq!(parsed_gb.eth.dst_mac, MDNS_MULTICAST_MAC);
+        assert_eq!(parsed_gb.ipv4.src_ip, old_ip);
+        assert_eq!(parsed_gb.ipv4.dst_ip, MDNS_MULTICAST_IPV4);
+        assert_eq!(parsed_gb.ipv4.ttl, 255);
+        verify_announcement_or_goodbye_payload(parsed_gb.payload, 0, old_ip);
+        assert_eq!(sched.announced_ip(), None);
+        assert_eq!(sched.phase(), MdnsAnnouncePhase::StartupBurst { sent: 0 });
+        assert_eq!(sched.next_action_ms(), 1_500);
+
+        // Immediate next poll announces new_ip with non-zero TTL.
+        let (kind, len) = sched.poll_tx(1_500, &mut frame).unwrap();
+        assert_eq!(kind, MdnsTxKind::Announcement);
+        let parsed_ann = parse_eth_ipv4_udp(&frame[..len]).unwrap();
+        assert_eq!(parsed_ann.ipv4.src_ip, new_ip);
+        verify_announcement_or_goodbye_payload(parsed_ann.payload, MDNS_DEFAULT_TTL_SECS, new_ip);
+        assert_eq!(sched.announced_ip(), Some(new_ip));
+        assert_eq!(sched.phase(), MdnsAnnouncePhase::StartupBurst { sent: 1 });
+        assert_eq!(sched.next_action_ms(), 2_500);
+    }
+
+    #[test]
+    fn scheduler_link_down_and_shutdown_emit_goodbye_then_idle() {
+        let mac = MacAddr::new([0x02, 0x01, 0x02, 0x03, 0x04, 0x05]);
+        let ip = Ipv4Addr::new(10, 42, 3, 1);
+        let cfg = MdnsServiceConfig::new("node-030405", "_http._tcp", 80, Ipv4Addr::UNSPECIFIED);
+        let mut sched = MdnsAnnounceScheduler::new(mac, cfg);
+        let mut frame = [0u8; 512];
+
+        // Link down before any announcement goes directly to Idle.
+        sched.on_ipv4_ready(ip, 100);
+        sched.on_link_down(150);
+        assert_eq!(sched.phase(), MdnsAnnouncePhase::Idle);
+        assert_eq!(sched.next_action_ms(), u64::MAX);
+        assert_eq!(sched.poll_tx(150, &mut frame), None);
+
+        // Announce, then trigger on_link_down -> emits Goodbye then Idle.
+        sched.on_ipv4_ready(ip, 500);
+        assert_eq!(
+            sched.poll_tx(500, &mut frame).map(|(k, _)| k),
+            Some(MdnsTxKind::Announcement)
+        );
+        sched.on_link_down(600);
+        assert_eq!(sched.phase(), MdnsAnnouncePhase::GoodbyePending);
+        assert_eq!(sched.next_action_ms(), 600);
+        assert_eq!(sched.announced_ip(), None);
+
+        let (kind, len) = sched.poll_tx(600, &mut frame).unwrap();
+        assert_eq!(kind, MdnsTxKind::Goodbye);
+        let parsed = parse_eth_ipv4_udp(&frame[..len]).unwrap();
+        assert_eq!(parsed.ipv4.src_ip, ip);
+        verify_announcement_or_goodbye_payload(parsed.payload, 0, ip);
+        assert_eq!(sched.phase(), MdnsAnnouncePhase::Idle);
+        assert_eq!(sched.next_action_ms(), u64::MAX);
+        assert_eq!(sched.poll_tx(600, &mut frame), None);
+
+        // on_shutdown and on_ipv4_ready(UNSPECIFIED) behave identically.
+        sched.on_ipv4_ready(ip, 2_000);
+        assert_eq!(
+            sched.poll_tx(2_000, &mut frame).map(|(k, _)| k),
+            Some(MdnsTxKind::Announcement)
+        );
+        sched.on_shutdown(2_100);
+        assert_eq!(sched.phase(), MdnsAnnouncePhase::GoodbyePending);
+        let (kind, len) = sched.poll_tx(2_100, &mut frame).unwrap();
+        assert_eq!(kind, MdnsTxKind::Goodbye);
+        verify_announcement_or_goodbye_payload(
+            parse_eth_ipv4_udp(&frame[..len]).unwrap().payload,
+            0,
+            ip,
+        );
+        assert_eq!(sched.phase(), MdnsAnnouncePhase::Idle);
+
+        sched.on_ipv4_ready(ip, 3_000);
+        assert_eq!(
+            sched.poll_tx(3_000, &mut frame).map(|(k, _)| k),
+            Some(MdnsTxKind::Announcement)
+        );
+        sched.on_ipv4_ready(Ipv4Addr::UNSPECIFIED, 3_100);
+        assert_eq!(sched.phase(), MdnsAnnouncePhase::GoodbyePending);
+        assert_eq!(
+            sched.poll_tx(3_100, &mut frame).map(|(k, _)| k),
+            Some(MdnsTxKind::Goodbye)
+        );
+        assert_eq!(sched.phase(), MdnsAnnouncePhase::Idle);
+    }
+
+    #[test]
+    fn scheduler_undersized_buffer_and_invalid_config_do_not_mutate_state() {
+        let mac = MacAddr::new([0x02, 0x10, 0x20, 0x30, 0x40, 0x50]);
+        let ip = Ipv4Addr::new(10, 42, 9, 1);
+        let cfg = MdnsServiceConfig::new("node-304050", "_http._tcp", 80, ip);
+        let mut sched = MdnsAnnounceScheduler::new(mac, cfg);
+        sched.on_ipv4_ready(ip, 1_000);
+
+        let before = sched;
+        let mut hdr_only = [0u8; ETH_IPV4_UDP_HEADER_LEN];
+        assert_eq!(sched.poll_tx(1_000, &mut hdr_only), None);
+        assert_eq!(sched, before);
+
+        let mut short = [0u8; ETH_IPV4_UDP_HEADER_LEN + 24];
+        assert_eq!(sched.poll_tx(1_000, &mut short), None);
+        assert_eq!(sched, before);
+
+        // Full-sized buffer still succeeds cleanly afterwards.
+        let mut full = [0u8; 512];
+        let (kind, len) = sched.poll_tx(1_000, &mut full).unwrap();
+        assert_eq!(kind, MdnsTxKind::Announcement);
+        assert_eq!(
+            parse_eth_ipv4_udp(&full[..len])
+                .unwrap()
+                .ipv4
+                .identification,
+            1
+        );
+
+        // Undersized buffer during GoodbyePending does not drop the goodbye.
+        sched.on_link_down(2_000);
+        let before_gb = sched;
+        assert_eq!(sched.poll_tx(2_000, &mut short), None);
+        assert_eq!(sched, before_gb);
+        assert_eq!(
+            sched.poll_tx(2_000, &mut full).map(|(k, _)| k),
+            Some(MdnsTxKind::Goodbye)
+        );
+        assert_eq!(sched.phase(), MdnsAnnouncePhase::Idle);
+
+        // Invalid config (port == 0) returns None without mutating state.
+        let bad_cfg = MdnsServiceConfig::new("node-304050", "_http._tcp", 0, ip);
+        let mut bad_sched = MdnsAnnounceScheduler::new(mac, bad_cfg);
+        bad_sched.on_ipv4_ready(ip, 500);
+        let before_bad = bad_sched;
+        assert_eq!(bad_sched.poll_tx(500, &mut full), None);
+        assert_eq!(bad_sched, before_bad);
     }
 }

@@ -10,12 +10,14 @@ use lemnos_contract_net_link::{
     ETHERNET_HEADER_LEN, ETHERTYPE_ARP, ETHERTYPE_IPV4, EthernetHeader, HostLeaseState,
     ICMPV4_HEADER_LEN, ICMPV4_TYPE_ECHO_REPLY, ICMPV4_TYPE_ECHO_REQUEST, IP_PROTO_ICMPV4,
     IP_PROTO_UDP, IPV4_DEFAULT_TTL, IPV4_MIN_HEADER_LEN, Icmpv4EchoInfo, Ipv4Addr, Ipv4Config,
-    Ipv4Header, LinkLocalFallback, LinkLocalState, LinkLocalStateMachine, LinkState, LinkTransport,
-    MDNS_MULTICAST_IPV4, MDNS_PORT, MacAddr, MdnsServiceConfig, NetLink, NetLinkSnapshot,
-    NtpTimestamp, ResponderAction, Result, SNTP_PACKET_LEN, SNTP_PORT, SntpPacket, SntpSample,
+    Ipv4Header, LinkFlapStats, LinkLocalFallback, LinkLocalState, LinkLocalStateMachine, LinkState,
+    LinkTransport, MDNS_ANNOUNCE_BURST_INTERVALS_MS, MDNS_ANNOUNCE_INITIAL_DELAY_MS,
+    MDNS_DEFAULT_REFRESH_INTERVAL_MS, MDNS_MULTICAST_IPV4, MDNS_PORT, MacAddr, MdnsAnnouncePhase,
+    MdnsAnnounceScheduler, MdnsServiceConfig, MdnsTxKind, NetLink, NetLinkSnapshot, NtpTimestamp,
+    ResponderAction, Result, SNTP_PACKET_LEN, SNTP_PORT, SntpPacket, SntpSample,
     StaticLinkResponder, Status, UdpFrameParams, UsbNcmAutoLink, UsbNcmIdentity,
     build_eth_arp_frame, build_eth_ipv4_packet, build_eth_ipv4_udp, build_mdns_announcement,
-    handle_arp_for_ipv4, handle_dhcpv4_request, handle_icmpv4_echo_request,
+    build_mdns_goodbye, handle_arp_for_ipv4, handle_dhcpv4_request, handle_icmpv4_echo_request,
     handle_icmpv4_echo_request_in_place, handle_mdns_query, handle_sntp_client_request,
     internet_checksum, is_ipv4_link_local, multicast_mac_for_ipv4, parse_eth_ipv4_udp,
     parse_sntp_server_reply, verify_internet_checksum,
@@ -1508,4 +1510,165 @@ fn steady_state_usb_ncm_auto_link_allocates_nothing() {
     assert_eq!(entry.metric(MetricKey::LinkSpeedMbps), Some(480));
     assert_eq!(entry.metric(MetricKey::LinkFullDuplex), Some(1));
     assert_eq!(entry.metric(MetricKey::ErrorCount), Some(0));
+}
+
+#[test]
+fn steady_state_mdns_scheduler_and_flap_stats_allocate_nothing() {
+    struct Outcome {
+        raw_goodbye_len: usize,
+        burst_count: u8,
+        steady_len: usize,
+        ip_change_goodbye_len: usize,
+        reannounce_len: usize,
+        shutdown_goodbye_len: usize,
+        final_phase: MdnsAnnouncePhase,
+        flap_count: u32,
+        total_uptime_ms: u64,
+        current_uptime_ms: u64,
+        post_reset_uptime_ms: u64,
+        snap: NetLinkSnapshot,
+    }
+
+    let mac = MacAddr::new([0x02, 0x11, 0x22, 0x33, 0x44, 0x55]);
+    let ip1 = Ipv4Addr::new(169, 254, 7, 1);
+    let ip2 = Ipv4Addr::new(10, 42, 7, 1);
+    let mut raw_goodbye_buf = [0u8; 512];
+    let mut tx_buf = [0u8; 512];
+    let mut gb_buf = [0u8; 512];
+    let mut reann_buf = [0u8; 512];
+    let mut shut_buf = [0u8; 512];
+
+    let (res, allocs) = allocations(|| -> Result<Outcome> {
+        let cfg = MdnsServiceConfig::new("node-334455", "_http._tcp", 80, ip1)
+            .with_txt(&["path=/", "api=v1"]);
+        let raw_goodbye_len = build_mdns_goodbye(&cfg, &mut raw_goodbye_buf)?;
+
+        let mut sched = MdnsAnnounceScheduler::new(mac, cfg)
+            .with_refresh_interval_ms(MDNS_DEFAULT_REFRESH_INTERVAL_MS);
+        let mut stats = LinkFlapStats::new();
+        let mut snap = NetLinkSnapshot::new("eth0", LinkTransport::EthernetRmii);
+
+        // Link up -> startup burst across 0, +1s, +2s, +4s.
+        stats.record_state(true, 1_000);
+        sched.on_ipv4_ready(ip1, 1_000);
+
+        let mut now_ms = 1_000u64;
+        let mut burst_count = 0u8;
+        for &interval in &MDNS_ANNOUNCE_BURST_INTERVALS_MS {
+            let Some((MdnsTxKind::Announcement, len)) = sched.poll_tx(now_ms, &mut tx_buf) else {
+                return Err(Status::FAILED_PRECONDITION);
+            };
+            stats.record_tx(len as u32);
+            burst_count += 1;
+            now_ms += interval;
+        }
+        let Some((MdnsTxKind::Announcement, final_len)) = sched.poll_tx(now_ms, &mut tx_buf) else {
+            return Err(Status::FAILED_PRECONDITION);
+        };
+        stats.record_tx(final_len as u32);
+        burst_count += 1;
+        if sched.phase() != MdnsAnnouncePhase::SteadyRefresh {
+            return Err(Status::FAILED_PRECONDITION);
+        }
+
+        // Steady-state refresh.
+        now_ms = sched.next_action_ms();
+        let Some((MdnsTxKind::Announcement, steady_len)) = sched.poll_tx(now_ms, &mut tx_buf)
+        else {
+            return Err(Status::FAILED_PRECONDITION);
+        };
+        stats.record_tx(steady_len as u32);
+        stats.record_rx(128);
+        stats.record_tx_error();
+        stats.record_rx_error();
+
+        // IP address change -> Goodbye for ip1 then immediate StartupBurst for ip2.
+        now_ms += MDNS_ANNOUNCE_INITIAL_DELAY_MS;
+        sched.on_ipv4_ready(ip2, now_ms);
+        let Some((MdnsTxKind::Goodbye, ip_change_goodbye_len)) = sched.poll_tx(now_ms, &mut gb_buf)
+        else {
+            return Err(Status::FAILED_PRECONDITION);
+        };
+        stats.record_tx(ip_change_goodbye_len as u32);
+
+        let Some((MdnsTxKind::Announcement, reannounce_len)) =
+            sched.poll_tx(now_ms, &mut reann_buf)
+        else {
+            return Err(Status::FAILED_PRECONDITION);
+        };
+        stats.record_tx(reannounce_len as u32);
+
+        // Link flap down and up, then graceful shutdown goodbye -> Idle.
+        stats.record_state(false, now_ms + 500);
+        stats.record_state(true, now_ms + 1_000);
+        let current_uptime_ms = stats.current_uptime_ms(now_ms + 1_500);
+        let total_uptime_ms = stats.total_uptime_ms(now_ms + 1_500);
+        let flap_count = stats.flap_count();
+
+        stats.apply_counters_to_snapshot(&mut snap);
+        stats.sync_counters_from_snapshot(&snap);
+
+        sched.on_shutdown(now_ms + 1_500);
+        let Some((MdnsTxKind::Goodbye, shutdown_goodbye_len)) =
+            sched.poll_tx(now_ms + 1_500, &mut shut_buf)
+        else {
+            return Err(Status::FAILED_PRECONDITION);
+        };
+        let final_phase = sched.phase();
+
+        stats.reset(now_ms + 2_000);
+        let post_reset_uptime_ms = stats.total_uptime_ms(now_ms + 2_250);
+
+        Ok(Outcome {
+            raw_goodbye_len,
+            burst_count,
+            steady_len,
+            ip_change_goodbye_len,
+            reannounce_len,
+            shutdown_goodbye_len,
+            final_phase,
+            flap_count,
+            total_uptime_ms,
+            current_uptime_ms,
+            post_reset_uptime_ms,
+            snap,
+        })
+    });
+
+    let out = res.unwrap();
+    assert_eq!(
+        allocs, 0,
+        "mDNS scheduler and LinkFlapStats steady-state paths must allocate nothing"
+    );
+
+    assert!(out.raw_goodbye_len > 12);
+    assert_eq!(out.burst_count, 4);
+    assert!(out.steady_len > ETH_IPV4_UDP_HEADER_LEN);
+    assert!(out.ip_change_goodbye_len > ETH_IPV4_UDP_HEADER_LEN);
+    assert!(out.reannounce_len > ETH_IPV4_UDP_HEADER_LEN);
+    assert!(out.shutdown_goodbye_len > ETH_IPV4_UDP_HEADER_LEN);
+    assert_eq!(out.final_phase, MdnsAnnouncePhase::Idle);
+
+    let parsed_gb = parse_eth_ipv4_udp(&gb_buf[..out.ip_change_goodbye_len]).unwrap();
+    assert_eq!(parsed_gb.ipv4.src_ip, ip1);
+    assert_eq!(parsed_gb.ipv4.dst_ip, MDNS_MULTICAST_IPV4);
+    assert_eq!(parsed_gb.ipv4.ttl, 255);
+
+    let parsed_reann = parse_eth_ipv4_udp(&reann_buf[..out.reannounce_len]).unwrap();
+    assert_eq!(parsed_reann.ipv4.src_ip, ip2);
+    assert_eq!(parsed_reann.ipv4.ttl, 255);
+
+    let parsed_shut = parse_eth_ipv4_udp(&shut_buf[..out.shutdown_goodbye_len]).unwrap();
+    assert_eq!(parsed_shut.ipv4.src_ip, ip2);
+    assert_eq!(parsed_shut.ipv4.ttl, 255);
+
+    assert_eq!(out.flap_count, 3);
+    assert_eq!(out.current_uptime_ms, 500);
+    assert_eq!(out.total_uptime_ms, 69_000);
+    assert_eq!(out.post_reset_uptime_ms, 250);
+    assert_eq!(out.snap.counters.tx_frames, 7);
+    assert_eq!(out.snap.counters.rx_frames, 1);
+    assert_eq!(out.snap.counters.rx_bytes, 128);
+    assert_eq!(out.snap.counters.tx_errors, 1);
+    assert_eq!(out.snap.counters.rx_errors, 1);
 }
