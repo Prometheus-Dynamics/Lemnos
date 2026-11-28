@@ -264,3 +264,38 @@ fn budget_capped_exposure_tracks_vts_and_fps() {
     assert!(actual_30 <= 31_833);
     assert!((24_900..=25_100).contains(&actual_30));
 }
+
+#[test]
+fn generic_budget_capped_exposure_trait_clamps_and_allocates_nothing() {
+    use lemnos_driver_sc202cs::{BudgetCappedExposure, CameraControl, EXPOSURE_MARGIN};
+
+    fn clamp_ae<C: CameraControl + BudgetCappedExposure>(
+        cam: &mut C,
+        desired_us: u32,
+        guard_us: u32,
+    ) -> (u32, u32, u32) {
+        let frame_us = cam.frame_period_us().unwrap();
+        let max_us = cam.max_exposure_us(guard_us).unwrap();
+        let lines = cam
+            .set_budget_capped_exposure_us(desired_us, guard_us)
+            .unwrap();
+        (frame_us, max_us, lines)
+    }
+
+    let mut cam = Sc202cs::with_default_address(sc202_bus(DEFAULT_ADDRESS, CHIP_ID));
+    let mut delay = MockDelay::new();
+    cam.configure_mode(Mode::Full1600x1200Fps60, &mut delay)
+        .unwrap();
+    let vts = cam.vts();
+
+    let (frame_us, max_us, lines) = clamp_ae(&mut cam, 50_000, 1_500);
+    assert!(max_us <= frame_us - 1_500);
+    assert!(lines <= u32::from(vts - EXPOSURE_MARGIN));
+    assert_eq!(cam.vts(), vts);
+
+    cam.bus_mut().set_logging(false);
+    let (_, allocs) = allocations(|| {
+        let _ = clamp_ae(&mut cam, 50_000, 1_500);
+    });
+    assert_eq!(allocs, 0);
+}

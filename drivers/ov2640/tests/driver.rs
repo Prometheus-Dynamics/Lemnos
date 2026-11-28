@@ -312,3 +312,35 @@ fn budget_capped_exposure_enforces_frame_headroom_without_allocating() {
     });
     assert_eq!(allocs, 0, "OV2640 set_budget_capped_exposure_us allocated");
 }
+
+#[test]
+fn generic_budget_capped_exposure_trait_clamps_and_allocates_nothing() {
+    use lemnos_driver_ov2640::{BudgetCappedExposure, EXPOSURE_MARGIN};
+
+    fn clamp_ae<C: BudgetCappedExposure>(
+        cam: &mut C,
+        desired_us: u32,
+        guard_us: u32,
+    ) -> (u32, u32, u32) {
+        let frame_us = cam.frame_period_us().unwrap();
+        let max_us = cam.max_exposure_us(guard_us).unwrap();
+        let lines = cam
+            .set_budget_capped_exposure_us(desired_us, guard_us)
+            .unwrap();
+        (frame_us, max_us, lines)
+    }
+
+    let mut cam = Ov2640::with_default_address(MockOv2640Bus::new(DEFAULT_ADDRESS));
+    let mut delay = MockDelay::new();
+    cam.init(CameraConfig::default(), &mut delay).unwrap();
+    let vts = cam.config().frame_size.timing().vts;
+
+    let (frame_us, max_us, lines) = clamp_ae(&mut cam, 100_000, 1_000);
+    assert!(max_us <= frame_us - 1_000);
+    assert!(lines <= u32::from(vts - EXPOSURE_MARGIN));
+
+    let (_, allocs) = allocations(|| {
+        let _ = clamp_ae(&mut cam, 100_000, 1_000);
+    });
+    assert_eq!(allocs, 0);
+}

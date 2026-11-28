@@ -13,8 +13,8 @@
 #![forbid(unsafe_code)]
 
 #[cfg(feature = "async")]
-pub use lemnos_contract_camera_sensor::AsyncCameraControl;
-pub use lemnos_contract_camera_sensor::CameraControl;
+pub use lemnos_contract_camera_sensor::{AsyncBudgetCappedExposure, AsyncCameraControl};
+pub use lemnos_contract_camera_sensor::{BudgetCappedExposure, CameraControl};
 use lemnos_core::{Result, Status};
 use lemnos_hal::delay::DelayNs;
 use lemnos_hal::i2c::{Error as I2cError, ErrorKind as I2cErrorKind, I2c};
@@ -711,6 +711,24 @@ impl<I: I2c> CameraControl for Ov7725<I> {
     }
 }
 
+impl<I: I2c> BudgetCappedExposure for Ov7725<I> {
+    fn frame_period_us(&self) -> Option<u32> {
+        Some(Ov7725::frame_period_us(self))
+    }
+
+    fn max_exposure_us(&self, vblank_guard_us: u32) -> Option<u32> {
+        Some(Ov7725::max_exposure_us(self, vblank_guard_us))
+    }
+
+    fn set_budget_capped_exposure_us(
+        &mut self,
+        desired_us: u32,
+        vblank_guard_us: u32,
+    ) -> Result<u32> {
+        Ov7725::set_budget_capped_exposure_us(self, desired_us, vblank_guard_us).map(u32::from)
+    }
+}
+
 #[cfg(feature = "async")]
 impl<I: lemnos_hal::asynch::i2c::I2c> Ov7725<I> {
     /// Async twin of [`Ov7725::read_chip_id`].
@@ -918,6 +936,27 @@ impl<I: lemnos_hal::asynch::i2c::I2c> AsyncCameraControl for Ov7725<I> {
     async fn set_vflip_async(&mut self, flip: bool) -> Result<()> {
         self.vflip = flip;
         self.write_reg_async(reg::COM3, self.com3_value()).await
+    }
+}
+
+#[cfg(feature = "async")]
+impl<I: lemnos_hal::asynch::i2c::I2c> AsyncBudgetCappedExposure for Ov7725<I> {
+    fn frame_period_us(&self) -> Option<u32> {
+        Some(Ov7725::frame_period_us(self))
+    }
+
+    fn max_exposure_us(&self, vblank_guard_us: u32) -> Option<u32> {
+        Some(Ov7725::max_exposure_us(self, vblank_guard_us))
+    }
+
+    async fn set_budget_capped_exposure_us_async(
+        &mut self,
+        desired_us: u32,
+        vblank_guard_us: u32,
+    ) -> Result<u32> {
+        Ov7725::set_budget_capped_exposure_us_async(self, desired_us, vblank_guard_us)
+            .await
+            .map(u32::from)
     }
 }
 

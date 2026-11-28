@@ -26,6 +26,9 @@ use lemnos_hal::ErrorKind;
 use lemnos_hal::delay::DelayNs;
 use lemnos_hal::i2c::I2c;
 
+#[cfg(feature = "async")]
+pub use lemnos_contract_camera_sensor::AsyncBudgetCappedExposure;
+pub use lemnos_contract_camera_sensor::BudgetCappedExposure;
 pub use lemnos_core::{Result, Status};
 
 /// Default 7-bit I2C / SCCB address of the OmniVision OV2640 (`0x30`; 8-bit `0x60`/`0x61`).
@@ -1204,6 +1207,45 @@ impl<I: lemnos_hal::asynch::i2c::I2c> Ov2640<I> {
 
 fn i2c_status<E: lemnos_hal::i2c::Error>(err: E) -> Status {
     status_of(ErrorKind::from_i2c(err.kind()))
+}
+
+impl<I: I2c> BudgetCappedExposure for Ov2640<I> {
+    fn frame_period_us(&self) -> Option<u32> {
+        Some(Ov2640::frame_period_us(self))
+    }
+
+    fn max_exposure_us(&self, vblank_guard_us: u32) -> Option<u32> {
+        Some(Ov2640::max_exposure_us(self, vblank_guard_us))
+    }
+
+    fn set_budget_capped_exposure_us(
+        &mut self,
+        desired_us: u32,
+        vblank_guard_us: u32,
+    ) -> Result<u32> {
+        Ov2640::set_budget_capped_exposure_us(self, desired_us, vblank_guard_us).map(u32::from)
+    }
+}
+
+#[cfg(feature = "async")]
+impl<I: lemnos_hal::asynch::i2c::I2c> AsyncBudgetCappedExposure for Ov2640<I> {
+    fn frame_period_us(&self) -> Option<u32> {
+        Some(Ov2640::frame_period_us(self))
+    }
+
+    fn max_exposure_us(&self, vblank_guard_us: u32) -> Option<u32> {
+        Some(Ov2640::max_exposure_us(self, vblank_guard_us))
+    }
+
+    async fn set_budget_capped_exposure_us_async(
+        &mut self,
+        desired_us: u32,
+        vblank_guard_us: u32,
+    ) -> Result<u32> {
+        Ov2640::set_budget_capped_exposure_us_async(self, desired_us, vblank_guard_us)
+            .await
+            .map(u32::from)
+    }
 }
 
 #[cfg(test)]

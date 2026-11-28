@@ -11,8 +11,8 @@
 #![forbid(unsafe_code)]
 
 #[cfg(feature = "async")]
-pub use lemnos_contract_camera_sensor::AsyncCameraControl;
-pub use lemnos_contract_camera_sensor::CameraControl;
+pub use lemnos_contract_camera_sensor::{AsyncBudgetCappedExposure, AsyncCameraControl};
+pub use lemnos_contract_camera_sensor::{BudgetCappedExposure, CameraControl};
 use lemnos_core::{Result, Status};
 use lemnos_hal::delay::DelayNs;
 use lemnos_hal::i2c::{Error as I2cError, ErrorKind as I2cErrorKind, I2c};
@@ -899,6 +899,24 @@ impl<I: I2c> CameraControl for Gc2145<I> {
     }
 }
 
+impl<I: I2c> BudgetCappedExposure for Gc2145<I> {
+    fn frame_period_us(&self) -> Option<u32> {
+        Some(Gc2145::frame_period_us(self))
+    }
+
+    fn max_exposure_us(&self, vblank_guard_us: u32) -> Option<u32> {
+        Some(Gc2145::max_exposure_us(self, vblank_guard_us))
+    }
+
+    fn set_budget_capped_exposure_us(
+        &mut self,
+        desired_us: u32,
+        vblank_guard_us: u32,
+    ) -> Result<u32> {
+        Gc2145::set_budget_capped_exposure_us(self, desired_us, vblank_guard_us).map(u32::from)
+    }
+}
+
 #[cfg(feature = "async")]
 impl<I: lemnos_hal::asynch::i2c::I2c> Gc2145<I> {
     /// Async twin of [`Gc2145::select_page`].
@@ -1183,6 +1201,27 @@ impl<I: lemnos_hal::asynch::i2c::I2c> AsyncCameraControl for Gc2145<I> {
         let val = self.cisctl_mode1_value();
         self.select_page_async(Page::P0).await?;
         self.write_raw_async(reg::CISCTL_MODE1, val).await
+    }
+}
+
+#[cfg(feature = "async")]
+impl<I: lemnos_hal::asynch::i2c::I2c> AsyncBudgetCappedExposure for Gc2145<I> {
+    fn frame_period_us(&self) -> Option<u32> {
+        Some(Gc2145::frame_period_us(self))
+    }
+
+    fn max_exposure_us(&self, vblank_guard_us: u32) -> Option<u32> {
+        Some(Gc2145::max_exposure_us(self, vblank_guard_us))
+    }
+
+    async fn set_budget_capped_exposure_us_async(
+        &mut self,
+        desired_us: u32,
+        vblank_guard_us: u32,
+    ) -> Result<u32> {
+        Gc2145::set_budget_capped_exposure_us_async(self, desired_us, vblank_guard_us)
+            .await
+            .map(u32::from)
     }
 }
 
