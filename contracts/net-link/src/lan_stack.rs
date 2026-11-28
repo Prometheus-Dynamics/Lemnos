@@ -1,10 +1,11 @@
 //! Zero-allocation `#![no_std]` unified LAN service stack for MCU Ethernet or USB-NCM nodes.
 //!
 //! [`LanServiceStack`] combines [`AutoIpManager`], [`LanDiscoveryService`],
-//! [`ArpNeighborCache`], and an optional fail-closed [`NetAclFilter`] behind a single Ethernet II
-//! frame interface. It synchronizes IPv4 address changes automatically, learns ARP neighbors
-//! passively, avoids duplicate mDNS traffic, and exports [`NetStackDiagnostics`] snapshots without
-//! heap allocation, floating-point math, 64-bit division, or `unsafe` code.
+//! [`ArpNeighborCache`], an optional fail-closed [`NetAclFilter`], and optional
+//! [`UdpBroadcastBeacon`] / [`UdpBroadcastBeaconRx`] endpoints behind a single Ethernet II frame
+//! interface. It synchronizes IPv4 address changes automatically, learns ARP neighbors passively,
+//! avoids duplicate mDNS traffic, and exports [`NetStackDiagnostics`] snapshots without heap
+//! allocation, floating-point math, 64-bit division, or `unsafe` code.
 
 use crate::acl::{AclStats, NetAclFilter};
 use crate::arp_cache::{ArpNeighborCache, ArpNeighborEntry, DEFAULT_ARP_CACHE_MAX_ENTRIES};
@@ -16,6 +17,7 @@ use crate::link_local::{ArpPacket, ETHERTYPE_ARP};
 use crate::mdns::{MDNS_PORT, MdnsAnnouncePhase, MdnsServiceConfig};
 use crate::mdns_peers::MdnsPeer;
 use crate::responder::ResponderAction;
+use crate::udp_beacon::{BeaconRxStats, BeaconTxStats, UdpBroadcastBeacon, UdpBroadcastBeaconRx};
 use crate::{Ipv4Addr, LinkTransport, MacAddr, NetLinkSnapshot};
 use lemnos_contract_mcu_registry::McuDeviceRegistry;
 use lemnos_core::{Result, Status};
@@ -49,17 +51,32 @@ pub enum LanStackAction {
         /// Length in bytes of the UDP payload.
         payload_len: usize,
     },
+    /// Validated UDP beacon accepted by [`UdpBroadcastBeaconRx`], carrying validated payload
+    /// bounds inside the incoming frame slice.
+    ReceivedBeacon {
+        /// Source IPv4 address.
+        src_ip: Ipv4Addr,
+        /// Source UDP port.
+        src_port: u16,
+        /// Destination UDP port.
+        dst_port: u16,
+        /// Byte offset of the UDP beacon payload within the incoming Ethernet frame.
+        payload_offset: usize,
+        /// Length in bytes of the UDP beacon payload.
+        payload_len: usize,
+    },
 }
 
 /// Zero-allocation `#![no_std]` LAN service stack uniting automatic IPv4 configuration, mDNS
-/// service discovery, ARP neighbor caching, and optional fail-closed ACL filtering.
+/// service discovery, ARP neighbor caching, optional fail-closed ACL filtering, and optional UDP
+/// broadcast/multicast beacon TX/RX.
 ///
 /// [`AutoIpManager`] handles DHCPv4, RFC 3927 link-local fallback, ARP replies, ICMPv4 Echo,
 /// optional SNTPv4, and application UDP forwarding. [`LanDiscoveryService`] is the sole owner of
 /// mDNS announcements, goodbyes, browse queries, query replies, and peer caching so no duplicate
 /// mDNS packets are emitted. [`ArpNeighborCache`] passively learns peer IPv4-to-MAC mappings from
 /// incoming ARP traffic. When installed, [`NetAclFilter`] inspects every incoming Ethernet II
-/// frame fail-closed before ARP caching, discovery, or protocol dispatch.
+/// frame fail-closed before beacon RX, ARP caching, discovery, or protocol dispatch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LanServiceStack<
     'a,
@@ -70,6 +87,8 @@ pub struct LanServiceStack<
     discovery: LanDiscoveryService<'a, MAX_PEERS>,
     arp_cache: ArpNeighborCache<MAX_ARP>,
     acl: Option<NetAclFilter>,
+    beacon_tx: Option<UdpBroadcastBeacon>,
+    beacon_rx: Option<UdpBroadcastBeaconRx>,
 }
 
 impl<'a, const MAX_PEERS: usize, const MAX_ARP: usize> LanServiceStack<'a, MAX_PEERS, MAX_ARP> {
@@ -82,6 +101,8 @@ impl<'a, const MAX_PEERS: usize, const MAX_ARP: usize> LanServiceStack<'a, MAX_P
             discovery: LanDiscoveryService::new(mac, service),
             arp_cache: ArpNeighborCache::new(),
             acl: None,
+            beacon_tx: None,
+            beacon_rx: None,
         }
     }
 
@@ -132,7 +153,7 @@ impl<'a, const MAX_PEERS: usize, const MAX_ARP: usize> LanServiceStack<'a, MAX_P
     }
 
     /// Installs a fail-closed [`NetAclFilter`] evaluated on incoming Ethernet II frames before
-    /// ARP caching, discovery, or protocol dispatch.
+    /// beacon RX, ARP caching, discovery, or protocol dispatch.
     pub const fn with_acl(mut self, acl: NetAclFilter) -> Self {
         self.acl = Some(acl);
         self
@@ -146,6 +167,45 @@ impl<'a, const MAX_PEERS: usize, const MAX_ARP: usize> LanServiceStack<'a, MAX_P
     /// Removes any active [`NetAclFilter`], restoring unfiltered frame pass-through.
     pub fn clear_acl(&mut self) {
         self.acl = None;
+    }
+
+    /// Installs a periodic [`UdpBroadcastBeacon`] emitter polled during [`Self::poll_tx`] once
+    /// the link is up and an IPv4 address is active.
+    pub const fn with_beacon_tx(mut self, beacon: UdpBroadcastBeacon) -> Self {
+        self.beacon_tx = Some(beacon);
+        self
+    }
+
+    /// Replaces or clears the periodic [`UdpBroadcastBeacon`] emitter.
+    ///
+    /// Synchronizes the active IPv4 address into `beacon` immediately when one is already held.
+    pub fn set_beacon_tx(&mut self, mut beacon: Option<UdpBroadcastBeacon>) {
+        if let (Some(tx), Some(ip)) = (beacon.as_mut(), self.auto_ip.active_ip()) {
+            tx.set_source_ip(ip);
+        }
+        self.beacon_tx = beacon;
+    }
+
+    /// Removes any active [`UdpBroadcastBeacon`] emitter.
+    pub fn clear_beacon_tx(&mut self) {
+        self.beacon_tx = None;
+    }
+
+    /// Installs a [`UdpBroadcastBeaconRx`] receiver evaluated on incoming Ethernet II frames
+    /// after any active [`NetAclFilter`].
+    pub const fn with_beacon_rx(mut self, rx: UdpBroadcastBeaconRx) -> Self {
+        self.beacon_rx = Some(rx);
+        self
+    }
+
+    /// Replaces or clears the active [`UdpBroadcastBeaconRx`] receiver.
+    pub fn set_beacon_rx(&mut self, rx: Option<UdpBroadcastBeaconRx>) {
+        self.beacon_rx = rx;
+    }
+
+    /// Removes any active [`UdpBroadcastBeaconRx`] receiver.
+    pub fn clear_beacon_rx(&mut self) {
+        self.beacon_rx = None;
     }
 
     /// Replaces the advertised and browsed DNS-SD service type (for example `"_http._tcp"`).
@@ -165,8 +225,8 @@ impl<'a, const MAX_PEERS: usize, const MAX_ARP: usize> LanServiceStack<'a, MAX_P
     /// Updates link carrier state at monotonic timestamp `now_ms` without emitting a frame.
     ///
     /// - `link_up == false`: transitions down, clears [`ArpNeighborCache`], clears discovery
-    ///   peers, and queues an RFC 6762 §10.1 `TTL = 0` mDNS goodbye when an address was
-    ///   previously announced.
+    ///   peers, clears the beacon TX source IPv4 address, and queues an RFC 6762 §10.1 `TTL = 0`
+    ///   mDNS goodbye when an address was previously announced.
     /// - `false -> true`: starts DHCPv4 discovery at `now_ms`.
     /// - `true -> true`: idempotent no-op.
     pub fn set_link_up(&mut self, link_up: bool, now_ms: u64) {
@@ -174,13 +234,16 @@ impl<'a, const MAX_PEERS: usize, const MAX_ARP: usize> LanServiceStack<'a, MAX_P
             self.auto_ip.set_link_up(false, now_ms);
             self.arp_cache.clear();
             self.discovery.on_link_down(now_ms);
+            if let Some(beacon) = self.beacon_tx.as_mut() {
+                beacon.set_source_ip(Ipv4Addr::UNSPECIFIED);
+            }
             return;
         }
         if self.auto_ip.is_link_up() {
             return;
         }
         self.auto_ip.set_link_up(true, now_ms);
-        self.sync_discovery_ip(now_ms);
+        self.sync_active_ip(now_ms);
     }
 
     /// Updates link carrier state at monotonic timestamp `now_ms` and writes any immediate
@@ -213,7 +276,7 @@ impl<'a, const MAX_PEERS: usize, const MAX_ARP: usize> LanServiceStack<'a, MAX_P
         }
         match self.auto_ip.poll_tx(now_ms, out) {
             Some(len) => {
-                self.sync_discovery_ip(now_ms);
+                self.sync_active_ip(now_ms);
                 Ok(len)
             }
             None => Err(Status::BUFFER_TOO_SMALL),
@@ -238,12 +301,14 @@ impl<'a, const MAX_PEERS: usize, const MAX_ARP: usize> LanServiceStack<'a, MAX_P
     /// `out`.
     ///
     /// Returns [`LanStackAction::None`] silently while the link is down. When an optional
-    /// [`NetAclFilter`] is installed, inspects the raw Ethernet II frame fail-closed before ARP
-    /// neighbor learning, discovery, or protocol parsing; denied frames return
-    /// [`LanStackAction::None`] without touching caches or protocol state. Otherwise passively
-    /// learns peer IPv4-to-MAC mappings from incoming ARP frames, dispatches DHCPv4, ARP, ICMPv4
-    /// Echo, optional SNTPv4, and application UDP traffic through [`AutoIpManager`], synchronizes
-    /// any IPv4 address change to [`LanDiscoveryService`], and routes mDNS queries and responses
+    /// [`NetAclFilter`] is installed, inspects the raw Ethernet II frame fail-closed before
+    /// beacon RX, ARP neighbor learning, discovery, or protocol parsing; denied frames return
+    /// [`LanStackAction::None`] without touching caches or protocol state. When an optional
+    /// [`UdpBroadcastBeaconRx`] is installed and accepts the frame, returns
+    /// [`LanStackAction::ReceivedBeacon`]. Otherwise passively learns peer IPv4-to-MAC mappings
+    /// from incoming ARP frames, dispatches DHCPv4, ARP, ICMPv4 Echo, optional SNTPv4, and
+    /// application UDP traffic through [`AutoIpManager`], synchronizes any IPv4 address change to
+    /// [`LanDiscoveryService`] and [`UdpBroadcastBeacon`], and routes mDNS queries and responses
     /// to [`LanDiscoveryService`] without forwarding port 5353 traffic to the application.
     pub fn handle_ethernet_frame(
         &mut self,
@@ -262,6 +327,24 @@ impl<'a, const MAX_PEERS: usize, const MAX_ARP: usize> LanServiceStack<'a, MAX_P
             return LanStackAction::None;
         }
 
+        if let Some(rx) = self.beacon_rx.as_mut() {
+            let prev_rejected_magic = rx.stats().rejected_magic;
+            if let Some(beacon) = rx.ingest_ethernet_frame(frame, now_ms as u32) {
+                return LanStackAction::ReceivedBeacon {
+                    src_ip: beacon.src_ip,
+                    src_port: beacon.src_port,
+                    dst_port: beacon.dst_port,
+                    payload_offset: beacon.payload_offset,
+                    payload_len: beacon.payload.len(),
+                };
+            }
+            // A frame matching the beacon port and L2/L3 destination filter that failed the
+            // 4-byte magic prefix is a rejected beacon and must not leak to ForwardUdp.
+            if rx.stats().rejected_magic != prev_rejected_magic {
+                return LanStackAction::None;
+            }
+        }
+
         let local_mac = self.auto_ip.mac();
         if let Ok((eth, payload)) = EthernetHeader::parse(frame)
             && eth.src_mac != local_mac
@@ -275,7 +358,7 @@ impl<'a, const MAX_PEERS: usize, const MAX_ARP: usize> LanServiceStack<'a, MAX_P
         let action = self
             .auto_ip
             .handle_ethernet_frame(frame, now_unix_us, now_ms, out);
-        self.sync_discovery_ip(now_ms);
+        self.sync_active_ip(now_ms);
 
         match action {
             ResponderAction::Reply(len) => LanStackAction::SendFrame(len),
@@ -321,6 +404,8 @@ impl<'a, const MAX_PEERS: usize, const MAX_ARP: usize> LanServiceStack<'a, MAX_P
     /// 2. [`AutoIpManager`] DHCPv4 and RFC 3927 link-local ARP frames (when link is up).
     /// 3. [`LanDiscoveryService`] mDNS startup announcements, steady refreshes, and `PTR` browse
     ///    queries (when link is up and an active IPv4 address is held).
+    /// 4. Optional [`UdpBroadcastBeacon`] periodic beacon frames (when link is up and an active
+    ///    IPv4 address is held).
     ///
     /// Returns `Ok(Some(len))` when a frame was written into `out`, `Ok(None)` when idle, or
     /// `Err(Status::BUFFER_TOO_SMALL)` when a due frame does not fit in `out`.
@@ -344,7 +429,7 @@ impl<'a, const MAX_PEERS: usize, const MAX_ARP: usize> LanServiceStack<'a, MAX_P
 
         // Priority 2: DHCPv4 and RFC 3927 link-local ARP protocol frames.
         let auto_tx = self.auto_ip.poll_tx(now_ms, out);
-        self.sync_discovery_ip(now_ms);
+        self.sync_active_ip(now_ms);
         if let Some(len) = auto_tx {
             return Ok(Some(len));
         }
@@ -364,6 +449,15 @@ impl<'a, const MAX_PEERS: usize, const MAX_ARP: usize> LanServiceStack<'a, MAX_P
             }
         }
 
+        // Priority 4: Optional periodic UDP broadcast/multicast beacon once an IPv4 address is
+        // active.
+        if self.auto_ip.active_ip().is_some()
+            && let Some(beacon) = self.beacon_tx.as_mut()
+            && let Some(len) = beacon.poll_tx(now_ms as u32, out)?
+        {
+            return Ok(Some(len));
+        }
+
         Ok(None)
     }
 
@@ -381,9 +475,21 @@ impl<'a, const MAX_PEERS: usize, const MAX_ARP: usize> LanServiceStack<'a, MAX_P
                 u64::MAX
             };
         }
+        let beacon_next = match (self.auto_ip.active_ip(), self.beacon_tx.as_ref()) {
+            (Some(_), Some(beacon)) if beacon.is_enabled() && beacon.has_payload() => {
+                match beacon.next_due_ms() {
+                    Some(due) => due as u64,
+                    None => 0,
+                }
+            }
+            _ => u64::MAX,
+        };
         earliest_ms(
-            self.auto_ip.next_action_ms(),
-            self.discovery.next_action_ms(),
+            earliest_ms(
+                self.auto_ip.next_action_ms(),
+                self.discovery.next_action_ms(),
+            ),
+            beacon_next,
         )
     }
 
@@ -499,6 +605,44 @@ impl<'a, const MAX_PEERS: usize, const MAX_ARP: usize> LanServiceStack<'a, MAX_P
         self.acl.is_some()
     }
 
+    /// Returns a shared reference to the active [`UdpBroadcastBeacon`] emitter, if installed.
+    pub const fn beacon_tx(&self) -> Option<&UdpBroadcastBeacon> {
+        self.beacon_tx.as_ref()
+    }
+
+    /// Returns a mutable reference to the active [`UdpBroadcastBeacon`] emitter, if installed.
+    pub fn beacon_tx_mut(&mut self) -> Option<&mut UdpBroadcastBeacon> {
+        self.beacon_tx.as_mut()
+    }
+
+    /// Returns cumulative transmit statistics for the active beacon emitter, or
+    /// [`BeaconTxStats::zero`] when none is installed.
+    pub const fn beacon_tx_stats(&self) -> BeaconTxStats {
+        match &self.beacon_tx {
+            Some(beacon) => beacon.stats(),
+            None => BeaconTxStats::zero(),
+        }
+    }
+
+    /// Returns a shared reference to the active [`UdpBroadcastBeaconRx`] receiver, if installed.
+    pub const fn beacon_rx(&self) -> Option<&UdpBroadcastBeaconRx> {
+        self.beacon_rx.as_ref()
+    }
+
+    /// Returns a mutable reference to the active [`UdpBroadcastBeaconRx`] receiver, if installed.
+    pub fn beacon_rx_mut(&mut self) -> Option<&mut UdpBroadcastBeaconRx> {
+        self.beacon_rx.as_mut()
+    }
+
+    /// Returns cumulative receive statistics for the active beacon receiver, or
+    /// [`BeaconRxStats::zero`] when none is installed.
+    pub const fn beacon_rx_stats(&self) -> BeaconRxStats {
+        match &self.beacon_rx {
+            Some(rx) => rx.stats(),
+            None => BeaconRxStats::zero(),
+        }
+    }
+
     /// Resolves `ip` to its cached Ethernet MAC address at `now_ms`, refreshing LRU recency.
     pub fn lookup_arp(&mut self, ip: Ipv4Addr, now_ms: u64) -> Option<MacAddr> {
         self.arp_cache.lookup(ip, now_ms as u32)
@@ -519,8 +663,11 @@ impl<'a, const MAX_PEERS: usize, const MAX_ARP: usize> LanServiceStack<'a, MAX_P
         self.discovery.peers().find_by_ipv4(ipv4, now_ms)
     }
 
-    fn sync_discovery_ip(&mut self, now_ms: u64) {
+    fn sync_active_ip(&mut self, now_ms: u64) {
         let active = self.auto_ip.active_ip();
+        if let Some(beacon) = self.beacon_tx.as_mut() {
+            beacon.set_source_ip(active.unwrap_or(Ipv4Addr::UNSPECIFIED));
+        }
         if self.discovery.local_ip() == active {
             return;
         }
@@ -1449,5 +1596,207 @@ mod tests {
                 payload_len: 4,
             }
         );
+    }
+
+    #[test]
+    fn beacon_tx_rx_loopback_ip_sync_magic_and_acl_ordering() {
+        use crate::udp_beacon::{BeaconTarget, build_udp_beacon_frame};
+
+        const MAGIC: [u8; 4] = *b"DHB1";
+        const BEACON_PORT: u16 = 5_850;
+        const SVC: MdnsServiceConfig<'static> =
+            MdnsServiceConfig::new("node-bcn", "_http._tcp", 80, Ipv4Addr::UNSPECIFIED)
+                .with_ttl(60);
+        const CONST_STACK: LanServiceStack<'static> = LanServiceStack::new(DEV_MAC, SVC)
+            .with_beacon_tx(UdpBroadcastBeacon::broadcast(
+                DEV_MAC,
+                Ipv4Addr::UNSPECIFIED,
+                BEACON_PORT,
+                500,
+            ))
+            .with_beacon_rx(UdpBroadcastBeaconRx::new(BEACON_PORT).with_magic_prefix(MAGIC));
+        const HAS_TX: bool = CONST_STACK.beacon_tx().is_some();
+        const HAS_RX: bool = CONST_STACK.beacon_rx().is_some();
+        const INIT_TX_STATS: BeaconTxStats = CONST_STACK.beacon_tx_stats();
+        const INIT_RX_STATS: BeaconRxStats = CONST_STACK.beacon_rx_stats();
+
+        let has_tx = HAS_TX;
+        let has_rx = HAS_RX;
+        let init_tx_stats = INIT_TX_STATS;
+        let init_rx_stats = INIT_RX_STATS;
+        assert!(has_tx);
+        assert!(has_rx);
+        assert_eq!(init_tx_stats, BeaconTxStats::zero());
+        assert_eq!(init_rx_stats, BeaconRxStats::zero());
+
+        // Stack without beacons reports None and zeroed stats.
+        let mut bare: LanServiceStack<'_, 4, 8> = LanServiceStack::new(DEV_MAC, SVC);
+        assert_eq!(bare.beacon_tx(), None);
+        assert_eq!(bare.beacon_tx_mut(), None);
+        assert_eq!(bare.beacon_tx_stats(), BeaconTxStats::zero());
+        assert_eq!(bare.beacon_rx(), None);
+        assert_eq!(bare.beacon_rx_mut(), None);
+        assert_eq!(bare.beacon_rx_stats(), BeaconRxStats::zero());
+
+        let mut acl = NetAclFilter::lan_only();
+        acl.allow_udp_port(DHCPV4_CLIENT_PORT).unwrap();
+        acl.allow_udp_port(BEACON_PORT).unwrap();
+
+        let mut stack = CONST_STACK.with_acl(acl);
+        stack
+            .beacon_tx_mut()
+            .unwrap()
+            .set_payload(b"DHB1-hb-001")
+            .unwrap();
+
+        let server_cfg = server_offer_cfg(3_600);
+        let mut tx_buf = [0u8; 512];
+        let mut rx_buf = [0u8; 512];
+
+        // While link is down, beacon TX stays silent and does not record skipped_not_ready.
+        assert_eq!(stack.poll_tx(500, &mut tx_buf), Ok(None));
+        assert_eq!(stack.next_action_ms(), u64::MAX);
+        assert_eq!(stack.beacon_tx_stats(), BeaconTxStats::zero());
+
+        // Bring link up -> DHCPDISCOVER fires; beacon stays silent before IP is bound.
+        let discover_len = stack.on_link_change(true, 1_000, &mut tx_buf).unwrap();
+        assert_eq!(stack.poll_tx(1_010, &mut tx_buf), Ok(None));
+        assert_eq!(stack.beacon_tx_stats().frames_sent, 0);
+        assert_eq!(stack.beacon_tx_stats().skipped_not_ready, 0);
+
+        // Complete DHCP -> active_ip syncs automatically into beacon_tx.
+        complete_dhcp_handshake(&mut stack, &server_cfg, 1_020, &tx_buf[..discover_len]);
+        assert_eq!(stack.active_ip(), Some(OFFERED_IP));
+        assert_eq!(stack.beacon_tx().unwrap().src_ip(), OFFERED_IP);
+
+        // Drain Priority 3 mDNS startup announcement and PTR browse query first.
+        let ann_len = stack.poll_tx(1_050, &mut tx_buf).unwrap().unwrap();
+        assert_eq!(
+            parse_eth_ipv4_udp(&tx_buf[..ann_len]).unwrap().udp.dst_port,
+            MDNS_PORT
+        );
+        let q_len = stack.poll_tx(1_050, &mut tx_buf).unwrap().unwrap();
+        assert_eq!(
+            parse_eth_ipv4_udp(&tx_buf[..q_len]).unwrap().udp.dst_port,
+            MDNS_PORT
+        );
+
+        // Priority 4: next_action_ms is due immediately (0), poll_tx emits the UDP beacon.
+        assert_eq!(stack.next_action_ms(), 0);
+        let mut beacon_frame = [0u8; 256];
+        let beacon_len = stack.poll_tx(1_050, &mut beacon_frame).unwrap().unwrap();
+        assert_eq!(beacon_len, ETH_IPV4_UDP_HEADER_LEN + 11);
+        assert_eq!(stack.poll_tx(1_050, &mut tx_buf), Ok(None));
+        assert_eq!(stack.beacon_tx_stats().frames_sent, 1);
+        assert_eq!(stack.beacon_tx_stats().last_sent_ms, 1_050);
+        assert_eq!(stack.beacon_tx_stats().last_payload_len, 11);
+        assert_eq!(stack.next_action_ms(), 1_550);
+
+        // Loop back the emitted beacon into handle_ethernet_frame -> ReceivedBeacon!
+        let action =
+            stack.handle_ethernet_frame(&beacon_frame[..beacon_len], 1_060, 0, &mut tx_buf);
+        assert_eq!(
+            action,
+            LanStackAction::ReceivedBeacon {
+                src_ip: OFFERED_IP,
+                src_port: BEACON_PORT,
+                dst_port: BEACON_PORT,
+                payload_offset: ETH_IPV4_UDP_HEADER_LEN,
+                payload_len: 11,
+            }
+        );
+        if let LanStackAction::ReceivedBeacon {
+            payload_offset,
+            payload_len,
+            ..
+        } = action
+        {
+            assert_eq!(
+                &beacon_frame[payload_offset..payload_offset + payload_len],
+                b"DHB1-hb-001"
+            );
+        }
+        assert_eq!(stack.beacon_rx_stats().frames_accepted, 1);
+        assert_eq!(stack.beacon_rx_stats().bytes_received, 11);
+        assert_eq!(stack.beacon_rx_stats().last_rx_ms, 1_060);
+        assert_eq!(stack.beacon_rx_stats().last_payload_len, 11);
+        assert_eq!(stack.beacon_rx_stats().last_src_ip, OFFERED_IP);
+
+        // Public-IP beacon is blocked by ACL BEFORE beacon_rx sees it (zero rx stats change).
+        let rx_stats_before_acl_deny = stack.beacon_rx_stats();
+        let pub_bcn_len = build_udp_beacon_frame(
+            PEER_MAC,
+            Ipv4Addr::new(198, 51, 100, 7),
+            BEACON_PORT,
+            BEACON_PORT,
+            BeaconTarget::LimitedBroadcast,
+            1,
+            9,
+            b"DHB1-ext",
+            &mut rx_buf,
+        )
+        .unwrap();
+        assert_eq!(
+            stack.handle_ethernet_frame(&rx_buf[..pub_bcn_len], 1_070, 0, &mut tx_buf),
+            LanStackAction::None
+        );
+        assert_eq!(stack.beacon_rx_stats(), rx_stats_before_acl_deny);
+        assert_eq!(stack.acl_stats().denied_ip, 1);
+
+        // LAN beacon with wrong 4-byte magic prefix fails beacon_rx with rejected_magic == 1.
+        let bad_magic_len = build_udp_beacon_frame(
+            PEER_MAC,
+            PEER_IP,
+            BEACON_PORT,
+            BEACON_PORT,
+            BeaconTarget::LimitedBroadcast,
+            1,
+            10,
+            b"XXXX-bad",
+            &mut rx_buf,
+        )
+        .unwrap();
+        assert_eq!(
+            stack.handle_ethernet_frame(&rx_buf[..bad_magic_len], 1_080, 0, &mut tx_buf),
+            LanStackAction::None
+        );
+        assert_eq!(stack.beacon_rx_stats().rejected_magic, 1);
+
+        // Unicast application UDP to BEACON_PORT is not hijacked by default broadcast/multicast
+        // beacon_rx and reaches LanStackAction::ForwardUdp.
+        let unicast_params =
+            UdpFrameParams::new(PEER_MAC, DEV_MAC, PEER_IP, OFFERED_IP, 43_000, BEACON_PORT);
+        let unicast_len = build_eth_ipv4_udp(&unicast_params, b"app-unicast", &mut rx_buf).unwrap();
+        assert_eq!(
+            stack.handle_ethernet_frame(&rx_buf[..unicast_len], 1_090, 0, &mut tx_buf),
+            LanStackAction::ForwardUdp {
+                src_ip: PEER_IP,
+                src_port: 43_000,
+                dst_port: BEACON_PORT,
+                payload_offset: ETH_IPV4_UDP_HEADER_LEN,
+                payload_len: 11,
+            }
+        );
+
+        // Runtime set_beacon_tx syncs active IP immediately; clear_beacon_tx/rx remove endpoints.
+        let mut new_tx =
+            UdpBroadcastBeacon::broadcast(DEV_MAC, Ipv4Addr::UNSPECIFIED, BEACON_PORT, 500);
+        new_tx.set_payload(b"DHB1-v2").unwrap();
+        stack.set_beacon_tx(Some(new_tx));
+        assert_eq!(stack.beacon_tx().unwrap().src_ip(), OFFERED_IP);
+        stack.set_beacon_rx(Some(UdpBroadcastBeaconRx::new(BEACON_PORT)));
+        assert_eq!(stack.beacon_rx().unwrap().magic_prefix(), None);
+        assert!(stack.beacon_rx_mut().is_some());
+
+        // Link down clears beacon_tx source IP to 0.0.0.0.
+        stack.set_link_up(false, 1_200);
+        assert_eq!(stack.beacon_tx().unwrap().src_ip(), Ipv4Addr::UNSPECIFIED);
+
+        stack.clear_beacon_tx();
+        stack.clear_beacon_rx();
+        assert_eq!(stack.beacon_tx(), None);
+        assert_eq!(stack.beacon_rx(), None);
+        assert_eq!(stack.beacon_tx_stats(), BeaconTxStats::zero());
+        assert_eq!(stack.beacon_rx_stats(), BeaconRxStats::zero());
     }
 }

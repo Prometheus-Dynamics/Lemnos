@@ -1,10 +1,12 @@
-//! Zero-allocation `#![no_std]` periodic UDP broadcast and multicast beacon emitter.
+//! Zero-allocation `#![no_std]` periodic UDP broadcast and multicast beacon emitter and receiver.
 //!
-//! Encodes compact binary health or discovery beacons into raw Ethernet II + IPv4 + UDP frames
-//! with wrap-safe, jitter-free 32-bit millisecond scheduling and RFC 1112 multicast MAC mapping.
-//! Uses no heap allocation, floating-point math, 64-bit division, or `unsafe` code.
+//! Encodes and parses compact binary health or discovery beacons in raw Ethernet II + IPv4 + UDP
+//! frames with wrap-safe, jitter-free 32-bit millisecond scheduling and RFC 1112 multicast MAC
+//! mapping. Uses no heap allocation, floating-point math, 64-bit division, or `unsafe` code.
 
-use crate::frame::{UdpFrameParams, build_eth_ipv4_udp};
+use crate::frame::{
+    ETHERNET_HEADER_LEN, UDP_HEADER_LEN, UdpFrameParams, build_eth_ipv4_udp, parse_eth_ipv4_udp,
+};
 use crate::{Ipv4Addr, MacAddr};
 use lemnos_core::{Result, Status};
 
@@ -543,10 +545,270 @@ impl<const MAX_PAYLOAD: usize> UdpBroadcastBeacon<MAX_PAYLOAD> {
     }
 }
 
+/// Validated UDP beacon extracted from an Ethernet II + IPv4 + UDP frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ReceivedBeacon<'a> {
+    /// Source Ethernet MAC address.
+    pub src_mac: MacAddr,
+    /// Destination Ethernet MAC address.
+    pub dst_mac: MacAddr,
+    /// Source IPv4 address.
+    pub src_ip: Ipv4Addr,
+    /// Destination IPv4 address.
+    pub dst_ip: Ipv4Addr,
+    /// Source UDP port.
+    pub src_port: u16,
+    /// Destination UDP port.
+    pub dst_port: u16,
+    /// Byte offset of `payload` within the incoming Ethernet frame slice.
+    pub payload_offset: usize,
+    /// Borrowed UDP beacon payload slice.
+    pub payload: &'a [u8],
+}
+
+fn beacon_dest_matches(
+    dst_mac: MacAddr,
+    dst_ip: Ipv4Addr,
+    target_filter: Option<BeaconTarget>,
+) -> bool {
+    match target_filter {
+        Some(target) => target.resolve() == Some((dst_mac, dst_ip)),
+        None => {
+            let is_limited_broadcast =
+                dst_mac == MacAddr::BROADCAST && dst_ip == Ipv4Addr::BROADCAST;
+            let is_subnet_broadcast = dst_mac == MacAddr::BROADCAST
+                && !dst_ip.is_unspecified()
+                && !is_ipv4_multicast(dst_ip);
+            let is_multicast = ipv4_multicast_mac(dst_ip) == Some(dst_mac);
+            is_limited_broadcast || is_subnet_broadcast || is_multicast
+        }
+    }
+}
+
+/// Parses and validates an untrusted Ethernet II + IPv4 + UDP beacon frame.
+///
+/// Rejects non-IPv4/UDP frames, IPv4 fragments, invalid checksums, and empty payloads. Requires
+/// `expected_dst_port == 0` or a matching UDP destination port. When `target_filter` is `None`,
+/// accepts limited broadcast, subnet broadcast, or RFC 1112 IPv4 multicast destinations; when
+/// `Some(target)`, requires an exact match against [`BeaconTarget::resolve`]. When `magic_prefix`
+/// is `Some(magic)`, requires `payload` to start with those four bytes.
+pub fn parse_udp_beacon_frame<'a>(
+    frame: &'a [u8],
+    expected_dst_port: u16,
+    target_filter: Option<BeaconTarget>,
+    magic_prefix: Option<[u8; 4]>,
+) -> Option<ReceivedBeacon<'a>> {
+    let parsed = parse_eth_ipv4_udp(frame).ok()?;
+    if (parsed.ipv4.flags_frag_offset & 0x3FFF) != 0 || parsed.payload.is_empty() {
+        return None;
+    }
+    if expected_dst_port != 0 && parsed.udp.dst_port != expected_dst_port {
+        return None;
+    }
+    if !beacon_dest_matches(parsed.eth.dst_mac, parsed.ipv4.dst_ip, target_filter) {
+        return None;
+    }
+    if let Some(magic) = magic_prefix
+        && (parsed.payload.len() < 4 || parsed.payload[..4] != magic)
+    {
+        return None;
+    }
+    let payload_offset = ETHERNET_HEADER_LEN + parsed.ipv4.header_len + UDP_HEADER_LEN;
+    Some(ReceivedBeacon {
+        src_mac: parsed.eth.src_mac,
+        dst_mac: parsed.eth.dst_mac,
+        src_ip: parsed.ipv4.src_ip,
+        dst_ip: parsed.ipv4.dst_ip,
+        src_port: parsed.udp.src_port,
+        dst_port: parsed.udp.dst_port,
+        payload_offset,
+        payload: parsed.payload,
+    })
+}
+
+/// Saturating receive statistics for [`UdpBroadcastBeaconRx`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct BeaconRxStats {
+    /// Total beacon frames accepted.
+    pub frames_accepted: u32,
+    /// Cumulative UDP payload bytes across all accepted beacon frames.
+    pub bytes_received: u32,
+    /// Valid UDP frames rejected because destination port or L2/L3 target did not match.
+    pub rejected_port_or_dest: u32,
+    /// Matching-destination beacons rejected because the 4-byte magic prefix did not match.
+    pub rejected_magic: u32,
+    /// Truncated, malformed, bad-checksum, fragmented, or empty-payload frames rejected.
+    pub rejected_malformed: u32,
+    /// Monotonic millisecond timestamp of the most recently accepted beacon frame.
+    pub last_rx_ms: u32,
+    /// UDP payload length in bytes of the most recently accepted beacon frame.
+    pub last_payload_len: u16,
+    /// Source IPv4 address of the most recently accepted beacon frame.
+    pub last_src_ip: Ipv4Addr,
+}
+
+impl BeaconRxStats {
+    /// Returns zeroed receive statistics usable in `const` and `static` contexts.
+    pub const fn zero() -> Self {
+        Self {
+            frames_accepted: 0,
+            bytes_received: 0,
+            rejected_port_or_dest: 0,
+            rejected_magic: 0,
+            rejected_malformed: 0,
+            last_rx_ms: 0,
+            last_payload_len: 0,
+            last_src_ip: Ipv4Addr::UNSPECIFIED,
+        }
+    }
+}
+
+/// Zero-allocation receiver and fail-closed filter for incoming UDP beacon frames.
+///
+/// Validates Ethernet II + IPv4 + UDP headers and checksums, rejects IPv4 fragments and empty
+/// payloads, checks the configured UDP destination port, L2/L3 [`BeaconTarget`] filter, and
+/// optional 4-byte payload magic prefix, and tracks saturating [`BeaconRxStats`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UdpBroadcastBeaconRx {
+    dst_port: u16,
+    target_filter: Option<BeaconTarget>,
+    magic_prefix: Option<[u8; 4]>,
+    stats: BeaconRxStats,
+}
+
+impl UdpBroadcastBeaconRx {
+    /// Creates a new beacon receiver listening on `dst_port` (`0` matches any UDP destination
+    /// port) with default broadcast/multicast destination filtering and no magic prefix.
+    pub const fn new(dst_port: u16) -> Self {
+        Self {
+            dst_port,
+            target_filter: None,
+            magic_prefix: None,
+            stats: BeaconRxStats::zero(),
+        }
+    }
+
+    /// Restricts acceptance to frames matching `target` via [`BeaconTarget::resolve`].
+    pub const fn with_target_filter(mut self, target: BeaconTarget) -> Self {
+        self.target_filter = Some(target);
+        self
+    }
+
+    /// Requires accepted beacon payloads to begin with the 4-byte `magic` prefix.
+    pub const fn with_magic_prefix(mut self, magic: [u8; 4]) -> Self {
+        self.magic_prefix = Some(magic);
+        self
+    }
+
+    /// Returns the configured UDP destination port (`0` accepts any port).
+    pub const fn dst_port(&self) -> u16 {
+        self.dst_port
+    }
+
+    /// Returns the optional explicit destination [`BeaconTarget`] filter.
+    pub const fn target_filter(&self) -> Option<BeaconTarget> {
+        self.target_filter
+    }
+
+    /// Returns the optional 4-byte payload magic prefix filter.
+    pub const fn magic_prefix(&self) -> Option<[u8; 4]> {
+        self.magic_prefix
+    }
+
+    /// Returns a copy of cumulative receive statistics.
+    pub const fn stats(&self) -> BeaconRxStats {
+        self.stats
+    }
+
+    /// Replaces or clears the optional destination [`BeaconTarget`] filter.
+    pub fn set_target_filter(&mut self, target: Option<BeaconTarget>) {
+        self.target_filter = target;
+    }
+
+    /// Replaces or clears the optional 4-byte payload magic prefix filter.
+    pub fn set_magic_prefix(&mut self, magic: Option<[u8; 4]>) {
+        self.magic_prefix = magic;
+    }
+
+    /// Resets cumulative receive statistics to zero without altering filter settings.
+    pub fn reset_stats(&mut self) {
+        self.stats = BeaconRxStats::zero();
+    }
+
+    /// Parses, validates, and filters one untrusted Ethernet II frame at monotonic timestamp
+    /// `now_ms`.
+    ///
+    /// Non-IPv4 frames (such as ARP) and valid IPv4 frames carrying non-UDP protocols (such as
+    /// ICMPv4 or TCP) return `None` without incrementing rejection counters. Truncated frames,
+    /// malformed IPv4/UDP headers, bad checksums, IPv4 fragments, and empty UDP payloads increment
+    /// [`BeaconRxStats::rejected_malformed`]. Valid UDP frames with a non-matching port or L2/L3
+    /// destination increment [`BeaconRxStats::rejected_port_or_dest`]. Frames failing the 4-byte
+    /// magic prefix check increment [`BeaconRxStats::rejected_magic`].
+    pub fn ingest_ethernet_frame<'a>(
+        &mut self,
+        frame: &'a [u8],
+        now_ms: u32,
+    ) -> Option<ReceivedBeacon<'a>> {
+        let parsed = match parse_eth_ipv4_udp(frame) {
+            Ok(parsed) => parsed,
+            Err(Status::NOT_SUPPORTED) => return None,
+            Err(_) => {
+                self.stats.rejected_malformed = self.stats.rejected_malformed.saturating_add(1);
+                return None;
+            }
+        };
+
+        if (parsed.ipv4.flags_frag_offset & 0x3FFF) != 0 || parsed.payload.is_empty() {
+            self.stats.rejected_malformed = self.stats.rejected_malformed.saturating_add(1);
+            return None;
+        }
+
+        if (self.dst_port != 0 && parsed.udp.dst_port != self.dst_port)
+            || !beacon_dest_matches(parsed.eth.dst_mac, parsed.ipv4.dst_ip, self.target_filter)
+        {
+            self.stats.rejected_port_or_dest = self.stats.rejected_port_or_dest.saturating_add(1);
+            return None;
+        }
+
+        if let Some(magic) = self.magic_prefix
+            && (parsed.payload.len() < 4 || parsed.payload[..4] != magic)
+        {
+            self.stats.rejected_magic = self.stats.rejected_magic.saturating_add(1);
+            return None;
+        }
+
+        let payload_offset = ETHERNET_HEADER_LEN + parsed.ipv4.header_len + UDP_HEADER_LEN;
+        self.stats.frames_accepted = self.stats.frames_accepted.saturating_add(1);
+        self.stats.bytes_received = self
+            .stats
+            .bytes_received
+            .saturating_add(parsed.payload.len() as u32);
+        self.stats.last_rx_ms = now_ms;
+        self.stats.last_payload_len = parsed.payload.len() as u16;
+        self.stats.last_src_ip = parsed.ipv4.src_ip;
+
+        Some(ReceivedBeacon {
+            src_mac: parsed.eth.src_mac,
+            dst_mac: parsed.eth.dst_mac,
+            src_ip: parsed.ipv4.src_ip,
+            dst_ip: parsed.ipv4.dst_ip,
+            src_port: parsed.udp.src_port,
+            dst_port: parsed.udp.dst_port,
+            payload_offset,
+            payload: parsed.payload,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::frame::{ETH_IPV4_UDP_HEADER_LEN, ETHERTYPE_IPV4, IP_PROTO_UDP, parse_eth_ipv4_udp};
+    use crate::frame::{
+        ETH_IPV4_UDP_HEADER_LEN, ETHERTYPE_IPV4, IP_PROTO_UDP, IPV4_DEFAULT_TTL,
+        IPV4_MIN_HEADER_LEN, build_eth_arp_frame, build_eth_ipv4_packet,
+    };
+    use crate::icmp::{IP_PROTO_ICMPV4, internet_checksum};
+    use crate::link_local::{ArpOpcode, ArpPacket};
 
     const SRC_MAC: MacAddr = MacAddr::new([0x02, 0x11, 0x22, 0x33, 0x44, 0x55]);
     const DST_MAC: MacAddr = MacAddr::new([0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE]);
@@ -1034,5 +1296,379 @@ mod tests {
         assert_eq!(parsed.ipv4.ttl, DEFAULT_BEACON_TTL);
         assert_eq!(parsed.udp.src_port, 0);
         assert_eq!(parsed.ipv4.identification, 42);
+    }
+
+    #[test]
+    fn rx_const_constructors_and_all_target_modes() {
+        const MAGIC: [u8; 4] = *b"DHB1";
+        const RX_STATS: BeaconRxStats = BeaconRxStats::zero();
+        const RX_CONST: UdpBroadcastBeaconRx = UdpBroadcastBeaconRx::new(5_800)
+            .with_target_filter(BeaconTarget::Multicast { group_ip: MCAST_IP })
+            .with_magic_prefix(MAGIC);
+
+        let rx_stats = RX_STATS;
+        let rx_const = RX_CONST;
+        assert_eq!(rx_stats, BeaconRxStats::default());
+        assert_eq!(rx_const.dst_port(), 5_800);
+        assert_eq!(
+            rx_const.target_filter(),
+            Some(BeaconTarget::Multicast { group_ip: MCAST_IP })
+        );
+        assert_eq!(rx_const.magic_prefix(), Some(MAGIC));
+        assert_eq!(rx_const.stats(), BeaconRxStats::zero());
+
+        let subnet_ip = subnet_broadcast_ipv4(SRC_IP, Ipv4Addr::new(255, 255, 255, 0));
+        let unicast_ip = Ipv4Addr::new(192, 168, 10, 1);
+        let payload = b"DHB1-node-health";
+
+        let mut bcast_frame = [0u8; 128];
+        let bcast_len = build_udp_beacon_frame(
+            SRC_MAC,
+            SRC_IP,
+            40_001,
+            5_800,
+            BeaconTarget::LimitedBroadcast,
+            1,
+            1,
+            payload,
+            &mut bcast_frame,
+        )
+        .unwrap();
+
+        let mut subnet_frame = [0u8; 128];
+        let subnet_len = build_udp_beacon_frame(
+            SRC_MAC,
+            SRC_IP,
+            40_002,
+            5_800,
+            BeaconTarget::SubnetBroadcast {
+                broadcast_ip: subnet_ip,
+            },
+            1,
+            2,
+            payload,
+            &mut subnet_frame,
+        )
+        .unwrap();
+
+        let mut mcast_frame = [0u8; 128];
+        let mcast_len = build_udp_beacon_frame(
+            SRC_MAC,
+            SRC_IP,
+            40_003,
+            5_800,
+            BeaconTarget::Multicast { group_ip: MCAST_IP },
+            1,
+            3,
+            payload,
+            &mut mcast_frame,
+        )
+        .unwrap();
+
+        let mut unicast_frame = [0u8; 128];
+        let unicast_len = build_udp_beacon_frame(
+            SRC_MAC,
+            SRC_IP,
+            40_004,
+            5_800,
+            BeaconTarget::Unicast {
+                dst_mac: DST_MAC,
+                dst_ip: unicast_ip,
+            },
+            1,
+            4,
+            payload,
+            &mut unicast_frame,
+        )
+        .unwrap();
+
+        // Default target_filter = None accepts limited broadcast, subnet broadcast, and RFC 1112
+        // multicast, while rejecting unicast.
+        let mut rx = UdpBroadcastBeaconRx::new(5_800).with_magic_prefix(MAGIC);
+
+        let b1 = rx
+            .ingest_ethernet_frame(&bcast_frame[..bcast_len], 100)
+            .unwrap();
+        assert_eq!(b1.src_mac, SRC_MAC);
+        assert_eq!(b1.dst_mac, MacAddr::BROADCAST);
+        assert_eq!(b1.src_ip, SRC_IP);
+        assert_eq!(b1.dst_ip, Ipv4Addr::BROADCAST);
+        assert_eq!(b1.src_port, 40_001);
+        assert_eq!(b1.dst_port, 5_800);
+        assert_eq!(b1.payload_offset, ETH_IPV4_UDP_HEADER_LEN);
+        assert_eq!(b1.payload, payload);
+        assert_eq!(
+            &bcast_frame[b1.payload_offset..b1.payload_offset + b1.payload.len()],
+            payload
+        );
+        assert_eq!(
+            parse_udp_beacon_frame(&bcast_frame[..bcast_len], 5_800, None, Some(MAGIC)),
+            Some(b1)
+        );
+        // Wildcard port 0 also accepts any destination port.
+        assert_eq!(
+            parse_udp_beacon_frame(&bcast_frame[..bcast_len], 0, None, Some(MAGIC)),
+            Some(b1)
+        );
+
+        let b2 = rx
+            .ingest_ethernet_frame(&subnet_frame[..subnet_len], 200)
+            .unwrap();
+        assert_eq!(b2.dst_mac, MacAddr::BROADCAST);
+        assert_eq!(b2.dst_ip, subnet_ip);
+        assert_eq!(b2.payload, payload);
+
+        let b3 = rx
+            .ingest_ethernet_frame(&mcast_frame[..mcast_len], 300)
+            .unwrap();
+        assert_eq!(b3.dst_mac, ipv4_multicast_mac(MCAST_IP).unwrap());
+        assert_eq!(b3.dst_ip, MCAST_IP);
+        assert_eq!(b3.payload, payload);
+
+        // Unicast is rejected when target_filter is None.
+        assert_eq!(
+            rx.ingest_ethernet_frame(&unicast_frame[..unicast_len], 350),
+            None
+        );
+        assert_eq!(
+            parse_udp_beacon_frame(&unicast_frame[..unicast_len], 5_800, None, Some(MAGIC)),
+            None
+        );
+
+        // Explicit Unicast target filter accepts the matching unicast frame and rejects multicast.
+        let unicast_target = BeaconTarget::Unicast {
+            dst_mac: DST_MAC,
+            dst_ip: unicast_ip,
+        };
+        rx.set_target_filter(Some(unicast_target));
+        let b4 = rx
+            .ingest_ethernet_frame(&unicast_frame[..unicast_len], 400)
+            .unwrap();
+        assert_eq!(b4.dst_mac, DST_MAC);
+        assert_eq!(b4.dst_ip, unicast_ip);
+        assert_eq!(b4.src_port, 40_004);
+        assert_eq!(b4.payload, payload);
+        assert_eq!(
+            parse_udp_beacon_frame(
+                &unicast_frame[..unicast_len],
+                5_800,
+                Some(unicast_target),
+                Some(MAGIC),
+            ),
+            Some(b4)
+        );
+        assert_eq!(
+            rx.ingest_ethernet_frame(&mcast_frame[..mcast_len], 450),
+            None
+        );
+
+        assert_eq!(
+            rx.stats(),
+            BeaconRxStats {
+                frames_accepted: 4,
+                bytes_received: (payload.len() as u32) * 4,
+                rejected_port_or_dest: 2,
+                rejected_magic: 0,
+                rejected_malformed: 0,
+                last_rx_ms: 400,
+                last_payload_len: payload.len() as u16,
+                last_src_ip: SRC_IP,
+            }
+        );
+
+        rx.reset_stats();
+        assert_eq!(rx.stats(), BeaconRxStats::zero());
+    }
+
+    #[test]
+    fn rx_rejection_classification_and_non_udp_passthrough() {
+        const MAGIC: [u8; 4] = *b"DHB1";
+        let mut rx = UdpBroadcastBeaconRx::new(5_800).with_magic_prefix(MAGIC);
+        let mut frame = [0u8; 160];
+
+        // 1. Non-IPv4 ARP frame is ignored cleanly without incrementing any rejection counter.
+        let arp = ArpPacket {
+            opcode: ArpOpcode::Request,
+            sender_mac: SRC_MAC,
+            sender_ip: SRC_IP,
+            target_mac: MacAddr::ZERO,
+            target_ip: Ipv4Addr::new(192, 168, 10, 1),
+        };
+        let arp_len = build_eth_arp_frame(SRC_MAC, MacAddr::BROADCAST, &arp, &mut frame).unwrap();
+        assert_eq!(rx.ingest_ethernet_frame(&frame[..arp_len], 10), None);
+        assert_eq!(rx.stats(), BeaconRxStats::zero());
+
+        // 2. Valid IPv4 ICMPv4 frame is ignored cleanly without incrementing any rejection counter.
+        let icmp_len = build_eth_ipv4_packet(
+            SRC_MAC,
+            MacAddr::BROADCAST,
+            SRC_IP,
+            Ipv4Addr::BROADCAST,
+            IP_PROTO_ICMPV4,
+            IPV4_DEFAULT_TTL,
+            1,
+            &[8, 0, 0xF7, 0xFF, 0, 0, 0, 0],
+            &mut frame,
+        )
+        .unwrap();
+        assert_eq!(rx.ingest_ethernet_frame(&frame[..icmp_len], 20), None);
+        assert_eq!(rx.stats(), BeaconRxStats::zero());
+
+        // 3. Wrong UDP port -> rejected_port_or_dest.
+        let wrong_port_len = build_udp_beacon_frame(
+            SRC_MAC,
+            SRC_IP,
+            5_801,
+            5_801,
+            BeaconTarget::LimitedBroadcast,
+            1,
+            2,
+            b"DHB1ok",
+            &mut frame,
+        )
+        .unwrap();
+        assert_eq!(rx.ingest_ethernet_frame(&frame[..wrong_port_len], 30), None);
+        assert_eq!(
+            parse_udp_beacon_frame(&frame[..wrong_port_len], 5_800, None, Some(MAGIC)),
+            None
+        );
+
+        // 4. Broadcast MAC with multicast IP (invalid RFC 1112 mapping) -> rejected_port_or_dest.
+        let bad_mcast_params =
+            UdpFrameParams::new(SRC_MAC, MacAddr::BROADCAST, SRC_IP, MCAST_IP, 5_800, 5_800);
+        let bad_mcast_len = build_eth_ipv4_udp(&bad_mcast_params, b"DHB1bad", &mut frame).unwrap();
+        assert_eq!(rx.ingest_ethernet_frame(&frame[..bad_mcast_len], 40), None);
+
+        // 5. Wrong 4-byte magic prefix and too-short payload -> rejected_magic.
+        let bad_magic_len = build_udp_beacon_frame(
+            SRC_MAC,
+            SRC_IP,
+            5_800,
+            5_800,
+            BeaconTarget::LimitedBroadcast,
+            1,
+            3,
+            b"NOPE-payload",
+            &mut frame,
+        )
+        .unwrap();
+        assert_eq!(rx.ingest_ethernet_frame(&frame[..bad_magic_len], 50), None);
+        assert_eq!(
+            parse_udp_beacon_frame(&frame[..bad_magic_len], 5_800, None, Some(MAGIC)),
+            None
+        );
+
+        let short_magic_len = build_udp_beacon_frame(
+            SRC_MAC,
+            SRC_IP,
+            5_800,
+            5_800,
+            BeaconTarget::LimitedBroadcast,
+            1,
+            4,
+            b"DHB",
+            &mut frame,
+        )
+        .unwrap();
+        assert_eq!(
+            rx.ingest_ethernet_frame(&frame[..short_magic_len], 60),
+            None
+        );
+
+        // 6. Malformed frames: truncated (<14 bytes), bad UDP checksum, IPv4 fragment, empty UDP.
+        assert_eq!(rx.ingest_ethernet_frame(&[0u8; 8], 70), None);
+
+        let csum_len = build_udp_beacon_frame(
+            SRC_MAC,
+            SRC_IP,
+            5_800,
+            5_800,
+            BeaconTarget::LimitedBroadcast,
+            1,
+            5,
+            b"DHB1csum",
+            &mut frame,
+        )
+        .unwrap();
+        frame[csum_len - 1] ^= 0xFF;
+        assert_eq!(rx.ingest_ethernet_frame(&frame[..csum_len], 80), None);
+
+        let frag_len = build_udp_beacon_frame(
+            SRC_MAC,
+            SRC_IP,
+            5_800,
+            5_800,
+            BeaconTarget::LimitedBroadcast,
+            1,
+            6,
+            b"DHB1frag",
+            &mut frame,
+        )
+        .unwrap();
+        // Set MF flag (0x2000) and recompute IPv4 header checksum.
+        frame[ETHERNET_HEADER_LEN + 6..ETHERNET_HEADER_LEN + 8]
+            .copy_from_slice(&0x2000u16.to_be_bytes());
+        frame[ETHERNET_HEADER_LEN + 10] = 0;
+        frame[ETHERNET_HEADER_LEN + 11] = 0;
+        let ip_csum = internet_checksum(
+            &frame[ETHERNET_HEADER_LEN..ETHERNET_HEADER_LEN + IPV4_MIN_HEADER_LEN],
+        )
+        .to_be_bytes();
+        frame[ETHERNET_HEADER_LEN + 10] = ip_csum[0];
+        frame[ETHERNET_HEADER_LEN + 11] = ip_csum[1];
+        assert_eq!(rx.ingest_ethernet_frame(&frame[..frag_len], 90), None);
+        assert_eq!(
+            parse_udp_beacon_frame(&frame[..frag_len], 5_800, None, Some(MAGIC)),
+            None
+        );
+
+        let empty_params = UdpFrameParams::new(
+            SRC_MAC,
+            MacAddr::BROADCAST,
+            SRC_IP,
+            Ipv4Addr::BROADCAST,
+            5_800,
+            5_800,
+        );
+        let empty_len = build_eth_ipv4_udp(&empty_params, &[], &mut frame).unwrap();
+        assert_eq!(rx.ingest_ethernet_frame(&frame[..empty_len], 100), None);
+        assert_eq!(
+            parse_udp_beacon_frame(&frame[..empty_len], 5_800, None, None),
+            None
+        );
+
+        assert_eq!(
+            rx.stats(),
+            BeaconRxStats {
+                frames_accepted: 0,
+                bytes_received: 0,
+                rejected_port_or_dest: 2,
+                rejected_magic: 2,
+                rejected_malformed: 4,
+                last_rx_ms: 0,
+                last_payload_len: 0,
+                last_src_ip: Ipv4Addr::UNSPECIFIED,
+            }
+        );
+
+        // Clearing magic prefix allows non-magic payload through.
+        rx.set_magic_prefix(None);
+        let plain_len = build_udp_beacon_frame(
+            SRC_MAC,
+            SRC_IP,
+            5_800,
+            5_800,
+            BeaconTarget::LimitedBroadcast,
+            1,
+            7,
+            b"NOPE-payload",
+            &mut frame,
+        )
+        .unwrap();
+        let accepted = rx.ingest_ethernet_frame(&frame[..plain_len], 110).unwrap();
+        assert_eq!(accepted.payload, b"NOPE-payload");
+        assert_eq!(rx.stats().frames_accepted, 1);
+        assert_eq!(rx.stats().last_rx_ms, 110);
+        assert_eq!(rx.stats().last_src_ip, SRC_IP);
     }
 }

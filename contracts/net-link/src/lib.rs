@@ -128,9 +128,10 @@ pub use telemetry_udp::{
     build_udp_datagram_frame_with_id, crc32c, crc32c_update,
 };
 pub use udp_beacon::{
-    BeaconTarget, BeaconTxStats, DEFAULT_BEACON_INTERVAL_MS, DEFAULT_BEACON_MAX_PAYLOAD,
-    DEFAULT_BEACON_TTL, IPV4_MULTICAST_MAC_PREFIX, UdpBroadcastBeacon, build_udp_beacon_frame,
-    ipv4_multicast_mac, is_ipv4_multicast, subnet_broadcast_ipv4,
+    BeaconRxStats, BeaconTarget, BeaconTxStats, DEFAULT_BEACON_INTERVAL_MS,
+    DEFAULT_BEACON_MAX_PAYLOAD, DEFAULT_BEACON_TTL, IPV4_MULTICAST_MAC_PREFIX, ReceivedBeacon,
+    UdpBroadcastBeacon, UdpBroadcastBeaconRx, build_udp_beacon_frame, ipv4_multicast_mac,
+    is_ipv4_multicast, parse_udp_beacon_frame, subnet_broadcast_ipv4,
 };
 pub use usb_ncm_link::{HostLeaseState, UsbNcmAutoLink};
 

@@ -4,26 +4,26 @@ use lemnos_contract_mcu_registry::{
 use lemnos_contract_net_link::{
     ARP_FRAME_LEN, ARP_PACKET_LEN, AclAction, AclDecision, AclProto, AclRule, AclStats, ArpAction,
     ArpCacheEvent, ArpNeighborCache, ArpNeighborEntry, ArpOpcode, ArpPacket, AutoIpManager,
-    AutoIpMode, BeaconTarget, BeaconTxStats, DEFAULT_ACL_MAX_ALLOWED_PORTS, DEFAULT_ACL_MAX_RULES,
-    DEFAULT_ARP_CACHE_MAX_ENTRIES, DEFAULT_ARP_CACHE_TTL_MS, DEFAULT_BEACON_INTERVAL_MS,
-    DEFAULT_BEACON_TTL, DEFAULT_DNS_CACHE_MAX_ENTRIES, DEFAULT_DNS_CLIENT_PORT,
-    DEFAULT_DNS_TIMEOUT_MS, DEFAULT_HOSTNAME_PREFIX, DEFAULT_LAN_STACK_MAX_PEERS,
-    DEFAULT_PING_MAX_INFLIGHT, DEFAULT_PING_PAYLOAD_LEN, DEFAULT_PING_TIMEOUT_US,
-    DEFAULT_SNTP_CLIENT_PORT, DEFAULT_SNTP_TIMEOUT_US, DEFAULT_SYSLOG_BURST,
-    DEFAULT_SYSLOG_REFILL_INTERVAL_MS, DEFAULT_SYSLOG_SRC_PORT, DEFAULT_TELEMETRY_BURST,
-    DEFAULT_TELEMETRY_REFILL_INTERVAL_MS, DEFAULT_TELEMETRY_RX_MAX_STREAMS,
-    DHCPV4_CLIENT_MAX_DISCOVER_ATTEMPTS, DHCPV4_CLIENT_PORT, DHCPV4_HEADER_LEN,
-    DHCPV4_MAGIC_COOKIE, DHCPV4_MIN_REPLY_LEN, DHCPV4_SERVER_PORT, DNS_CACHE_MAX_HOST_LEN,
-    DNS_CACHE_MAX_TTL_SECS, DNS_CLASS_IN, DNS_HEADER_LEN, DNS_MAX_QUERY_FRAME_LEN, DNS_TYPE_A,
-    DNS_TYPE_PTR, DNS_UDP_PORT, Dhcpv4ClientState, Dhcpv4ClientStateMachine, Dhcpv4Lease,
-    Dhcpv4MessageType, Dhcpv4OfferConfig, Dhcpv4ReplyInfo, DiscoveryRxEvent, DiscoveryTxKind,
-    DnsAQueryClient, DnsARecord, DnsCache, DnsCacheEntry, DnsCacheStats, DnsClientStats,
-    ETH_IPV4_UDP_HEADER_LEN, ETHERNET_HEADER_LEN, ETHERTYPE_ARP, ETHERTYPE_IPV4, EthernetHeader,
-    HostLeaseState, ICMPV4_HEADER_LEN, ICMPV4_TYPE_ECHO_REPLY, ICMPV4_TYPE_ECHO_REQUEST,
-    IP_PROTO_ICMPV4, IP_PROTO_TCP, IP_PROTO_UDP, IPV4_DEFAULT_TTL, IPV4_MIN_HEADER_LEN,
-    IcmpPingClient, Icmpv4EchoInfo, Ipv4Addr, Ipv4Cidr, Ipv4Config, Ipv4Header,
-    LanDiscoveryService, LanServiceStack, LanStackAction, LinkFlapStats, LinkLocalFallback,
-    LinkLocalState, LinkLocalStateMachine, LinkState, LinkTransport,
+    AutoIpMode, BeaconRxStats, BeaconTarget, BeaconTxStats, DEFAULT_ACL_MAX_ALLOWED_PORTS,
+    DEFAULT_ACL_MAX_RULES, DEFAULT_ARP_CACHE_MAX_ENTRIES, DEFAULT_ARP_CACHE_TTL_MS,
+    DEFAULT_BEACON_INTERVAL_MS, DEFAULT_BEACON_TTL, DEFAULT_DNS_CACHE_MAX_ENTRIES,
+    DEFAULT_DNS_CLIENT_PORT, DEFAULT_DNS_TIMEOUT_MS, DEFAULT_HOSTNAME_PREFIX,
+    DEFAULT_LAN_STACK_MAX_PEERS, DEFAULT_PING_MAX_INFLIGHT, DEFAULT_PING_PAYLOAD_LEN,
+    DEFAULT_PING_TIMEOUT_US, DEFAULT_SNTP_CLIENT_PORT, DEFAULT_SNTP_TIMEOUT_US,
+    DEFAULT_SYSLOG_BURST, DEFAULT_SYSLOG_REFILL_INTERVAL_MS, DEFAULT_SYSLOG_SRC_PORT,
+    DEFAULT_TELEMETRY_BURST, DEFAULT_TELEMETRY_REFILL_INTERVAL_MS,
+    DEFAULT_TELEMETRY_RX_MAX_STREAMS, DHCPV4_CLIENT_MAX_DISCOVER_ATTEMPTS, DHCPV4_CLIENT_PORT,
+    DHCPV4_HEADER_LEN, DHCPV4_MAGIC_COOKIE, DHCPV4_MIN_REPLY_LEN, DHCPV4_SERVER_PORT,
+    DNS_CACHE_MAX_HOST_LEN, DNS_CACHE_MAX_TTL_SECS, DNS_CLASS_IN, DNS_HEADER_LEN,
+    DNS_MAX_QUERY_FRAME_LEN, DNS_TYPE_A, DNS_TYPE_PTR, DNS_UDP_PORT, Dhcpv4ClientState,
+    Dhcpv4ClientStateMachine, Dhcpv4Lease, Dhcpv4MessageType, Dhcpv4OfferConfig, Dhcpv4ReplyInfo,
+    DiscoveryRxEvent, DiscoveryTxKind, DnsAQueryClient, DnsARecord, DnsCache, DnsCacheEntry,
+    DnsCacheStats, DnsClientStats, ETH_IPV4_UDP_HEADER_LEN, ETHERNET_HEADER_LEN, ETHERTYPE_ARP,
+    ETHERTYPE_IPV4, EthernetHeader, HostLeaseState, ICMPV4_HEADER_LEN, ICMPV4_TYPE_ECHO_REPLY,
+    ICMPV4_TYPE_ECHO_REQUEST, IP_PROTO_ICMPV4, IP_PROTO_TCP, IP_PROTO_UDP, IPV4_DEFAULT_TTL,
+    IPV4_MIN_HEADER_LEN, IcmpPingClient, Icmpv4EchoInfo, Ipv4Addr, Ipv4Cidr, Ipv4Config,
+    Ipv4Header, LanDiscoveryService, LanServiceStack, LanStackAction, LinkFlapStats,
+    LinkLocalFallback, LinkLocalState, LinkLocalStateMachine, LinkState, LinkTransport,
     MDNS_ANNOUNCE_BURST_INTERVALS_MS, MDNS_ANNOUNCE_INITIAL_DELAY_MS, MDNS_CLASS_QU_BIT,
     MDNS_DEFAULT_REFRESH_INTERVAL_MS, MDNS_DEFAULT_TTL_SECS, MDNS_HEADER_LEN,
     MDNS_MAX_KNOWN_ANSWERS, MDNS_MULTICAST_IPV4, MDNS_PEER_MAX_HOST_LEN,
@@ -33,16 +33,17 @@ use lemnos_contract_net_link::{
     MdnsPeerCache, MdnsQueryScheduler, MdnsServiceConfig, MdnsTxKind,
     NET_HEALTH_DEGRADED_THRESHOLD_PERMILLE, NET_HEALTH_MAX_PERMILLE, NetAclFilter, NetLink,
     NetLinkSnapshot, NetStackDiagnostics, NtpTimestamp, PING_ECHO_FRAME_LEN, PeerCacheEvent,
-    PingInflightEntry, PingReply, PingStats, ResponderAction, Result, SNTP_FRAME_LEN,
-    SNTP_MAX_STRATUM, SNTP_MIN_STRATUM, SNTP_PACKET_LEN, SNTP_PORT, SYSLOG_MAX_FRAME_LEN,
-    SYSLOG_MAX_PAYLOAD_LEN, SYSLOG_UDP_PORT, SntpClientStats, SntpClockClient, SntpClockSample,
-    SntpPacket, SntpPendingRequest, SntpSample, StaticLinkResponder, Status, SyslogEmitterStats,
-    SyslogFacility, SyslogFormat, SyslogRateLimiter, SyslogSeverity, TCP_MIN_HEADER_LEN,
-    TELEMETRY_SEQ_HEADER_LEN, TELEMETRY_SEQ_VERSION, TELEMETRY_UDP_MAX_FRAME_LEN,
-    TELEMETRY_UDP_MAX_PAYLOAD_LEN, TelemetryRateLimiter, TelemetryRxPacket, TelemetryRxStats,
-    TelemetrySeqOrder, TelemetryStreamState, UdpBroadcastBeacon, UdpFrameParams, UdpSyslogEmitter,
-    UdpTelemetryEmitter, UdpTelemetryHeader, UdpTelemetryReceiver, UdpTelemetrySeq,
-    UdpTelemetryStats, UsbNcmAutoLink, UsbNcmIdentity, build_a_query_frame,
+    PingInflightEntry, PingReply, PingStats, ReceivedBeacon, ResponderAction, Result,
+    SNTP_FRAME_LEN, SNTP_MAX_STRATUM, SNTP_MIN_STRATUM, SNTP_PACKET_LEN, SNTP_PORT,
+    SYSLOG_MAX_FRAME_LEN, SYSLOG_MAX_PAYLOAD_LEN, SYSLOG_UDP_PORT, SntpClientStats,
+    SntpClockClient, SntpClockSample, SntpPacket, SntpPendingRequest, SntpSample,
+    StaticLinkResponder, Status, SyslogEmitterStats, SyslogFacility, SyslogFormat,
+    SyslogRateLimiter, SyslogSeverity, TCP_MIN_HEADER_LEN, TELEMETRY_SEQ_HEADER_LEN,
+    TELEMETRY_SEQ_VERSION, TELEMETRY_UDP_MAX_FRAME_LEN, TELEMETRY_UDP_MAX_PAYLOAD_LEN,
+    TelemetryRateLimiter, TelemetryRxPacket, TelemetryRxStats, TelemetrySeqOrder,
+    TelemetryStreamState, UdpBroadcastBeacon, UdpBroadcastBeaconRx, UdpFrameParams,
+    UdpSyslogEmitter, UdpTelemetryEmitter, UdpTelemetryHeader, UdpTelemetryReceiver,
+    UdpTelemetrySeq, UdpTelemetryStats, UsbNcmAutoLink, UsbNcmIdentity, build_a_query_frame,
     build_arp_request_frame, build_eth_arp_frame, build_eth_ipv4_packet, build_eth_ipv4_udp,
     build_mdns_announcement, build_mdns_goodbye, build_mdns_ptr_query, build_syslog_frame,
     build_syslog_frame_with_format, build_udp_beacon_frame, build_udp_datagram_frame,
@@ -51,8 +52,8 @@ use lemnos_contract_net_link::{
     handle_icmpv4_echo_request_in_place, handle_mdns_query, handle_sntp_client_request,
     internet_checksum, ipv4_multicast_mac, is_ipv4_link_local, is_ipv4_multicast,
     is_link_local_ipv4, is_loopback_ipv4, is_private_or_link_local, is_rfc1918,
-    multicast_mac_for_ipv4, parse_eth_ipv4_udp, parse_sntp_server_reply, subnet_broadcast_ipv4,
-    verify_internet_checksum,
+    multicast_mac_for_ipv4, parse_eth_ipv4_udp, parse_sntp_server_reply, parse_udp_beacon_frame,
+    subnet_broadcast_ipv4, verify_internet_checksum,
 };
 use lemnos_measure::test_alloc::{Counting, allocations};
 
@@ -4841,4 +4842,237 @@ fn steady_state_udp_broadcast_beacon_allocates_nothing() {
             last_payload_len: 64,
         }
     );
+}
+
+#[test]
+fn steady_state_udp_beacon_rx_and_lan_stack_allocate_nothing() {
+    struct Outcome {
+        standalone_stats: BeaconRxStats,
+        direct_payload_offset: usize,
+        direct_payload_len: usize,
+        emitted_len: usize,
+        loopback_action: LanStackAction,
+        acl_denied_action: LanStackAction,
+        stack_tx_stats: BeaconTxStats,
+        stack_rx_stats: BeaconRxStats,
+        acl_stats: AclStats,
+    }
+
+    const MAGIC: [u8; 4] = *b"DHB1";
+    const BEACON_PORT: u16 = 5_850;
+
+    let dev_mac = MacAddr::new([0x02, 0x11, 0x22, 0x33, 0x44, 0x55]);
+    let server_mac = MacAddr::new([0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0x01]);
+    let peer_mac = MacAddr::new([0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0x02]);
+    let server_ip = Ipv4Addr::new(192, 168, 50, 1);
+    let offered_ip = Ipv4Addr::new(192, 168, 50, 42);
+    let subnet_mask = Ipv4Addr::new(255, 255, 255, 0);
+    let mcast_ip = Ipv4Addr::new(239, 255, 42, 99);
+    let pub_ip = Ipv4Addr::new(198, 51, 100, 9);
+    let server_cfg =
+        Dhcpv4OfferConfig::new(server_ip, offered_ip, subnet_mask, Some(server_ip), 3_600);
+
+    // Pre-build a multicast beacon, wrong-magic beacon, and public-IP beacon.
+    let mut mcast_frame = [0u8; 160];
+    let mcast_len = build_udp_beacon_frame(
+        peer_mac,
+        Ipv4Addr::new(192, 168, 50, 77),
+        BEACON_PORT,
+        BEACON_PORT,
+        BeaconTarget::Multicast { group_ip: mcast_ip },
+        DEFAULT_BEACON_TTL,
+        1,
+        b"DHB1-mcast",
+        &mut mcast_frame,
+    )
+    .unwrap();
+
+    let mut bad_magic_frame = [0u8; 160];
+    let bad_magic_len = build_udp_beacon_frame(
+        peer_mac,
+        Ipv4Addr::new(192, 168, 50, 77),
+        BEACON_PORT,
+        BEACON_PORT,
+        BeaconTarget::LimitedBroadcast,
+        DEFAULT_BEACON_TTL,
+        2,
+        b"NOPE-mcast",
+        &mut bad_magic_frame,
+    )
+    .unwrap();
+
+    let mut pub_beacon_frame = [0u8; 160];
+    let pub_beacon_len = build_udp_beacon_frame(
+        peer_mac,
+        pub_ip,
+        BEACON_PORT,
+        BEACON_PORT,
+        BeaconTarget::LimitedBroadcast,
+        DEFAULT_BEACON_TTL,
+        3,
+        b"DHB1-public",
+        &mut pub_beacon_frame,
+    )
+    .unwrap();
+
+    let mut tx_buf = [0u8; 512];
+    let mut beacon_buf = [0u8; 256];
+    let mut server_buf = [0u8; 512];
+    let mut dhcp_reply = [0u8; DHCPV4_MIN_REPLY_LEN];
+    let server_udp_params = UdpFrameParams::new(
+        server_mac,
+        MacAddr::BROADCAST,
+        server_ip,
+        Ipv4Addr::BROADCAST,
+        DHCPV4_SERVER_PORT,
+        DHCPV4_CLIENT_PORT,
+    );
+
+    let (res, allocs) = allocations(|| -> Result<Outcome> {
+        // 1. Standalone parse_udp_beacon_frame + UdpBroadcastBeaconRx.
+        let direct: ReceivedBeacon<'_> = parse_udp_beacon_frame(
+            &mcast_frame[..mcast_len],
+            BEACON_PORT,
+            Some(BeaconTarget::Multicast { group_ip: mcast_ip }),
+            Some(MAGIC),
+        )
+        .ok_or(Status::INVALID_ARGUMENT)?;
+        if direct.payload != b"DHB1-mcast" {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+
+        let mut rx = UdpBroadcastBeaconRx::new(BEACON_PORT).with_magic_prefix(MAGIC);
+        if rx
+            .ingest_ethernet_frame(&mcast_frame[..mcast_len], 100)
+            .is_none()
+        {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+        if rx
+            .ingest_ethernet_frame(&bad_magic_frame[..bad_magic_len], 110)
+            .is_some()
+        {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+        if rx.ingest_ethernet_frame(&[0u8; 8], 120).is_some() {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+
+        // 2. LanServiceStack with ACL + beacon_tx + beacon_rx end-to-end loopback.
+        let svc = MdnsServiceConfig::new("node-bcn", "_http._tcp", 80, Ipv4Addr::UNSPECIFIED)
+            .with_ttl(60);
+        let mut acl = NetAclFilter::lan_only();
+        acl.allow_udp_port(DHCPV4_CLIENT_PORT)?;
+        acl.allow_udp_port(BEACON_PORT)?;
+
+        let mut stack: LanServiceStack<'_, 4, 8> = LanServiceStack::new(dev_mac, svc)
+            .with_acl(acl)
+            .with_beacon_tx(UdpBroadcastBeacon::broadcast(
+                dev_mac,
+                Ipv4Addr::UNSPECIFIED,
+                BEACON_PORT,
+                500,
+            ))
+            .with_beacon_rx(UdpBroadcastBeaconRx::new(BEACON_PORT).with_magic_prefix(MAGIC));
+        stack
+            .beacon_tx_mut()
+            .ok_or(Status::NOT_FOUND)?
+            .set_payload(b"DHB1-loop01")?;
+
+        let discover_len = stack.on_link_change(true, 1_000, &mut tx_buf)?;
+        let discover_parsed = parse_eth_ipv4_udp(&tx_buf[..discover_len])?;
+        let offer_info =
+            handle_dhcpv4_request(&server_cfg, discover_parsed.payload, &mut dhcp_reply)?;
+        let offer_len = build_eth_ipv4_udp(
+            &server_udp_params,
+            &dhcp_reply[..offer_info.reply_len],
+            &mut server_buf,
+        )?;
+        let LanStackAction::SendFrame(req_len) =
+            stack.handle_ethernet_frame(&server_buf[..offer_len], 1_020, 0, &mut tx_buf)
+        else {
+            return Err(Status::INVALID_ARGUMENT);
+        };
+        let req_parsed = parse_eth_ipv4_udp(&tx_buf[..req_len])?;
+        let ack_info = handle_dhcpv4_request(&server_cfg, req_parsed.payload, &mut dhcp_reply)?;
+        let ack_len = build_eth_ipv4_udp(
+            &server_udp_params,
+            &dhcp_reply[..ack_info.reply_len],
+            &mut server_buf,
+        )?;
+        if stack.handle_ethernet_frame(&server_buf[..ack_len], 1_030, 0, &mut tx_buf)
+            != LanStackAction::None
+        {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+
+        // Drain mDNS announcement + PTR query, then emit the periodic UDP beacon.
+        let _ = stack.poll_tx(1_050, &mut tx_buf)?;
+        let _ = stack.poll_tx(1_050, &mut tx_buf)?;
+        let Some(emitted_len) = stack.poll_tx(1_050, &mut beacon_buf)? else {
+            return Err(Status::FAILED_PRECONDITION);
+        };
+
+        let loopback_action =
+            stack.handle_ethernet_frame(&beacon_buf[..emitted_len], 1_060, 0, &mut tx_buf);
+        let acl_denied_action =
+            stack.handle_ethernet_frame(&pub_beacon_frame[..pub_beacon_len], 1_070, 0, &mut tx_buf);
+
+        Ok(Outcome {
+            standalone_stats: rx.stats(),
+            direct_payload_offset: direct.payload_offset,
+            direct_payload_len: direct.payload.len(),
+            emitted_len,
+            loopback_action,
+            acl_denied_action,
+            stack_tx_stats: stack.beacon_tx_stats(),
+            stack_rx_stats: stack.beacon_rx_stats(),
+            acl_stats: stack.acl_stats(),
+        })
+    });
+
+    let out = res.unwrap();
+    assert_eq!(
+        allocs, 0,
+        "UdpBroadcastBeaconRx and LanServiceStack beacon TX/RX must allocate nothing"
+    );
+    assert_eq!(out.direct_payload_offset, ETH_IPV4_UDP_HEADER_LEN);
+    assert_eq!(out.direct_payload_len, 10);
+    assert_eq!(
+        out.standalone_stats,
+        BeaconRxStats {
+            frames_accepted: 1,
+            bytes_received: 10,
+            rejected_port_or_dest: 0,
+            rejected_magic: 1,
+            rejected_malformed: 1,
+            last_rx_ms: 100,
+            last_payload_len: 10,
+            last_src_ip: Ipv4Addr::new(192, 168, 50, 77),
+        }
+    );
+    assert_eq!(out.emitted_len, ETH_IPV4_UDP_HEADER_LEN + 11);
+    assert_eq!(
+        out.loopback_action,
+        LanStackAction::ReceivedBeacon {
+            src_ip: offered_ip,
+            src_port: BEACON_PORT,
+            dst_port: BEACON_PORT,
+            payload_offset: ETH_IPV4_UDP_HEADER_LEN,
+            payload_len: 11,
+        }
+    );
+    assert_eq!(
+        &beacon_buf[ETH_IPV4_UDP_HEADER_LEN..ETH_IPV4_UDP_HEADER_LEN + 11],
+        b"DHB1-loop01"
+    );
+    assert_eq!(out.acl_denied_action, LanStackAction::None);
+    assert_eq!(out.stack_tx_stats.frames_sent, 1);
+    assert_eq!(out.stack_tx_stats.payload_bytes_sent, 11);
+    assert_eq!(out.stack_tx_stats.last_sent_ms, 1_050);
+    assert_eq!(out.stack_rx_stats.frames_accepted, 1);
+    assert_eq!(out.stack_rx_stats.bytes_received, 11);
+    assert_eq!(out.stack_rx_stats.last_rx_ms, 1_060);
+    assert_eq!(out.stack_rx_stats.last_src_ip, offered_ip);
+    assert_eq!(out.acl_stats.denied_ip, 1);
 }
