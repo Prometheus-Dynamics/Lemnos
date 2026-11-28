@@ -1900,6 +1900,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "lemnos-driver-dp83848"
+version = "2.0.1-dev"
+dependencies = [
+ "lemnos-contract-mcu-registry",
+ "lemnos-contract-net-link",
+ "lemnos-contract-net-phy",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
 name = "lemnos-driver-ds3231"
 version = "2.0.1-dev"
 dependencies = [
