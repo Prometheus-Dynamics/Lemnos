@@ -24,8 +24,10 @@ use lemnos_hal::delay::DelayNs;
 use lemnos_hal::i2c::I2c;
 
 #[cfg(feature = "async")]
-pub use lemnos_contract_camera_sensor::{AsyncBudgetCappedExposure, AsyncCameraControl};
-pub use lemnos_contract_camera_sensor::{BudgetCappedExposure, CameraControl};
+pub use lemnos_contract_camera_sensor::{
+    AsyncBudgetCappedExposure, AsyncCameraControl, AsyncFrameRateVtsControl,
+};
+pub use lemnos_contract_camera_sensor::{BudgetCappedExposure, CameraControl, FrameRateVtsControl};
 pub use lemnos_core::{Result, Status};
 
 /// Default 7-bit I2C address of the Sony IMX219.
@@ -351,6 +353,14 @@ impl ModeInfo {
     /// Pure-integer frame period in microseconds for a given vertical total size `vts`.
     pub const fn frame_period_us(self, vts: u16) -> u32 {
         self.lines_to_exposure_us(vts)
+    }
+
+    /// Pure-integer `VTS` needed to hit `target_period_us` microseconds, rounded to the nearest
+    /// line and clamped to `[min_vts(), VTS_MAX]`.
+    pub const fn vts_for_target_period_us(self, target_period_us: u32) -> u16 {
+        let lines = self.exposure_us_to_lines(target_period_us);
+        let min = self.min_vts();
+        if lines < min { min } else { lines }
     }
 
     /// Computes whole exposure lines for `desired_us`, strictly capped inside the active `vts`
@@ -1262,6 +1272,41 @@ impl<I: I2c> BudgetCappedExposure for Imx219<I> {
     }
 }
 
+impl<I: I2c> FrameRateVtsControl for Imx219<I> {
+    type Error = Status;
+
+    fn vts_limits(&self) -> (u16, u16) {
+        match self.mode {
+            Some(mode) => (mode.info().min_vts(), VTS_MAX),
+            None => (0, 0),
+        }
+    }
+
+    fn current_vts(&self) -> u16 {
+        self.vts
+    }
+
+    fn frame_period_us(&self) -> u32 {
+        Imx219::frame_period_us(self).unwrap_or(0)
+    }
+
+    fn vts_for_target_period_us(&self, target_period_us: u32) -> u16 {
+        match self.mode {
+            Some(mode) => mode.info().vts_for_target_period_us(target_period_us),
+            None => 0,
+        }
+    }
+
+    fn set_vts(&mut self, vts: u16) -> Result<u16> {
+        let Some(mode) = self.mode else {
+            return Err(Status::INVALID_ARGUMENT);
+        };
+        let clamped = vts.clamp(mode.info().min_vts(), VTS_MAX);
+        Imx219::set_vts(self, clamped)?;
+        Ok(clamped)
+    }
+}
+
 #[cfg(feature = "async")]
 impl<I: lemnos_hal::asynch::i2c::I2c> AsyncCameraControl for Imx219<I> {
     async fn stream_on_async(&mut self) -> Result<()> {
@@ -1315,6 +1360,42 @@ impl<I: lemnos_hal::asynch::i2c::I2c> AsyncBudgetCappedExposure for Imx219<I> {
         Imx219::set_budget_capped_exposure_us_async(self, desired_us, vblank_guard_us)
             .await
             .map(u32::from)
+    }
+}
+
+#[cfg(feature = "async")]
+impl<I: lemnos_hal::asynch::i2c::I2c> AsyncFrameRateVtsControl for Imx219<I> {
+    type Error = Status;
+
+    fn vts_limits(&self) -> (u16, u16) {
+        match self.mode {
+            Some(mode) => (mode.info().min_vts(), VTS_MAX),
+            None => (0, 0),
+        }
+    }
+
+    fn current_vts(&self) -> u16 {
+        self.vts
+    }
+
+    fn frame_period_us(&self) -> u32 {
+        Imx219::frame_period_us(self).unwrap_or(0)
+    }
+
+    fn vts_for_target_period_us(&self, target_period_us: u32) -> u16 {
+        match self.mode {
+            Some(mode) => mode.info().vts_for_target_period_us(target_period_us),
+            None => 0,
+        }
+    }
+
+    async fn set_vts_async(&mut self, vts: u16) -> Result<u16> {
+        let Some(mode) = self.mode else {
+            return Err(Status::INVALID_ARGUMENT);
+        };
+        let clamped = vts.clamp(mode.info().min_vts(), VTS_MAX);
+        Imx219::set_vts_async(self, clamped).await?;
+        Ok(clamped)
     }
 }
 

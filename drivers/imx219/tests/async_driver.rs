@@ -203,3 +203,36 @@ fn generic_async_budget_capped_exposure_trait_clamps_and_allocates_nothing() {
     });
     assert_eq!(allocs, 0);
 }
+
+#[test]
+fn generic_async_frame_rate_vts_control_dials_period_and_allocates_nothing() {
+    use lemnos_driver_imx219::AsyncFrameRateVtsControl;
+
+    async fn dial_period_async<C: AsyncFrameRateVtsControl<Error = Status>>(
+        cam: &mut C,
+        target_us: u32,
+    ) -> Result<(u16, u32), Status> {
+        let vts = cam.set_target_period_us_async(target_us).await?;
+        Ok((vts, cam.frame_period_us()))
+    }
+
+    let bus = mock_imx219();
+    let mut cam = Imx219::new(bus.clone(), SensorConfig::default()).unwrap();
+    let mut delay = MockDelay::new();
+    block_on(async {
+        cam.configure_mode_async(Mode::Hd720pRaw8, &mut delay)
+            .await
+            .unwrap();
+        let (vts_50, period_50) = dial_period_async(&mut cam, 20_000).await.unwrap();
+        assert_eq!(cam.current_vts(), vts_50);
+        assert!((19_950..=20_050).contains(&period_50));
+    });
+    bus.set_logging(false);
+
+    let (_, allocs) = allocations(|| {
+        block_on(async {
+            let _ = dial_period_async(&mut cam, 16_667).await.unwrap();
+        });
+    });
+    assert_eq!(allocs, 0);
+}

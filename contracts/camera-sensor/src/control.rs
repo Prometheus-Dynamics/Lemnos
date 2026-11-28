@@ -2,10 +2,11 @@
 //! auto-exposure loops.
 //!
 //! Unlike the wire-level [`crate::CameraSensor`] contract (which speaks sensor-native register
-//! units to the daemon), [`CameraControl`], [`BudgetCappedExposure`], and their opt-in async
-//! twins ([`AsyncCameraControl`], [`AsyncBudgetCappedExposure`]) accept sensor-agnostic physical
-//! units (microseconds, Q8.8 gain multiplier, tenths of a hertz) so bare-metal AE/AWB and
-//! capture loops can operate generically across sensors without knowing per-chip register maps.
+//! units to the daemon), [`CameraControl`], [`BudgetCappedExposure`], [`FrameRateVtsControl`],
+//! and their opt-in async twins ([`AsyncCameraControl`], [`AsyncBudgetCappedExposure`],
+//! [`AsyncFrameRateVtsControl`]) accept sensor-agnostic physical units (microseconds, Q8.8 gain
+//! multiplier, tenths of a hertz, lines) so bare-metal AE/AWB and capture loops can operate
+//! generically across sensors without knowing per-chip register maps.
 
 use lemnos_core::Result;
 
@@ -212,6 +213,147 @@ impl<C: AsyncBudgetCappedExposure + ?Sized> AsyncBudgetCappedExposure for &mut C
     }
 }
 
+/// Generic zero-allocation synchronous runtime vertical-total-size (`VTS`) and target frame-period
+/// control trait for bare-metal image sensors.
+///
+/// Allows callers to tune live frame rates without re-initializing the sensor, using pure integer
+/// arithmetic with zero floating point and zero 64-bit divisions.
+pub trait FrameRateVtsControl {
+    /// Error type returned when writing `VTS` fails or no mode is configured yet.
+    type Error;
+
+    /// Returns `(min_vts, max_vts)` valid for the active mode, or `(0, 0)` when no mode has been
+    /// configured yet.
+    fn vts_limits(&self) -> (u16, u16);
+
+    /// Returns the currently programmed vertical total size (`VTS`) in lines (`0` when no mode has
+    /// been configured yet).
+    fn current_vts(&self) -> u16;
+
+    /// Returns the active frame period in microseconds at [`Self::current_vts`] (`0` when no mode
+    /// has been configured yet).
+    fn frame_period_us(&self) -> u32;
+
+    /// Computes the `VTS` in lines needed to achieve `target_period_us` microseconds using pure
+    /// integer math, rounded to the nearest line and clamped to [`Self::vts_limits`] (returns `0`
+    /// when no mode has been configured yet).
+    fn vts_for_target_period_us(&self, target_period_us: u32) -> u16;
+
+    /// Programs `VTS` (clamped to [`Self::vts_limits`]) without re-initializing the sensor and
+    /// returns the applied `VTS` in lines.
+    fn set_vts(&mut self, vts: u16) -> core::result::Result<u16, Self::Error>;
+
+    /// Computes [`Self::vts_for_target_period_us`] for `target_period_us` and programs it via
+    /// [`Self::set_vts`], returning the applied `VTS` in lines.
+    fn set_target_period_us(
+        &mut self,
+        target_period_us: u32,
+    ) -> core::result::Result<u16, Self::Error> {
+        let vts = self.vts_for_target_period_us(target_period_us);
+        self.set_vts(vts)
+    }
+}
+
+impl<C: FrameRateVtsControl + ?Sized> FrameRateVtsControl for &mut C {
+    type Error = C::Error;
+
+    fn vts_limits(&self) -> (u16, u16) {
+        (**self).vts_limits()
+    }
+
+    fn current_vts(&self) -> u16 {
+        (**self).current_vts()
+    }
+
+    fn frame_period_us(&self) -> u32 {
+        (**self).frame_period_us()
+    }
+
+    fn vts_for_target_period_us(&self, target_period_us: u32) -> u16 {
+        (**self).vts_for_target_period_us(target_period_us)
+    }
+
+    fn set_vts(&mut self, vts: u16) -> core::result::Result<u16, Self::Error> {
+        (**self).set_vts(vts)
+    }
+
+    fn set_target_period_us(
+        &mut self,
+        target_period_us: u32,
+    ) -> core::result::Result<u16, Self::Error> {
+        (**self).set_target_period_us(target_period_us)
+    }
+}
+
+/// Async twin of [`FrameRateVtsControl`] for interrupt- or DMA-driven I2C hosts.
+#[cfg(feature = "async")]
+#[allow(async_fn_in_trait)]
+pub trait AsyncFrameRateVtsControl {
+    /// Error type returned when writing `VTS` fails or no mode is configured yet.
+    type Error;
+
+    /// Returns `(min_vts, max_vts)` valid for the active mode, or `(0, 0)` when no mode has been
+    /// configured yet.
+    fn vts_limits(&self) -> (u16, u16);
+
+    /// Returns the currently programmed vertical total size (`VTS`) in lines (`0` when no mode has
+    /// been configured yet).
+    fn current_vts(&self) -> u16;
+
+    /// Returns the active frame period in microseconds at [`Self::current_vts`] (`0` when no mode
+    /// has been configured yet).
+    fn frame_period_us(&self) -> u32;
+
+    /// Computes the `VTS` in lines needed to achieve `target_period_us` microseconds using pure
+    /// integer math, rounded to the nearest line and clamped to [`Self::vts_limits`] (returns `0`
+    /// when no mode has been configured yet).
+    fn vts_for_target_period_us(&self, target_period_us: u32) -> u16;
+
+    /// Async counterpart to [`FrameRateVtsControl::set_vts`].
+    async fn set_vts_async(&mut self, vts: u16) -> core::result::Result<u16, Self::Error>;
+
+    /// Async counterpart to [`FrameRateVtsControl::set_target_period_us`].
+    async fn set_target_period_us_async(
+        &mut self,
+        target_period_us: u32,
+    ) -> core::result::Result<u16, Self::Error> {
+        let vts = self.vts_for_target_period_us(target_period_us);
+        self.set_vts_async(vts).await
+    }
+}
+
+#[cfg(feature = "async")]
+impl<C: AsyncFrameRateVtsControl + ?Sized> AsyncFrameRateVtsControl for &mut C {
+    type Error = C::Error;
+
+    fn vts_limits(&self) -> (u16, u16) {
+        (**self).vts_limits()
+    }
+
+    fn current_vts(&self) -> u16 {
+        (**self).current_vts()
+    }
+
+    fn frame_period_us(&self) -> u32 {
+        (**self).frame_period_us()
+    }
+
+    fn vts_for_target_period_us(&self, target_period_us: u32) -> u16 {
+        (**self).vts_for_target_period_us(target_period_us)
+    }
+
+    async fn set_vts_async(&mut self, vts: u16) -> core::result::Result<u16, Self::Error> {
+        (**self).set_vts_async(vts).await
+    }
+
+    async fn set_target_period_us_async(
+        &mut self,
+        target_period_us: u32,
+    ) -> core::result::Result<u16, Self::Error> {
+        (**self).set_target_period_us_async(target_period_us).await
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -372,5 +514,139 @@ mod tests {
             Ok(7_833)
         );
         assert_eq!(sensor.last_written_us, 7_833);
+    }
+
+    struct SyncVtsDummy {
+        min_vts: u16,
+        max_vts: u16,
+        vts: u16,
+        line_us: u32,
+    }
+
+    impl FrameRateVtsControl for SyncVtsDummy {
+        type Error = Status;
+
+        fn vts_limits(&self) -> (u16, u16) {
+            (self.min_vts, self.max_vts)
+        }
+
+        fn current_vts(&self) -> u16 {
+            self.vts
+        }
+
+        fn frame_period_us(&self) -> u32 {
+            u32::from(self.vts).saturating_mul(self.line_us)
+        }
+
+        fn vts_for_target_period_us(&self, target_period_us: u32) -> u16 {
+            let lines = (target_period_us.saturating_add(self.line_us / 2)) / self.line_us;
+            let clamped = lines.clamp(u32::from(self.min_vts), u32::from(self.max_vts));
+            clamped as u16
+        }
+
+        fn set_vts(&mut self, vts: u16) -> core::result::Result<u16, Status> {
+            let applied = vts.clamp(self.min_vts, self.max_vts);
+            self.vts = applied;
+            Ok(applied)
+        }
+    }
+
+    #[cfg(feature = "async")]
+    struct AsyncVtsDummy {
+        min_vts: u16,
+        max_vts: u16,
+        vts: u16,
+        line_us: u32,
+    }
+
+    #[cfg(feature = "async")]
+    impl AsyncFrameRateVtsControl for AsyncVtsDummy {
+        type Error = Status;
+
+        fn vts_limits(&self) -> (u16, u16) {
+            (self.min_vts, self.max_vts)
+        }
+
+        fn current_vts(&self) -> u16 {
+            self.vts
+        }
+
+        fn frame_period_us(&self) -> u32 {
+            u32::from(self.vts).saturating_mul(self.line_us)
+        }
+
+        fn vts_for_target_period_us(&self, target_period_us: u32) -> u16 {
+            let lines = (target_period_us.saturating_add(self.line_us / 2)) / self.line_us;
+            let clamped = lines.clamp(u32::from(self.min_vts), u32::from(self.max_vts));
+            clamped as u16
+        }
+
+        async fn set_vts_async(&mut self, vts: u16) -> core::result::Result<u16, Status> {
+            let applied = vts.clamp(self.min_vts, self.max_vts);
+            self.vts = applied;
+            Ok(applied)
+        }
+    }
+
+    #[test]
+    fn frame_rate_vts_control_trait_and_mut_ref_forwarding() {
+        fn dial<C: FrameRateVtsControl<Error = Status>>(
+            cam: &mut C,
+            target_period_us: u32,
+        ) -> Result<(u16, u32)> {
+            let applied = cam.set_target_period_us(target_period_us)?;
+            Ok((applied, cam.frame_period_us()))
+        }
+
+        let mut sensor = SyncVtsDummy {
+            min_vts: 724,
+            max_vts: 32_767,
+            vts: 1_000,
+            line_us: 20,
+        };
+        let mut r: &mut SyncVtsDummy = &mut sensor;
+        assert_eq!(r.vts_limits(), (724, 32_767));
+        assert_eq!(r.current_vts(), 1_000);
+        assert_eq!(r.frame_period_us(), 20_000);
+        assert_eq!(r.vts_for_target_period_us(10_000), 724);
+        assert_eq!(dial(&mut r, 16_000), Ok((800, 16_000)));
+        assert_eq!(sensor.current_vts(), 800);
+    }
+
+    #[cfg(feature = "async")]
+    #[test]
+    fn async_frame_rate_vts_control_trait_and_mut_ref_forwarding() {
+        use core::future::Future;
+        use core::pin::pin;
+        use core::task::{Context, Poll, Waker};
+
+        fn block_on<F: Future>(fut: F) -> F::Output {
+            let mut fut = pin!(fut);
+            let mut cx = Context::from_waker(Waker::noop());
+            loop {
+                if let Poll::Ready(val) = fut.as_mut().poll(&mut cx) {
+                    return val;
+                }
+            }
+        }
+
+        async fn dial_async<C: AsyncFrameRateVtsControl<Error = Status>>(
+            cam: &mut C,
+            target_period_us: u32,
+        ) -> Result<(u16, u32)> {
+            let applied = cam.set_target_period_us_async(target_period_us).await?;
+            Ok((applied, cam.frame_period_us()))
+        }
+
+        let mut sensor = AsyncVtsDummy {
+            min_vts: 724,
+            max_vts: 32_767,
+            vts: 1_000,
+            line_us: 20,
+        };
+        let mut r: &mut AsyncVtsDummy = &mut sensor;
+        assert_eq!(r.vts_limits(), (724, 32_767));
+        assert_eq!(block_on(dial_async(&mut r, 16_000)), Ok((800, 16_000)));
+        assert_eq!(sensor.current_vts(), 800);
     }
 }

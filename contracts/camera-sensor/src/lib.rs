@@ -75,8 +75,8 @@
 pub mod control;
 
 #[cfg(feature = "async")]
-pub use control::{AsyncBudgetCappedExposure, AsyncCameraControl};
-pub use control::{BudgetCappedExposure, CameraControl};
+pub use control::{AsyncBudgetCappedExposure, AsyncCameraControl, AsyncFrameRateVtsControl};
+pub use control::{BudgetCappedExposure, CameraControl, FrameRateVtsControl};
 
 use lemnos_core::{Decode, Encode, Field, Reader, Result, Shape, Status, Writer, contract};
 

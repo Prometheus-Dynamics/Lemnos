@@ -299,3 +299,36 @@ fn generic_budget_capped_exposure_trait_clamps_and_allocates_nothing() {
     });
     assert_eq!(allocs, 0);
 }
+
+#[test]
+fn generic_frame_rate_vts_control_dials_period_and_allocates_nothing() {
+    use lemnos_driver_sc202cs::{FrameRateVtsControl, VTS_MAX};
+
+    fn dial_period<C: FrameRateVtsControl<Error = Status>>(
+        cam: &mut C,
+        target_us: u32,
+    ) -> Result<(u16, u32), Status> {
+        let vts = cam.set_target_period_us(target_us)?;
+        Ok((vts, cam.frame_period_us()))
+    }
+
+    let mut cam = Sc202cs::with_default_address(sc202_bus(DEFAULT_ADDRESS, CHIP_ID));
+    let mut delay = MockDelay::new();
+    cam.configure_mode(Mode::Full1600x1200Fps60, &mut delay)
+        .unwrap();
+    let (min_vts, max_vts) = cam.vts_limits();
+    assert_eq!(min_vts, Mode::Full1600x1200Fps60.info().min_vts);
+    assert_eq!(max_vts, VTS_MAX);
+
+    let (vts_30, period_30) = dial_period(&mut cam, 33_333).unwrap();
+    assert!((min_vts..=max_vts).contains(&vts_30));
+    assert!((33_250..=33_450).contains(&period_30));
+    assert_eq!(cam.current_vts(), vts_30);
+    assert_eq!(cam.vts_for_target_period_us(100), min_vts);
+
+    cam.bus_mut().set_logging(false);
+    let (_, allocs) = allocations(|| {
+        let _ = dial_period(&mut cam, 20_000).unwrap();
+    });
+    assert_eq!(allocs, 0);
+}

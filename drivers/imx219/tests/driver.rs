@@ -467,3 +467,42 @@ fn generic_budget_capped_exposure_trait_clamps_and_allocates_nothing() {
     });
     assert_eq!(allocs, 0);
 }
+
+#[test]
+fn generic_frame_rate_vts_control_dials_period_and_allocates_nothing() {
+    use lemnos_driver_imx219::{FrameRateVtsControl, VTS_MAX};
+
+    fn dial_period<C: FrameRateVtsControl<Error = Status>>(
+        cam: &mut C,
+        target_us: u32,
+    ) -> Result<(u16, u32), Status> {
+        let vts = cam.set_target_period_us(target_us)?;
+        Ok((vts, cam.frame_period_us()))
+    }
+
+    let bus = mock_imx219();
+    let mut cam = Imx219::new(bus.clone(), SensorConfig::default()).unwrap();
+    let mut delay = MockDelay::new();
+    assert_eq!(cam.vts_limits(), (0, 0));
+    assert_eq!(
+        FrameRateVtsControl::set_vts(&mut cam, 900),
+        Err(Status::INVALID_ARGUMENT)
+    );
+
+    cam.configure_mode(Mode::Hd720pRaw8, &mut delay).unwrap();
+    let (min_vts, max_vts) = cam.vts_limits();
+    assert_eq!(min_vts, Mode::Hd720pRaw8.info().min_vts());
+    assert_eq!(max_vts, VTS_MAX);
+
+    let (vts_50, period_50) = dial_period(&mut cam, 20_000).unwrap();
+    assert!((min_vts..=max_vts).contains(&vts_50));
+    assert!((19_950..=20_050).contains(&period_50));
+    assert_eq!(cam.current_vts(), vts_50);
+    assert_eq!(cam.vts_for_target_period_us(100), min_vts);
+
+    bus.set_logging(false);
+    let (_, allocs) = allocations(|| {
+        let _ = dial_period(&mut cam, 16_667).unwrap();
+    });
+    assert_eq!(allocs, 0);
+}

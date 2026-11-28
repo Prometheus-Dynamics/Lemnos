@@ -147,3 +147,36 @@ fn generic_async_budget_capped_exposure_trait_clamps_and_allocates_nothing() {
     });
     assert_eq!(allocs, 0);
 }
+
+#[test]
+fn generic_async_frame_rate_vts_control_dials_period_and_allocates_nothing() {
+    use lemnos_driver_sc2336::AsyncFrameRateVtsControl;
+
+    async fn dial_period_async<C: AsyncFrameRateVtsControl<Error = Status>>(
+        cam: &mut C,
+        target_us: u32,
+    ) -> Result<(u16, u32), Status> {
+        let vts = cam.set_target_period_us_async(target_us).await?;
+        Ok((vts, cam.frame_period_us()))
+    }
+
+    let bus = mock_sc2336();
+    let mut cam = Sc2336::with_default_address(bus.clone());
+    let mut delay = MockDelay::new();
+    block_on(async {
+        cam.configure_mode_async(Mode::Hd720pRaw10, &mut delay)
+            .await
+            .unwrap();
+        let (vts_20, period_20) = dial_period_async(&mut cam, 50_000).await.unwrap();
+        assert_eq!(cam.current_vts(), vts_20);
+        assert!((49_800..=50_200).contains(&period_20));
+    });
+    bus.set_logging(false);
+
+    let (_, allocs) = allocations(|| {
+        block_on(async {
+            let _ = dial_period_async(&mut cam, 40_000).await.unwrap();
+        });
+    });
+    assert_eq!(allocs, 0);
+}
