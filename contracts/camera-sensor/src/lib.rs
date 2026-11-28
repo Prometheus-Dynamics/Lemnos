@@ -74,11 +74,13 @@
 
 pub mod control;
 pub mod coordinator;
+pub mod timing;
 
 #[cfg(feature = "async")]
 pub use control::{AsyncBudgetCappedExposure, AsyncCameraControl, AsyncFrameRateVtsControl};
 pub use control::{BudgetCappedExposure, CameraControl, FrameRateVtsControl};
 pub use coordinator::{CoordinatedTransition, ExposureVtsCoordinator, TransitionOrder};
+pub use timing::{MipiTimingError, MipiTimingMetrics, MipiTimingValidator, SensorClockProfile};
 
 use lemnos_core::{Decode, Encode, Field, Reader, Result, Shape, Status, Writer, contract};
 
