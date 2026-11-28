@@ -2,7 +2,8 @@ use lemnos_contract_mcu_registry::{
     DeviceClass, DeviceDescriptor, DeviceHealth, McuDeviceRegistry, MetricKey,
 };
 use lemnos_contract_net_link::{
-    Ipv4Addr, Ipv4Config, LinkState, LinkTransport, NetLink, NetLinkSnapshot, Result, Status,
+    DEFAULT_HOSTNAME_PREFIX, Ipv4Addr, Ipv4Config, LinkState, LinkTransport, MacAddr, NetLink,
+    NetLinkSnapshot, Result, Status, UsbNcmIdentity,
 };
 use lemnos_measure::test_alloc::{Counting, allocations};
 
@@ -95,4 +96,49 @@ fn steady_state_net_link_operations_allocate_nothing() {
     assert_eq!(entry.metric(MetricKey::LinkSpeedMbps), Some(100));
     assert_eq!(entry.metric(MetricKey::LinkFullDuplex), Some(1));
     assert_eq!(entry.metric(MetricKey::ErrorCount), Some(2));
+}
+
+#[test]
+fn steady_state_usb_ncm_identity_allocates_nothing() {
+    let mut reg: McuDeviceRegistry<4> = McuDeviceRegistry::new();
+    let mut mac_buf = [0u8; 17];
+    let mut host_buf = [0u8; 32];
+
+    let (res, allocs) = allocations(|| -> Result<(usize, usize)> {
+        reg.register(
+            DeviceDescriptor::new("usb0", DeviceClass::NetworkPhy, "usb-ncm").with_bus_label("usb"),
+        )?;
+
+        let id = UsbNcmIdentity::from_efuse_mac([0x10, 0x22, 0x33, 0x0A, 0xBC, 0xDE]);
+        let mac_len = MacAddr::format_hex(id.device_mac, &mut mac_buf).len();
+        let host_len = id
+            .format_hostname(DEFAULT_HOSTNAME_PREFIX, &mut host_buf)?
+            .len();
+
+        let snap = id.to_snapshot("usb0", LinkState::Up);
+        snap.sync_to_registry(&mut reg)?;
+        Ok((mac_len, host_len))
+    });
+
+    let (mac_len, host_len) = res.unwrap();
+    assert_eq!(
+        allocs, 0,
+        "USB CDC-NCM identity steady-state paths must allocate nothing"
+    );
+
+    assert_eq!(
+        core::str::from_utf8(&mac_buf[..mac_len]).unwrap(),
+        "12:22:33:0a:bc:de"
+    );
+    assert_eq!(
+        core::str::from_utf8(&host_buf[..host_len]).unwrap(),
+        "node-0abcde"
+    );
+
+    let entry = reg.get("usb0").unwrap();
+    assert_eq!(entry.health(), DeviceHealth::Healthy);
+    assert_eq!(entry.metric(MetricKey::LinkUp), Some(1));
+    assert_eq!(entry.metric(MetricKey::LinkSpeedMbps), Some(0));
+    assert_eq!(entry.metric(MetricKey::LinkFullDuplex), Some(0));
+    assert_eq!(entry.metric(MetricKey::ErrorCount), Some(0));
 }

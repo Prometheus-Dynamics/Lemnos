@@ -292,6 +292,206 @@ impl NetLinkSnapshot {
     }
 }
 
+const fn hex_nibble(n: u8) -> u8 {
+    let v = n & 0x0F;
+    if v < 10 { b'0' + v } else { b'a' + (v - 10) }
+}
+
+/// Six-octet IEEE 802 MAC address.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct MacAddr(pub [u8; 6]);
+
+impl MacAddr {
+    /// All-zero MAC address (`00:00:00:00:00:00`).
+    pub const ZERO: Self = Self([0; 6]);
+
+    /// Broadcast MAC address (`ff:ff:ff:ff:ff:ff`).
+    pub const BROADCAST: Self = Self([0xFF; 6]);
+
+    /// Constructs a MAC address from six octets.
+    pub const fn new(octets: [u8; 6]) -> Self {
+        Self(octets)
+    }
+
+    /// Returns the six octets of the MAC address.
+    pub const fn octets(self) -> [u8; 6] {
+        self.0
+    }
+
+    /// Returns `true` when the address is unicast (I/G bit is clear).
+    pub const fn is_unicast(self) -> bool {
+        (self.0[0] & 0x01) == 0
+    }
+
+    /// Returns `true` when the address is multicast (I/G bit is set).
+    pub const fn is_multicast(self) -> bool {
+        (self.0[0] & 0x01) != 0
+    }
+
+    /// Returns `true` when the address is locally administered (U/L bit is set).
+    pub const fn is_locally_administered(self) -> bool {
+        (self.0[0] & 0x02) != 0
+    }
+
+    /// Returns the unicast, locally administered form of this MAC address.
+    pub const fn to_locally_administered(self) -> Self {
+        Self([
+            (self.0[0] | 0x02) & !0x01,
+            self.0[1],
+            self.0[2],
+            self.0[3],
+            self.0[4],
+            self.0[5],
+        ])
+    }
+
+    /// Formats the MAC address as lowercase colon-separated hex (`aa:bb:cc:dd:ee:ff`).
+    pub fn format_hex(self, out: &mut [u8; 17]) -> &str {
+        for (i, b) in self.0.into_iter().enumerate() {
+            let base = i * 3;
+            out[base] = hex_nibble(b >> 4);
+            out[base + 1] = hex_nibble(b & 0x0F);
+            if i < 5 {
+                out[base + 2] = b':';
+            }
+        }
+        core::str::from_utf8(out).unwrap_or("")
+    }
+}
+
+/// Default hostname prefix for deterministic USB CDC-NCM node names.
+pub const DEFAULT_HOSTNAME_PREFIX: &str = "node";
+
+/// First IPv4 octet of the USB CDC-NCM point-to-point subnet pool (`10.42.<subnet>.0/30`).
+pub const USB_NCM_SUBNET_OCTET_0: u8 = 10;
+
+/// Second IPv4 octet of the USB CDC-NCM point-to-point subnet pool (`10.42.<subnet>.0/30`).
+pub const USB_NCM_SUBNET_OCTET_1: u8 = 42;
+
+/// CIDR prefix length for point-to-point USB CDC-NCM links (`/30`).
+pub const USB_NCM_PREFIX_LEN: u8 = 30;
+
+/// Deterministic multi-board USB CDC-NCM and point-to-point IPv4 link identity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct UsbNcmIdentity {
+    /// Locally administered unicast MAC address assigned to the device endpoint.
+    pub device_mac: MacAddr,
+    /// Locally administered unicast MAC address assigned to the host endpoint.
+    pub host_mac: MacAddr,
+    /// Point-to-point IPv4 address assigned to the device (`10.42.<subnet>.1`).
+    pub device_ip: Ipv4Addr,
+    /// Point-to-point IPv4 address assigned to the host (`10.42.<subnet>.2`).
+    pub host_ip: Ipv4Addr,
+    /// CIDR prefix length for the point-to-point link (`/30`).
+    pub prefix_len: u8,
+    /// Third IPv4 octet (`1..=254`) derived from the hardware MAC address.
+    pub subnet_octet: u8,
+    /// Six lowercase ASCII hex digits representing the trailing three hardware MAC bytes.
+    pub suffix_hex: [u8; 6],
+}
+
+impl UsbNcmIdentity {
+    /// Derives a deterministic USB CDC-NCM identity from a 6-byte hardware eFuse MAC address.
+    pub const fn from_efuse_mac(efuse_mac: [u8; 6]) -> Self {
+        let device_mac = MacAddr::new(efuse_mac).to_locally_administered();
+        let d = device_mac.octets();
+        let host_mac = MacAddr::new([d[0] ^ 0x04, d[1], d[2], d[3], d[4], d[5] ^ 0x01]);
+
+        let mut h: u32 = 0x811C_9DC5;
+        let mut i = 0;
+        while i < 6 {
+            h ^= efuse_mac[i] as u32;
+            h = h.wrapping_mul(0x0100_0193);
+            i += 1;
+        }
+        let mixed = h ^ (h >> 16);
+        let subnet_octet = ((mixed % 254) as u8) + 1;
+
+        let device_ip = Ipv4Addr::new(
+            USB_NCM_SUBNET_OCTET_0,
+            USB_NCM_SUBNET_OCTET_1,
+            subnet_octet,
+            1,
+        );
+        let host_ip = Ipv4Addr::new(
+            USB_NCM_SUBNET_OCTET_0,
+            USB_NCM_SUBNET_OCTET_1,
+            subnet_octet,
+            2,
+        );
+        let suffix_hex = [
+            hex_nibble(efuse_mac[3] >> 4),
+            hex_nibble(efuse_mac[3] & 0x0F),
+            hex_nibble(efuse_mac[4] >> 4),
+            hex_nibble(efuse_mac[4] & 0x0F),
+            hex_nibble(efuse_mac[5] >> 4),
+            hex_nibble(efuse_mac[5] & 0x0F),
+        ];
+
+        Self {
+            device_mac,
+            host_mac,
+            device_ip,
+            host_ip,
+            prefix_len: USB_NCM_PREFIX_LEN,
+            subnet_octet,
+            suffix_hex,
+        }
+    }
+
+    /// Returns the static IPv4 configuration for the device endpoint.
+    pub const fn device_ipv4_config(self) -> Ipv4Config {
+        Ipv4Config::Static {
+            addr: self.device_ip,
+            prefix_len: self.prefix_len,
+            gateway: None,
+            dns: None,
+        }
+    }
+
+    /// Returns the 6-character lowercase hex suffix as a string slice.
+    pub fn suffix_str(&self) -> &str {
+        core::str::from_utf8(&self.suffix_hex).unwrap_or("")
+    }
+
+    /// Formats `<prefix>-<suffix>` into `out` without allocating.
+    ///
+    /// Rejects empty prefixes or prefixes longer than 56 bytes with
+    /// `Err(Status::INVALID_ARGUMENT)`, and buffers smaller than `prefix.len() + 7` with
+    /// `Err(Status::BUFFER_TOO_SMALL)`.
+    pub fn format_hostname<'a>(&self, prefix: &str, out: &'a mut [u8]) -> Result<&'a str> {
+        if prefix.is_empty() || prefix.len() > 56 {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+        let prefix_bytes = prefix.as_bytes();
+        let needed = prefix_bytes.len() + 7;
+        if out.len() < needed {
+            return Err(Status::BUFFER_TOO_SMALL);
+        }
+        out[..prefix_bytes.len()].copy_from_slice(prefix_bytes);
+        out[prefix_bytes.len()] = b'-';
+        out[prefix_bytes.len() + 1..needed].copy_from_slice(&self.suffix_hex);
+        core::str::from_utf8(&out[..needed]).map_err(|_| Status::INVALID_ARGUMENT)
+    }
+
+    /// Builds a [`NetLinkSnapshot`] for this USB CDC-NCM identity.
+    pub const fn to_snapshot(self, id: &'static str, state: LinkState) -> NetLinkSnapshot {
+        NetLinkSnapshot {
+            id,
+            transport: LinkTransport::UsbCdcNcm,
+            state,
+            mac: Some(self.device_mac.octets()),
+            speed_mbps: 0,
+            full_duplex: false,
+            ipv4: Some(self.device_ip),
+            prefix_len: self.prefix_len,
+            gateway: None,
+            config: self.device_ipv4_config(),
+            counters: NetLinkCounters::zero(),
+        }
+    }
+}
+
 /// Generic zero-allocation synchronous network link trait.
 pub trait NetLink {
     /// Captures the current link state, addressing, and counter snapshot.
@@ -661,5 +861,196 @@ mod tests {
         block_on(drive(&mut dev));
         assert_eq!(dev.snapshot.ipv4, Some(Ipv4Addr::new(10, 20, 30, 40)));
         assert_eq!(dev.snapshot.prefix_len, 16);
+    }
+
+    #[test]
+    fn mac_addr_flags_conversion_and_format_hex() {
+        const RAW: MacAddr = MacAddr::new([0x11, 0x22, 0x33, 0x44, 0xAB, 0x0C]);
+        const LAA: MacAddr = RAW.to_locally_administered();
+
+        assert_eq!(MacAddr::default(), MacAddr::ZERO);
+        assert_eq!(MacAddr::ZERO.octets(), [0; 6]);
+        assert_eq!(MacAddr::BROADCAST.octets(), [0xFF; 6]);
+
+        assert!(MacAddr::ZERO.is_unicast());
+        assert!(!MacAddr::ZERO.is_multicast());
+        assert!(!MacAddr::ZERO.is_locally_administered());
+
+        assert!(!MacAddr::BROADCAST.is_unicast());
+        assert!(MacAddr::BROADCAST.is_multicast());
+        assert!(MacAddr::BROADCAST.is_locally_administered());
+
+        assert!(RAW.is_multicast());
+        assert!(!RAW.is_unicast());
+        assert!(!RAW.is_locally_administered());
+
+        assert_eq!(LAA.octets(), [0x12, 0x22, 0x33, 0x44, 0xAB, 0x0C]);
+        assert!(LAA.is_unicast());
+        assert!(!LAA.is_multicast());
+        assert!(LAA.is_locally_administered());
+        assert_eq!(
+            MacAddr::ZERO.to_locally_administered().octets(),
+            [0x02, 0, 0, 0, 0, 0]
+        );
+        assert_eq!(
+            MacAddr::BROADCAST.to_locally_administered().octets(),
+            [0xFE, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]
+        );
+
+        let mut buf = [0xFFu8; 17];
+        assert_eq!(RAW.format_hex(&mut buf), "11:22:33:44:ab:0c");
+        assert_eq!(MacAddr::ZERO.format_hex(&mut buf), "00:00:00:00:00:00");
+        assert_eq!(MacAddr::BROADCAST.format_hex(&mut buf), "ff:ff:ff:ff:ff:ff");
+    }
+
+    #[test]
+    fn usb_ncm_identity_determinism_and_invariants() {
+        const SAMPLE: [u8; 6] = [0x10, 0x22, 0x33, 0x0A, 0xBC, 0xDE];
+        const ID_CONST: UsbNcmIdentity = UsbNcmIdentity::from_efuse_mac(SAMPLE);
+
+        let id = UsbNcmIdentity::from_efuse_mac(SAMPLE);
+        assert_eq!(id, ID_CONST);
+        assert_eq!(id.suffix_hex, *b"0abcde");
+        assert_eq!(id.suffix_str(), "0abcde");
+        assert_eq!(id.prefix_len, USB_NCM_PREFIX_LEN);
+        assert_eq!(
+            id.device_ipv4_config(),
+            Ipv4Config::Static {
+                addr: id.device_ip,
+                prefix_len: USB_NCM_PREFIX_LEN,
+                gateway: None,
+                dns: None,
+            }
+        );
+        assert_eq!(
+            id.device_ipv4_config().validate(),
+            Ok(id.device_ipv4_config())
+        );
+
+        let cases = [
+            [0x00; 6],
+            [0xFF; 6],
+            [0x01, 0x00, 0x00, 0x00, 0x00, 0x00],
+            [0x02, 0x00, 0x00, 0x00, 0x00, 0x00],
+            [0xFE, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF],
+            SAMPLE,
+        ];
+        for mac in cases {
+            let ident = UsbNcmIdentity::from_efuse_mac(mac);
+            assert!(ident.device_mac.is_unicast());
+            assert!(ident.device_mac.is_locally_administered());
+            assert!(ident.host_mac.is_unicast());
+            assert!(ident.host_mac.is_locally_administered());
+            assert_ne!(ident.device_mac, ident.host_mac);
+            assert!((1..=254).contains(&ident.subnet_octet));
+            assert_eq!(
+                ident.device_ip,
+                Ipv4Addr::new(
+                    USB_NCM_SUBNET_OCTET_0,
+                    USB_NCM_SUBNET_OCTET_1,
+                    ident.subnet_octet,
+                    1,
+                )
+            );
+            assert_eq!(
+                ident.host_ip,
+                Ipv4Addr::new(
+                    USB_NCM_SUBNET_OCTET_0,
+                    USB_NCM_SUBNET_OCTET_1,
+                    ident.subnet_octet,
+                    2,
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn usb_ncm_identity_distinct_subnets_for_distinct_macs() {
+        const MACS: [[u8; 6]; 5] = [
+            [0x10, 0x22, 0x33, 0x44, 0x55, 0x66],
+            [0x10, 0x22, 0x33, 0x44, 0x55, 0x67],
+            [0x24, 0x50, 0x60, 0x9A, 0xBC, 0xDE],
+            [0x7D, 0x80, 0x90, 0x00, 0x11, 0x22],
+            [0xDC, 0xAA, 0x0C, 0xFE, 0xDC, 0xBA],
+        ];
+
+        let ids = [
+            UsbNcmIdentity::from_efuse_mac(MACS[0]),
+            UsbNcmIdentity::from_efuse_mac(MACS[1]),
+            UsbNcmIdentity::from_efuse_mac(MACS[2]),
+            UsbNcmIdentity::from_efuse_mac(MACS[3]),
+            UsbNcmIdentity::from_efuse_mac(MACS[4]),
+        ];
+
+        for (i, a) in ids.iter().enumerate() {
+            assert!((1..=254).contains(&a.subnet_octet));
+            for b in &ids[i + 1..] {
+                assert_ne!(a.subnet_octet, b.subnet_octet);
+                assert_ne!(a.device_ip, b.device_ip);
+                assert_ne!(a.host_ip, b.host_ip);
+            }
+        }
+    }
+
+    #[test]
+    fn usb_ncm_identity_format_hostname_and_validation() {
+        let id = UsbNcmIdentity::from_efuse_mac([0x10, 0x22, 0x33, 0x0A, 0xBC, 0xDE]);
+
+        let mut exact = [0u8; 11];
+        assert_eq!(
+            id.format_hostname(DEFAULT_HOSTNAME_PREFIX, &mut exact),
+            Ok("node-0abcde")
+        );
+
+        let mut wide = [0xFFu8; 64];
+        assert_eq!(id.format_hostname("cam", &mut wide), Ok("cam-0abcde"));
+
+        let max_prefix = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        assert_eq!(max_prefix.len(), 56);
+        let formatted = id.format_hostname(max_prefix, &mut wide).unwrap();
+        assert_eq!(formatted.len(), 63);
+        assert!(formatted.ends_with("-0abcde"));
+
+        let too_long = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        assert_eq!(too_long.len(), 57);
+        assert_eq!(
+            id.format_hostname(too_long, &mut wide),
+            Err(Status::INVALID_ARGUMENT)
+        );
+        assert_eq!(
+            id.format_hostname("", &mut wide),
+            Err(Status::INVALID_ARGUMENT)
+        );
+
+        let mut short = [0u8; 10];
+        assert_eq!(
+            id.format_hostname(DEFAULT_HOSTNAME_PREFIX, &mut short),
+            Err(Status::BUFFER_TOO_SMALL)
+        );
+        let mut empty = [];
+        assert_eq!(
+            id.format_hostname("cam", &mut empty),
+            Err(Status::BUFFER_TOO_SMALL)
+        );
+    }
+
+    #[test]
+    fn usb_ncm_identity_to_snapshot() {
+        const ID: UsbNcmIdentity =
+            UsbNcmIdentity::from_efuse_mac([0x10, 0x22, 0x33, 0x44, 0x55, 0x66]);
+        const SNAP: NetLinkSnapshot = ID.to_snapshot("usb0", LinkState::Up);
+        let snap = SNAP;
+
+        assert_eq!(snap.id, "usb0");
+        assert_eq!(snap.transport, LinkTransport::UsbCdcNcm);
+        assert_eq!(snap.state, LinkState::Up);
+        assert_eq!(snap.mac, Some(ID.device_mac.octets()));
+        assert_eq!(snap.speed_mbps, 0);
+        assert!(!snap.full_duplex);
+        assert_eq!(snap.ipv4, Some(ID.device_ip));
+        assert_eq!(snap.prefix_len, USB_NCM_PREFIX_LEN);
+        assert_eq!(snap.gateway, None);
+        assert_eq!(snap.config, ID.device_ipv4_config());
+        assert_eq!(snap.counters, NetLinkCounters::zero());
     }
 }
