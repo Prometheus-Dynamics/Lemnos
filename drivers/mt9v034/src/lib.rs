@@ -27,8 +27,10 @@ use lemnos_hal::delay::DelayNs;
 use lemnos_hal::i2c::I2c;
 
 #[cfg(feature = "async")]
-pub use lemnos_contract_camera_sensor::{AsyncBudgetCappedExposure, AsyncCameraControl};
-pub use lemnos_contract_camera_sensor::{BudgetCappedExposure, CameraControl};
+pub use lemnos_contract_camera_sensor::{
+    AsyncBudgetCappedExposure, AsyncCameraControl, AsyncFrameRateVtsControl,
+};
+pub use lemnos_contract_camera_sensor::{BudgetCappedExposure, CameraControl, FrameRateVtsControl};
 pub use lemnos_core::{Result, Status};
 
 /// Default 7-bit I2C address (`S_CTRL_ADR1 = 0, S_CTRL_ADR0 = 0`; 8-bit `0x90`/`0x91`).
@@ -400,6 +402,31 @@ impl ModeInfo {
     /// Pure-integer frame period in microseconds for a given vertical total size `vts`.
     pub const fn frame_period_us(self, vts: u16) -> u32 {
         self.lines_to_exposure_us(vts)
+    }
+
+    /// Returns `(min_vts, max_vts)` valid for this mode (`min_vblank..=MAX_VBLANK`).
+    pub const fn vts_limits(self) -> (u16, u16) {
+        (self.min_vts(), self.max_vts())
+    }
+
+    /// Pure-integer `VTS` needed to hit `target_period_us` microseconds, rounded to the nearest
+    /// line and clamped to [`Self::vts_limits`] (zero floats, zero `__udivdi3`).
+    pub const fn vts_for_target_period_us(self, target_period_us: u32) -> u16 {
+        let (min_vts, max_vts) = self.vts_limits();
+        let hts = self.hts();
+        if hts == 0 || self.pixel_rate_hz == 0 {
+            return min_vts;
+        }
+        let num = (target_period_us as u64) * (self.pixel_rate_hz as u64);
+        let denom = (hts as u64) * 1_000_000u64;
+        let lines = div_u64_by_u16(div_u64_by_1_000_000(num.saturating_add(denom / 2)), hts);
+        if lines < min_vts as u64 {
+            min_vts
+        } else if lines > max_vts as u64 {
+            max_vts
+        } else {
+            lines as u16
+        }
     }
 
     /// Computes whole exposure lines for `desired_us`, strictly capped inside the active `vts`
@@ -1102,6 +1129,33 @@ impl<I: I2c> BudgetCappedExposure for Mt9v034<I> {
     }
 }
 
+impl<I: I2c> FrameRateVtsControl for Mt9v034<I> {
+    type Error = Status;
+
+    fn vts_limits(&self) -> (u16, u16) {
+        self.mode.vts_limits()
+    }
+
+    fn current_vts(&self) -> u16 {
+        self.vts()
+    }
+
+    fn frame_period_us(&self) -> u32 {
+        Mt9v034::frame_period_us(self)
+    }
+
+    fn vts_for_target_period_us(&self, target_period_us: u32) -> u16 {
+        self.mode.vts_for_target_period_us(target_period_us)
+    }
+
+    fn set_vts(&mut self, vts: u16) -> Result<u16> {
+        let (min_vts, max_vts) = self.mode.vts_limits();
+        let clamped = vts.clamp(min_vts, max_vts);
+        let applied_vblank = self.set_vblank(clamped.saturating_sub(self.mode.output_height))?;
+        Ok(self.mode.vts_for_vblank(applied_vblank))
+    }
+}
+
 #[cfg(feature = "async")]
 impl<I: lemnos_hal::asynch::i2c::I2c> Mt9v034<I> {
     /// Async twin of [`chip_id`](Self::chip_id).
@@ -1437,6 +1491,36 @@ impl<I: lemnos_hal::asynch::i2c::I2c> AsyncBudgetCappedExposure for Mt9v034<I> {
         Mt9v034::set_budget_capped_exposure_us_async(self, desired_us, vblank_guard_us)
             .await
             .map(u32::from)
+    }
+}
+
+#[cfg(feature = "async")]
+impl<I: lemnos_hal::asynch::i2c::I2c> AsyncFrameRateVtsControl for Mt9v034<I> {
+    type Error = Status;
+
+    fn vts_limits(&self) -> (u16, u16) {
+        self.mode.vts_limits()
+    }
+
+    fn current_vts(&self) -> u16 {
+        self.vts()
+    }
+
+    fn frame_period_us(&self) -> u32 {
+        Mt9v034::frame_period_us(self)
+    }
+
+    fn vts_for_target_period_us(&self, target_period_us: u32) -> u16 {
+        self.mode.vts_for_target_period_us(target_period_us)
+    }
+
+    async fn set_vts_async(&mut self, vts: u16) -> Result<u16> {
+        let (min_vts, max_vts) = self.mode.vts_limits();
+        let clamped = vts.clamp(min_vts, max_vts);
+        let applied_vblank = self
+            .set_vblank_async(clamped.saturating_sub(self.mode.output_height))
+            .await?;
+        Ok(self.mode.vts_for_vblank(applied_vblank))
     }
 }
 

@@ -12,8 +12,10 @@
 #![forbid(unsafe_code)]
 
 #[cfg(feature = "async")]
-pub use lemnos_contract_camera_sensor::{AsyncBudgetCappedExposure, AsyncCameraControl};
-pub use lemnos_contract_camera_sensor::{BudgetCappedExposure, CameraControl};
+pub use lemnos_contract_camera_sensor::{
+    AsyncBudgetCappedExposure, AsyncCameraControl, AsyncFrameRateVtsControl,
+};
+pub use lemnos_contract_camera_sensor::{BudgetCappedExposure, CameraControl, FrameRateVtsControl};
 use lemnos_core::{Result, Status};
 use lemnos_hal::delay::DelayNs;
 use lemnos_hal::i2c::{Error as I2cError, ErrorKind as I2cErrorKind, I2c};
@@ -240,6 +242,36 @@ impl ModeInfo {
     /// Pure-integer frame period in microseconds for a given vertical total size `vts`.
     pub const fn frame_period_us(self, vts: u16) -> u32 {
         self.lines_to_exposure_us(vts)
+    }
+
+    /// Returns `(min_vts, max_vts)` valid for this mode.
+    pub const fn vts_limits(self) -> (u16, u16) {
+        (self.min_vts, MAX_VTS)
+    }
+
+    /// Pure-integer `VTS` needed to hit `target_period_us` microseconds, rounded to the nearest
+    /// line and clamped to [`Self::vts_limits`].
+    pub const fn vts_for_target_period_us(self, target_period_us: u32) -> u16 {
+        let (min_vts, max_vts) = self.vts_limits();
+        if self.line_time_100ns == 0 {
+            return min_vts;
+        }
+        let clamped_us = if target_period_us > 100_000_000 {
+            100_000_000
+        } else {
+            target_period_us
+        };
+        let num = clamped_us
+            .saturating_mul(10)
+            .saturating_add(self.line_time_100ns / 2);
+        let lines = num / self.line_time_100ns;
+        if lines < min_vts as u32 {
+            min_vts
+        } else if lines > max_vts as u32 {
+            max_vts
+        } else {
+            lines as u16
+        }
     }
 
     /// Computes whole exposure lines for `desired_us`, strictly capped inside the active `vts`
@@ -772,6 +804,35 @@ impl<I: I2c> BudgetCappedExposure for Hm01b0<I> {
     }
 }
 
+impl<I: I2c> FrameRateVtsControl for Hm01b0<I> {
+    type Error = Status;
+
+    fn vts_limits(&self) -> (u16, u16) {
+        self.mode.info().vts_limits()
+    }
+
+    fn current_vts(&self) -> u16 {
+        self.vts
+    }
+
+    fn frame_period_us(&self) -> u32 {
+        Hm01b0::frame_period_us(self)
+    }
+
+    fn vts_for_target_period_us(&self, target_period_us: u32) -> u16 {
+        self.mode.info().vts_for_target_period_us(target_period_us)
+    }
+
+    fn set_vts(&mut self, vts: u16) -> Result<u16> {
+        let (min_vts, max_vts) = self.mode.info().vts_limits();
+        let applied = vts.clamp(min_vts, max_vts);
+        self.write_u16_be(reg::FRAME_LENGTH_LINES_H, applied)?;
+        self.commit_group_params()?;
+        self.vts = applied;
+        Ok(applied)
+    }
+}
+
 #[cfg(feature = "async")]
 impl<I: lemnos_hal::asynch::i2c::I2c> Hm01b0<I> {
     /// Async twin of [`Hm01b0::read_chip_id`].
@@ -1042,6 +1103,37 @@ impl<I: lemnos_hal::asynch::i2c::I2c> AsyncBudgetCappedExposure for Hm01b0<I> {
         Hm01b0::set_budget_capped_exposure_us_async(self, desired_us, vblank_guard_us)
             .await
             .map(u32::from)
+    }
+}
+
+#[cfg(feature = "async")]
+impl<I: lemnos_hal::asynch::i2c::I2c> AsyncFrameRateVtsControl for Hm01b0<I> {
+    type Error = Status;
+
+    fn vts_limits(&self) -> (u16, u16) {
+        self.mode.info().vts_limits()
+    }
+
+    fn current_vts(&self) -> u16 {
+        self.vts
+    }
+
+    fn frame_period_us(&self) -> u32 {
+        Hm01b0::frame_period_us(self)
+    }
+
+    fn vts_for_target_period_us(&self, target_period_us: u32) -> u16 {
+        self.mode.info().vts_for_target_period_us(target_period_us)
+    }
+
+    async fn set_vts_async(&mut self, vts: u16) -> Result<u16> {
+        let (min_vts, max_vts) = self.mode.info().vts_limits();
+        let applied = vts.clamp(min_vts, max_vts);
+        self.write_u16_be_async(reg::FRAME_LENGTH_LINES_H, applied)
+            .await?;
+        self.commit_group_params_async().await?;
+        self.vts = applied;
+        Ok(applied)
     }
 }
 

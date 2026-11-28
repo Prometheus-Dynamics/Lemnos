@@ -253,3 +253,40 @@ fn generic_async_budget_capped_exposure_trait_clamps_and_allocates_nothing() {
     });
     assert_eq!(allocs, 0);
 }
+
+#[test]
+fn generic_async_frame_rate_vts_control_dials_period_and_allocates_nothing() {
+    use lemnos_core::Status;
+    use lemnos_driver_mt9v034::AsyncFrameRateVtsControl;
+
+    async fn dial_period_async<C: AsyncFrameRateVtsControl<Error = Status>>(
+        cam: &mut C,
+        target_us: u32,
+    ) -> Result<(u16, u32), Status> {
+        let vts = cam.set_target_period_us_async(target_us).await?;
+        Ok((vts, cam.frame_period_us()))
+    }
+
+    let mut cam = Mt9v034::with_default_address(MockAsyncMt9v034Bus::new(DEFAULT_ADDRESS));
+    let mut delay = MockDelay::new();
+    block_on(async {
+        cam.configure_mode_async(Mode::Wvga752x480, &mut delay)
+            .await
+            .unwrap();
+        let (min_vts, max_vts) = cam.vts_limits();
+        assert!(min_vts < max_vts);
+        let (vts_30, period_30) = dial_period_async(&mut cam, 33_333).await.unwrap();
+        assert!((min_vts..=max_vts).contains(&vts_30));
+        assert_eq!(cam.current_vts(), vts_30);
+        assert!((33_200..=33_500).contains(&period_30));
+        assert_eq!(cam.vts_for_target_period_us(100), min_vts);
+        assert_eq!(cam.vts_for_target_period_us(u32::MAX), max_vts);
+    });
+
+    let (_, allocs) = allocations(|| {
+        block_on(async {
+            let _ = dial_period_async(&mut cam, 40_000).await.unwrap();
+        });
+    });
+    assert_eq!(allocs, 0);
+}

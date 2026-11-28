@@ -277,3 +277,34 @@ fn generic_budget_capped_exposure_trait_clamps_and_allocates_nothing() {
     });
     assert_eq!(allocs, 0);
 }
+
+#[test]
+fn generic_frame_rate_vts_control_dials_period_and_allocates_nothing() {
+    use lemnos_driver_gc0308::FrameRateVtsControl;
+
+    fn dial_period<C: FrameRateVtsControl<Error = Status>>(
+        cam: &mut C,
+        target_us: u32,
+    ) -> Result<(u16, u32), Status> {
+        let vts = cam.set_target_period_us(target_us)?;
+        Ok((vts, cam.frame_period_us()))
+    }
+
+    let mut cam = Gc0308::with_default_address(MockGc0308I2c::new());
+    let mut delay = NoopDelay;
+    cam.init(&SensorConfig::new(), &mut delay).unwrap();
+    let (min_vts, max_vts) = cam.vts_limits();
+    assert!(min_vts < max_vts);
+
+    let (vts_20, period_20) = dial_period(&mut cam, 50_000).unwrap();
+    assert!((min_vts..=max_vts).contains(&vts_20));
+    assert!((49_800..=50_200).contains(&period_20));
+    assert_eq!(cam.current_vts(), vts_20);
+    assert_eq!(cam.vts_for_target_period_us(100), min_vts);
+    assert_eq!(cam.vts_for_target_period_us(u32::MAX), max_vts);
+
+    let (_, allocs) = allocations(|| {
+        let _ = dial_period(&mut cam, 40_000).unwrap();
+    });
+    assert_eq!(allocs, 0);
+}

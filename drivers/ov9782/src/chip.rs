@@ -7,10 +7,12 @@
 //! says so at the row concerned.
 
 #[cfg(feature = "async")]
-use lemnos_contract_camera_sensor::{AsyncBudgetCappedExposure, AsyncCameraControl};
 use lemnos_contract_camera_sensor::{
-    BayerOrder, BudgetCappedExposure, CameraControl, EmbeddedData, GainLaw, GainRange, LinkConfig,
-    Mode, Rect, SensorInfo, fps_milli_of,
+    AsyncBudgetCappedExposure, AsyncCameraControl, AsyncFrameRateVtsControl,
+};
+use lemnos_contract_camera_sensor::{
+    BayerOrder, BudgetCappedExposure, CameraControl, EmbeddedData, FrameRateVtsControl, GainLaw,
+    GainRange, LinkConfig, Mode, Rect, SensorInfo, fps_milli_of,
 };
 use lemnos_core::{Result, Status, status_of};
 use lemnos_hal::ErrorKind;
@@ -604,6 +606,40 @@ impl ModeEntry {
             u32::MAX
         } else {
             us as u32
+        }
+    }
+
+    /// Pure-integer `VTS` (frame length in lines) needed to hit `target_period_us` microseconds,
+    /// rounded to the nearest line and clamped to `[frame_length_min(), min(frame_length_max(), u16::MAX)]`.
+    pub const fn vts_for_target_period_us(
+        &self,
+        target_period_us: u32,
+        continuous_clock: bool,
+    ) -> u16 {
+        let hts = line_length(continuous_clock) as u16;
+        let target_clks = (target_period_us as u64) * (self.depth.sys_clk_mhz() as u64);
+        let global_line = GLOBAL_LINE_DEFAULT;
+        let lines = if target_clks <= global_line {
+            1u64
+        } else {
+            1u64.saturating_add(div_u64_by_u16(
+                (target_clks - global_line).saturating_add((hts as u64) / 2),
+                hts,
+            ))
+        };
+        let min = self.frame_length_min() as u64;
+        let max_raw = self.frame_length_max() as u64;
+        let max = if max_raw > u16::MAX as u64 {
+            u16::MAX as u64
+        } else {
+            max_raw
+        };
+        if lines < min {
+            min as u16
+        } else if lines > max {
+            max as u16
+        } else {
+            lines as u16
         }
     }
 
@@ -1426,6 +1462,44 @@ impl<B: I2c> BudgetCappedExposure for Ov9782I2c<B> {
     }
 }
 
+impl<B: I2c> FrameRateVtsControl for Ov9782I2c<B> {
+    type Error = Status;
+
+    fn vts_limits(&self) -> (u16, u16) {
+        match self.mode() {
+            Some(entry) => (
+                entry.frame_length_min().min(u16::MAX as u32) as u16,
+                entry.frame_length_max().min(u16::MAX as u32) as u16,
+            ),
+            None => (0, 0),
+        }
+    }
+
+    fn current_vts(&self) -> u16 {
+        if self.mode().is_some() {
+            self.frame_length.min(u16::MAX as u32) as u16
+        } else {
+            0
+        }
+    }
+
+    fn frame_period_us(&self) -> u32 {
+        Ov9782I2c::frame_period_us(self).unwrap_or(0)
+    }
+
+    fn vts_for_target_period_us(&self, target_period_us: u32) -> u16 {
+        match self.mode() {
+            Some(entry) => entry.vts_for_target_period_us(target_period_us, self.continuous_clock),
+            None => 0,
+        }
+    }
+
+    fn set_vts(&mut self, vts: u16) -> Result<u16> {
+        Ov9782I2c::set_frame_length(self, u32::from(vts))
+            .map(|applied| applied.min(u16::MAX as u32) as u16)
+    }
+}
+
 #[cfg(feature = "async")]
 impl<B: lemnos_hal::asynch::i2c::I2c> AsyncCameraControl for Ov9782I2c<B> {
     async fn stream_on_async(&mut self) -> Result<()> {
@@ -1475,5 +1549,45 @@ impl<B: lemnos_hal::asynch::i2c::I2c> AsyncBudgetCappedExposure for Ov9782I2c<B>
         vblank_guard_us: u32,
     ) -> Result<u32> {
         Ov9782I2c::set_budget_capped_exposure_us_async(self, desired_us, vblank_guard_us).await
+    }
+}
+
+#[cfg(feature = "async")]
+impl<B: lemnos_hal::asynch::i2c::I2c> AsyncFrameRateVtsControl for Ov9782I2c<B> {
+    type Error = Status;
+
+    fn vts_limits(&self) -> (u16, u16) {
+        match self.mode() {
+            Some(entry) => (
+                entry.frame_length_min().min(u16::MAX as u32) as u16,
+                entry.frame_length_max().min(u16::MAX as u32) as u16,
+            ),
+            None => (0, 0),
+        }
+    }
+
+    fn current_vts(&self) -> u16 {
+        if self.mode().is_some() {
+            self.frame_length.min(u16::MAX as u32) as u16
+        } else {
+            0
+        }
+    }
+
+    fn frame_period_us(&self) -> u32 {
+        Ov9782I2c::frame_period_us(self).unwrap_or(0)
+    }
+
+    fn vts_for_target_period_us(&self, target_period_us: u32) -> u16 {
+        match self.mode() {
+            Some(entry) => entry.vts_for_target_period_us(target_period_us, self.continuous_clock),
+            None => 0,
+        }
+    }
+
+    async fn set_vts_async(&mut self, vts: u16) -> Result<u16> {
+        Ov9782I2c::set_frame_length_async(self, u32::from(vts))
+            .await
+            .map(|applied| applied.min(u16::MAX as u32) as u16)
     }
 }

@@ -28,8 +28,10 @@ use lemnos_hal::delay::DelayNs;
 use lemnos_hal::i2c::I2c;
 
 #[cfg(feature = "async")]
-pub use lemnos_contract_camera_sensor::{AsyncBudgetCappedExposure, AsyncCameraControl};
-pub use lemnos_contract_camera_sensor::{BudgetCappedExposure, CameraControl};
+pub use lemnos_contract_camera_sensor::{
+    AsyncBudgetCappedExposure, AsyncCameraControl, AsyncFrameRateVtsControl,
+};
+pub use lemnos_contract_camera_sensor::{BudgetCappedExposure, CameraControl, FrameRateVtsControl};
 pub use lemnos_core::{Result, Status};
 
 /// Default 7-bit SCCB / I2C address of the OV7670 (8-bit `0x42` write / `0x43` read).
@@ -374,6 +376,28 @@ impl ModeInfo {
     /// Pure-integer frame period in microseconds for a given vertical total size `vts`.
     pub const fn frame_period_us(self, vts: u16) -> u32 {
         self.lines_to_exposure_us(vts)
+    }
+
+    /// Returns `(min_vts, max_vts)` valid for this mode (`base_vts..=base_vts + MAX_DUMMY_LINES`).
+    pub const fn vts_limits(self) -> (u16, u16) {
+        (self.base_vts, self.base_vts.saturating_add(MAX_DUMMY_LINES))
+    }
+
+    /// Pure-integer `VTS` needed to hit `target_period_us` microseconds, rounded to the nearest
+    /// line and clamped to [`Self::vts_limits`] (zero floats, zero `__udivdi3`).
+    pub const fn vts_for_target_period_us(self, target_period_us: u32) -> u16 {
+        let (min_vts, max_vts) = self.vts_limits();
+        if self.hts == 0 || self.pixel_rate_hz == 0 {
+            return min_vts;
+        }
+        let lines = self.exposure_us_to_lines(target_period_us);
+        if lines < min_vts {
+            min_vts
+        } else if lines > max_vts {
+            max_vts
+        } else {
+            lines
+        }
     }
 
     /// Computes whole exposure lines for `desired_us`, strictly capped inside the active `vts`
@@ -1160,6 +1184,33 @@ impl<I: I2c> BudgetCappedExposure for Ov7670<I> {
     }
 }
 
+impl<I: I2c> FrameRateVtsControl for Ov7670<I> {
+    type Error = Status;
+
+    fn vts_limits(&self) -> (u16, u16) {
+        self.mode.vts_limits()
+    }
+
+    fn current_vts(&self) -> u16 {
+        self.vts()
+    }
+
+    fn frame_period_us(&self) -> u32 {
+        Ov7670::frame_period_us(self)
+    }
+
+    fn vts_for_target_period_us(&self, target_period_us: u32) -> u16 {
+        self.mode.vts_for_target_period_us(target_period_us)
+    }
+
+    fn set_vts(&mut self, vts: u16) -> Result<u16> {
+        let (min_vts, max_vts) = self.mode.vts_limits();
+        let clamped = vts.clamp(min_vts, max_vts);
+        let applied_dummy = self.set_dummy_lines(clamped.saturating_sub(self.mode.base_vts))?;
+        Ok(self.mode.vts_for_dummy_lines(applied_dummy))
+    }
+}
+
 #[cfg(feature = "async")]
 impl<I: lemnos_hal::asynch::i2c::I2c> Ov7670<I> {
     /// Async twin of [`chip_id`](Self::chip_id).
@@ -1484,6 +1535,36 @@ impl<I: lemnos_hal::asynch::i2c::I2c> AsyncBudgetCappedExposure for Ov7670<I> {
         Ov7670::set_budget_capped_exposure_us_async(self, desired_us, vblank_guard_us)
             .await
             .map(u32::from)
+    }
+}
+
+#[cfg(feature = "async")]
+impl<I: lemnos_hal::asynch::i2c::I2c> AsyncFrameRateVtsControl for Ov7670<I> {
+    type Error = Status;
+
+    fn vts_limits(&self) -> (u16, u16) {
+        self.mode.vts_limits()
+    }
+
+    fn current_vts(&self) -> u16 {
+        self.vts()
+    }
+
+    fn frame_period_us(&self) -> u32 {
+        Ov7670::frame_period_us(self)
+    }
+
+    fn vts_for_target_period_us(&self, target_period_us: u32) -> u16 {
+        self.mode.vts_for_target_period_us(target_period_us)
+    }
+
+    async fn set_vts_async(&mut self, vts: u16) -> Result<u16> {
+        let (min_vts, max_vts) = self.mode.vts_limits();
+        let clamped = vts.clamp(min_vts, max_vts);
+        let applied_dummy = self
+            .set_dummy_lines_async(clamped.saturating_sub(self.mode.base_vts))
+            .await?;
+        Ok(self.mode.vts_for_dummy_lines(applied_dummy))
     }
 }
 

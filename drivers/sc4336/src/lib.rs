@@ -26,8 +26,10 @@ use lemnos_hal::delay::DelayNs;
 use lemnos_hal::i2c::I2c;
 
 #[cfg(feature = "async")]
-pub use lemnos_contract_camera_sensor::{AsyncBudgetCappedExposure, AsyncCameraControl};
-pub use lemnos_contract_camera_sensor::{BudgetCappedExposure, CameraControl};
+pub use lemnos_contract_camera_sensor::{
+    AsyncBudgetCappedExposure, AsyncCameraControl, AsyncFrameRateVtsControl,
+};
+pub use lemnos_contract_camera_sensor::{BudgetCappedExposure, CameraControl, FrameRateVtsControl};
 pub use lemnos_core::{Result, Status};
 
 /// Default 7-bit I2C / SCCB address of the SmartSens SC4336 (`0x30`).
@@ -311,6 +313,19 @@ impl ModeInfo {
     /// Pure-integer frame period in microseconds for a given vertical total size `vts`.
     pub const fn frame_period_us(self, vts: u16) -> u32 {
         self.lines_to_exposure_us(vts)
+    }
+
+    /// Pure-integer `VTS` needed to hit `target_period_us` microseconds, rounded to the nearest
+    /// line and clamped to `[min_vts, VTS_MAX]`.
+    pub const fn vts_for_target_period_us(self, target_period_us: u32) -> u16 {
+        let lines = self.exposure_us_to_lines(target_period_us);
+        if lines < self.min_vts {
+            self.min_vts
+        } else if lines > VTS_MAX {
+            VTS_MAX
+        } else {
+            lines
+        }
     }
 
     /// Computes whole exposure lines for `desired_us`, strictly capped inside the active `vts`
@@ -998,6 +1013,30 @@ impl<I: I2c> BudgetCappedExposure for Sc4336<I> {
     }
 }
 
+impl<I: I2c> FrameRateVtsControl for Sc4336<I> {
+    type Error = Status;
+
+    fn vts_limits(&self) -> (u16, u16) {
+        (self.mode.min_vts, VTS_MAX)
+    }
+
+    fn current_vts(&self) -> u16 {
+        self.vts
+    }
+
+    fn frame_period_us(&self) -> u32 {
+        Sc4336::frame_period_us(self)
+    }
+
+    fn vts_for_target_period_us(&self, target_period_us: u32) -> u16 {
+        self.mode.vts_for_target_period_us(target_period_us)
+    }
+
+    fn set_vts(&mut self, vts: u16) -> Result<u16> {
+        Sc4336::set_vts(self, vts)
+    }
+}
+
 #[cfg(feature = "async")]
 impl<I: lemnos_hal::asynch::i2c::I2c> Sc4336<I> {
     /// Async twin of [`probe`](Self::probe).
@@ -1309,6 +1348,31 @@ impl<I: lemnos_hal::asynch::i2c::I2c> AsyncBudgetCappedExposure for Sc4336<I> {
         Sc4336::set_budget_capped_exposure_us_async(self, desired_us, vblank_guard_us)
             .await
             .map(u32::from)
+    }
+}
+
+#[cfg(feature = "async")]
+impl<I: lemnos_hal::asynch::i2c::I2c> AsyncFrameRateVtsControl for Sc4336<I> {
+    type Error = Status;
+
+    fn vts_limits(&self) -> (u16, u16) {
+        (self.mode.min_vts, VTS_MAX)
+    }
+
+    fn current_vts(&self) -> u16 {
+        self.vts
+    }
+
+    fn frame_period_us(&self) -> u32 {
+        Sc4336::frame_period_us(self)
+    }
+
+    fn vts_for_target_period_us(&self, target_period_us: u32) -> u16 {
+        self.mode.vts_for_target_period_us(target_period_us)
+    }
+
+    async fn set_vts_async(&mut self, vts: u16) -> Result<u16> {
+        Sc4336::set_vts_async(self, vts).await
     }
 }
 

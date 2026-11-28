@@ -27,8 +27,10 @@ use lemnos_hal::delay::DelayNs;
 use lemnos_hal::i2c::I2c;
 
 #[cfg(feature = "async")]
-pub use lemnos_contract_camera_sensor::{AsyncBudgetCappedExposure, AsyncCameraControl};
-pub use lemnos_contract_camera_sensor::{BudgetCappedExposure, CameraControl};
+pub use lemnos_contract_camera_sensor::{
+    AsyncBudgetCappedExposure, AsyncCameraControl, AsyncFrameRateVtsControl,
+};
+pub use lemnos_contract_camera_sensor::{BudgetCappedExposure, CameraControl, FrameRateVtsControl};
 pub use lemnos_core::{Result, Status};
 
 /// Default 7-bit I2C slave address of the GC032A (`0x21`; 8-bit `0x42`/`0x43`).
@@ -385,6 +387,39 @@ impl ModeInfo {
     /// Pure-integer frame period in microseconds for a given vertical total size `vts`.
     pub const fn frame_period_us(self, vts: u16) -> u32 {
         self.lines_to_exposure_us(vts)
+    }
+
+    /// Returns `(min_vts, max_vts)` valid for this mode (`min_vblank..=MAX_VBLANK`).
+    pub const fn vts_limits(self) -> (u16, u16) {
+        (self.min_vts(), self.max_vts())
+    }
+
+    /// Pure-integer `VTS` needed to hit `target_period_us` microseconds, rounded to the nearest
+    /// line and clamped to [`Self::vts_limits`] (zero floats, zero `__udivdi3`).
+    pub const fn vts_for_target_period_us(self, target_period_us: u32) -> u16 {
+        let (min_vts, max_vts) = self.vts_limits();
+        let hts = self.hts();
+        if hts == 0 || self.pixel_rate_hz == 0 {
+            return min_vts;
+        }
+        let lines = if self.pixel_rate_hz == PIXEL_RATE_12MHZ_HZ {
+            let num = (target_period_us as u64) * 12u64;
+            div_u64_by_u16(num.saturating_add((hts as u64) / 2), hts)
+        } else if self.pixel_rate_hz == PIXEL_RATE_24MHZ_HZ {
+            let num = (target_period_us as u64) * 24u64;
+            div_u64_by_u16(num.saturating_add((hts as u64) / 2), hts)
+        } else {
+            let num = (target_period_us as u64) * (self.pixel_rate_hz as u64);
+            let denom = (hts as u64) * 1_000_000u64;
+            div_u64_by_u16(div_u64_by_1_000_000(num.saturating_add(denom / 2)), hts)
+        };
+        if lines < min_vts as u64 {
+            min_vts
+        } else if lines > max_vts as u64 {
+            max_vts
+        } else {
+            lines as u16
+        }
     }
 
     /// Computes whole exposure lines for `desired_us`, strictly capped inside the active `vts`
@@ -1078,6 +1113,33 @@ impl<I: I2c> BudgetCappedExposure for Gc032a<I> {
     }
 }
 
+impl<I: I2c> FrameRateVtsControl for Gc032a<I> {
+    type Error = Status;
+
+    fn vts_limits(&self) -> (u16, u16) {
+        self.mode.vts_limits()
+    }
+
+    fn current_vts(&self) -> u16 {
+        self.vts()
+    }
+
+    fn frame_period_us(&self) -> u32 {
+        Gc032a::frame_period_us(self)
+    }
+
+    fn vts_for_target_period_us(&self, target_period_us: u32) -> u16 {
+        self.mode.vts_for_target_period_us(target_period_us)
+    }
+
+    fn set_vts(&mut self, vts: u16) -> Result<u16> {
+        let (min_vts, max_vts) = self.mode.vts_limits();
+        let clamped = vts.clamp(min_vts, max_vts);
+        let applied_vb = self.set_vblank(clamped.saturating_sub(ARRAY_HEIGHT))?;
+        Ok(self.mode.vts_for_vblank(applied_vb))
+    }
+}
+
 #[cfg(feature = "async")]
 impl<I: lemnos_hal::asynch::i2c::I2c> Gc032a<I> {
     /// Async twin of [`select_page`](Self::select_page).
@@ -1404,6 +1466,36 @@ impl<I: lemnos_hal::asynch::i2c::I2c> AsyncBudgetCappedExposure for Gc032a<I> {
         Gc032a::set_budget_capped_exposure_us_async(self, desired_us, vblank_guard_us)
             .await
             .map(u32::from)
+    }
+}
+
+#[cfg(feature = "async")]
+impl<I: lemnos_hal::asynch::i2c::I2c> AsyncFrameRateVtsControl for Gc032a<I> {
+    type Error = Status;
+
+    fn vts_limits(&self) -> (u16, u16) {
+        self.mode.vts_limits()
+    }
+
+    fn current_vts(&self) -> u16 {
+        self.vts()
+    }
+
+    fn frame_period_us(&self) -> u32 {
+        Gc032a::frame_period_us(self)
+    }
+
+    fn vts_for_target_period_us(&self, target_period_us: u32) -> u16 {
+        self.mode.vts_for_target_period_us(target_period_us)
+    }
+
+    async fn set_vts_async(&mut self, vts: u16) -> Result<u16> {
+        let (min_vts, max_vts) = self.mode.vts_limits();
+        let clamped = vts.clamp(min_vts, max_vts);
+        let applied_vb = self
+            .set_vblank_async(clamped.saturating_sub(ARRAY_HEIGHT))
+            .await?;
+        Ok(self.mode.vts_for_vblank(applied_vb))
     }
 }
 

@@ -244,3 +244,36 @@ fn generic_budget_capped_exposure_trait_clamps_and_allocates_nothing() {
     });
     assert_eq!(allocs, 0);
 }
+
+#[test]
+fn generic_frame_rate_vts_control_dials_period_and_allocates_nothing() {
+    use lemnos_driver_ov5640::{FrameRateVtsControl, Status, VTS_MAX};
+
+    fn dial_period<C: FrameRateVtsControl<Error = Status>>(
+        cam: &mut C,
+        target_us: u32,
+    ) -> Result<(u16, u32), Status> {
+        let vts = cam.set_target_period_us(target_us)?;
+        Ok((vts, cam.frame_period_us()))
+    }
+
+    let bus = mock_ov5640(DEFAULT_ADDRESS);
+    let mut cam = Ov5640::with_default_address(bus.clone());
+    let mut delay = MockDelay::new();
+    cam.configure_mode(Mode::Hd720p, &mut delay).unwrap();
+    let (min_vts, max_vts) = cam.vts_limits();
+    assert_eq!(min_vts, Mode::Hd720p.info().min_vts);
+    assert_eq!(max_vts, VTS_MAX);
+
+    let (vts_20, period_20) = dial_period(&mut cam, 50_000).unwrap();
+    assert!((min_vts..=max_vts).contains(&vts_20));
+    assert!((49_800..=50_200).contains(&period_20));
+    assert_eq!(cam.current_vts(), vts_20);
+    assert_eq!(cam.vts_for_target_period_us(100), min_vts);
+
+    bus.set_logging(false);
+    let (_, allocs) = allocations(|| {
+        let _ = dial_period(&mut cam, 40_000).unwrap();
+    });
+    assert_eq!(allocs, 0);
+}
