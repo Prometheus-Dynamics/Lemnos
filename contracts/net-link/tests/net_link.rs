@@ -4,11 +4,12 @@ use lemnos_contract_mcu_registry::{
 use lemnos_contract_net_link::{
     ARP_PACKET_LEN, ArpAction, ArpOpcode, ArpPacket, DEFAULT_HOSTNAME_PREFIX, DHCPV4_CLIENT_PORT,
     DHCPV4_HEADER_LEN, DHCPV4_MAGIC_COOKIE, DHCPV4_MIN_REPLY_LEN, DHCPV4_SERVER_PORT, DNS_CLASS_IN,
-    DNS_TYPE_A, DNS_TYPE_PTR, Dhcpv4MessageType, Dhcpv4OfferConfig, Dhcpv4ReplyInfo,
-    ETH_IPV4_UDP_HEADER_LEN, ETHERNET_HEADER_LEN, ETHERTYPE_ARP, ETHERTYPE_IPV4, EthernetHeader,
-    ICMPV4_HEADER_LEN, ICMPV4_TYPE_ECHO_REPLY, ICMPV4_TYPE_ECHO_REQUEST, IP_PROTO_ICMPV4,
-    IP_PROTO_UDP, IPV4_DEFAULT_TTL, IPV4_MIN_HEADER_LEN, Icmpv4EchoInfo, Ipv4Addr, Ipv4Config,
-    Ipv4Header, LinkLocalFallback, LinkLocalState, LinkLocalStateMachine, LinkState, LinkTransport,
+    DNS_TYPE_A, DNS_TYPE_PTR, Dhcpv4ClientState, Dhcpv4ClientStateMachine, Dhcpv4Lease,
+    Dhcpv4MessageType, Dhcpv4OfferConfig, Dhcpv4ReplyInfo, ETH_IPV4_UDP_HEADER_LEN,
+    ETHERNET_HEADER_LEN, ETHERTYPE_ARP, ETHERTYPE_IPV4, EthernetHeader, ICMPV4_HEADER_LEN,
+    ICMPV4_TYPE_ECHO_REPLY, ICMPV4_TYPE_ECHO_REQUEST, IP_PROTO_ICMPV4, IP_PROTO_UDP,
+    IPV4_DEFAULT_TTL, IPV4_MIN_HEADER_LEN, Icmpv4EchoInfo, Ipv4Addr, Ipv4Config, Ipv4Header,
+    LinkLocalFallback, LinkLocalState, LinkLocalStateMachine, LinkState, LinkTransport,
     MDNS_MULTICAST_IPV4, MDNS_PORT, MacAddr, MdnsServiceConfig, NetLink, NetLinkSnapshot,
     NtpTimestamp, ResponderAction, Result, SNTP_PACKET_LEN, SNTP_PORT, SntpPacket, SntpSample,
     StaticLinkResponder, Status, UdpFrameParams, UsbNcmIdentity, build_eth_arp_frame,
@@ -855,4 +856,112 @@ fn steady_state_link_local_state_machine_allocates_nothing() {
     assert_eq!(out.tx_frames, 5);
     assert_eq!(out.probe_len, ETHERNET_HEADER_LEN + ARP_PACKET_LEN);
     assert_eq!(out.final_state, LinkLocalState::Probing { probes_sent: 1 });
+}
+
+#[test]
+fn steady_state_dhcpv4_client_allocates_nothing() {
+    struct Outcome {
+        disc_len: usize,
+        req_len: usize,
+        renew_len: usize,
+        initial_lease: Dhcpv4Lease,
+        renewed_lease: Dhcpv4Lease,
+        synced: bool,
+        resp_ip: Ipv4Addr,
+        mdns_ip: Ipv4Addr,
+        final_state: Dhcpv4ClientState,
+    }
+
+    let client_mac = MacAddr::new([0x02, 0x11, 0x22, 0x33, 0x44, 0x55]);
+    let server_ip = Ipv4Addr::new(192, 168, 50, 1);
+    let offered_ip = Ipv4Addr::new(192, 168, 50, 42);
+    let subnet_mask = Ipv4Addr::new(255, 255, 255, 0);
+    let dns_ip = Ipv4Addr::new(192, 168, 50, 2);
+    let server_cfg =
+        Dhcpv4OfferConfig::new(server_ip, offered_ip, subnet_mask, Some(server_ip), 60)
+            .with_dns(dns_ip);
+
+    let mut tx_frame = [0u8; 512];
+    let mut server_reply = [0u8; DHCPV4_MIN_REPLY_LEN];
+
+    let (res, allocs) = allocations(|| -> Result<Outcome> {
+        let mut client = Dhcpv4ClientStateMachine::new(client_mac, 1_000);
+        let mdns_cfg =
+            MdnsServiceConfig::new("node-334455", "_http._tcp", 80, Ipv4Addr::UNSPECIFIED);
+        let mut responder =
+            StaticLinkResponder::new(client_mac, Ipv4Addr::UNSPECIFIED).with_mdns(mdns_cfg);
+
+        // DISCOVER -> OFFER
+        let disc_len = client
+            .poll_tx(1_000, &mut tx_frame)
+            .ok_or(Status::FAILED_PRECONDITION)?;
+        let disc_parsed = parse_eth_ipv4_udp(&tx_frame[..disc_len])?;
+        let offer_info =
+            handle_dhcpv4_request(&server_cfg, disc_parsed.payload, &mut server_reply)?;
+        client.handle_dhcp_offer_or_ack(1_020, &server_reply[..offer_info.reply_len])?;
+
+        // REQUEST -> ACK -> Bound
+        let req_len = client
+            .poll_tx(1_020, &mut tx_frame)
+            .ok_or(Status::FAILED_PRECONDITION)?;
+        let req_parsed = parse_eth_ipv4_udp(&tx_frame[..req_len])?;
+        let ack_info = handle_dhcpv4_request(&server_cfg, req_parsed.payload, &mut server_reply)?;
+        client.handle_dhcp_offer_or_ack(1_050, &server_reply[..ack_info.reply_len])?;
+
+        let initial_lease = client.active_lease().ok_or(Status::FAILED_PRECONDITION)?;
+        let synced = client.sync_responder(&mut responder);
+
+        // T1 Renew -> ACK -> re-Bound
+        let renew_len = client
+            .poll_tx(initial_lease.t1_renew_ms, &mut tx_frame)
+            .ok_or(Status::FAILED_PRECONDITION)?;
+        let renew_parsed = parse_eth_ipv4_udp(&tx_frame[..renew_len])?;
+        let renew_ack =
+            handle_dhcpv4_request(&server_cfg, renew_parsed.payload, &mut server_reply)?;
+        let final_state = client.handle_dhcp_offer_or_ack(
+            initial_lease.t1_renew_ms + 25,
+            &server_reply[..renew_ack.reply_len],
+        )?;
+        let renewed_lease = client.active_lease().ok_or(Status::FAILED_PRECONDITION)?;
+        let mdns_ip = responder.mdns.ok_or(Status::NOT_FOUND)?.ipv4;
+
+        Ok(Outcome {
+            disc_len,
+            req_len,
+            renew_len,
+            initial_lease,
+            renewed_lease,
+            synced,
+            resp_ip: responder.ipv4,
+            mdns_ip,
+            final_state,
+        })
+    });
+
+    let out = res.unwrap();
+    assert_eq!(
+        allocs, 0,
+        "Dhcpv4ClientStateMachine steady-state paths must allocate nothing"
+    );
+    assert_eq!(out.disc_len, ETH_IPV4_UDP_HEADER_LEN + DHCPV4_MIN_REPLY_LEN);
+    assert_eq!(out.req_len, ETH_IPV4_UDP_HEADER_LEN + DHCPV4_MIN_REPLY_LEN);
+    assert_eq!(
+        out.renew_len,
+        ETH_IPV4_UDP_HEADER_LEN + DHCPV4_MIN_REPLY_LEN
+    );
+    assert!(out.synced);
+    assert_eq!(out.resp_ip, offered_ip);
+    assert_eq!(out.mdns_ip, offered_ip);
+    assert_eq!(out.initial_lease.assigned_ip, offered_ip);
+    assert_eq!(out.initial_lease.server_ip, server_ip);
+    assert_eq!(out.initial_lease.subnet_mask, subnet_mask);
+    assert_eq!(out.initial_lease.router, Some(server_ip));
+    assert_eq!(out.initial_lease.dns, Some(dns_ip));
+    assert_eq!(out.initial_lease.prefix_len(), 24);
+    assert_eq!(out.initial_lease.t1_renew_ms, 31_050);
+    assert_eq!(out.initial_lease.t2_rebind_ms, 53_550);
+    assert_eq!(out.initial_lease.expires_ms, 61_050);
+    assert_eq!(out.renewed_lease.obtained_ms, 31_075);
+    assert_eq!(out.renewed_lease.t1_renew_ms, 61_075);
+    assert_eq!(out.final_state, Dhcpv4ClientState::Bound(out.renewed_lease));
 }

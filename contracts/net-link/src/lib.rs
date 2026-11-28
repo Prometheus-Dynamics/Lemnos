@@ -8,6 +8,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod dhcpv4_client;
 pub mod frame;
 pub mod icmp;
 pub mod link_local;
@@ -15,6 +16,11 @@ pub mod mdns;
 pub mod responder;
 pub mod sntp;
 
+pub use dhcpv4_client::{
+    DHCPV4_CLIENT_MAX_DISCOVER_ATTEMPTS, DHCPV4_CLIENT_MAX_REQUEST_ATTEMPTS,
+    DHCPV4_CLIENT_RETRY_BASE_MS, DHCPV4_CLIENT_RETRY_MAX_MS, Dhcpv4ClientState,
+    Dhcpv4ClientStateMachine, Dhcpv4Lease,
+};
 pub use frame::{
     ETH_IPV4_UDP_HEADER_LEN, ETHERNET_HEADER_LEN, ETHERTYPE_IPV4, EthernetHeader, IP_PROTO_UDP,
     IPV4_DEFAULT_TTL, IPV4_MIN_HEADER_LEN, Ipv4Header, ParsedUdpFrame, UDP_HEADER_LEN,
