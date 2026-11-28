@@ -228,6 +228,7 @@ fn steady_state_operations_allocate_nothing() {
     let (res, allocs) = allocations(|| {
         cam.stream_on()?;
         cam.set_exposure_us(4_000)?;
+        cam.set_budget_capped_exposure_us(30_000, 1_500)?;
         cam.set_gain_q8(1_024)?;
         cam.set_exposure_and_gain_grouped(300, gain_q8_to_regs(512))?;
         cam.set_frame_rate_hz_x10(500)?;
@@ -238,4 +239,28 @@ fn steady_state_operations_allocate_nothing() {
     });
     res.unwrap();
     assert_eq!(allocs, 0, "steady-state SC202CS ops must allocate nothing");
+}
+
+#[test]
+fn budget_capped_exposure_tracks_vts_and_fps() {
+    let mut cam = Sc202cs::with_default_address(sc202_bus(DEFAULT_ADDRESS, CHIP_ID));
+    let mut delay = MockDelay::new();
+    cam.configure_mode(Mode::Full1600x1200Fps60, &mut delay)
+        .unwrap();
+
+    assert_eq!(cam.frame_period_us(), 16_667);
+    let max_guarded = cam.max_exposure_us(1_500);
+    assert!(max_guarded <= 15_167);
+
+    let lines = cam.set_budget_capped_exposure_us(40_000, 1_500).unwrap();
+    assert_eq!(cam.exposure_lines(), lines);
+    assert_eq!(cam.mode_info().lines_to_exposure_us(lines), max_guarded);
+
+    assert_eq!(cam.set_frame_rate_hz_x10(300), Ok(300));
+    assert_eq!(cam.frame_period_us(), 33_333);
+    let lines_30 = cam.set_budget_capped_exposure_us(25_000, 1_500).unwrap();
+    assert_eq!(cam.exposure_lines(), lines_30);
+    let actual_30 = cam.mode_info().lines_to_exposure_us(lines_30);
+    assert!(actual_30 <= 31_833);
+    assert!((24_900..=25_100).contains(&actual_30));
 }

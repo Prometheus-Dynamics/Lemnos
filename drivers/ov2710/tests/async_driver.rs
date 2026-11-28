@@ -84,6 +84,8 @@ fn async_steady_state_allocates_nothing() {
         block_on(async {
             cam.stream_on_async().await?;
             cam.set_exposure_us_async(6_000).await?;
+            cam.set_budget_capped_exposure_us_async(50_000, 2_000)
+                .await?;
             cam.set_gain_q8_async(1_024).await?;
             cam.set_frame_rate_hz_x10_async(150).await?;
             cam.set_exposure_and_gain_grouped_async(250, 0x0030).await?;
@@ -92,4 +94,25 @@ fn async_steady_state_allocates_nothing() {
     });
     res.unwrap();
     assert_eq!(allocs, 0);
+}
+
+#[test]
+fn async_budget_capped_exposure_respects_vblank_guard() {
+    let mut cam = Ov2710::with_default_address(ov2710_bus(DEFAULT_ADDRESS));
+    let mut delay = MockDelay::new();
+    block_on(async {
+        cam.configure_mode_async(Mode::Vga640x480Fps120, &mut delay)
+            .await
+            .unwrap();
+        assert_eq!(cam.frame_period_us(), 8_336);
+        let max_guarded = cam.max_exposure_us(1_000);
+        assert!(max_guarded <= 7_336);
+
+        let lines = cam
+            .set_budget_capped_exposure_us_async(20_000, 1_000)
+            .await
+            .unwrap();
+        assert_eq!(cam.exposure_lines(), lines);
+        assert_eq!(cam.mode_info().lines_to_exposure_us(lines), max_guarded);
+    });
 }
