@@ -8,9 +8,16 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod icmp;
 pub mod link_local;
 pub mod mdns;
+pub mod sntp;
 
+pub use icmp::{
+    ICMPV4_HEADER_LEN, ICMPV4_TYPE_ECHO_REPLY, ICMPV4_TYPE_ECHO_REQUEST, IP_PROTO_ICMPV4,
+    Icmpv4EchoInfo, handle_icmpv4_echo_request, handle_icmpv4_echo_request_in_place,
+    internet_checksum, verify_internet_checksum,
+};
 pub use link_local::{
     ARP_HLEN_ETHERNET, ARP_HTYPE_ETHERNET, ARP_PACKET_LEN, ARP_PLEN_IPV4, ARP_PTYPE_IPV4,
     ArpAction, ArpOpcode, ArpPacket, ETHERTYPE_ARP, LINK_LOCAL_OCTET_0, LINK_LOCAL_OCTET_1,
@@ -21,6 +28,10 @@ pub use mdns::{
     DNS_CLASS_IN, DNS_TYPE_A, DNS_TYPE_ANY, DNS_TYPE_PTR, DNS_TYPE_SRV, DNS_TYPE_TXT,
     MDNS_CLASS_CACHE_FLUSH, MDNS_CLASS_IN_FLUSH, MDNS_DEFAULT_TTL_SECS, MDNS_HEADER_LEN,
     MDNS_MULTICAST_IPV4, MDNS_PORT, MdnsServiceConfig, build_mdns_announcement, handle_mdns_query,
+};
+pub use sntp::{
+    NTP_UNIX_EPOCH_OFFSET_SECS, NTP_VERSION_4, NtpMode, NtpTimestamp, SNTP_PACKET_LEN, SNTP_PORT,
+    SntpPacket, SntpSample, handle_sntp_client_request, parse_sntp_server_reply,
 };
 
 use lemnos_contract_mcu_registry::{DeviceEntry, DeviceHealth, McuDeviceRegistry, MetricKey};

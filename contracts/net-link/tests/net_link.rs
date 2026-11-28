@@ -4,10 +4,14 @@ use lemnos_contract_mcu_registry::{
 use lemnos_contract_net_link::{
     ARP_PACKET_LEN, ArpAction, ArpOpcode, ArpPacket, DEFAULT_HOSTNAME_PREFIX, DHCPV4_HEADER_LEN,
     DHCPV4_MAGIC_COOKIE, DHCPV4_MIN_REPLY_LEN, DNS_CLASS_IN, DNS_TYPE_A, DNS_TYPE_PTR,
-    Dhcpv4MessageType, Dhcpv4OfferConfig, Dhcpv4ReplyInfo, Ipv4Addr, Ipv4Config, LinkLocalFallback,
-    LinkState, LinkTransport, MacAddr, MdnsServiceConfig, NetLink, NetLinkSnapshot, Result, Status,
+    Dhcpv4MessageType, Dhcpv4OfferConfig, Dhcpv4ReplyInfo, ICMPV4_HEADER_LEN,
+    ICMPV4_TYPE_ECHO_REPLY, ICMPV4_TYPE_ECHO_REQUEST, Icmpv4EchoInfo, Ipv4Addr, Ipv4Config,
+    LinkLocalFallback, LinkState, LinkTransport, MacAddr, MdnsServiceConfig, NetLink,
+    NetLinkSnapshot, NtpTimestamp, Result, SNTP_PACKET_LEN, SntpPacket, SntpSample, Status,
     UsbNcmIdentity, build_mdns_announcement, handle_arp_for_ipv4, handle_dhcpv4_request,
-    handle_mdns_query, is_ipv4_link_local,
+    handle_icmpv4_echo_request, handle_icmpv4_echo_request_in_place, handle_mdns_query,
+    handle_sntp_client_request, internet_checksum, is_ipv4_link_local, parse_sntp_server_reply,
+    verify_internet_checksum,
 };
 use lemnos_measure::test_alloc::{Counting, allocations};
 
@@ -344,4 +348,74 @@ fn steady_state_link_local_and_arp_allocate_nothing() {
     let expected_reply = ArpPacket::reply(local_mac, next_ip, peer_mac, peer_ip);
     assert_eq!(action, ArpAction::Reply(expected_reply));
     assert_eq!(ArpPacket::parse(&reply_buf), Ok(expected_reply));
+}
+
+#[test]
+fn steady_state_sntp_and_icmp_allocate_nothing() {
+    let mut sntp_req_buf = [0u8; SNTP_PACKET_LEN];
+    let mut sntp_reply_buf = [0u8; SNTP_PACKET_LEN];
+    let mut icmp_req_buf = [0u8; 32];
+    let mut icmp_reply_buf = [0u8; 32];
+    let mut icmp_in_place_buf = [0u8; 32];
+
+    let icmp_len = ICMPV4_HEADER_LEN + 5;
+    icmp_req_buf[0] = ICMPV4_TYPE_ECHO_REQUEST;
+    icmp_req_buf[1] = 0;
+    icmp_req_buf[4..6].copy_from_slice(&0x1357u16.to_be_bytes());
+    icmp_req_buf[6..8].copy_from_slice(&0x0007u16.to_be_bytes());
+    icmp_req_buf[ICMPV4_HEADER_LEN..icmp_len].copy_from_slice(b"ping!");
+    let req_csum = internet_checksum(&icmp_req_buf[..icmp_len]).to_be_bytes();
+    icmp_req_buf[2] = req_csum[0];
+    icmp_req_buf[3] = req_csum[1];
+
+    let (res, allocs) = allocations(|| -> Result<(SntpSample, Icmpv4EchoInfo, Icmpv4EchoInfo)> {
+        let t1 = NtpTimestamp::from_unix_us(1_764_315_142_000_000)?;
+        let t2 = NtpTimestamp::from_unix_us(1_764_315_142_002_250)?;
+        let t3 = NtpTimestamp::from_unix_us(1_764_315_142_002_350)?;
+        let t4 = NtpTimestamp::from_unix_us(1_764_315_142_000_600)?;
+
+        let req = SntpPacket::client_request(t1);
+        req.encode(&mut sntp_req_buf);
+        let _reply =
+            handle_sntp_client_request(&sntp_req_buf, t2, t3, 2, *b"LOCL", &mut sntp_reply_buf)?;
+        let sample = parse_sntp_server_reply(&sntp_reply_buf, t1, t4)?;
+
+        let echo_copy = handle_icmpv4_echo_request(&icmp_req_buf[..icmp_len], &mut icmp_reply_buf)?;
+        if !verify_internet_checksum(&icmp_reply_buf[..icmp_len]) {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+
+        icmp_in_place_buf[..icmp_len].copy_from_slice(&icmp_req_buf[..icmp_len]);
+        let echo_in_place =
+            handle_icmpv4_echo_request_in_place(&mut icmp_in_place_buf[..icmp_len])?;
+        if !verify_internet_checksum(&icmp_in_place_buf[..icmp_len]) {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+
+        Ok((sample, echo_copy, echo_in_place))
+    });
+
+    let (sample, echo_copy, echo_in_place) = res.unwrap();
+    assert_eq!(
+        allocs, 0,
+        "SNTP and ICMPv4 steady-state paths must allocate nothing"
+    );
+
+    assert_eq!(sample.offset_us, 2_000);
+    assert_eq!(sample.rtt_us, 500);
+    assert_eq!(sample.stratum, 2);
+    assert_eq!(sample.leap, 0);
+    assert_eq!(sample.server_time_us, Some(1_764_315_142_002_350));
+
+    let expected_echo = Icmpv4EchoInfo {
+        identifier: 0x1357,
+        sequence: 0x0007,
+        payload_len: 5,
+        packet_len: icmp_len,
+    };
+    assert_eq!(echo_copy, expected_echo);
+    assert_eq!(echo_in_place, expected_echo);
+    assert_eq!(icmp_reply_buf[0], ICMPV4_TYPE_ECHO_REPLY);
+    assert_eq!(&icmp_reply_buf[..icmp_len], &icmp_in_place_buf[..icmp_len]);
+    assert_eq!(&icmp_reply_buf[ICMPV4_HEADER_LEN..icmp_len], b"ping!");
 }
