@@ -12,6 +12,7 @@ pub mod frame;
 pub mod icmp;
 pub mod link_local;
 pub mod mdns;
+pub mod responder;
 pub mod sntp;
 
 pub use frame::{
@@ -36,6 +37,7 @@ pub use mdns::{
     MDNS_CLASS_CACHE_FLUSH, MDNS_CLASS_IN_FLUSH, MDNS_DEFAULT_TTL_SECS, MDNS_HEADER_LEN,
     MDNS_MULTICAST_IPV4, MDNS_PORT, MdnsServiceConfig, build_mdns_announcement, handle_mdns_query,
 };
+pub use responder::{ResponderAction, StaticLinkResponder};
 pub use sntp::{
     NTP_UNIX_EPOCH_OFFSET_SECS, NTP_VERSION_4, NtpMode, NtpTimestamp, SNTP_PACKET_LEN, SNTP_PORT,
     SntpPacket, SntpSample, handle_sntp_client_request, parse_sntp_server_reply,

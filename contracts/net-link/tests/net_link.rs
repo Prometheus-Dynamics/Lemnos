@@ -2,14 +2,15 @@ use lemnos_contract_mcu_registry::{
     DeviceClass, DeviceDescriptor, DeviceHealth, McuDeviceRegistry, MetricKey,
 };
 use lemnos_contract_net_link::{
-    ARP_PACKET_LEN, ArpAction, ArpOpcode, ArpPacket, DEFAULT_HOSTNAME_PREFIX, DHCPV4_HEADER_LEN,
-    DHCPV4_MAGIC_COOKIE, DHCPV4_MIN_REPLY_LEN, DNS_CLASS_IN, DNS_TYPE_A, DNS_TYPE_PTR,
-    Dhcpv4MessageType, Dhcpv4OfferConfig, Dhcpv4ReplyInfo, ETH_IPV4_UDP_HEADER_LEN,
-    ETHERNET_HEADER_LEN, ETHERTYPE_ARP, ETHERTYPE_IPV4, EthernetHeader, ICMPV4_HEADER_LEN,
-    ICMPV4_TYPE_ECHO_REPLY, ICMPV4_TYPE_ECHO_REQUEST, IP_PROTO_ICMPV4, IP_PROTO_UDP,
-    IPV4_DEFAULT_TTL, IPV4_MIN_HEADER_LEN, Icmpv4EchoInfo, Ipv4Addr, Ipv4Config, Ipv4Header,
-    LinkLocalFallback, LinkState, LinkTransport, MacAddr, MdnsServiceConfig, NetLink,
-    NetLinkSnapshot, NtpTimestamp, Result, SNTP_PACKET_LEN, SntpPacket, SntpSample, Status,
+    ARP_PACKET_LEN, ArpAction, ArpOpcode, ArpPacket, DEFAULT_HOSTNAME_PREFIX, DHCPV4_CLIENT_PORT,
+    DHCPV4_HEADER_LEN, DHCPV4_MAGIC_COOKIE, DHCPV4_MIN_REPLY_LEN, DHCPV4_SERVER_PORT, DNS_CLASS_IN,
+    DNS_TYPE_A, DNS_TYPE_PTR, Dhcpv4MessageType, Dhcpv4OfferConfig, Dhcpv4ReplyInfo,
+    ETH_IPV4_UDP_HEADER_LEN, ETHERNET_HEADER_LEN, ETHERTYPE_ARP, ETHERTYPE_IPV4, EthernetHeader,
+    ICMPV4_HEADER_LEN, ICMPV4_TYPE_ECHO_REPLY, ICMPV4_TYPE_ECHO_REQUEST, IP_PROTO_ICMPV4,
+    IP_PROTO_UDP, IPV4_DEFAULT_TTL, IPV4_MIN_HEADER_LEN, Icmpv4EchoInfo, Ipv4Addr, Ipv4Config,
+    Ipv4Header, LinkLocalFallback, LinkState, LinkTransport, MDNS_MULTICAST_IPV4, MDNS_PORT,
+    MacAddr, MdnsServiceConfig, NetLink, NetLinkSnapshot, NtpTimestamp, ResponderAction, Result,
+    SNTP_PACKET_LEN, SNTP_PORT, SntpPacket, SntpSample, StaticLinkResponder, Status,
     UdpFrameParams, UsbNcmIdentity, build_eth_arp_frame, build_eth_ipv4_packet, build_eth_ipv4_udp,
     build_mdns_announcement, handle_arp_for_ipv4, handle_dhcpv4_request,
     handle_icmpv4_echo_request, handle_icmpv4_echo_request_in_place, handle_mdns_query,
@@ -511,4 +512,261 @@ fn steady_state_raw_eth_ipv4_udp_framing_allocates_nothing() {
         mcast_mac,
         MacAddr::new([0x01, 0x00, 0x5E, 0x00, 0x00, 0xFB])
     );
+}
+
+#[test]
+fn steady_state_static_link_responder_allocates_nothing() {
+    let id = UsbNcmIdentity::from_efuse_mac([0x10, 0x22, 0x33, 0x0A, 0xBC, 0xDE]);
+    let dev_mac = id.device_mac;
+    let peer_mac = id.host_mac;
+    let dev_ip = id.device_ip;
+    let peer_ip = id.host_ip;
+    let bcast_ip = Ipv4Addr::new(255, 255, 255, 255);
+    let mcast_mac = multicast_mac_for_ipv4(MDNS_MULTICAST_IPV4).unwrap();
+
+    // 1. Incoming ARP request frame.
+    let arp_req = ArpPacket {
+        opcode: ArpOpcode::Request,
+        sender_mac: peer_mac,
+        sender_ip: peer_ip,
+        target_mac: MacAddr::ZERO,
+        target_ip: dev_ip,
+    };
+    let mut arp_frame = [0u8; 64];
+    let arp_in_len =
+        build_eth_arp_frame(peer_mac, MacAddr::BROADCAST, &arp_req, &mut arp_frame).unwrap();
+
+    // 2. Incoming ICMPv4 Echo Request frame.
+    let mut icmp_req = [0u8; 32];
+    let icmp_req_len = ICMPV4_HEADER_LEN + 4;
+    icmp_req[0] = ICMPV4_TYPE_ECHO_REQUEST;
+    icmp_req[4..6].copy_from_slice(&0xBEEFu16.to_be_bytes());
+    icmp_req[6..8].copy_from_slice(&0x0001u16.to_be_bytes());
+    icmp_req[ICMPV4_HEADER_LEN..icmp_req_len].copy_from_slice(b"ping");
+    let icmp_csum = internet_checksum(&icmp_req[..icmp_req_len]).to_be_bytes();
+    icmp_req[2] = icmp_csum[0];
+    icmp_req[3] = icmp_csum[1];
+    let mut icmp_frame = [0u8; 128];
+    let icmp_in_len = build_eth_ipv4_packet(
+        peer_mac,
+        dev_mac,
+        peer_ip,
+        dev_ip,
+        IP_PROTO_ICMPV4,
+        IPV4_DEFAULT_TTL,
+        0x0010,
+        &icmp_req[..icmp_req_len],
+        &mut icmp_frame,
+    )
+    .unwrap();
+
+    // 3. Incoming DHCPv4 Discover frame.
+    let mut dhcp_req = [0u8; DHCPV4_MIN_REPLY_LEN];
+    dhcp_req[0] = 1;
+    dhcp_req[1] = 1;
+    dhcp_req[2] = 6;
+    dhcp_req[4..8].copy_from_slice(&0x1234_5678u32.to_be_bytes());
+    dhcp_req[10..12].copy_from_slice(&0x8000u16.to_be_bytes());
+    dhcp_req[28..34].copy_from_slice(&peer_mac.octets());
+    dhcp_req[236..240].copy_from_slice(&DHCPV4_MAGIC_COOKIE);
+    let dhcp_opts = [53u8, 1, 1, 255];
+    let dhcp_req_len = DHCPV4_HEADER_LEN + dhcp_opts.len();
+    dhcp_req[DHCPV4_HEADER_LEN..dhcp_req_len].copy_from_slice(&dhcp_opts);
+    let mut dhcp_frame = [0u8; 512];
+    let dhcp_params = UdpFrameParams::new(
+        peer_mac,
+        MacAddr::BROADCAST,
+        Ipv4Addr::UNSPECIFIED,
+        bcast_ip,
+        DHCPV4_CLIENT_PORT,
+        DHCPV4_SERVER_PORT,
+    );
+    let dhcp_in_len =
+        build_eth_ipv4_udp(&dhcp_params, &dhcp_req[..dhcp_req_len], &mut dhcp_frame).unwrap();
+
+    // 4. Incoming mDNS A query frame for "node-0abcde.local.".
+    let mut mdns_q = [0u8; 64];
+    mdns_q[5] = 1;
+    mdns_q[12] = 11;
+    mdns_q[13..24].copy_from_slice(b"node-0abcde");
+    mdns_q[24] = 5;
+    mdns_q[25..30].copy_from_slice(b"local");
+    mdns_q[30] = 0;
+    mdns_q[31..33].copy_from_slice(&DNS_TYPE_A.to_be_bytes());
+    mdns_q[33..35].copy_from_slice(&DNS_CLASS_IN.to_be_bytes());
+    let mut mdns_frame = [0u8; 128];
+    let mdns_params = UdpFrameParams::new(
+        peer_mac,
+        mcast_mac,
+        peer_ip,
+        MDNS_MULTICAST_IPV4,
+        MDNS_PORT,
+        MDNS_PORT,
+    );
+    let mdns_in_len = build_eth_ipv4_udp(&mdns_params, &mdns_q[..35], &mut mdns_frame).unwrap();
+
+    // 5. Incoming SNTPv4 client request frame.
+    let t1 = NtpTimestamp::from_unix_us(1_764_315_142_000_000).unwrap();
+    let now_unix_us = 1_764_315_142_002_500u64;
+    let t4 = NtpTimestamp::from_unix_us(1_764_315_142_000_600).unwrap();
+    let mut sntp_req = [0u8; SNTP_PACKET_LEN];
+    SntpPacket::client_request(t1).encode(&mut sntp_req);
+    let mut sntp_frame = [0u8; 128];
+    let sntp_params = UdpFrameParams::new(peer_mac, dev_mac, peer_ip, dev_ip, 51000, SNTP_PORT);
+    let sntp_in_len = build_eth_ipv4_udp(&sntp_params, &sntp_req, &mut sntp_frame).unwrap();
+
+    // 6. Incoming application UDP datagram frame (port 5800).
+    let mut app_frame = [0u8; 128];
+    let app_params = UdpFrameParams::new(peer_mac, dev_mac, peer_ip, dev_ip, 42000, 5800);
+    let app_in_len = build_eth_ipv4_udp(&app_params, b"app-data", &mut app_frame).unwrap();
+
+    let mut host_buf = [0u8; 32];
+    let mut arp_ann_buf = [0u8; 64];
+    let mut mdns_ann_buf = [0u8; 512];
+    let mut arp_reply_buf = [0u8; 64];
+    let mut icmp_reply_buf = [0u8; 128];
+    let mut dhcp_reply_buf = [0u8; 512];
+    let mut mdns_reply_buf = [0u8; 512];
+    let mut sntp_reply_buf = [0u8; 128];
+    let mut app_reply_buf = [0u8; 64];
+
+    let (res, allocs) = allocations(|| -> Result<([usize; 7], ResponderAction)> {
+        let host = id.format_hostname(DEFAULT_HOSTNAME_PREFIX, &mut host_buf)?;
+        let mdns_cfg = MdnsServiceConfig::new(host, "_http._tcp", 80, dev_ip).with_txt(&["path=/"]);
+        let mut responder = StaticLinkResponder::from_usb_ncm(&id)
+            .with_mdns(mdns_cfg)
+            .with_sntp(2, *b"LOCL");
+
+        let arp_ann_len = responder.build_arp_announcement_frame(&mut arp_ann_buf)?;
+        let mdns_ann_len = responder.build_mdns_announcement_frame(&mut mdns_ann_buf)?;
+
+        let ResponderAction::Reply(arp_len) = responder.handle_ethernet_frame(
+            &arp_frame[..arp_in_len],
+            now_unix_us,
+            &mut arp_reply_buf,
+        ) else {
+            return Err(Status::INVALID_ARGUMENT);
+        };
+        let ResponderAction::Reply(icmp_len) = responder.handle_ethernet_frame(
+            &icmp_frame[..icmp_in_len],
+            now_unix_us,
+            &mut icmp_reply_buf,
+        ) else {
+            return Err(Status::INVALID_ARGUMENT);
+        };
+        let ResponderAction::Reply(dhcp_len) = responder.handle_ethernet_frame(
+            &dhcp_frame[..dhcp_in_len],
+            now_unix_us,
+            &mut dhcp_reply_buf,
+        ) else {
+            return Err(Status::INVALID_ARGUMENT);
+        };
+        let ResponderAction::Reply(mdns_len) = responder.handle_ethernet_frame(
+            &mdns_frame[..mdns_in_len],
+            now_unix_us,
+            &mut mdns_reply_buf,
+        ) else {
+            return Err(Status::INVALID_ARGUMENT);
+        };
+        let ResponderAction::Reply(sntp_len) = responder.handle_ethernet_frame(
+            &sntp_frame[..sntp_in_len],
+            now_unix_us,
+            &mut sntp_reply_buf,
+        ) else {
+            return Err(Status::INVALID_ARGUMENT);
+        };
+        let app_action = responder.handle_ethernet_frame(
+            &app_frame[..app_in_len],
+            now_unix_us,
+            &mut app_reply_buf,
+        );
+
+        Ok((
+            [
+                arp_ann_len,
+                mdns_ann_len,
+                arp_len,
+                icmp_len,
+                dhcp_len,
+                mdns_len,
+                sntp_len,
+            ],
+            app_action,
+        ))
+    });
+
+    let (
+        [
+            arp_ann_len,
+            mdns_ann_len,
+            arp_len,
+            icmp_len,
+            dhcp_len,
+            mdns_len,
+            sntp_len,
+        ],
+        app_action,
+    ) = res.unwrap();
+    assert_eq!(
+        allocs, 0,
+        "StaticLinkResponder steady-state paths must allocate nothing"
+    );
+
+    assert_eq!(arp_ann_len, 42);
+    assert_eq!(arp_len, 42);
+    let (_arp_eth, arp_body) = EthernetHeader::parse(&arp_reply_buf[..arp_len]).unwrap();
+    assert_eq!(
+        ArpPacket::parse(arp_body).unwrap(),
+        ArpPacket::reply(dev_mac, dev_ip, peer_mac, peer_ip)
+    );
+
+    let parsed_mdns_ann = parse_eth_ipv4_udp(&mdns_ann_buf[..mdns_ann_len]).unwrap();
+    assert_eq!(parsed_mdns_ann.ipv4.ttl, 255);
+    assert_eq!(parsed_mdns_ann.ipv4.dst_ip, MDNS_MULTICAST_IPV4);
+
+    assert_eq!(
+        icmp_len,
+        ETHERNET_HEADER_LEN + IPV4_MIN_HEADER_LEN + icmp_req_len
+    );
+    let (_icmp_eth, icmp_ip_bytes) = EthernetHeader::parse(&icmp_reply_buf[..icmp_len]).unwrap();
+    let (_icmp_ip, icmp_body) = Ipv4Header::parse(icmp_ip_bytes).unwrap();
+    assert_eq!(icmp_body[0], ICMPV4_TYPE_ECHO_REPLY);
+    assert!(verify_internet_checksum(icmp_body));
+    assert_eq!(&icmp_body[ICMPV4_HEADER_LEN..], b"ping");
+
+    assert_eq!(dhcp_len, ETH_IPV4_UDP_HEADER_LEN + DHCPV4_MIN_REPLY_LEN);
+    let parsed_dhcp = parse_eth_ipv4_udp(&dhcp_reply_buf[..dhcp_len]).unwrap();
+    assert_eq!(parsed_dhcp.udp.src_port, DHCPV4_SERVER_PORT);
+    assert_eq!(parsed_dhcp.udp.dst_port, DHCPV4_CLIENT_PORT);
+    assert_eq!(&parsed_dhcp.payload[240..243], &[53, 1, 2]);
+    assert_eq!(&parsed_dhcp.payload[16..20], &peer_ip.octets());
+
+    let parsed_mdns = parse_eth_ipv4_udp(&mdns_reply_buf[..mdns_len]).unwrap();
+    assert_eq!(parsed_mdns.ipv4.ttl, 255);
+    assert_eq!(parsed_mdns.ipv4.dst_ip, MDNS_MULTICAST_IPV4);
+    assert_eq!(
+        u16::from_be_bytes([parsed_mdns.payload[6], parsed_mdns.payload[7]]),
+        1
+    );
+
+    assert_eq!(sntp_len, ETH_IPV4_UDP_HEADER_LEN + SNTP_PACKET_LEN);
+    let parsed_sntp = parse_eth_ipv4_udp(&sntp_reply_buf[..sntp_len]).unwrap();
+    let sample = parse_sntp_server_reply(parsed_sntp.payload, t1, t4).unwrap();
+    assert_eq!(sample.offset_us, 2_200);
+    assert_eq!(sample.rtt_us, 600);
+    assert_eq!(sample.stratum, 2);
+
+    assert_eq!(
+        app_action,
+        ResponderAction::ForwardUdp {
+            src_mac: peer_mac,
+            src_ip: peer_ip,
+            src_port: 42000,
+            dst_port: 5800,
+            payload_range: ETH_IPV4_UDP_HEADER_LEN..ETH_IPV4_UDP_HEADER_LEN + 8,
+        }
+    );
+    if let ResponderAction::ForwardUdp { payload_range, .. } = app_action {
+        assert_eq!(&app_frame[payload_range], b"app-data");
+    }
 }
