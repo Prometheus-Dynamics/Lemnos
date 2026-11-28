@@ -4,23 +4,25 @@ use lemnos_contract_mcu_registry::{
 use lemnos_contract_net_link::{
     ARP_FRAME_LEN, ARP_PACKET_LEN, ArpAction, ArpCacheEvent, ArpNeighborCache, ArpNeighborEntry,
     ArpOpcode, ArpPacket, AutoIpManager, AutoIpMode, DEFAULT_ARP_CACHE_MAX_ENTRIES,
-    DEFAULT_ARP_CACHE_TTL_MS, DEFAULT_HOSTNAME_PREFIX, DHCPV4_CLIENT_MAX_DISCOVER_ATTEMPTS,
+    DEFAULT_ARP_CACHE_TTL_MS, DEFAULT_HOSTNAME_PREFIX, DEFAULT_PING_MAX_INFLIGHT,
+    DEFAULT_PING_PAYLOAD_LEN, DEFAULT_PING_TIMEOUT_US, DHCPV4_CLIENT_MAX_DISCOVER_ATTEMPTS,
     DHCPV4_CLIENT_PORT, DHCPV4_HEADER_LEN, DHCPV4_MAGIC_COOKIE, DHCPV4_MIN_REPLY_LEN,
     DHCPV4_SERVER_PORT, DNS_CLASS_IN, DNS_TYPE_A, DNS_TYPE_PTR, Dhcpv4ClientState,
     Dhcpv4ClientStateMachine, Dhcpv4Lease, Dhcpv4MessageType, Dhcpv4OfferConfig, Dhcpv4ReplyInfo,
     DiscoveryRxEvent, DiscoveryTxKind, ETH_IPV4_UDP_HEADER_LEN, ETHERNET_HEADER_LEN, ETHERTYPE_ARP,
     ETHERTYPE_IPV4, EthernetHeader, HostLeaseState, ICMPV4_HEADER_LEN, ICMPV4_TYPE_ECHO_REPLY,
     ICMPV4_TYPE_ECHO_REQUEST, IP_PROTO_ICMPV4, IP_PROTO_UDP, IPV4_DEFAULT_TTL, IPV4_MIN_HEADER_LEN,
-    Icmpv4EchoInfo, Ipv4Addr, Ipv4Config, Ipv4Header, LanDiscoveryService, LinkFlapStats,
-    LinkLocalFallback, LinkLocalState, LinkLocalStateMachine, LinkState, LinkTransport,
-    MDNS_ANNOUNCE_BURST_INTERVALS_MS, MDNS_ANNOUNCE_INITIAL_DELAY_MS, MDNS_CLASS_QU_BIT,
-    MDNS_DEFAULT_REFRESH_INTERVAL_MS, MDNS_DEFAULT_TTL_SECS, MDNS_HEADER_LEN,
+    IcmpPingClient, Icmpv4EchoInfo, Ipv4Addr, Ipv4Config, Ipv4Header, LanDiscoveryService,
+    LinkFlapStats, LinkLocalFallback, LinkLocalState, LinkLocalStateMachine, LinkState,
+    LinkTransport, MDNS_ANNOUNCE_BURST_INTERVALS_MS, MDNS_ANNOUNCE_INITIAL_DELAY_MS,
+    MDNS_CLASS_QU_BIT, MDNS_DEFAULT_REFRESH_INTERVAL_MS, MDNS_DEFAULT_TTL_SECS, MDNS_HEADER_LEN,
     MDNS_MAX_KNOWN_ANSWERS, MDNS_MULTICAST_IPV4, MDNS_PEER_MAX_HOST_LEN,
     MDNS_PEER_MAX_TXT_SUMMARY_LEN, MDNS_PORT, MDNS_QUERY_BASE_INTERVAL_MS,
     MDNS_QUERY_MAX_INTERVAL_MS, MacAddr, MdnsAnnouncePhase, MdnsAnnounceScheduler, MdnsPeer,
     MdnsPeerCache, MdnsQueryScheduler, MdnsServiceConfig, MdnsTxKind, NetLink, NetLinkSnapshot,
-    NtpTimestamp, PeerCacheEvent, ResponderAction, Result, SNTP_PACKET_LEN, SNTP_PORT, SntpPacket,
-    SntpSample, StaticLinkResponder, Status, UdpFrameParams, UsbNcmAutoLink, UsbNcmIdentity,
+    NtpTimestamp, PING_ECHO_FRAME_LEN, PeerCacheEvent, PingInflightEntry, PingReply, PingStats,
+    ResponderAction, Result, SNTP_PACKET_LEN, SNTP_PORT, SntpPacket, SntpSample,
+    StaticLinkResponder, Status, UdpFrameParams, UsbNcmAutoLink, UsbNcmIdentity,
     build_arp_request_frame, build_eth_arp_frame, build_eth_ipv4_packet, build_eth_ipv4_udp,
     build_mdns_announcement, build_mdns_goodbye, build_mdns_ptr_query, handle_arp_for_ipv4,
     handle_dhcpv4_request, handle_icmpv4_echo_request, handle_icmpv4_echo_request_in_place,
@@ -2511,4 +2513,132 @@ fn steady_state_arp_neighbor_cache_allocates_nothing() {
     assert_eq!(snap[2].ip, ip_d);
     assert_eq!(out.pruned, 2);
     assert_eq!(out.final_len, 1);
+}
+
+#[test]
+fn steady_state_icmp_ping_client_allocates_nothing() {
+    struct Outcome {
+        default_cap: usize,
+        req1_len: usize,
+        req2_seq: u16,
+        req2_len: usize,
+        snap_count: usize,
+        reply1: Option<PingReply>,
+        dup_reply: Option<PingReply>,
+        expired: u32,
+        stats: PingStats,
+        final_empty: bool,
+    }
+
+    let local_mac = MacAddr::new([0x02, 0x11, 0x22, 0x33, 0x44, 0x01]);
+    let peer_a_mac = MacAddr::new([0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0x01]);
+    let peer_b_mac = MacAddr::new([0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0x02]);
+
+    let local_ip = Ipv4Addr::new(10, 42, 7, 1);
+    let peer_a_ip = Ipv4Addr::new(10, 42, 7, 2);
+    let peer_b_ip = Ipv4Addr::new(10, 42, 7, 3);
+
+    let mut req1_buf = [0u8; PING_ECHO_FRAME_LEN];
+    let mut req2_buf = [0u8; PING_ECHO_FRAME_LEN];
+    let mut reply1_buf = [0u8; 64];
+    let mut snap = [PingInflightEntry::EMPTY; 4];
+
+    let (res, allocs) = allocations(|| -> Result<Outcome> {
+        let default_client: IcmpPingClient<DEFAULT_PING_MAX_INFLIGHT> = IcmpPingClient::new();
+        let default_cap = default_client.capacity();
+
+        let mut client: IcmpPingClient<4> = IcmpPingClient::new();
+        let mut responder = StaticLinkResponder::new(peer_a_mac, peer_a_ip);
+
+        let t0 = u32::MAX - 250;
+        let req1_len = client.build_echo_request_frame(
+            local_mac,
+            peer_a_mac,
+            local_ip,
+            peer_a_ip,
+            0x2468,
+            t0,
+            &mut req1_buf,
+        )?;
+        let (req2_seq, req2_len) = client.build_echo_request_frame_with_seq(
+            local_mac,
+            peer_b_mac,
+            local_ip,
+            peer_b_ip,
+            0x2468,
+            t0.wrapping_add(50),
+            &mut req2_buf,
+        )?;
+
+        let snap_count = client.snapshot_inflight(&mut snap);
+
+        let ResponderAction::Reply(reply1_len) =
+            responder.handle_ethernet_frame(&req1_buf[..req1_len], 0, &mut reply1_buf)
+        else {
+            return Err(Status::INVALID_ARGUMENT);
+        };
+
+        let reply1 = client.ingest_ethernet_frame(&reply1_buf[..reply1_len], t0.wrapping_add(400));
+        let dup_reply =
+            client.ingest_ethernet_frame(&reply1_buf[..reply1_len], t0.wrapping_add(500));
+
+        let expired = client.expire_timeouts(
+            t0.wrapping_add(50).wrapping_add(DEFAULT_PING_TIMEOUT_US),
+            DEFAULT_PING_TIMEOUT_US,
+        );
+
+        Ok(Outcome {
+            default_cap,
+            req1_len,
+            req2_seq,
+            req2_len,
+            snap_count,
+            reply1,
+            dup_reply,
+            expired,
+            stats: client.stats(),
+            final_empty: client.is_empty(),
+        })
+    });
+
+    let out = res.unwrap();
+    assert_eq!(
+        allocs, 0,
+        "IcmpPingClient steady-state paths must allocate nothing"
+    );
+    assert_eq!(out.default_cap, DEFAULT_PING_MAX_INFLIGHT);
+    assert_eq!(
+        out.req1_len,
+        ETHERNET_HEADER_LEN + IPV4_MIN_HEADER_LEN + ICMPV4_HEADER_LEN + DEFAULT_PING_PAYLOAD_LEN
+    );
+    assert_eq!(out.req2_seq, 2);
+    assert_eq!(out.req2_len, PING_ECHO_FRAME_LEN);
+    assert_eq!(out.snap_count, 2);
+    assert_eq!(snap[0].peer_ip, peer_a_ip);
+    assert_eq!(snap[0].seq, 1);
+    assert_eq!(snap[1].peer_ip, peer_b_ip);
+    assert_eq!(snap[1].seq, 2);
+    assert_eq!(
+        out.reply1,
+        Some(PingReply {
+            peer_ip: peer_a_ip,
+            id: 0x2468,
+            seq: 1,
+            rtt_us: 400,
+        })
+    );
+    assert_eq!(out.dup_reply, None);
+    assert_eq!(out.expired, 1);
+    assert_eq!(
+        out.stats,
+        PingStats {
+            sent: 2,
+            received: 1,
+            timed_out: 1,
+            last_rtt_us: 400,
+            min_rtt_us: 400,
+            max_rtt_us: 400,
+        }
+    );
+    assert!(out.final_empty);
 }

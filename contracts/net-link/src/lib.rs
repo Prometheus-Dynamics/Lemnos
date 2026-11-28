@@ -13,6 +13,7 @@ pub mod auto_ip;
 pub mod dhcpv4_client;
 pub mod frame;
 pub mod icmp;
+pub mod icmp_ping;
 pub mod lan_discovery;
 pub mod link_local;
 pub mod mdns;
@@ -44,6 +45,10 @@ pub use icmp::{
     ICMPV4_HEADER_LEN, ICMPV4_TYPE_ECHO_REPLY, ICMPV4_TYPE_ECHO_REQUEST, IP_PROTO_ICMPV4,
     Icmpv4EchoInfo, handle_icmpv4_echo_request, handle_icmpv4_echo_request_in_place,
     internet_checksum, verify_internet_checksum,
+};
+pub use icmp_ping::{
+    DEFAULT_PING_MAX_INFLIGHT, DEFAULT_PING_PAYLOAD_LEN, DEFAULT_PING_TIMEOUT_US, IcmpPingClient,
+    PING_ECHO_FRAME_LEN, PingInflightEntry, PingReply, PingStats,
 };
 pub use lan_discovery::{DiscoveryRxEvent, DiscoveryTxKind, LanDiscoveryService};
 pub use link_local::{
