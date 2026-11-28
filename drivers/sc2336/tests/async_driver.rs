@@ -63,3 +63,46 @@ fn async_init_controls_and_polymorphic_camera_control_allocate_nothing() {
     });
     assert_eq!(allocs, 0, "async SC2336 AsyncCameraControl loop allocated");
 }
+
+#[test]
+fn async_budget_capped_exposure_enforces_headroom_and_allocates_nothing() {
+    let bus = mock_sc2336();
+    let mut cam = Sc2336::with_default_address(bus.clone());
+    let mut delay = MockDelay::new();
+
+    block_on(async {
+        cam.configure_mode_async(Mode::Hd720pRaw10, &mut delay)
+            .await
+            .unwrap();
+        let period_us = cam.frame_period_us();
+        assert_eq!(period_us, 33_333);
+        let max_us = cam.max_exposure_us(800);
+        assert!(max_us <= period_us - 800);
+
+        let lines = cam
+            .set_budget_capped_exposure_us_async(100_000, 800)
+            .await
+            .unwrap();
+        assert!(Mode::Hd720pRaw10.info().lines_to_exposure_us(lines) <= period_us - 800);
+
+        let small = cam
+            .set_budget_capped_exposure_us_async(4_000, 800)
+            .await
+            .unwrap();
+        assert_eq!(small, Mode::Hd720pRaw10.info().exposure_us_to_lines(4_000));
+    });
+
+    bus.set_logging(false);
+    let (_, allocs) = allocations(|| {
+        block_on(async {
+            let _ = cam
+                .set_budget_capped_exposure_us_async(50_000, 500)
+                .await
+                .unwrap();
+        });
+    });
+    assert_eq!(
+        allocs, 0,
+        "async SC2336 set_budget_capped_exposure_us_async allocated"
+    );
+}

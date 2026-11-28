@@ -590,7 +590,103 @@ impl ModeEntry {
             us as u32
         }
     }
+
+    /// Pure-integer frame period in microseconds for a given `frame_length` in lines (returns `0`
+    /// if `frame_length == 0`).
+    pub const fn frame_period_us(&self, frame_length: u32, continuous_clock: bool) -> u32 {
+        if frame_length == 0 {
+            return 0;
+        }
+        let clks = self.frame_period_clks(frame_length, continuous_clock);
+        let mhz = self.depth.sys_clk_mhz() as u16;
+        let us = div_u64_by_u16(clks.saturating_add((mhz as u64) / 2), mhz);
+        if us > u32::MAX as u64 {
+            u32::MAX
+        } else {
+            us as u32
+        }
+    }
+
+    /// Computes raw exposure (sixteenths of a line) for `desired_us`, strictly capped inside the
+    /// active `frame_length` period minus `vblank_guard_us` and the OV9782
+    /// `frame_length - EXPOSURE_MARGIN` hardware margin.
+    ///
+    /// Guarantees the returned raw exposure is in
+    /// `EXPOSURE_MIN..=max(exposure_max(frame_length), EXPOSURE_MIN)` and never stretches frame
+    /// duration during high-FPS auto-exposure updates.
+    pub const fn budget_capped_exposure_raw(
+        &self,
+        frame_length: u32,
+        continuous_clock: bool,
+        desired_us: u32,
+        vblank_guard_us: u32,
+    ) -> u32 {
+        let hw_raw = exposure_max(frame_length);
+        let hw_clamped = if hw_raw > 0x000F_FFFF {
+            0x000F_FFFF
+        } else {
+            hw_raw
+        };
+        let hw_max = if hw_clamped < EXPOSURE_MIN {
+            EXPOSURE_MIN
+        } else {
+            hw_clamped
+        };
+        let frame_us = self.frame_period_us(frame_length, continuous_clock);
+        let budget_us = frame_us.saturating_sub(vblank_guard_us);
+        let capped_us = if desired_us < budget_us {
+            desired_us
+        } else {
+            budget_us
+        };
+        let mut raw = self.exposure_us_to_raw(capped_us, continuous_clock);
+        if raw > hw_max {
+            raw = hw_max;
+        }
+        while raw > EXPOSURE_MIN && self.raw_to_exposure_us(raw, continuous_clock) > budget_us {
+            raw -= 1;
+        }
+        if raw < EXPOSURE_MIN {
+            EXPOSURE_MIN
+        } else {
+            raw
+        }
+    }
+
+    /// Maximum safe exposure in microseconds that fits within `frame_length` minus
+    /// `vblank_guard_us` and the hardware `frame_length - EXPOSURE_MARGIN` margin.
+    pub const fn max_exposure_us(
+        &self,
+        frame_length: u32,
+        continuous_clock: bool,
+        vblank_guard_us: u32,
+    ) -> u32 {
+        let raw = self.budget_capped_exposure_raw(
+            frame_length,
+            continuous_clock,
+            u32::MAX,
+            vblank_guard_us,
+        );
+        self.raw_to_exposure_us(raw, continuous_clock)
+    }
 }
+
+const _: () = {
+    let mut i = 0usize;
+    while i < MODES.len() {
+        let m = &MODES[i];
+        let vts_min = m.frame_length_min();
+        let vts_def = m.frame_length_default();
+        assert!(m.frame_period_us(vts_min, true) > 3_000);
+        assert!(m.frame_period_us(vts_min, false) > 3_000);
+        assert!(m.max_exposure_us(vts_min, true, 500) <= m.frame_period_us(vts_min, true) - 500);
+        assert!(m.max_exposure_us(vts_min, false, 500) <= m.frame_period_us(vts_min, false) - 500);
+        assert!(m.budget_capped_exposure_raw(vts_min, true, u32::MAX, 0) <= exposure_max(vts_min));
+        assert!(m.max_exposure_us(vts_def, true, 500) <= m.frame_period_us(vts_def, true) - 500);
+        assert!(m.budget_capped_exposure_raw(vts_def, false, u32::MAX, 0) <= exposure_max(vts_def));
+        i += 1;
+    }
+};
 
 impl Depth {
     /// System clock in MHz (`80` for RAW10, `96` for RAW8).
@@ -744,6 +840,20 @@ impl<B> Ov9782I2c<B> {
             .map(|m| m.frame_rate_hz_x10(self.frame_length, self.continuous_clock))
     }
 
+    /// Pure-integer active frame period in microseconds, if a mode is configured.
+    pub fn frame_period_us(&self) -> Option<u32> {
+        self.mode()
+            .map(|m| m.frame_period_us(self.frame_length, self.continuous_clock))
+    }
+
+    /// Maximum safe exposure in microseconds that fits within the active frame period minus
+    /// `vblank_guard_us` and the hardware `frame_length - EXPOSURE_MARGIN` margin, if a mode is
+    /// configured.
+    pub fn max_exposure_us(&self, vblank_guard_us: u32) -> Option<u32> {
+        self.mode()
+            .map(|m| m.max_exposure_us(self.frame_length, self.continuous_clock, vblank_guard_us))
+    }
+
     /// Borrows the underlying I2C bus.
     pub fn bus(&self) -> &B {
         &self.bus
@@ -879,6 +989,24 @@ impl<B: I2c> Ov9782I2c<B> {
     pub fn set_exposure_us(&mut self, exposure_us: u32) -> Result<u32> {
         let entry = self.mode().ok_or(Status::FAILED_PRECONDITION)?;
         let raw = entry.exposure_us_to_raw(exposure_us, self.continuous_clock);
+        self.set_exposure_raw(raw)
+    }
+
+    /// Sets exposure in microseconds, strictly capped to fit inside the active frame period minus
+    /// `vblank_guard_us` and the hardware `frame_length - EXPOSURE_MARGIN` margin, returning the
+    /// programmed raw sixteenths-of-a-line value.
+    pub fn set_budget_capped_exposure_us(
+        &mut self,
+        desired_us: u32,
+        vblank_guard_us: u32,
+    ) -> Result<u32> {
+        let entry = self.mode().ok_or(Status::FAILED_PRECONDITION)?;
+        let raw = entry.budget_capped_exposure_raw(
+            self.frame_length,
+            self.continuous_clock,
+            desired_us,
+            vblank_guard_us,
+        );
         self.set_exposure_raw(raw)
     }
 
@@ -1125,6 +1253,22 @@ impl<B: lemnos_hal::asynch::i2c::I2c> Ov9782I2c<B> {
     pub async fn set_exposure_us_async(&mut self, exposure_us: u32) -> Result<u32> {
         let entry = self.mode().ok_or(Status::FAILED_PRECONDITION)?;
         let raw = entry.exposure_us_to_raw(exposure_us, self.continuous_clock);
+        self.set_exposure_raw_async(raw).await
+    }
+
+    /// Async twin of [`set_budget_capped_exposure_us`](Self::set_budget_capped_exposure_us).
+    pub async fn set_budget_capped_exposure_us_async(
+        &mut self,
+        desired_us: u32,
+        vblank_guard_us: u32,
+    ) -> Result<u32> {
+        let entry = self.mode().ok_or(Status::FAILED_PRECONDITION)?;
+        let raw = entry.budget_capped_exposure_raw(
+            self.frame_length,
+            self.continuous_clock,
+            desired_us,
+            vblank_guard_us,
+        );
         self.set_exposure_raw_async(raw).await
     }
 

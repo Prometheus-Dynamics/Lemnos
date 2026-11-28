@@ -335,7 +335,67 @@ impl ModeInfo {
             Some(vts as u16)
         }
     }
+
+    /// Pure-integer frame period in microseconds for a given vertical total size `vts`.
+    pub const fn frame_period_us(self, vts: u16) -> u32 {
+        self.lines_to_exposure_us(vts)
+    }
+
+    /// Computes whole exposure lines for `desired_us`, strictly capped inside the active `vts`
+    /// frame period minus `vblank_guard_us` and the SC2336 `VTS - EXPOSURE_MARGIN` hardware margin.
+    ///
+    /// Guarantees the returned line count is in `EXPOSURE_MIN..=max(vts - 6, EXPOSURE_MIN)` and
+    /// never stretches frame duration during auto-exposure updates.
+    pub const fn budget_capped_exposure_lines(
+        self,
+        vts: u16,
+        desired_us: u32,
+        vblank_guard_us: u32,
+    ) -> u16 {
+        let hw_max = max_exposure_lines(vts);
+        let frame_us = self.frame_period_us(vts);
+        let budget_us = frame_us.saturating_sub(vblank_guard_us);
+        let capped_us = if desired_us < budget_us {
+            desired_us
+        } else {
+            budget_us
+        };
+        let mut lines = self.exposure_us_to_lines(capped_us);
+        if lines > hw_max {
+            lines = hw_max;
+        }
+        if lines > EXPOSURE_MIN && self.lines_to_exposure_us(lines) > budget_us {
+            lines -= 1;
+        }
+        if lines < EXPOSURE_MIN {
+            EXPOSURE_MIN
+        } else {
+            lines
+        }
+    }
+
+    /// Maximum safe exposure in microseconds that fits within `vts` minus `vblank_guard_us` and
+    /// the hardware `VTS - EXPOSURE_MARGIN` margin.
+    pub const fn max_exposure_us(self, vts: u16, vblank_guard_us: u32) -> u32 {
+        let lines = self.budget_capped_exposure_lines(vts, u32::MAX, vblank_guard_us);
+        self.lines_to_exposure_us(lines)
+    }
 }
+
+const _: () = {
+    let fhd = Mode::Hd1080pRaw10.info();
+    let hd = Mode::Hd720pRaw10.info();
+    let vga = Mode::Vga640x480Raw10.info();
+    assert!(fhd.frame_period_us(fhd.vts) > 33_000);
+    assert!(fhd.max_exposure_us(fhd.vts, 500) <= fhd.frame_period_us(fhd.vts) - 500);
+    assert!(fhd.budget_capped_exposure_lines(fhd.vts, u32::MAX, 0) <= fhd.vts - EXPOSURE_MARGIN);
+    assert!(hd.frame_period_us(hd.vts) > 33_000);
+    assert!(hd.max_exposure_us(hd.vts, 500) <= hd.frame_period_us(hd.vts) - 500);
+    assert!(hd.budget_capped_exposure_lines(hd.vts, u32::MAX, 0) <= hd.vts - EXPOSURE_MARGIN);
+    assert!(vga.frame_period_us(vga.vts) > 33_000);
+    assert!(vga.max_exposure_us(vga.vts, 500) <= vga.frame_period_us(vga.vts) - 500);
+    assert!(vga.budget_capped_exposure_lines(vga.vts, u32::MAX, 0) <= vga.vts - EXPOSURE_MARGIN);
+};
 
 /// Exact `n / 1_000_000` using only 32-bit unsigned divisions (`1_000_000 = 64 * 15_625`),
 /// avoiding 64-bit `__udivdi3` runtime helpers on 32-bit MCUs.
@@ -641,6 +701,17 @@ impl<I> Sc2336<I> {
         self.mode_info.frame_rate_hz_x10(self.vts)
     }
 
+    /// Returns the active frame period in microseconds.
+    pub const fn frame_period_us(&self) -> u32 {
+        self.mode_info.frame_period_us(self.vts)
+    }
+
+    /// Returns the maximum safe exposure in microseconds that fits within the active frame period
+    /// minus `vblank_guard_us` and the hardware `VTS - EXPOSURE_MARGIN` margin.
+    pub const fn max_exposure_us(&self, vblank_guard_us: u32) -> u32 {
+        self.mode_info.max_exposure_us(self.vts, vblank_guard_us)
+    }
+
     /// Returns whether the sensor is currently streaming.
     pub const fn is_streaming(&self) -> bool {
         self.streaming
@@ -797,6 +868,20 @@ impl<I: I2c> Sc2336<I> {
     /// lines written.
     pub fn set_exposure_us(&mut self, exposure_us: u32) -> Result<u16> {
         let lines = self.mode_info.exposure_us_to_lines(exposure_us);
+        self.set_exposure_lines(lines)
+    }
+
+    /// Sets exposure time in microseconds, strictly capped to fit inside the active frame period
+    /// minus `vblank_guard_us` and the hardware `VTS - EXPOSURE_MARGIN` margin, returning the
+    /// whole lines written.
+    pub fn set_budget_capped_exposure_us(
+        &mut self,
+        desired_us: u32,
+        vblank_guard_us: u32,
+    ) -> Result<u16> {
+        let lines =
+            self.mode_info
+                .budget_capped_exposure_lines(self.vts, desired_us, vblank_guard_us);
         self.set_exposure_lines(lines)
     }
 
@@ -1054,6 +1139,18 @@ impl<I: lemnos_hal::asynch::i2c::I2c> Sc2336<I> {
         self.set_exposure_lines_async(lines).await
     }
 
+    /// Async twin of [`set_budget_capped_exposure_us`](Self::set_budget_capped_exposure_us).
+    pub async fn set_budget_capped_exposure_us_async(
+        &mut self,
+        desired_us: u32,
+        vblank_guard_us: u32,
+    ) -> Result<u16> {
+        let lines =
+            self.mode_info
+                .budget_capped_exposure_lines(self.vts, desired_us, vblank_guard_us);
+        self.set_exposure_lines_async(lines).await
+    }
+
     /// Async twin of [`set_gain_regs`](Self::set_gain_regs).
     pub async fn set_gain_regs_async(&mut self, regs: GainRegs) -> Result<GainRegs> {
         self.write_reg_async(reg::ANA_GAIN, regs.ana_gain).await?;
@@ -1216,6 +1313,37 @@ mod tests {
         let hd720 = Mode::Hd720pRaw10.info();
         assert_eq!(hd720.frame_rate_hz_x10(750), 300);
         assert_eq!(hd720.lines_to_exposure_us(750), 33_333);
+        assert_eq!(info.frame_period_us(1125), 33_333);
+        assert_eq!(hd720.frame_period_us(750), 33_333);
+    }
+
+    #[test]
+    fn budget_capped_exposure_respects_guard_and_hw_margin() {
+        for mode in [Mode::Hd1080pRaw10, Mode::Hd720pRaw10, Mode::Vga640x480Raw10] {
+            let info = mode.info();
+            let frame_us = info.frame_period_us(info.vts);
+            assert!(frame_us > 33_000);
+
+            // Guard of 500 us leaves at least 500 us of vblank headroom.
+            let max_us = info.max_exposure_us(info.vts, 500);
+            assert!(max_us <= frame_us - 500);
+            assert!(max_us >= frame_us - 600);
+
+            // Huge request caps to hw_max with 0 guard, and to budget with guard.
+            let lines_no_guard = info.budget_capped_exposure_lines(info.vts, u32::MAX, 0);
+            assert_eq!(lines_no_guard, info.vts - EXPOSURE_MARGIN);
+            let lines_guarded = info.budget_capped_exposure_lines(info.vts, u32::MAX, 1_000);
+            assert!(info.lines_to_exposure_us(lines_guarded) <= frame_us - 1_000);
+
+            // Guard exceeding frame period floors cleanly at EXPOSURE_MIN.
+            assert_eq!(
+                info.budget_capped_exposure_lines(info.vts, 10_000, frame_us + 500),
+                EXPOSURE_MIN
+            );
+            // Small desired exposure within budget passes through unchanged.
+            let small = info.budget_capped_exposure_lines(info.vts, 5_000, 500);
+            assert_eq!(small, info.exposure_us_to_lines(5_000));
+        }
     }
 
     #[test]

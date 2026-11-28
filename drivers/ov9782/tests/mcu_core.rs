@@ -169,3 +169,105 @@ fn generic_async_camera_control_trait_drives_ov9782() {
     let (_, allocs) = allocations(|| block_on(run_generic_async_ae(&mut cam)));
     assert_eq!(allocs, 0);
 }
+
+#[test]
+fn budget_capped_exposure_enforces_frame_headroom_without_allocating() {
+    use lemnos_driver_ov9782::chip::{EXPOSURE_MIN, exposure_max};
+
+    let bus = mock_ov9782();
+    let mut cam = Ov9782I2c::new(bus.clone(), DEFAULT_ADDRESS, true).unwrap();
+
+    // Before configure_mode, timing getters return None and setter returns FAILED_PRECONDITION.
+    assert_eq!(cam.frame_period_us(), None);
+    assert_eq!(cam.max_exposure_us(500), None);
+    assert_eq!(
+        cam.set_budget_capped_exposure_us(5_000, 500),
+        Err(Status::FAILED_PRECONDITION)
+    );
+
+    // Mode 0: 1280x800 RAW10, continuous clock, 120.6 fps at frame_length_min (910 lines).
+    let mode = cam.configure_mode(0).unwrap();
+    let min_vts = mode.frame_length_min();
+    cam.set_frame_length(min_vts).unwrap();
+
+    let period_us = cam.frame_period_us().unwrap();
+    assert_eq!(period_us, 8_290);
+    let max_us = cam.max_exposure_us(500).unwrap();
+    assert!(max_us <= period_us - 500);
+    assert!(max_us >= period_us - 520);
+
+    // Oversized desired_us caps cleanly to budget and writes the exact 20-bit raw register.
+    let raw = cam.set_budget_capped_exposure_us(50_000, 500).unwrap();
+    assert!(raw <= exposure_max(min_vts));
+    assert!(mode.raw_to_exposure_us(raw, true) <= period_us - 500);
+    assert_eq!(bus.value(DEFAULT_ADDRESS, EXPOSURE, 3), raw);
+
+    // Small desired exposure within budget passes through unchanged.
+    let small_raw = cam.set_budget_capped_exposure_us(2_000, 500).unwrap();
+    assert_eq!(small_raw, mode.exposure_us_to_raw(2_000, true));
+
+    // Guard >= frame period floors cleanly at EXPOSURE_MIN.
+    assert_eq!(
+        cam.set_budget_capped_exposure_us(5_000, period_us + 200),
+        Ok(EXPOSURE_MIN)
+    );
+
+    bus.set_logging(false);
+    let (_, allocs) = allocations(|| {
+        let _ = cam.set_budget_capped_exposure_us(20_000, 500).unwrap();
+    });
+    assert_eq!(allocs, 0, "OV9782 set_budget_capped_exposure_us allocated");
+}
+
+#[cfg(feature = "async")]
+#[test]
+fn async_budget_capped_exposure_enforces_headroom_and_allocates_nothing() {
+    use lemnos_driver_ov9782::chip::{EXPOSURE_MIN, exposure_max};
+    use lemnos_hal::mock::block_on;
+
+    let bus = mock_ov9782().with_pending_polls(1);
+    let mut cam = Ov9782I2c::new(bus.clone(), DEFAULT_ADDRESS, false).unwrap();
+
+    block_on(async {
+        assert_eq!(
+            cam.set_budget_capped_exposure_us_async(5_000, 500).await,
+            Err(Status::FAILED_PRECONDITION)
+        );
+        // Mode 4: 640x400 RAW10, gated clock.
+        let mode = cam.configure_mode_async(4).await.unwrap();
+        let min_vts = mode.frame_length_min();
+        cam.set_frame_length_async(min_vts).await.unwrap();
+
+        let period_us = cam.frame_period_us().unwrap();
+        assert!(period_us > 3_500);
+        let max_us = cam.max_exposure_us(400).unwrap();
+        assert!(max_us <= period_us - 400);
+
+        let raw = cam
+            .set_budget_capped_exposure_us_async(50_000, 400)
+            .await
+            .unwrap();
+        assert!(raw <= exposure_max(min_vts));
+        assert!(mode.raw_to_exposure_us(raw, false) <= period_us - 400);
+
+        assert_eq!(
+            cam.set_budget_capped_exposure_us_async(2_000, period_us + 100)
+                .await,
+            Ok(EXPOSURE_MIN)
+        );
+    });
+
+    bus.set_logging(false);
+    let (_, allocs) = allocations(|| {
+        block_on(async {
+            let _ = cam
+                .set_budget_capped_exposure_us_async(20_000, 400)
+                .await
+                .unwrap();
+        });
+    });
+    assert_eq!(
+        allocs, 0,
+        "async OV9782 set_budget_capped_exposure_us_async allocated"
+    );
+}

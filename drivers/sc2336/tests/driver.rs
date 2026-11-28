@@ -187,3 +187,44 @@ fn generic_camera_control_trait_and_steady_state_allocate_nothing() {
     });
     assert_eq!(count, 0, "steady-state SC2336 CameraControl loop allocated");
 }
+
+#[test]
+fn budget_capped_exposure_enforces_frame_headroom_without_allocating() {
+    let bus = mock_sc2336(DEFAULT_ADDRESS);
+    let mut cam = Sc2336::with_default_address(bus.clone());
+    let mut delay = MockDelay::new();
+    cam.configure_mode(Mode::Hd1080pRaw10, &mut delay).unwrap();
+
+    let period_us = cam.frame_period_us();
+    assert_eq!(period_us, 33_333);
+    let max_us = cam.max_exposure_us(1_000);
+    assert!(max_us <= period_us - 1_000);
+
+    // Oversized exposure clamps cleanly to budget and writes valid half-line registers.
+    let applied_lines = cam.set_budget_capped_exposure_us(100_000, 1_000).unwrap();
+    assert!(applied_lines <= cam.vts() - EXPOSURE_MARGIN);
+    assert!(
+        Mode::Hd1080pRaw10
+            .info()
+            .lines_to_exposure_us(applied_lines)
+            <= period_us - 1_000
+    );
+    let written_half = unpack_exposure_half_lines([
+        bus.register(DEFAULT_ADDRESS, reg::EXPOSURE_HI),
+        bus.register(DEFAULT_ADDRESS, reg::EXPOSURE_MID),
+        bus.register(DEFAULT_ADDRESS, reg::EXPOSURE_LO),
+    ]);
+    assert_eq!(written_half, applied_lines * 2);
+
+    // Guard >= frame period floors at EXPOSURE_MIN.
+    assert_eq!(
+        cam.set_budget_capped_exposure_us(10_000, period_us + 100),
+        Ok(EXPOSURE_MIN)
+    );
+
+    bus.set_logging(false);
+    let ((), allocs) = allocations(|| {
+        let _ = cam.set_budget_capped_exposure_us(50_000, 500).unwrap();
+    });
+    assert_eq!(allocs, 0, "SC2336 set_budget_capped_exposure_us allocated");
+}
