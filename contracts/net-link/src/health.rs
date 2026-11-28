@@ -109,6 +109,9 @@ pub const LAN_SUBSYSTEM_WOL: u16 = 1 << 13;
 /// Subsystem bitmask bit for remote LAN peer health table.
 pub const LAN_SUBSYSTEM_HEALTH_PEERS: u16 = 1 << 14;
 
+/// Subsystem bitmask bit for UDP diagnostic `"PING"` / `"HLTH"` responder.
+pub const LAN_SUBSYSTEM_UDP_DIAG: u16 = 1 << 15;
+
 /// Deterministic operational health verdict for [`crate::LanServiceStack`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum LanHealthVerdict {
@@ -196,7 +199,7 @@ pub struct LanHealthSnapshot {
     /// Total frames denied by the installed ACL filter.
     pub acl_denied: u32,
     /// Saturating sum of malformed frame counters across ACL, PTP, IGMP, LLDP RX, beacon RX,
-    /// health peers, WoL, and the link responder.
+    /// health peers, WoL, UDP diagnostics, and the link responder.
     pub malformed_frames: u32,
     /// Total ARP reply frames emitted by the link responder.
     pub arp_replies_sent: u32,
@@ -1059,6 +1062,7 @@ mod tests {
             LAN_SUBSYSTEM_BEACON_RX,
             LAN_SUBSYSTEM_WOL,
             LAN_SUBSYSTEM_HEALTH_PEERS,
+            LAN_SUBSYSTEM_UDP_DIAG,
         ];
         let mut combined = 0u16;
         for (idx, bit) in bits.into_iter().enumerate() {
@@ -1066,7 +1070,8 @@ mod tests {
             assert_eq!(combined & bit, 0);
             combined |= bit;
         }
-        assert_eq!(combined.count_ones(), 15);
+        assert_eq!(combined.count_ones(), 16);
+        assert_eq!(combined, u16::MAX);
     }
 
     fn resign_beacon_crc(frame: &mut [u8; LAN_HEALTH_BEACON_LEN]) {

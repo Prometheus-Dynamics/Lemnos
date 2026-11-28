@@ -18,28 +18,29 @@ use lemnos_contract_net_link::{
     DEFAULT_PING_TIMEOUT_US, DEFAULT_SNTP_CLIENT_PORT, DEFAULT_SNTP_TIMEOUT_US,
     DEFAULT_SYSLOG_BURST, DEFAULT_SYSLOG_REFILL_INTERVAL_MS, DEFAULT_SYSLOG_SRC_PORT,
     DEFAULT_TELEMETRY_BURST, DEFAULT_TELEMETRY_REFILL_INTERVAL_MS,
-    DEFAULT_TELEMETRY_RX_MAX_STREAMS, DHCPV4_CLIENT_MAX_DISCOVER_ATTEMPTS, DHCPV4_CLIENT_PORT,
-    DHCPV4_HEADER_LEN, DHCPV4_MAGIC_COOKIE, DHCPV4_MIN_REPLY_LEN, DHCPV4_SERVER_PORT,
-    DNS_CACHE_MAX_HOST_LEN, DNS_CACHE_MAX_TTL_SECS, DNS_CLASS_IN, DNS_HEADER_LEN,
-    DNS_MAX_QUERY_FRAME_LEN, DNS_TYPE_A, DNS_TYPE_PTR, DNS_UDP_PORT, Dhcpv4ClientState,
-    Dhcpv4ClientStateMachine, Dhcpv4Lease, Dhcpv4MessageType, Dhcpv4OfferConfig, Dhcpv4ReplyInfo,
-    DiscoveryRxEvent, DiscoveryTxKind, DnsAQueryClient, DnsARecord, DnsCache, DnsCacheEntry,
-    DnsCacheStats, DnsClientStats, ETH_IPV4_UDP_HEADER_LEN, ETHERNET_HEADER_LEN, ETHERTYPE_ARP,
-    ETHERTYPE_IPV4, ETHERTYPE_LLDP, ETHERTYPE_PTP, ETHERTYPE_WOL, EthernetHeader, HostLeaseState,
-    ICMPV4_HEADER_LEN, ICMPV4_TYPE_ECHO_REPLY, ICMPV4_TYPE_ECHO_REQUEST, IGMP_ALL_ROUTERS_GROUP,
-    IGMP_ALL_SYSTEMS_GROUP, IGMP_FRAME_LEN, IGMP_IPV4_HEADER_LEN, IGMP_MSG_LEAVE, IGMP_MSG_QUERY,
-    IGMP_MSG_V2_REPORT, IGMP_PACKET_LEN, IP_PROTO_ICMPV4, IP_PROTO_IGMP, IP_PROTO_TCP,
-    IP_PROTO_UDP, IPV4_DEFAULT_TTL, IPV4_MIN_HEADER_LEN, IPV4_ROUTER_ALERT_OPTION, IcmpPingClient,
-    Icmpv4EchoInfo, IgmpRxEvent, IgmpStats, IgmpV2Client, IgmpV2Message, Ipv4Addr, Ipv4Cidr,
-    Ipv4Config, Ipv4Header, LAN_HEALTH_BEACON_LEN, LAN_HEALTH_BEACON_MAGIC,
-    LAN_HEALTH_BEACON_VERSION, LAN_HEALTH_FLAG_ACD_CONFLICTED, LAN_HEALTH_FLAG_HAS_ACTIVE_IP,
-    LAN_HEALTH_FLAG_HAS_PTP_DELAY, LAN_HEALTH_FLAG_HAS_PTP_OFFSET, LAN_HEALTH_FLAG_LINK_UP,
-    LAN_HEALTH_FLAG_PTP_LOCKED, LAN_HEALTH_FLAG_SHUTTING_DOWN, LAN_HEALTH_JSON_MAX_LEN,
-    LAN_HEALTH_PEER_JSON_ENTRY_MAX_LEN, LAN_HEALTH_PEERS_JSON_HEADER_MAX_LEN, LAN_SUBSYSTEM_ACD,
-    LAN_SUBSYSTEM_ACL, LAN_SUBSYSTEM_ARP, LAN_SUBSYSTEM_AUTO_IP, LAN_SUBSYSTEM_BEACON_RX,
-    LAN_SUBSYSTEM_BEACON_TX, LAN_SUBSYSTEM_HEALTH_PEERS, LAN_SUBSYSTEM_ICMP, LAN_SUBSYSTEM_IGMP,
-    LAN_SUBSYSTEM_LLDP_RX, LAN_SUBSYSTEM_LLDP_TX, LAN_SUBSYSTEM_MDNS, LAN_SUBSYSTEM_PTP,
-    LAN_SUBSYSTEM_SNTP, LAN_SUBSYSTEM_WOL, LLDP_CHASSIS_SUBTYPE_MAC, LLDP_MAX_STR_LEN,
+    DEFAULT_TELEMETRY_RX_MAX_STREAMS, DEFAULT_UDP_DIAG_PORT, DHCPV4_CLIENT_MAX_DISCOVER_ATTEMPTS,
+    DHCPV4_CLIENT_PORT, DHCPV4_HEADER_LEN, DHCPV4_MAGIC_COOKIE, DHCPV4_MIN_REPLY_LEN,
+    DHCPV4_SERVER_PORT, DNS_CACHE_MAX_HOST_LEN, DNS_CACHE_MAX_TTL_SECS, DNS_CLASS_IN,
+    DNS_HEADER_LEN, DNS_MAX_QUERY_FRAME_LEN, DNS_TYPE_A, DNS_TYPE_PTR, DNS_UDP_PORT,
+    Dhcpv4ClientState, Dhcpv4ClientStateMachine, Dhcpv4Lease, Dhcpv4MessageType, Dhcpv4OfferConfig,
+    Dhcpv4ReplyInfo, DiscoveryRxEvent, DiscoveryTxKind, DnsAQueryClient, DnsARecord, DnsCache,
+    DnsCacheEntry, DnsCacheStats, DnsClientStats, ETH_IPV4_UDP_HEADER_LEN, ETHERNET_HEADER_LEN,
+    ETHERTYPE_ARP, ETHERTYPE_IPV4, ETHERTYPE_LLDP, ETHERTYPE_PTP, ETHERTYPE_WOL, EthernetHeader,
+    HostLeaseState, ICMPV4_HEADER_LEN, ICMPV4_TYPE_ECHO_REPLY, ICMPV4_TYPE_ECHO_REQUEST,
+    IGMP_ALL_ROUTERS_GROUP, IGMP_ALL_SYSTEMS_GROUP, IGMP_FRAME_LEN, IGMP_IPV4_HEADER_LEN,
+    IGMP_MSG_LEAVE, IGMP_MSG_QUERY, IGMP_MSG_V2_REPORT, IGMP_PACKET_LEN, IP_PROTO_ICMPV4,
+    IP_PROTO_IGMP, IP_PROTO_TCP, IP_PROTO_UDP, IPV4_DEFAULT_TTL, IPV4_MIN_HEADER_LEN,
+    IPV4_ROUTER_ALERT_OPTION, IcmpPingClient, Icmpv4EchoInfo, IgmpRxEvent, IgmpStats, IgmpV2Client,
+    IgmpV2Message, Ipv4Addr, Ipv4Cidr, Ipv4Config, Ipv4Header, LAN_HEALTH_BEACON_LEN,
+    LAN_HEALTH_BEACON_MAGIC, LAN_HEALTH_BEACON_VERSION, LAN_HEALTH_FLAG_ACD_CONFLICTED,
+    LAN_HEALTH_FLAG_HAS_ACTIVE_IP, LAN_HEALTH_FLAG_HAS_PTP_DELAY, LAN_HEALTH_FLAG_HAS_PTP_OFFSET,
+    LAN_HEALTH_FLAG_LINK_UP, LAN_HEALTH_FLAG_PTP_LOCKED, LAN_HEALTH_FLAG_SHUTTING_DOWN,
+    LAN_HEALTH_JSON_MAX_LEN, LAN_HEALTH_PEER_JSON_ENTRY_MAX_LEN,
+    LAN_HEALTH_PEERS_JSON_HEADER_MAX_LEN, LAN_SUBSYSTEM_ACD, LAN_SUBSYSTEM_ACL, LAN_SUBSYSTEM_ARP,
+    LAN_SUBSYSTEM_AUTO_IP, LAN_SUBSYSTEM_BEACON_RX, LAN_SUBSYSTEM_BEACON_TX,
+    LAN_SUBSYSTEM_HEALTH_PEERS, LAN_SUBSYSTEM_ICMP, LAN_SUBSYSTEM_IGMP, LAN_SUBSYSTEM_LLDP_RX,
+    LAN_SUBSYSTEM_LLDP_TX, LAN_SUBSYSTEM_MDNS, LAN_SUBSYSTEM_PTP, LAN_SUBSYSTEM_SNTP,
+    LAN_SUBSYSTEM_UDP_DIAG, LAN_SUBSYSTEM_WOL, LLDP_CHASSIS_SUBTYPE_MAC, LLDP_MAX_STR_LEN,
     LLDP_MIN_FRAME_LEN, LLDP_NEAREST_BRIDGE_MAC, LLDP_PORT_SUBTYPE_IF_NAME, LanDiscoveryService,
     LanHealthBeacon, LanHealthFleetSummary, LanHealthPeerEntry, LanHealthPeerTable,
     LanHealthPeerTableStats, LanHealthPeerUpdate, LanHealthSnapshot, LanHealthVerdict,
@@ -67,10 +68,12 @@ use lemnos_contract_net_link::{
     SyslogRateLimiter, SyslogSeverity, TCP_MIN_HEADER_LEN, TELEMETRY_SEQ_HEADER_LEN,
     TELEMETRY_SEQ_VERSION, TELEMETRY_UDP_MAX_FRAME_LEN, TELEMETRY_UDP_MAX_PAYLOAD_LEN,
     TelemetryRateLimiter, TelemetryRxPacket, TelemetryRxStats, TelemetrySeqOrder,
-    TelemetryStreamState, UdpBroadcastBeacon, UdpBroadcastBeaconRx, UdpFrameParams,
-    UdpSyslogEmitter, UdpTelemetryEmitter, UdpTelemetryHeader, UdpTelemetryReceiver,
-    UdpTelemetrySeq, UdpTelemetryStats, UsbNcmAutoLink, UsbNcmIdentity, WOL_ALT_UDP_PORT,
-    WOL_L2_FRAME_LEN, WOL_L2_MAX_FRAME_LEN, WOL_MAC_REPETITIONS, WOL_MAGIC_LEN, WOL_SECUREON_LEN_4,
+    TelemetryStreamState, UDP_DIAG_CMD_HEALTH, UDP_DIAG_CMD_PING, UDP_DIAG_HEALTH_REPLY_FRAME_LEN,
+    UDP_DIAG_PING_REPLY_FRAME_LEN, UDP_DIAG_REPLY_PONG, UdpBroadcastBeacon, UdpBroadcastBeaconRx,
+    UdpDiagResponder, UdpDiagRxEvent, UdpDiagStats, UdpFrameParams, UdpSyslogEmitter,
+    UdpTelemetryEmitter, UdpTelemetryHeader, UdpTelemetryReceiver, UdpTelemetrySeq,
+    UdpTelemetryStats, UsbNcmAutoLink, UsbNcmIdentity, WOL_ALT_UDP_PORT, WOL_L2_FRAME_LEN,
+    WOL_L2_MAX_FRAME_LEN, WOL_MAC_REPETITIONS, WOL_MAGIC_LEN, WOL_SECUREON_LEN_4,
     WOL_SECUREON_LEN_6, WOL_SYNC_LEN, WOL_UDP_FRAME_LEN, WOL_UDP_MAX_FRAME_LEN, WOL_UDP_PORT,
     WolDetector, WolMagicPacket, WolPassword, WolStats, WolTransport, build_a_query_frame,
     build_acd_announcement_frame, build_acd_probe_frame, build_arp_request_frame,
@@ -7442,4 +7445,156 @@ fn steady_state_lan_stack_health_peers_wiring_allocates_nothing() {
     assert!(json.contains("\"ip\":\"192.168.91.20\""));
     assert!(!json.contains("\"min\""));
     assert!(!json.contains("\"min_"));
+}
+
+#[test]
+fn steady_state_lan_stack_udp_diag_ping_and_health_allocate_nothing() {
+    struct Outcome {
+        direct_ping_ev: UdpDiagRxEvent,
+        stack_ping_action: LanStackAction,
+        stack_hlth_action: LanStackAction,
+        decoded_health: LanHealthBeacon,
+        stats: UdpDiagStats,
+    }
+
+    let local_mac = MacAddr::new([0x02, 0x44, 0x55, 0x66, 0x77, 0x01]);
+    let peer_mac = MacAddr::new([0x02, 0x44, 0x55, 0x66, 0x77, 0x02]);
+    let server_mac = MacAddr::new([0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0x01]);
+    let server_ip = Ipv4Addr::new(192, 168, 92, 1);
+    let local_ip = Ipv4Addr::new(192, 168, 92, 10);
+    let peer_ip = Ipv4Addr::new(192, 168, 92, 20);
+    let netmask = Ipv4Addr::new(255, 255, 255, 0);
+
+    let svc = MdnsServiceConfig::new("node-diag-alloc", "_http._tcp", 80, Ipv4Addr::UNSPECIFIED)
+        .with_ttl(60);
+    let mut stack: LanServiceStack<'_, 4, 8> =
+        LanServiceStack::new(local_mac, svc).with_udp_diag(UdpDiagResponder::with_default_port());
+
+    // Bind DHCP outside the steady-state allocation measurement.
+    let server_cfg = Dhcpv4OfferConfig::new(server_ip, local_ip, netmask, Some(server_ip), 3_600);
+    let srv_params = UdpFrameParams::new(
+        server_mac,
+        MacAddr::BROADCAST,
+        server_ip,
+        Ipv4Addr::BROADCAST,
+        DHCPV4_SERVER_PORT,
+        DHCPV4_CLIENT_PORT,
+    );
+    let mut disc_frame = [0u8; 512];
+    let mut srv_frame = [0u8; 512];
+    let mut req_frame = [0u8; 512];
+    let mut tmp_out = [0u8; 512];
+    let mut dhcp_reply = [0u8; DHCPV4_MIN_REPLY_LEN];
+
+    let disc_len = stack.on_link_change(true, 1_000, &mut disc_frame).unwrap();
+    let parsed_disc = parse_eth_ipv4_udp(&disc_frame[..disc_len]).unwrap();
+    let offer = handle_dhcpv4_request(&server_cfg, parsed_disc.payload, &mut dhcp_reply).unwrap();
+    let offer_len =
+        build_eth_ipv4_udp(&srv_params, &dhcp_reply[..offer.reply_len], &mut srv_frame).unwrap();
+    let LanStackAction::SendFrame(req_len) =
+        stack.handle_ethernet_frame(&srv_frame[..offer_len], 1_010, 0, &mut req_frame)
+    else {
+        panic!("expected DHCPREQUEST frame");
+    };
+    let parsed_req = parse_eth_ipv4_udp(&req_frame[..req_len]).unwrap();
+    let ack = handle_dhcpv4_request(&server_cfg, parsed_req.payload, &mut dhcp_reply).unwrap();
+    let ack_len =
+        build_eth_ipv4_udp(&srv_params, &dhcp_reply[..ack.reply_len], &mut srv_frame).unwrap();
+    assert_eq!(
+        stack.handle_ethernet_frame(&srv_frame[..ack_len], 1_020, 0, &mut tmp_out),
+        LanStackAction::None
+    );
+
+    let mut ping_req = [0u8; 128];
+    let ping_params = UdpFrameParams::new(
+        peer_mac,
+        local_mac,
+        peer_ip,
+        local_ip,
+        48_001,
+        DEFAULT_UDP_DIAG_PORT,
+    );
+    let ping_len = build_eth_ipv4_udp(&ping_params, &UDP_DIAG_CMD_PING, &mut ping_req).unwrap();
+
+    let mut hlth_req = [0u8; 128];
+    let hlth_params = UdpFrameParams::new(
+        peer_mac,
+        MacAddr::BROADCAST,
+        peer_ip,
+        Ipv4Addr::BROADCAST,
+        48_002,
+        DEFAULT_UDP_DIAG_PORT,
+    );
+    let hlth_len = build_eth_ipv4_udp(&hlth_params, &UDP_DIAG_CMD_HEALTH, &mut hlth_req).unwrap();
+
+    let mut direct_diag = UdpDiagResponder::with_default_port();
+    let mut direct_out = [0u8; 256];
+    let mut pong_out = [0u8; 256];
+    let mut hlth_out = [0u8; 256];
+
+    let (res, allocs) = allocations(|| -> Result<Outcome> {
+        let snap = stack.health_snapshot(1_500);
+        let direct_ping_ev = direct_diag.handle_ethernet_frame(
+            &ping_req[..ping_len],
+            local_mac,
+            local_ip,
+            &snap,
+            &mut direct_out,
+        )?;
+
+        let stack_ping_action =
+            stack.handle_ethernet_frame(&ping_req[..ping_len], 1_510, 0, &mut pong_out);
+        let stack_hlth_action =
+            stack.handle_ethernet_frame(&hlth_req[..hlth_len], 1_520, 0, &mut hlth_out);
+        let LanStackAction::SendFrame(hlth_reply_len) = stack_hlth_action else {
+            return Err(Status::INVALID_ARGUMENT);
+        };
+        let parsed_hlth = parse_eth_ipv4_udp(&hlth_out[..hlth_reply_len])?;
+        let decoded_health = decode_lan_health_beacon(parsed_hlth.payload)?;
+        let stats = stack.udp_diag_stats();
+
+        Ok(Outcome {
+            direct_ping_ev,
+            stack_ping_action,
+            stack_hlth_action,
+            decoded_health,
+            stats,
+        })
+    });
+
+    let out = res.unwrap();
+    assert_eq!(
+        allocs, 0,
+        "LanServiceStack UDP diagnostic PING and HLTH replies must allocate nothing"
+    );
+    assert_eq!(
+        out.direct_ping_ev,
+        UdpDiagRxEvent::PingReply(UDP_DIAG_PING_REPLY_FRAME_LEN)
+    );
+    assert_eq!(
+        out.stack_ping_action,
+        LanStackAction::SendFrame(UDP_DIAG_PING_REPLY_FRAME_LEN)
+    );
+    assert_eq!(
+        out.stack_hlth_action,
+        LanStackAction::SendFrame(UDP_DIAG_HEALTH_REPLY_FRAME_LEN)
+    );
+    let parsed_pong = parse_eth_ipv4_udp(&pong_out[..UDP_DIAG_PING_REPLY_FRAME_LEN]).unwrap();
+    assert_eq!(parsed_pong.payload, &UDP_DIAG_REPLY_PONG);
+    assert_eq!(parsed_pong.ipv4.dst_ip, peer_ip);
+    assert_eq!(parsed_pong.udp.dst_port, 48_001);
+
+    assert_eq!(out.decoded_health.verdict, LanHealthVerdict::Ready);
+    assert_eq!(out.decoded_health.captured_ms, 1_520);
+    assert_eq!(out.decoded_health.active_ip, Some(local_ip));
+    assert_ne!(
+        out.decoded_health.active_subsystems & LAN_SUBSYSTEM_UDP_DIAG,
+        0
+    );
+    assert_eq!(out.stats.ping_replies_sent, 1);
+    assert_eq!(out.stats.health_replies_sent, 1);
+    assert_eq!(out.stats.total_replies_sent(), 2);
+    assert_eq!(out.stats.unknown_commands, 0);
+    assert_eq!(out.stats.malformed_requests, 0);
+    assert_eq!(out.stats.buffer_too_small, 0);
 }

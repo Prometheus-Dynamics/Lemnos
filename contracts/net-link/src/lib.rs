@@ -35,6 +35,7 @@ pub mod sntp_client;
 pub mod syslog;
 pub mod telemetry_udp;
 pub mod udp_beacon;
+pub mod udp_diag;
 pub mod usb_ncm_link;
 pub mod wol;
 
@@ -87,8 +88,8 @@ pub use health::{
     LAN_SUBSYSTEM_ARP, LAN_SUBSYSTEM_AUTO_IP, LAN_SUBSYSTEM_BEACON_RX, LAN_SUBSYSTEM_BEACON_TX,
     LAN_SUBSYSTEM_HEALTH_PEERS, LAN_SUBSYSTEM_ICMP, LAN_SUBSYSTEM_IGMP, LAN_SUBSYSTEM_LLDP_RX,
     LAN_SUBSYSTEM_LLDP_TX, LAN_SUBSYSTEM_MDNS, LAN_SUBSYSTEM_PTP, LAN_SUBSYSTEM_SNTP,
-    LAN_SUBSYSTEM_WOL, LanHealthBeacon, LanHealthSnapshot, LanHealthVerdict,
-    decode_lan_health_beacon, encode_lan_health_beacon, write_lan_health_json,
+    LAN_SUBSYSTEM_UDP_DIAG, LAN_SUBSYSTEM_WOL, LanHealthBeacon, LanHealthSnapshot,
+    LanHealthVerdict, decode_lan_health_beacon, encode_lan_health_beacon, write_lan_health_json,
 };
 pub use health_peers::{
     DEFAULT_LAN_HEALTH_MAX_PEERS, DEFAULT_LAN_HEALTH_PEER_EXPIRE_MS,
@@ -190,6 +191,11 @@ pub use udp_beacon::{
     DEFAULT_BEACON_MAX_PAYLOAD, DEFAULT_BEACON_TTL, IPV4_MULTICAST_MAC_PREFIX, ReceivedBeacon,
     UdpBroadcastBeacon, UdpBroadcastBeaconRx, build_udp_beacon_frame, ipv4_multicast_mac,
     is_ipv4_multicast, parse_udp_beacon_frame, subnet_broadcast_ipv4,
+};
+pub use udp_diag::{
+    DEFAULT_UDP_DIAG_PORT, UDP_DIAG_CMD_HEALTH, UDP_DIAG_CMD_PING, UDP_DIAG_HEALTH_REPLY_FRAME_LEN,
+    UDP_DIAG_PING_REPLY_FRAME_LEN, UDP_DIAG_REPLY_PONG, UdpDiagResponder, UdpDiagRxEvent,
+    UdpDiagStats,
 };
 pub use usb_ncm_link::{HostLeaseState, UsbNcmAutoLink};
 pub use wol::{

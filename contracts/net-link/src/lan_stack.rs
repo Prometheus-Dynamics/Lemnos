@@ -21,7 +21,8 @@ use crate::health::{
     LAN_SUBSYSTEM_ARP, LAN_SUBSYSTEM_AUTO_IP, LAN_SUBSYSTEM_BEACON_RX, LAN_SUBSYSTEM_BEACON_TX,
     LAN_SUBSYSTEM_HEALTH_PEERS, LAN_SUBSYSTEM_ICMP, LAN_SUBSYSTEM_IGMP, LAN_SUBSYSTEM_LLDP_RX,
     LAN_SUBSYSTEM_LLDP_TX, LAN_SUBSYSTEM_MDNS, LAN_SUBSYSTEM_PTP, LAN_SUBSYSTEM_SNTP,
-    LAN_SUBSYSTEM_WOL, LanHealthSnapshot, LanHealthVerdict, encode_lan_health_beacon,
+    LAN_SUBSYSTEM_UDP_DIAG, LAN_SUBSYSTEM_WOL, LanHealthSnapshot, LanHealthVerdict,
+    encode_lan_health_beacon,
 };
 use crate::health_peers::{
     LanHealthFleetSummary, LanHealthPeerTable, LanHealthPeerTableStats, write_lan_health_peers_json,
@@ -37,6 +38,7 @@ use crate::mdns_peers::MdnsPeer;
 use crate::ptp::{PtpClockSample, PtpRxEvent, PtpStats, PtpV2Client, is_ptp_candidate_frame};
 use crate::responder::ResponderAction;
 use crate::udp_beacon::{BeaconRxStats, BeaconTxStats, UdpBroadcastBeacon, UdpBroadcastBeaconRx};
+use crate::udp_diag::{UdpDiagResponder, UdpDiagRxEvent, UdpDiagStats};
 use crate::wol::{ETHERTYPE_WOL, WolDetector, WolStats, WolTransport};
 use crate::{Ipv4Addr, LinkTransport, MacAddr, NetLinkSnapshot};
 use lemnos_contract_mcu_registry::McuDeviceRegistry;
@@ -138,6 +140,7 @@ pub struct LanServiceStack<
     wol: Option<WolDetector>,
     acd: Option<AcdMonitor>,
     ptp: Option<PtpV2Client>,
+    udp_diag: Option<UdpDiagResponder>,
     shutting_down: bool,
 }
 
@@ -160,6 +163,7 @@ impl<'a, const MAX_PEERS: usize, const MAX_ARP: usize> LanServiceStack<'a, MAX_P
             wol: None,
             acd: None,
             ptp: None,
+            udp_diag: None,
             shutting_down: false,
         }
     }
@@ -434,6 +438,23 @@ impl<'a, const MAX_PEERS: usize, const MAX_ARP: usize> LanServiceStack<'a, MAX_P
         self.ptp = None;
     }
 
+    /// Installs a [`UdpDiagResponder`] evaluated on incoming Ethernet II frames after any active
+    /// [`NetAclFilter`] and beacon receiver when an active IPv4 address is held.
+    pub const fn with_udp_diag(mut self, diag: UdpDiagResponder) -> Self {
+        self.udp_diag = Some(diag);
+        self
+    }
+
+    /// Replaces or clears the active [`UdpDiagResponder`].
+    pub fn set_udp_diag(&mut self, diag: Option<UdpDiagResponder>) {
+        self.udp_diag = diag;
+    }
+
+    /// Removes any active [`UdpDiagResponder`].
+    pub fn clear_udp_diag(&mut self) {
+        self.udp_diag = None;
+    }
+
     /// Replaces the advertised and browsed DNS-SD service type (for example `"_http._tcp"`).
     ///
     /// Clears cached peers from the previous service type and re-arms announcements and browse
@@ -678,6 +699,27 @@ impl<'a, const MAX_PEERS: usize, const MAX_ARP: usize> LanServiceStack<'a, MAX_P
             // 4-byte magic prefix is a rejected beacon and must not leak to ForwardUdp.
             if rx.stats().rejected_magic != prev_rejected_magic {
                 return LanStackAction::None;
+            }
+        }
+
+        if let Some(local_ip) = self.auto_ip.active_ip()
+            && self
+                .udp_diag
+                .as_ref()
+                .is_some_and(|diag| diag.is_candidate_frame(frame))
+        {
+            let health = self.health_snapshot(now_ms);
+            let local_mac = self.auto_ip.mac();
+            if let Some(diag) = self.udp_diag.as_mut() {
+                match diag.handle_ethernet_frame(frame, local_mac, local_ip, &health, out) {
+                    Ok(UdpDiagRxEvent::PingReply(len) | UdpDiagRxEvent::HealthReply(len)) => {
+                        return LanStackAction::SendFrame(len);
+                    }
+                    Ok(UdpDiagRxEvent::UnknownCommand | UdpDiagRxEvent::Malformed) | Err(_) => {
+                        return LanStackAction::None;
+                    }
+                    Ok(UdpDiagRxEvent::Ignored) => {}
+                }
             }
         }
 
@@ -982,6 +1024,9 @@ impl<'a, const MAX_PEERS: usize, const MAX_ARP: usize> LanServiceStack<'a, MAX_P
         if self.health_peers.is_some() {
             active_subsystems |= LAN_SUBSYSTEM_HEALTH_PEERS;
         }
+        if self.udp_diag.is_some() {
+            active_subsystems |= LAN_SUBSYSTEM_UDP_DIAG;
+        }
 
         let arp_neighbors =
             u16::try_from(self.arp_cache.active_len(now_ms_u32)).unwrap_or(u16::MAX);
@@ -1003,6 +1048,7 @@ impl<'a, const MAX_PEERS: usize, const MAX_ARP: usize> LanServiceStack<'a, MAX_P
         let beacon_rx_stats = self.beacon_rx_stats();
         let health_peer_stats = self.health_peer_stats();
         let wol_stats = self.wol_stats();
+        let udp_diag_stats = self.udp_diag_stats();
         let resp_stats = self.auto_ip.responder_stats();
 
         let malformed_frames = acl_stats
@@ -1013,6 +1059,7 @@ impl<'a, const MAX_PEERS: usize, const MAX_ARP: usize> LanServiceStack<'a, MAX_P
             .saturating_add(beacon_rx_stats.rejected_malformed)
             .saturating_add(health_peer_stats.malformed_beacons)
             .saturating_add(wol_stats.rejected_malformed)
+            .saturating_add(udp_diag_stats.malformed_requests)
             .saturating_add(resp_stats.malformed_frames);
 
         let (ptp_locked, ptp_offset_ns, ptp_mean_path_delay_ns, ptp_smoothed_offset_ns) =
@@ -1409,6 +1456,25 @@ impl<'a, const MAX_PEERS: usize, const MAX_ARP: usize> LanServiceStack<'a, MAX_P
         match &self.ptp {
             Some(ptp) => ptp.last_sample(),
             None => None,
+        }
+    }
+
+    /// Returns a shared reference to the active [`UdpDiagResponder`], if installed.
+    pub const fn udp_diag(&self) -> Option<&UdpDiagResponder> {
+        self.udp_diag.as_ref()
+    }
+
+    /// Returns a mutable reference to the active [`UdpDiagResponder`], if installed.
+    pub fn udp_diag_mut(&mut self) -> Option<&mut UdpDiagResponder> {
+        self.udp_diag.as_mut()
+    }
+
+    /// Returns cumulative diagnostic responder statistics, or [`UdpDiagStats::zero`] when no
+    /// [`UdpDiagResponder`] is installed.
+    pub const fn udp_diag_stats(&self) -> UdpDiagStats {
+        match &self.udp_diag {
+            Some(diag) => diag.stats(),
+            None => UdpDiagStats::zero(),
         }
     }
 
@@ -3693,6 +3759,7 @@ mod tests {
         assert!(!s0.has_subsystem(LAN_SUBSYSTEM_BEACON_RX));
         assert!(!s0.has_subsystem(LAN_SUBSYSTEM_WOL));
         assert!(!s0.has_subsystem(LAN_SUBSYSTEM_HEALTH_PEERS));
+        assert!(!s0.has_subsystem(LAN_SUBSYSTEM_UDP_DIAG));
 
         // Enable SNTP via builder.
         stack = stack.with_sntp(2, *b"LOCL");
@@ -3761,10 +3828,18 @@ mod tests {
         assert_eq!(stack.health_snapshot(209).active_subsystem_count(), 14);
 
         stack.set_health_peers(Some(LanHealthPeerTable::new()));
-        let full = stack.health_snapshot(210);
-        assert!(full.has_subsystem(LAN_SUBSYSTEM_HEALTH_PEERS));
-        assert_eq!(full.active_subsystem_count(), 15);
-        assert_eq!(full.active_subsystems, (1u16 << 15) - 1);
+        assert!(
+            stack
+                .health_snapshot(210)
+                .has_subsystem(LAN_SUBSYSTEM_HEALTH_PEERS)
+        );
+        assert_eq!(stack.health_snapshot(210).active_subsystem_count(), 15);
+
+        stack.set_udp_diag(Some(UdpDiagResponder::with_default_port()));
+        let full = stack.health_snapshot(211);
+        assert!(full.has_subsystem(LAN_SUBSYSTEM_UDP_DIAG));
+        assert_eq!(full.active_subsystem_count(), 16);
+        assert_eq!(full.active_subsystems, u16::MAX);
 
         // Clear all optional runtime subsystems and confirm only base + SNTP remain.
         stack.clear_ptp();
@@ -3777,7 +3852,8 @@ mod tests {
         stack.clear_beacon_rx();
         stack.clear_wol();
         stack.clear_health_peers();
-        let cleared = stack.health_snapshot(211);
+        stack.clear_udp_diag();
+        let cleared = stack.health_snapshot(212);
         assert_eq!(cleared.active_subsystems, base_mask | LAN_SUBSYSTEM_SNTP);
         assert_eq!(cleared.active_subsystem_count(), 5);
     }
@@ -4611,5 +4687,227 @@ mod tests {
                 .health_snapshot(4_400)
                 .has_subsystem(LAN_SUBSYSTEM_HEALTH_PEERS)
         );
+    }
+
+    #[test]
+    fn udp_diag_ping_and_health_replies_over_lan_stack_without_forwarding() {
+        use crate::health::{LanHealthBeacon, decode_lan_health_beacon};
+        use crate::udp_diag::{
+            DEFAULT_UDP_DIAG_PORT, UDP_DIAG_CMD_HEALTH, UDP_DIAG_CMD_PING,
+            UDP_DIAG_HEALTH_REPLY_FRAME_LEN, UDP_DIAG_PING_REPLY_FRAME_LEN, UDP_DIAG_REPLY_PONG,
+        };
+
+        const SVC: MdnsServiceConfig<'static> =
+            MdnsServiceConfig::new("node-diag", "_http._tcp", 80, Ipv4Addr::UNSPECIFIED)
+                .with_ttl(60);
+        const INIT_STACK: LanServiceStack<'static, 4, 8> =
+            LanServiceStack::new(DEV_MAC, SVC).with_udp_diag(UdpDiagResponder::with_default_port());
+        const INIT_STATS: UdpDiagStats = INIT_STACK.udp_diag_stats();
+        assert_eq!(INIT_STATS, UdpDiagStats::zero());
+        assert_eq!(INIT_STACK.udp_diag().unwrap().port(), DEFAULT_UDP_DIAG_PORT);
+
+        let mut stack = INIT_STACK;
+        assert!(stack.udp_diag_mut().unwrap().allows_broadcast());
+
+        let server_cfg = server_offer_cfg(3_600);
+        let mut tx_buf = [0u8; 512];
+        let mut rx_buf = [0u8; 512];
+
+        let disc = stack.on_link_change(true, 1_000, &mut tx_buf).unwrap();
+        complete_dhcp_handshake(&mut stack, &server_cfg, 1_020, &tx_buf[..disc]);
+
+        // 1. Unicast PING -> SendFrame(46) with PONG payload, never ForwardUdp.
+        let ping_params = UdpFrameParams::new(
+            PEER_MAC,
+            DEV_MAC,
+            PEER_IP,
+            OFFERED_IP,
+            45_001,
+            DEFAULT_UDP_DIAG_PORT,
+        );
+        let ping_len = build_eth_ipv4_udp(&ping_params, &UDP_DIAG_CMD_PING, &mut rx_buf).unwrap();
+        assert_eq!(
+            stack.handle_ethernet_frame(&rx_buf[..ping_len], 1_100, 0, &mut tx_buf),
+            LanStackAction::SendFrame(UDP_DIAG_PING_REPLY_FRAME_LEN)
+        );
+        let parsed_pong = parse_eth_ipv4_udp(&tx_buf[..UDP_DIAG_PING_REPLY_FRAME_LEN]).unwrap();
+        assert_eq!(parsed_pong.eth.src_mac, DEV_MAC);
+        assert_eq!(parsed_pong.eth.dst_mac, PEER_MAC);
+        assert_eq!(parsed_pong.ipv4.src_ip, OFFERED_IP);
+        assert_eq!(parsed_pong.ipv4.dst_ip, PEER_IP);
+        assert_eq!(parsed_pong.udp.src_port, DEFAULT_UDP_DIAG_PORT);
+        assert_eq!(parsed_pong.udp.dst_port, 45_001);
+        assert_eq!(parsed_pong.payload, &UDP_DIAG_REPLY_PONG);
+
+        // 2. Broadcast HLTH -> SendFrame(106) with decoded NLH1 LanHealthBeacon.
+        let hlth_params = UdpFrameParams::new(
+            PEER_MAC,
+            MacAddr::BROADCAST,
+            PEER_IP,
+            Ipv4Addr::BROADCAST,
+            45_002,
+            DEFAULT_UDP_DIAG_PORT,
+        );
+        let hlth_len = build_eth_ipv4_udp(&hlth_params, &UDP_DIAG_CMD_HEALTH, &mut rx_buf).unwrap();
+        let expected_snap = stack.health_snapshot(1_200);
+        assert_eq!(
+            stack.handle_ethernet_frame(&rx_buf[..hlth_len], 1_200, 0, &mut tx_buf),
+            LanStackAction::SendFrame(UDP_DIAG_HEALTH_REPLY_FRAME_LEN)
+        );
+        let parsed_hlth = parse_eth_ipv4_udp(&tx_buf[..UDP_DIAG_HEALTH_REPLY_FRAME_LEN]).unwrap();
+        assert_eq!(parsed_hlth.eth.dst_mac, PEER_MAC);
+        assert_eq!(parsed_hlth.ipv4.dst_ip, PEER_IP);
+        assert_eq!(parsed_hlth.udp.dst_port, 45_002);
+        let decoded = decode_lan_health_beacon(parsed_hlth.payload).unwrap();
+        assert_eq!(decoded, LanHealthBeacon::from_snapshot(&expected_snap));
+        assert_eq!(decoded.verdict, LanHealthVerdict::Ready);
+        assert_eq!(decoded.captured_ms, 1_200);
+        assert_eq!(decoded.active_ip, Some(OFFERED_IP));
+        assert_ne!(decoded.active_subsystems & LAN_SUBSYSTEM_UDP_DIAG, 0);
+
+        // 3. Unknown 4-byte command is swallowed (does not leak to ForwardUdp).
+        let unk_params = UdpFrameParams::new(
+            PEER_MAC,
+            DEV_MAC,
+            PEER_IP,
+            OFFERED_IP,
+            45_003,
+            DEFAULT_UDP_DIAG_PORT,
+        );
+        let unk_len = build_eth_ipv4_udp(&unk_params, b"INFO", &mut rx_buf).unwrap();
+        assert_eq!(
+            stack.handle_ethernet_frame(&rx_buf[..unk_len], 1_250, 0, &mut tx_buf),
+            LanStackAction::None
+        );
+
+        // 4. Other UDP ports still forward normally to the application.
+        let app_params = UdpFrameParams::new(PEER_MAC, DEV_MAC, PEER_IP, OFFERED_IP, 45_004, 9_000);
+        let app_len = build_eth_ipv4_udp(&app_params, b"app", &mut rx_buf).unwrap();
+        assert!(matches!(
+            stack.handle_ethernet_frame(&rx_buf[..app_len], 1_260, 0, &mut tx_buf),
+            LanStackAction::ForwardUdp {
+                dst_port: 9_000,
+                payload_len: 3,
+                ..
+            }
+        ));
+
+        let stats = stack.udp_diag_stats();
+        assert_eq!(stats.ping_replies_sent, 1);
+        assert_eq!(stats.health_replies_sent, 1);
+        assert_eq!(stats.total_replies_sent(), 2);
+        assert_eq!(stats.unknown_commands, 1);
+        assert_eq!(stats.malformed_requests, 0);
+    }
+
+    #[test]
+    fn udp_diag_acl_denial_link_down_no_ip_and_malformed_degrades_health() {
+        use crate::udp_diag::{
+            DEFAULT_UDP_DIAG_PORT, UDP_DIAG_CMD_HEALTH, UDP_DIAG_CMD_PING,
+            UDP_DIAG_PING_REPLY_FRAME_LEN,
+        };
+
+        let svc = MdnsServiceConfig::new("node-diag-acl", "_http._tcp", 80, Ipv4Addr::UNSPECIFIED)
+            .with_ttl(60);
+        let server_cfg = server_offer_cfg(3_600);
+        let mut stack: LanServiceStack<'_, 4, 8> =
+            LanServiceStack::new(DEV_MAC, svc).with_udp_diag(UdpDiagResponder::with_default_port());
+
+        let mut tx_buf = [0u8; 512];
+        let mut rx_buf = [0u8; 512];
+
+        let ping_params = UdpFrameParams::new(
+            PEER_MAC,
+            DEV_MAC,
+            PEER_IP,
+            OFFERED_IP,
+            46_001,
+            DEFAULT_UDP_DIAG_PORT,
+        );
+        let ping_len = build_eth_ipv4_udp(&ping_params, &UDP_DIAG_CMD_PING, &mut rx_buf).unwrap();
+
+        // 1. Link down -> no reply, stats stay zero.
+        assert_eq!(
+            stack.handle_ethernet_frame(&rx_buf[..ping_len], 500, 0, &mut tx_buf),
+            LanStackAction::None
+        );
+        assert_eq!(stack.udp_diag_stats(), UdpDiagStats::zero());
+
+        // 2. Link up, DHCP discovering (no active IPv4 yet) -> no reply, stats stay zero.
+        let disc = stack.on_link_change(true, 1_000, &mut tx_buf).unwrap();
+        assert_eq!(stack.active_ip(), None);
+        assert_eq!(
+            stack.handle_ethernet_frame(&rx_buf[..ping_len], 1_005, 0, &mut tx_buf),
+            LanStackAction::None
+        );
+        assert_eq!(stack.udp_diag_stats(), UdpDiagStats::zero());
+
+        // Complete DHCP so IPv4 is active.
+        complete_dhcp_handshake(&mut stack, &server_cfg, 1_020, &tx_buf[..disc]);
+        assert_eq!(
+            stack.health_snapshot(1_050).verdict,
+            LanHealthVerdict::Ready
+        );
+
+        // 3. Fail-closed ACL blocks PING and HLTH before UdpDiagResponder sees them.
+        let mut acl = NetAclFilter::lan_only();
+        acl.allow_udp_port(DEFAULT_UDP_DIAG_PORT).unwrap();
+        stack.set_acl(Some(acl));
+
+        let ext_ip = Ipv4Addr::new(198, 51, 100, 55);
+        for cmd in [&UDP_DIAG_CMD_PING, &UDP_DIAG_CMD_HEALTH] {
+            let ext_params = UdpFrameParams::new(
+                PEER_MAC,
+                DEV_MAC,
+                ext_ip,
+                OFFERED_IP,
+                46_002,
+                DEFAULT_UDP_DIAG_PORT,
+            );
+            let ext_len = build_eth_ipv4_udp(&ext_params, cmd, &mut rx_buf).unwrap();
+            assert_eq!(
+                stack.handle_ethernet_frame(&rx_buf[..ext_len], 1_100, 0, &mut tx_buf),
+                LanStackAction::None
+            );
+        }
+        assert_eq!(stack.acl_stats().total_denied(), 2);
+        assert_eq!(stack.udp_diag_stats(), UdpDiagStats::zero());
+
+        // Allowed LAN PING succeeds when ACL permits LAN + diag port.
+        let ping_len = build_eth_ipv4_udp(&ping_params, &UDP_DIAG_CMD_PING, &mut rx_buf).unwrap();
+        assert_eq!(
+            stack.handle_ethernet_frame(&rx_buf[..ping_len], 1_110, 0, &mut tx_buf),
+            LanStackAction::SendFrame(UDP_DIAG_PING_REPLY_FRAME_LEN)
+        );
+        assert_eq!(stack.udp_diag_stats().ping_replies_sent, 1);
+
+        // 4. Malformed diag request (no ACL) increments malformed_requests and degrades health.
+        let mut mal_stack: LanServiceStack<'_, 4, 8> =
+            LanServiceStack::new(DEV_MAC, svc).with_udp_diag(UdpDiagResponder::with_default_port());
+        let disc2 = mal_stack.on_link_change(true, 1_000, &mut tx_buf).unwrap();
+        complete_dhcp_handshake(&mut mal_stack, &server_cfg, 1_020, &tx_buf[..disc2]);
+        assert_eq!(
+            mal_stack.health_snapshot(1_050).verdict,
+            LanHealthVerdict::Ready
+        );
+        assert_eq!(mal_stack.health_snapshot(1_050).malformed_frames, 0);
+
+        let bad_params = UdpFrameParams::new(
+            PEER_MAC,
+            DEV_MAC,
+            PEER_IP,
+            OFFERED_IP,
+            46_003,
+            DEFAULT_UDP_DIAG_PORT,
+        );
+        let bad_len = build_eth_ipv4_udp(&bad_params, b"TOO_LONG", &mut rx_buf).unwrap();
+        assert_eq!(
+            mal_stack.handle_ethernet_frame(&rx_buf[..bad_len], 1_120, 0, &mut tx_buf),
+            LanStackAction::None
+        );
+        assert_eq!(mal_stack.udp_diag_stats().malformed_requests, 1);
+        let snap = mal_stack.health_snapshot(1_120);
+        assert_eq!(snap.malformed_frames, 1);
+        assert_eq!(snap.verdict, LanHealthVerdict::Degraded);
     }
 }
