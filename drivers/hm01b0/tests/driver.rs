@@ -1,0 +1,231 @@
+use lemnos_core::Status;
+use lemnos_driver_hm01b0::{
+    CHIP_ID, CHIP_ID_HIGH, CHIP_ID_LOW, CameraControl, DEFAULT_ADDR, DataBusWidth, Hm01b0,
+    MAX_GAIN_Q8, MIN_GAIN_Q8, Mode, SensorConfig, TestPattern, bits, combine_gain_q8, reg,
+    split_gain_q8,
+};
+use lemnos_hal::ErrorKind;
+use lemnos_hal::delay::DelayNs;
+use lemnos_hal::i2c::{ErrorType, I2c, Operation};
+use lemnos_measure::test_alloc::{Counting, allocations};
+
+#[global_allocator]
+static ALLOC: Counting = Counting;
+
+struct NoopDelay;
+impl DelayNs for NoopDelay {
+    fn delay_ns(&mut self, _ns: u32) {}
+}
+
+struct MockHm01b0I2c {
+    regs: [(u16, u8); 64],
+    count: usize,
+    reset_count: usize,
+    commit_count: usize,
+    fail_next: Option<ErrorKind>,
+}
+
+impl MockHm01b0I2c {
+    fn new() -> Self {
+        let mut s = Self {
+            regs: [(0, 0); 64],
+            count: 0,
+            reset_count: 0,
+            commit_count: 0,
+            fail_next: None,
+        };
+        s.write_reg(reg::MODEL_ID_H, CHIP_ID_HIGH);
+        s.write_reg(reg::MODEL_ID_L, CHIP_ID_LOW);
+        s.write_reg(reg::SILICON_REV, 0x02);
+        s
+    }
+
+    fn write_reg(&mut self, addr: u16, val: u8) {
+        if addr == reg::SW_RESET {
+            self.reset_count += 1;
+        }
+        if addr == reg::GRP_PARAM_HOLD && val == bits::GRP_HOLD_COMMIT {
+            self.commit_count += 1;
+        }
+        for i in 0..self.count {
+            if self.regs[i].0 == addr {
+                self.regs[i].1 = val;
+                return;
+            }
+        }
+        assert!(self.count < self.regs.len());
+        self.regs[self.count] = (addr, val);
+        self.count += 1;
+    }
+
+    fn read_reg(&self, addr: u16) -> u8 {
+        for i in 0..self.count {
+            if self.regs[i].0 == addr {
+                return self.regs[i].1;
+            }
+        }
+        0
+    }
+}
+
+impl ErrorType for MockHm01b0I2c {
+    type Error = ErrorKind;
+}
+
+impl I2c for MockHm01b0I2c {
+    fn transaction(
+        &mut self,
+        address: u8,
+        operations: &mut [Operation<'_>],
+    ) -> Result<(), Self::Error> {
+        if let Some(err) = self.fail_next.take() {
+            return Err(err);
+        }
+        if address != DEFAULT_ADDR {
+            return Err(ErrorKind::Nack);
+        }
+        let mut reg_ptr: Option<u16> = None;
+        for op in operations {
+            match op {
+                Operation::Write(bytes) => {
+                    if bytes.len() == 2 {
+                        reg_ptr = Some(u16::from_be_bytes([bytes[0], bytes[1]]));
+                    } else if bytes.len() >= 3 {
+                        let addr = u16::from_be_bytes([bytes[0], bytes[1]]);
+                        self.write_reg(addr, bytes[2]);
+                        reg_ptr = Some(addr);
+                    }
+                }
+                Operation::Read(buf) => {
+                    let addr = reg_ptr.unwrap_or(0);
+                    for (idx, slot) in buf.iter_mut().enumerate() {
+                        *slot = self.read_reg(addr.wrapping_add(idx as u16));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn probes_chip_id_configures_modes_and_one_shot_trigger() {
+    let mut mock = MockHm01b0I2c::new();
+    mock.write_reg(reg::MODEL_ID_H, 0x00);
+    let mut bad = Hm01b0::with_default_address(mock);
+    assert_eq!(bad.probe(), Err(Status::NOT_FOUND));
+
+    let mut mock = bad.free();
+    mock.write_reg(reg::MODEL_ID_H, CHIP_ID_HIGH);
+    let mut cam = Hm01b0::with_default_address(mock);
+    let mut delay = NoopDelay;
+
+    let cfg = SensorConfig {
+        mode: Mode::Qqvga160x120,
+        bus_width: DataBusWidth::Bits4,
+        hflip: true,
+        vflip: false,
+        test_pattern: TestPattern::Walking1,
+    };
+    assert_eq!(cam.init(&cfg, &mut delay).unwrap(), CHIP_ID);
+    assert_eq!(cam.read_silicon_rev().unwrap(), 0x02);
+    assert_eq!(cam.mode(), Mode::Qqvga160x120);
+    assert_eq!(cam.bus_width(), DataBusWidth::Bits4);
+    assert!(!cam.is_streaming());
+    assert_eq!(cam.read_reg(reg::BIT_CONTROL).unwrap(), 0x42);
+    assert_eq!(cam.read_reg(reg::BINNING_MODE).unwrap(), 0x03);
+    assert_eq!(cam.read_reg(reg::TEST_PATTERN_MODE).unwrap(), 0x11);
+
+    // Switch to full QVGA 324x244.
+    cam.configure_mode(Mode::Qvga324x244).unwrap();
+    assert_eq!(cam.read_reg(reg::BINNING_MODE).unwrap(), 0x00);
+    assert_eq!(cam.read_reg(reg::READOUT_X).unwrap(), 0x01);
+
+    // Streaming / standby / one-shot N-frame capture.
+    cam.stream_on().unwrap();
+    assert!(cam.is_streaming());
+    assert_eq!(
+        cam.read_reg(reg::MODE_SELECT).unwrap(),
+        bits::MODE_STREAMING
+    );
+    cam.stream_off().unwrap();
+    assert!(!cam.is_streaming());
+    assert_eq!(cam.read_reg(reg::MODE_SELECT).unwrap(), bits::MODE_STANDBY);
+
+    assert_eq!(cam.trigger_n_frames(0), Err(Status::INVALID_ARGUMENT));
+    cam.trigger_one_shot().unwrap();
+    assert_eq!(cam.read_reg(reg::PMU_PROGRAMMABLE_FRAMECNT).unwrap(), 1);
+    assert_eq!(
+        cam.read_reg(reg::MODE_SELECT).unwrap(),
+        bits::MODE_STREAMING_N_FRAMES
+    );
+}
+
+#[test]
+fn camera_control_exposure_gain_fps_flips_and_errors() {
+    let mut cam = Hm01b0::with_default_address(MockHm01b0I2c::new());
+    let mut delay = NoopDelay;
+    cam.init(&SensorConfig::new(), &mut delay).unwrap();
+
+    // Exposure set and readback.
+    let lines = CameraControl::set_exposure_us(&mut cam, 10_000).unwrap();
+    assert_eq!(cam.read_exposure_lines().unwrap() as u32, lines);
+    let read_us = cam.read_exposure_us().unwrap();
+    assert!((9_900..=10_100).contains(&read_us));
+
+    // Analog + digital gain split/combine across all 4 octaves.
+    assert_eq!(split_gain_q8(0), (0x00, MIN_GAIN_Q8));
+    assert_eq!(split_gain_q8(256), (0x00, 0x0100));
+    assert_eq!(split_gain_q8(512), (0x10, 0x0100));
+    assert_eq!(split_gain_q8(1_024), (0x20, 0x0100));
+    assert_eq!(split_gain_q8(2_048), (0x30, 0x0100));
+    assert_eq!(combine_gain_q8(0x30, 0x03FF), MAX_GAIN_Q8);
+
+    let achieved_gain = CameraControl::set_gain_q8(&mut cam, 1_536).unwrap(); // 6.0x
+    assert_eq!(achieved_gain, 1_536);
+    assert_eq!(cam.read_gain_q8().unwrap(), 1_536);
+
+    // Frame rate validation and VTS update.
+    assert_eq!(
+        CameraControl::set_frame_rate_hz_x10(&mut cam, 0),
+        Err(Status::INVALID_ARGUMENT)
+    );
+    let achieved_fps = CameraControl::set_frame_rate_hz_x10(&mut cam, 150).unwrap();
+    assert!((145..=155).contains(&achieved_fps));
+
+    // Orientation + test pattern.
+    CameraControl::set_hflip(&mut cam, true).unwrap();
+    CameraControl::set_vflip(&mut cam, true).unwrap();
+    assert_eq!(cam.read_flips().unwrap(), (true, true));
+    cam.set_test_pattern(TestPattern::ColorBar).unwrap();
+    assert_eq!(cam.read_reg(reg::TEST_PATTERN_MODE).unwrap(), 0x01);
+
+    let mut mock = cam.free();
+    assert_eq!(mock.reset_count, 1);
+    assert!(mock.commit_count >= 7);
+    mock.fail_next = Some(ErrorKind::Nack);
+    let mut cam = Hm01b0::with_default_address(mock);
+    assert_eq!(cam.read_chip_id(), Err(Status::NO_DEVICE));
+}
+
+#[test]
+fn steady_state_controls_allocate_nothing() {
+    let mut cam = Hm01b0::with_default_address(MockHm01b0I2c::new());
+    let mut delay = NoopDelay;
+    cam.init(&SensorConfig::new(), &mut delay).unwrap();
+
+    let ((), allocs) = allocations(|| {
+        CameraControl::stream_on(&mut cam).unwrap();
+        let _ = CameraControl::set_exposure_us(&mut cam, 8_000).unwrap();
+        let _ = CameraControl::set_gain_q8(&mut cam, 768).unwrap();
+        let _ = CameraControl::set_frame_rate_hz_x10(&mut cam, 200).unwrap();
+        CameraControl::set_hflip(&mut cam, true).unwrap();
+        CameraControl::set_vflip(&mut cam, false).unwrap();
+        cam.set_test_pattern(TestPattern::ColorBar).unwrap();
+        let _ = cam.read_exposure_us().unwrap();
+        let _ = cam.read_gain_q8().unwrap();
+        cam.trigger_one_shot().unwrap();
+        CameraControl::stream_off(&mut cam).unwrap();
+    });
+    assert_eq!(allocs, 0);
+}
