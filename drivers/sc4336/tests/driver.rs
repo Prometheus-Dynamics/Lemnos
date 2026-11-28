@@ -1,0 +1,166 @@
+use lemnos_contract_camera_sensor::CameraControl;
+use lemnos_core::Status;
+use lemnos_driver_sc4336::{
+    ALT_ADDRESS, AnalogGain, CHIP_ID, DEFAULT_ADDRESS, EXPOSURE_MARGIN, Mode, RegVal, Sc4336,
+    SensorConfig, TestPattern, reg,
+};
+use lemnos_hal::ErrorKind;
+use lemnos_hal::mock::{MockDelay, MockI2c};
+use lemnos_hal::register::AddressWidth;
+use lemnos_measure::test_alloc::{Counting, allocations};
+
+#[global_allocator]
+static ALLOC: Counting = Counting;
+
+fn sc4336_bus(addr: u8) -> MockI2c {
+    MockI2c::new()
+        .with_target(addr, AddressWidth::Bits16)
+        .with_registers(addr, reg::CHIP_ID_HI, &[0xDC, 0x42])
+}
+
+fn read_u16_be(bus: &MockI2c, addr: u8, hi_reg: u16) -> u16 {
+    u16::from_be_bytes([bus.register(addr, hi_reg), bus.register(addr, hi_reg + 1)])
+}
+
+fn read_exposure_lines(bus: &MockI2c, addr: u8) -> u16 {
+    let half_lines = (u32::from(bus.register(addr, reg::EXPOSURE_HI) & 0x0F) << 12)
+        | (u32::from(bus.register(addr, reg::EXPOSURE_MID)) << 4)
+        | (u32::from(bus.register(addr, reg::EXPOSURE_LO)) >> 4);
+    (half_lines >> 1) as u16
+}
+
+#[test]
+fn validates_address_and_probes_default_and_alt_addresses() {
+    assert_eq!(
+        Sc4336::new(MockI2c::new(), SensorConfig::new(0x00)).unwrap_err(),
+        Status::INVALID_ARGUMENT
+    );
+    assert_eq!(
+        Sc4336::new(MockI2c::new(), SensorConfig::new(0x78)).unwrap_err(),
+        Status::INVALID_ARGUMENT
+    );
+
+    let bad_bus = MockI2c::new()
+        .with_target(DEFAULT_ADDRESS, AddressWidth::Bits16)
+        .with_registers(DEFAULT_ADDRESS, reg::CHIP_ID_HI, &[0x22, 0x10]);
+    let mut bad = Sc4336::with_default_address(bad_bus);
+    assert_eq!(bad.probe(), Err(Status::NO_DEVICE));
+
+    let mut primary = Sc4336::with_default_address(sc4336_bus(DEFAULT_ADDRESS));
+    assert_eq!(primary.address(), 0x30);
+    assert_eq!(primary.probe(), Ok(CHIP_ID));
+
+    let mut secondary = Sc4336::with_alt_address(sc4336_bus(ALT_ADDRESS));
+    assert_eq!(secondary.address(), 0x32);
+    assert_eq!(secondary.probe(), Ok(CHIP_ID));
+}
+
+#[test]
+fn configure_modes_exposure_gain_grouped_flips_and_tpg() {
+    let mut cam = Sc4336::new(
+        sc4336_bus(ALT_ADDRESS),
+        SensorConfig::new(ALT_ADDRESS).with_flips(true, true),
+    )
+    .unwrap();
+    let mut delay = MockDelay::new();
+
+    cam.configure_mode(Mode::Qhd2560x1440Fps30, &mut delay)
+        .unwrap();
+    assert_eq!(delay.total_ns, 10_000_000);
+    assert_eq!(cam.vts(), 1_500);
+    assert!(!cam.is_streaming());
+    assert_eq!(
+        read_u16_be(cam.bus(), ALT_ADDRESS, reg::WIN_WIDTH_HI),
+        2_560
+    );
+    assert_eq!(
+        read_u16_be(cam.bus(), ALT_ADDRESS, reg::WIN_HEIGHT_HI),
+        1_440
+    );
+    assert_eq!(cam.bus().register(ALT_ADDRESS, reg::FLIP_MIRROR), 0x66);
+
+    assert_eq!(cam.set_frame_rate_hz_x10(150).unwrap(), 150);
+    assert_eq!(cam.vts(), 3_000);
+    let target_gain = AnalogGain::new(0x1F, 0x60);
+    let (exp, g) = cam
+        .set_exposure_and_gain_grouped(2_400, target_gain)
+        .unwrap();
+    assert_eq!((exp, g), (2_400, target_gain));
+    assert_eq!(read_exposure_lines(cam.bus(), ALT_ADDRESS), 2_400);
+    assert_eq!(cam.bus().register(ALT_ADDRESS, reg::ANA_GAIN_COARSE), 0x1F);
+    assert_eq!(cam.bus().register(ALT_ADDRESS, reg::ANA_GAIN_FINE), 0x60);
+
+    cam.set_vts(1_500).unwrap();
+    assert_eq!(cam.exposure_lines(), 1_500 - EXPOSURE_MARGIN);
+    assert_eq!(
+        read_exposure_lines(cam.bus(), ALT_ADDRESS),
+        1_500 - EXPOSURE_MARGIN
+    );
+
+    cam.set_test_pattern(TestPattern::ColorBars).unwrap();
+    assert_eq!(cam.test_pattern(), TestPattern::ColorBars);
+    assert_eq!(cam.bus().register(ALT_ADDRESS, reg::TEST_PATTERN), 0x08);
+
+    let custom = [RegVal::new(0x3630, 0xA2)];
+    cam.init_with_table(&custom, Mode::Hd1280x720Fps60.info(), &mut delay)
+        .unwrap();
+    assert_eq!(cam.bus().register(ALT_ADDRESS, 0x3630), 0xA2);
+}
+
+#[test]
+fn polymorphic_camera_control_and_error_rollback() {
+    let mut cam = Sc4336::with_default_address(sc4336_bus(DEFAULT_ADDRESS));
+    let mut delay = MockDelay::new();
+    cam.configure_mode(Mode::Qhd2560x1440Fps30, &mut delay)
+        .unwrap();
+
+    {
+        let ctrl: &mut dyn CameraControl = &mut cam;
+        ctrl.stream_on().unwrap();
+        assert_eq!(ctrl.set_frame_rate_hz_x10(150), Ok(150));
+        assert_eq!(ctrl.set_frame_rate_hz_x10(0), Err(Status::INVALID_ARGUMENT));
+        // 180 lines @ 2800 / 126 MHz = 4_000 us
+        assert_eq!(ctrl.set_exposure_us(4_000), Ok(180));
+        assert_eq!(ctrl.set_gain_q8(1_024), Ok(1_024));
+        ctrl.set_hflip(true).unwrap();
+        ctrl.set_vflip(false).unwrap();
+        ctrl.stream_off().unwrap();
+    }
+    assert!(!cam.is_streaming());
+    assert_eq!(
+        cam.gain(),
+        AnalogGain {
+            coarse: 0x0F,
+            fine: 0x40
+        }
+    );
+
+    cam.bus_mut().fail_next(ErrorKind::Busy);
+    assert_eq!(cam.set_vflip(true), Err(Status::BUSY));
+    assert!(!cam.vflip());
+}
+
+#[test]
+fn steady_state_operations_allocate_nothing() {
+    let mut cam = Sc4336::with_default_address(sc4336_bus(DEFAULT_ADDRESS));
+    let mut delay = MockDelay::new();
+    cam.configure_mode(Mode::Qhd2560x1440Fps30, &mut delay)
+        .unwrap();
+    cam.set_exposure_and_gain_grouped(180, AnalogGain::UNITY)
+        .unwrap();
+    cam.set_test_pattern(TestPattern::Disabled).unwrap();
+    cam.bus_mut().set_logging(false);
+
+    let (res, allocs) = allocations(|| {
+        CameraControl::stream_on(&mut cam)?;
+        CameraControl::set_exposure_us(&mut cam, 4_000)?;
+        CameraControl::set_gain_q8(&mut cam, 1_024)?;
+        CameraControl::set_frame_rate_hz_x10(&mut cam, 150)?;
+        cam.set_exposure_and_gain_grouped(200, AnalogGain::new(0x07, 0x50))?;
+        CameraControl::set_hflip(&mut cam, true)?;
+        CameraControl::set_vflip(&mut cam, false)?;
+        CameraControl::stream_off(&mut cam)
+    });
+    res.unwrap();
+    assert_eq!(allocs, 0);
+}
