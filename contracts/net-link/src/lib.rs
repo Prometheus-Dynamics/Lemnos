@@ -21,6 +21,7 @@ pub mod mdns_peers;
 pub mod mdns_query;
 pub mod responder;
 pub mod sntp;
+pub mod sntp_client;
 pub mod usb_ncm_link;
 
 pub use arp_cache::{
@@ -80,6 +81,10 @@ pub use responder::{ResponderAction, StaticLinkResponder};
 pub use sntp::{
     NTP_UNIX_EPOCH_OFFSET_SECS, NTP_VERSION_4, NtpMode, NtpTimestamp, SNTP_PACKET_LEN, SNTP_PORT,
     SntpPacket, SntpSample, handle_sntp_client_request, parse_sntp_server_reply,
+};
+pub use sntp_client::{
+    DEFAULT_SNTP_CLIENT_PORT, DEFAULT_SNTP_TIMEOUT_US, SNTP_FRAME_LEN, SNTP_MAX_STRATUM,
+    SNTP_MIN_STRATUM, SntpClientStats, SntpClockClient, SntpClockSample, SntpPendingRequest,
 };
 pub use usb_ncm_link::{HostLeaseState, UsbNcmAutoLink};
 

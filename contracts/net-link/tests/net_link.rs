@@ -5,24 +5,26 @@ use lemnos_contract_net_link::{
     ARP_FRAME_LEN, ARP_PACKET_LEN, ArpAction, ArpCacheEvent, ArpNeighborCache, ArpNeighborEntry,
     ArpOpcode, ArpPacket, AutoIpManager, AutoIpMode, DEFAULT_ARP_CACHE_MAX_ENTRIES,
     DEFAULT_ARP_CACHE_TTL_MS, DEFAULT_HOSTNAME_PREFIX, DEFAULT_PING_MAX_INFLIGHT,
-    DEFAULT_PING_PAYLOAD_LEN, DEFAULT_PING_TIMEOUT_US, DHCPV4_CLIENT_MAX_DISCOVER_ATTEMPTS,
-    DHCPV4_CLIENT_PORT, DHCPV4_HEADER_LEN, DHCPV4_MAGIC_COOKIE, DHCPV4_MIN_REPLY_LEN,
-    DHCPV4_SERVER_PORT, DNS_CLASS_IN, DNS_TYPE_A, DNS_TYPE_PTR, Dhcpv4ClientState,
-    Dhcpv4ClientStateMachine, Dhcpv4Lease, Dhcpv4MessageType, Dhcpv4OfferConfig, Dhcpv4ReplyInfo,
-    DiscoveryRxEvent, DiscoveryTxKind, ETH_IPV4_UDP_HEADER_LEN, ETHERNET_HEADER_LEN, ETHERTYPE_ARP,
-    ETHERTYPE_IPV4, EthernetHeader, HostLeaseState, ICMPV4_HEADER_LEN, ICMPV4_TYPE_ECHO_REPLY,
-    ICMPV4_TYPE_ECHO_REQUEST, IP_PROTO_ICMPV4, IP_PROTO_UDP, IPV4_DEFAULT_TTL, IPV4_MIN_HEADER_LEN,
-    IcmpPingClient, Icmpv4EchoInfo, Ipv4Addr, Ipv4Config, Ipv4Header, LanDiscoveryService,
-    LinkFlapStats, LinkLocalFallback, LinkLocalState, LinkLocalStateMachine, LinkState,
-    LinkTransport, MDNS_ANNOUNCE_BURST_INTERVALS_MS, MDNS_ANNOUNCE_INITIAL_DELAY_MS,
-    MDNS_CLASS_QU_BIT, MDNS_DEFAULT_REFRESH_INTERVAL_MS, MDNS_DEFAULT_TTL_SECS, MDNS_HEADER_LEN,
+    DEFAULT_PING_PAYLOAD_LEN, DEFAULT_PING_TIMEOUT_US, DEFAULT_SNTP_CLIENT_PORT,
+    DEFAULT_SNTP_TIMEOUT_US, DHCPV4_CLIENT_MAX_DISCOVER_ATTEMPTS, DHCPV4_CLIENT_PORT,
+    DHCPV4_HEADER_LEN, DHCPV4_MAGIC_COOKIE, DHCPV4_MIN_REPLY_LEN, DHCPV4_SERVER_PORT, DNS_CLASS_IN,
+    DNS_TYPE_A, DNS_TYPE_PTR, Dhcpv4ClientState, Dhcpv4ClientStateMachine, Dhcpv4Lease,
+    Dhcpv4MessageType, Dhcpv4OfferConfig, Dhcpv4ReplyInfo, DiscoveryRxEvent, DiscoveryTxKind,
+    ETH_IPV4_UDP_HEADER_LEN, ETHERNET_HEADER_LEN, ETHERTYPE_ARP, ETHERTYPE_IPV4, EthernetHeader,
+    HostLeaseState, ICMPV4_HEADER_LEN, ICMPV4_TYPE_ECHO_REPLY, ICMPV4_TYPE_ECHO_REQUEST,
+    IP_PROTO_ICMPV4, IP_PROTO_UDP, IPV4_DEFAULT_TTL, IPV4_MIN_HEADER_LEN, IcmpPingClient,
+    Icmpv4EchoInfo, Ipv4Addr, Ipv4Config, Ipv4Header, LanDiscoveryService, LinkFlapStats,
+    LinkLocalFallback, LinkLocalState, LinkLocalStateMachine, LinkState, LinkTransport,
+    MDNS_ANNOUNCE_BURST_INTERVALS_MS, MDNS_ANNOUNCE_INITIAL_DELAY_MS, MDNS_CLASS_QU_BIT,
+    MDNS_DEFAULT_REFRESH_INTERVAL_MS, MDNS_DEFAULT_TTL_SECS, MDNS_HEADER_LEN,
     MDNS_MAX_KNOWN_ANSWERS, MDNS_MULTICAST_IPV4, MDNS_PEER_MAX_HOST_LEN,
     MDNS_PEER_MAX_TXT_SUMMARY_LEN, MDNS_PORT, MDNS_QUERY_BASE_INTERVAL_MS,
     MDNS_QUERY_MAX_INTERVAL_MS, MacAddr, MdnsAnnouncePhase, MdnsAnnounceScheduler, MdnsPeer,
     MdnsPeerCache, MdnsQueryScheduler, MdnsServiceConfig, MdnsTxKind, NetLink, NetLinkSnapshot,
     NtpTimestamp, PING_ECHO_FRAME_LEN, PeerCacheEvent, PingInflightEntry, PingReply, PingStats,
-    ResponderAction, Result, SNTP_PACKET_LEN, SNTP_PORT, SntpPacket, SntpSample,
-    StaticLinkResponder, Status, UdpFrameParams, UsbNcmAutoLink, UsbNcmIdentity,
+    ResponderAction, Result, SNTP_FRAME_LEN, SNTP_MAX_STRATUM, SNTP_MIN_STRATUM, SNTP_PACKET_LEN,
+    SNTP_PORT, SntpClientStats, SntpClockClient, SntpClockSample, SntpPacket, SntpPendingRequest,
+    SntpSample, StaticLinkResponder, Status, UdpFrameParams, UsbNcmAutoLink, UsbNcmIdentity,
     build_arp_request_frame, build_eth_arp_frame, build_eth_ipv4_packet, build_eth_ipv4_udp,
     build_mdns_announcement, build_mdns_goodbye, build_mdns_ptr_query, handle_arp_for_ipv4,
     handle_dhcpv4_request, handle_icmpv4_echo_request, handle_icmpv4_echo_request_in_place,
@@ -2641,4 +2643,216 @@ fn steady_state_icmp_ping_client_allocates_nothing() {
         }
     );
     assert!(out.final_empty);
+}
+
+#[test]
+fn steady_state_sntp_clock_client_allocates_nothing() {
+    struct Outcome {
+        default_port: u16,
+        req1_len: usize,
+        pending1: Option<SntpPendingRequest>,
+        sample1: Option<SntpClockSample>,
+        dup_reply: Option<SntpClockSample>,
+        sample2: Option<SntpClockSample>,
+        kod_reply: Option<SntpClockSample>,
+        expired: bool,
+        stats: SntpClientStats,
+        final_pending: bool,
+    }
+
+    let client_mac = MacAddr::new([0x02, 0x11, 0x22, 0x33, 0x44, 0x01]);
+    let server_mac = MacAddr::new([0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0x01]);
+    let client_ip = Ipv4Addr::new(10, 42, 7, 1);
+    let server_ip = Ipv4Addr::new(10, 42, 7, 2);
+
+    let t1_a = 1_764_315_142_000_000u64;
+    let server_now_a = 1_764_315_142_002_500u64;
+    let t4_a = 1_764_315_142_000_600u64;
+
+    let t1_b = 1_700_000_000_010_000u64;
+    let t2_b = 1_700_000_000_006_550u64;
+    let t3_b = 1_700_000_000_006_600u64;
+    let t4_b = 1_700_000_000_010_650u64;
+
+    let t1_c = 1_764_315_145_000_000u64;
+
+    let mut req1_buf = [0u8; SNTP_FRAME_LEN];
+    let mut reply1_buf = [0u8; SNTP_FRAME_LEN];
+    let mut req2_buf = [0u8; SNTP_FRAME_LEN];
+    let mut sntp2_buf = [0u8; SNTP_PACKET_LEN];
+    let mut reply2_buf = [0u8; SNTP_FRAME_LEN];
+    let mut req3_buf = [0u8; SNTP_FRAME_LEN];
+    let mut kod_sntp_buf = [0u8; SNTP_PACKET_LEN];
+    let mut kod_frame_buf = [0u8; SNTP_FRAME_LEN];
+
+    let (res, allocs) = allocations(|| -> Result<Outcome> {
+        let default_client = SntpClockClient::new();
+        let default_port = default_client.client_port();
+
+        let mut client = SntpClockClient::with_client_port(51_234);
+        let mut responder = StaticLinkResponder::new(server_mac, server_ip).with_sntp(2, *b"LOCL");
+
+        // 1. Positive offset round-trip via StaticLinkResponder.
+        let t0_mono = u32::MAX - 300;
+        let req1_len = client.build_sntp_request_frame(
+            client_mac,
+            server_mac,
+            client_ip,
+            server_ip,
+            t1_a,
+            t0_mono,
+            &mut req1_buf,
+        )?;
+        let pending1 = client.pending();
+
+        let ResponderAction::Reply(reply1_len) =
+            responder.handle_ethernet_frame(&req1_buf[..req1_len], server_now_a, &mut reply1_buf)
+        else {
+            return Err(Status::INVALID_ARGUMENT);
+        };
+        let sample1 = client.ingest_ethernet_frame(
+            &reply1_buf[..reply1_len],
+            t4_a,
+            t0_mono.wrapping_add(600),
+        );
+        let dup_reply = client.ingest_ethernet_frame(
+            &reply1_buf[..reply1_len],
+            t4_a + 50,
+            t0_mono.wrapping_add(650),
+        );
+
+        // 2. Negative offset round-trip via handle_sntp_client_request + build_eth_ipv4_udp.
+        let req2_len = client.build_sntp_request_frame(
+            client_mac,
+            server_mac,
+            client_ip,
+            server_ip,
+            t1_b,
+            t0_mono.wrapping_add(1_000),
+            &mut req2_buf,
+        )?;
+        let parsed_req2 = parse_eth_ipv4_udp(&req2_buf[..req2_len])?;
+        let t2_b_ts = NtpTimestamp::from_unix_us(t2_b)?;
+        let t3_b_ts = NtpTimestamp::from_unix_us(t3_b)?;
+        let _ = handle_sntp_client_request(
+            parsed_req2.payload,
+            t2_b_ts,
+            t3_b_ts,
+            SNTP_MIN_STRATUM,
+            *b"PPS\0",
+            &mut sntp2_buf,
+        )?;
+        let reply2_params = UdpFrameParams::new(
+            server_mac,
+            client_mac,
+            server_ip,
+            client_ip,
+            SNTP_PORT,
+            client.client_port(),
+        );
+        let reply2_len = build_eth_ipv4_udp(&reply2_params, &sntp2_buf, &mut reply2_buf)?;
+        let sample2 = client.ingest_ethernet_frame(
+            &reply2_buf[..reply2_len],
+            t4_b,
+            t0_mono.wrapping_add(1_650),
+        );
+
+        // 3. Stratum-0 Kiss-o'-Death rejected, then request expired across u32 wraparound.
+        let req3_mono = u32::MAX - 500;
+        let _req3_len = client.build_sntp_request_frame(
+            client_mac,
+            server_mac,
+            client_ip,
+            server_ip,
+            t1_c,
+            req3_mono,
+            &mut req3_buf,
+        )?;
+        let t1_c_ts = NtpTimestamp::from_unix_us(t1_c)?;
+        let kod_pkt = SntpPacket::server_reply(t1_c_ts, t1_c_ts, t1_c_ts, 0, *b"RATE");
+        kod_pkt.encode(&mut kod_sntp_buf);
+        let kod_len = build_eth_ipv4_udp(&reply2_params, &kod_sntp_buf, &mut kod_frame_buf)?;
+        let kod_reply = client.ingest_ethernet_frame(
+            &kod_frame_buf[..kod_len],
+            t1_c + 200,
+            req3_mono.wrapping_add(200),
+        );
+        let expired = client.expire_timeout(
+            req3_mono.wrapping_add(DEFAULT_SNTP_TIMEOUT_US),
+            DEFAULT_SNTP_TIMEOUT_US,
+        );
+
+        Ok(Outcome {
+            default_port,
+            req1_len,
+            pending1,
+            sample1,
+            dup_reply,
+            sample2,
+            kod_reply,
+            expired,
+            stats: client.stats(),
+            final_pending: client.has_pending(),
+        })
+    });
+
+    let out = res.unwrap();
+    assert_eq!(
+        allocs, 0,
+        "SntpClockClient steady-state paths must allocate nothing"
+    );
+    assert_eq!(out.default_port, DEFAULT_SNTP_CLIENT_PORT);
+    assert_eq!(out.req1_len, SNTP_FRAME_LEN);
+    assert_eq!(out.req1_len, ETH_IPV4_UDP_HEADER_LEN + SNTP_PACKET_LEN);
+    assert_eq!(
+        out.pending1,
+        Some(SntpPendingRequest {
+            server_ip,
+            client_port: 51_234,
+            sent_unix_us: t1_a,
+            sent_mono_us: u32::MAX - 300,
+            originate_ts: NtpTimestamp::from_unix_us(t1_a).unwrap(),
+        })
+    );
+    let s1 = out.sample1.unwrap();
+    assert_eq!(
+        s1,
+        SntpClockSample {
+            server_ip,
+            stratum: 2,
+            reference_id: *b"LOCL",
+            offset_us: 2_200,
+            rtt_us: 600,
+            server_tx_ts: NtpTimestamp::from_unix_us(server_now_a).unwrap(),
+        }
+    );
+    assert!((SNTP_MIN_STRATUM..=SNTP_MAX_STRATUM).contains(&s1.stratum));
+    assert_eq!(out.dup_reply, None);
+    assert_eq!(
+        out.sample2,
+        Some(SntpClockSample {
+            server_ip,
+            stratum: SNTP_MIN_STRATUM,
+            reference_id: *b"PPS\0",
+            offset_us: -3_750,
+            rtt_us: 600,
+            server_tx_ts: NtpTimestamp::from_unix_us(t3_b).unwrap(),
+        })
+    );
+    assert_eq!(out.kod_reply, None);
+    assert!(out.expired);
+    assert!(!out.final_pending);
+    assert_eq!(
+        out.stats,
+        SntpClientStats {
+            sent: 3,
+            received: 2,
+            timed_out: 1,
+            rejected: 1,
+            last_rtt_us: 600,
+            max_rtt_us: 600,
+            last_offset_us: -3_750,
+            max_abs_offset_us: 3_750,
+        }
+    );
 }
