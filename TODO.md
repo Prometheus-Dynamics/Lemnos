@@ -2,7 +2,7 @@
 
 This is what is not done on `next`, as of tip 214c0ca7 (2026-11-23). It is read from the tree, the
 lander logs and the board-run records. An entry leaves this file when its work is merged and shown.
-Items dropped on purpose are not listed here. Items parked for later are in
+Items dropped on purpose are not listed here, except those under **Dropped** below, which say why. Items parked for later are in
 [`PARKED.md`](PARKED.md). The IDs in backticks are the planning IDs.
 
 States: **in progress** (a session has it now), **next** (not started, no blocker), **blocked** (the
@@ -88,7 +88,6 @@ one thing it needs is named), **parked** (in `PARKED.md`).
 - [ ] `SLOT-MACHINE-ID` (blocked: a board #2 board run for steps 4, 6 and 7; code is in `e0da1dc3`).
 - [ ] `DTB-NAME-RUN-A` (blocked: a read-only board #2 session that can read the firmware DTB file name;
       `vclog` is not on the image).
-- [ ] `DAEMON-SECCOMP` (blocked: a read-only board #2 session for the two seccomp reads on the M2 image).
 
 ## Blocked
 
@@ -121,7 +120,6 @@ one thing it needs is named), **parked** (in `PARKED.md`).
 - [ ] `AI2D` (blocked: the K1 proof from the other session).
 - [ ] `RKAIISP` (blocked: the AU1 proof from the other session, and an Aura, which is not on the bench).
 - [ ] `GAIA-SLOT-FIELD` (UNCLEAR, kept open: Gaia's ask is not in any note read here).
-- [ ] `ORION-GIFT-END` (blocked: the Orion API, in another session).
 - [ ] `V1G-BOARD` (blocked: the user's hands; a second route to board #2, and a redesign of check 6 so
       `lemnosd` never stops).
 - [ ] `BAY-FIRST-BOOT` (blocked: the user at the board for step 0, and a reboot of board #2).
@@ -131,8 +129,12 @@ one thing it needs is named), **parked** (in `PARKED.md`).
 - [ ] `B11` (blocked: the user's hands; checks 3, 5 to 8 and the -0.369 A current read, with a meter).
 - [ ] `B15` (blocked: the user's hands; logic probe for check 2 and the second GPIO holder for check 6).
 - [ ] USB VBUS physical check (blocked: the user's hands; optional, since `off` now cuts the port).
-- [ ] `G22` (blocked: the user's OK on `notes/G22-23-scope.md`, then the other session).
 - [ ] `EEPROM-COMPARE` (blocked: the coordinator's approval; a candidate, not approved).
+
+## Dropped
+
+- `G22`, `G23` (dropped from the board #2 completion scope, 2026-11-28): their scope note, `notes/G22-23-scope.md`, was never
+  committed and is gone. What git holds of G22 (`287c4d94`) is stand-in and consumer-test work, not board work.
 
 ## Recorded, no fix (not open work)
 
