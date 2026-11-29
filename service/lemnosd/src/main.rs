@@ -372,7 +372,10 @@ fn main() -> ExitCode {
             }
             Box::new(board)
         },
-        options: Options::default(),
+        options: Options {
+            feed_keepalive_at_start: root.start_feeding,
+            ..Options::default()
+        },
     };
     if tracing {
         lemnosd::start_trace_line("host start begins: binds in board order");

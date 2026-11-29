@@ -1392,8 +1392,8 @@ fn mark_loops(devices: &mut [DeviceSpec]) -> Vec<BoardError> {
 }
 
 /// The order the devices bind in: each after the devices its `uses` name and the device its `link`
-/// names, with the loops of [`mark_loops`] broken at the devices it refused. Every device is in the
-/// order once.
+/// names, with the loops of [`mark_loops`] broken at the devices it refused. Keep-alive devices come
+/// first among the devices nothing else needs. Every device is in the order once.
 #[must_use]
 pub(crate) fn bind_order(devices: &[DeviceSpec]) -> Vec<usize> {
     fn visit(at: usize, devices: &[DeviceSpec], marks: &mut [u8], order: &mut Vec<usize>) {
@@ -1411,7 +1411,11 @@ pub(crate) fn bind_order(devices: &[DeviceSpec]) -> Vec<usize> {
     }
     let mut marks = vec![0; devices.len()];
     let mut order = Vec::with_capacity(devices.len());
-    for at in 0..devices.len() {
+    // Keep-alive devices start first: a watchdog's feeding during the start begins as soon as its own
+    // bind is done. Their `uses` still bind first, as always.
+    let keepalive = (0..devices.len()).filter(|&at| devices[at].keepalive);
+    let rest = (0..devices.len()).filter(|&at| !devices[at].keepalive);
+    for at in keepalive.chain(rest) {
         visit(at, devices, &mut marks, &mut order);
     }
     order
