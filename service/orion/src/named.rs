@@ -313,8 +313,10 @@ pub enum Ended {
     Gave(Giving),
     /// The gift began and then broke. A read of the node that fails during the gift is the source's
     /// error: at the pinned revision (172054f4; 927f704a at I43) Orion tells the client at once that the file
-    /// `Aborted`, with this reason, so the client does not wait out its silence limit. A broken
-    /// connection cannot be told, and the client's own silence limit ends that transfer.
+    /// `Aborted`, with this reason, so the client does not wait out its silence limit (unchanged at
+    /// 4bf2ccbf). `Broke` is also how a gift ends when the client goes silent past Orion's limit; that
+    /// client is not told `Aborted`. A broken connection to the offering program reaches the client as
+    /// `Rejected`.
     Broke(String),
 }
 
