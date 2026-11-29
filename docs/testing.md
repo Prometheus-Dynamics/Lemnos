@@ -17,6 +17,14 @@ A change lands when `scripts/gate.sh` passes. CI runs exactly that script.
 scripts/gate.sh
 ```
 
+Before a push, `scripts/prepush.sh [CRATE...]` runs the gate's cheap part (`GATE_PART=cheap`: every step the gate
+marks `cheap`, the ones that take seconds), then the lint and the tests of the crates named with a temporary directory
+that must be empty afterwards. A step the gate adds with `cheap` is in it. What it leaves is what needs the whole gate.
+
+```sh needs:the-gate-itself
+scripts/prepush.sh lemnos-orion
+```
+
 What it runs, in order:
 
 1. `cargo metadata --locked`: `Cargo.lock` matches the manifests (docs/building.md, "The lock file").
