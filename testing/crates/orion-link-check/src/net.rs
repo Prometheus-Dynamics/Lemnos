@@ -221,10 +221,11 @@ impl Peer {
         let kept = Arc::clone(&lines);
         std::thread::spawn(move || {
             for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                say!("     {line}");
+                let said = format!("     {line}");
                 kept.lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .push(line);
+                crate::console::say(said);
             }
         });
         let mut peer = Self {
