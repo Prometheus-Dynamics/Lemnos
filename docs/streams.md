@@ -314,6 +314,19 @@ them; or a frame or start with a higher sequence, a stall or the stream's end (f
 rising sequence). A consumer that hands out a lease at a start therefore never waits on a lease
 for ever.
 
+A capture loop that blocks for its next frame uses `FrameStream::next_or_start(timeout)` instead of
+`next_or_end`. It returns `Waited::Next(Next)`, which is what `next_or_end` would have returned, or
+`Waited::Started(FrameStart)`, so a start wakes the loop as a frame does and is handed over before
+its frame. It waits once on the stream's doorbell, which the host rings for a start record as for a
+frame. Before sleeping it looks at both fields of the ring, so a start or frame that came just
+before the sleep is not slept through, and nothing is polled. Starts are handed over in the order
+they were announced, ahead of what field 0 holds. **Delivered-sequence rule:** a start whose
+sequence is at or below the sequence of the last frame this reader was given has already ended
+with that frame, so neither `next_or_start` nor `next_start` returns it. Abandoned records are
+always returned. `next_or_end` and `Next` are unchanged: a consumer that does not call
+`next_or_start` never sees a start. On a stream without starts (`starts_offered()` false)
+`next_or_start` behaves as `next_or_end`. Neither allocates.
+
 On `rp1-csi2` the buffer comes from the block itself. At the frame start the kernel module moves
 the buffer armed in the channel's shadow address into the frame being written (`cur = next`, as the
 stock `rp1-cfe` driver's `cfe_sof_isr_handler` does with `cur_frm = next_frm`). It latches that

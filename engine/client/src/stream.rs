@@ -416,6 +416,16 @@ pub struct FrameStart {
     pub state: StartState,
 }
 
+/// What [`FrameStream::next_or_start`] found: what [`FrameStream::next_or_end`] finds, or a frame
+/// start announced before its frame.
+#[derive(Debug)]
+pub enum Waited {
+    /// What a wait on the stream found, as [`FrameStream::next_or_end`] returns it.
+    Next(Next),
+    /// A frame start: see [`FrameStream::next_start`] for what it says and how it ends.
+    Started(FrameStart),
+}
+
 /// The consumer's end of a stream. A malformed peer is an error here and only here.
 #[derive(Debug)]
 pub struct FrameStream {
@@ -443,6 +453,9 @@ pub struct FrameStream {
     /// Whether the host agreed the frame-starts part: only then are the frame ring's start records
     /// read.
     starts: bool,
+    /// The sequence of the last frame this reader was given: a start at or below it has ended
+    /// with its frame (frames are published in rising sequence), so it is not said.
+    delivered: Option<u64>,
     platform: Arc<dyn StreamPlatform>,
     /// The session's record that this stream is open. Dropping the stream without closing it
     /// queues the close.
@@ -564,6 +577,7 @@ impl FrameStream {
             job_ends: 0,
             job_driven,
             starts: false,
+            delivered: None,
             dma: !shared,
             writable,
             planes,
@@ -788,6 +802,7 @@ impl FrameStream {
                     if info.bytes as usize > buffer_bytes {
                         return Err(Error::Stream(RingError::Broken));
                     }
+                    self.delivered = Some(info.sequence);
                     break Some(Taken::Frame(HeldFrame {
                         buffer,
                         bytes: info.bytes,
@@ -868,6 +883,12 @@ impl FrameStream {
             if record.buffer >= self.layout().buffers {
                 continue;
             }
+            // Its frame was given already: the start ended with it.
+            if state == StartState::Started
+                && self.delivered.is_some_and(|last| record.sequence <= last)
+            {
+                continue;
+            }
             return Some(FrameStart {
                 buffer: record.buffer,
                 sequence: record.sequence,
@@ -915,6 +936,33 @@ impl FrameStream {
     /// ends are all delivered first; `Ended` comes only when none is left. Waits as
     /// [`next_frame`](Self::next_frame) does, and allocates nothing.
     pub fn next_or_end(&mut self, timeout: Duration) -> Result<Next, Error> {
+        match self.wait(timeout, false)? {
+            Waited::Next(next) => Ok(next),
+            // Not asked for, so never found: a wait without starts reads none.
+            Waited::Started(_) => Ok(Next::TimedOut),
+        }
+    }
+
+    /// As [`next_or_end`](Self::next_or_end), and a frame start too: a reader blocked here is
+    /// woken by a start as by a frame, and is given the start ([`Waited::Started`]) before its
+    /// frame. One wait on the stream's doorbell covers both: the host rings it for each.
+    ///
+    /// Starts are returned in the order they were announced, ahead of what the frame ring has,
+    /// so a start comes before its frame. A start at or below the sequence of the last frame
+    /// this reader was given is over (it ended with that frame) and is passed over; an
+    /// [`StartState::Abandoned`] one is always given. The rest of a start's life is as
+    /// [`next_start`](Self::next_start) says. On a stream that offers no starts
+    /// ([`starts_offered`](Self::starts_offered) false) this is `next_or_end`. No allocation.
+    ///
+    /// # Errors
+    ///
+    /// As [`next_or_end`](Self::next_or_end).
+    pub fn next_or_start(&mut self, timeout: Duration) -> Result<Waited, Error> {
+        self.wait(timeout, true)
+    }
+
+    /// The wait of [`next_or_end`](Self::next_or_end), with frame starts when `starts`.
+    fn wait(&mut self, timeout: Duration, starts: bool) -> Result<Waited, Error> {
         let deadline = Instant::now() + timeout;
         loop {
             // The end is read before the ring: a frame published before the end is then in the
@@ -934,18 +982,22 @@ impl FrameStream {
                 } else {
                     Carried::Lost
                 };
-                return Ok(Next::Resumed { state });
+                return Ok(Waited::Next(Next::Resumed { state }));
+            }
+            // A start before the frame ring: it was announced before its frame was published.
+            if starts && let Some(start) = self.next_start() {
+                return Ok(Waited::Started(start));
             }
             match self.take()? {
-                Some(Taken::Frame(frame)) => return Ok(Next::Frame(frame)),
+                Some(Taken::Frame(frame)) => return Ok(Waited::Next(Next::Frame(frame))),
                 Some(Taken::JobEnd { identity, reason }) => {
-                    return Ok(Next::JobEnded { identity, reason });
+                    return Ok(Waited::Next(Next::JobEnded { identity, reason }));
                 }
-                Some(Taken::AtLimit) => return Ok(Next::AtLimit),
+                Some(Taken::AtLimit) => return Ok(Waited::Next(Next::AtLimit)),
                 None => {}
             }
             if let Some(end) = end {
-                return Ok(Next::Ended(end));
+                return Ok(Waited::Next(Next::Ended(end)));
             }
             if let Some(words) = self.consumer.producer()
                 && words.edges != self.seen_edges
@@ -955,25 +1007,29 @@ impl FrameStream {
                     self.told_stalled = true;
                     // From the words just read, not read again: the producer may be back by now,
                     // and the stall reported is the one these words show, with its start.
-                    return Ok(Next::Stalled(producer_state(words.state, words.since_ns)));
+                    return Ok(Waited::Next(Next::Stalled(producer_state(
+                        words.state,
+                        words.since_ns,
+                    ))));
                 }
                 // A stall that began and ended unseen: nothing to say.
                 self.told_stalled = false;
             }
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
-                return Ok(Next::TimedOut);
+                return Ok(Waited::Next(Next::TimedOut));
             }
-            self.sleep_for_frame(left)?;
+            self.sleep_for_frame(left, starts)?;
         }
     }
 
-    /// Sleeps on the doorbell for at most `timeout`, unless a frame is already there. The doorbell
-    /// is armed first and the ring is looked at once more, so a frame published before the sleep
-    /// is not slept through. The doorbell is disarmed on every way out.
-    fn sleep_for_frame(&mut self, timeout: Duration) -> Result<(), Error> {
+    /// Sleeps on the doorbell for at most `timeout`, unless a frame (or, with `starts`, a frame
+    /// start) is already there. The doorbell is armed first and the ring is looked at once more,
+    /// so a frame or start published before the sleep is not slept through. The doorbell is
+    /// disarmed on every way out.
+    fn sleep_for_frame(&mut self, timeout: Duration, starts: bool) -> Result<(), Error> {
         self.consumer.doorbell().arm();
-        if self.frame_waiting() {
+        if self.frame_waiting() || (starts && self.start_waiting()) {
             self.consumer.doorbell().disarm();
             return Ok(());
         }
@@ -983,6 +1039,17 @@ impl FrameStream {
         self.consumer.doorbell().disarm();
         woke.map(|_| ())
             .map_err(|error| Error::StreamWait(error.kind()))
+    }
+
+    /// Whether the frame-starts field has a record the reader has not looked at yet (one
+    /// [`next_start`](Self::next_start) may still pass over: it is then read, and not waited on
+    /// again).
+    fn start_waiting(&self) -> bool {
+        self.starts
+            && self
+                .consumer
+                .starts()
+                .is_some_and(lemnos_wire::ring::StartReader::pending)
     }
 
     /// Whether the ring has an entry the reader has not looked at yet, or the stream has ended.

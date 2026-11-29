@@ -43,7 +43,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use lemnos_client::{
-    Client, FrameStart, FrameStream, HeldFrame, Next, ProducerState, Stall, StartState,
+    Client, FrameStart, FrameStream, HeldFrame, Next, ProducerState, Stall, StartState, Waited,
 };
 use lemnos_contract_camera_receiver::{CameraReceiver, LinkConfig, MAX_STREAM_NAME, Packing};
 use lemnos_daemon_ready::Ready;
@@ -626,6 +626,61 @@ fn run(lemnosd: &Path, receiver: &str, heap: &str, report: &mut Report) -> Resul
             ),
         );
         matched += u32::from(same);
+        if let Some(frame) = frame {
+            step("release a frame", progress.release(frame))?;
+        }
+    }
+    // A reader already blocked waiting is woken by a frame start alone, and given it before
+    // its frame (next_or_start): the start is fired from another thread once the wait began.
+    {
+        let late = step(
+            "open the fake receiver",
+            OpenOptions::new().read(true).write(true).open(TEST_NODE),
+        )?;
+        let firer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            fire(late.as_fd(), FS)
+        });
+        let timeout = Duration::from_secs(2);
+        let asked = Instant::now();
+        let waited = step(
+            "wait for a start or a frame",
+            progress.next_or_start(timeout),
+        )?;
+        let took = asked.elapsed();
+        step(
+            "fire a frame start from another thread",
+            firer.join().map_err(|_| "the fire thread panicked")?,
+        )?;
+        let start = match waited {
+            Waited::Started(start) if start.state == StartState::Started && took < timeout => {
+                Some(start)
+            }
+            other => {
+                report.check(
+                    false,
+                    format_args!(
+                        "a blocked wait returns the frame start ({other:?} after {took:?})"
+                    ),
+                );
+                None
+            }
+        };
+        step("fire a frame end", fire(node.as_fd(), FE_ACK))?;
+        let frame = match step("wait for the frame", progress.next_or_start(timeout))? {
+            Waited::Next(Next::Frame(frame)) => Some(frame),
+            _ => None,
+        };
+        let same = matches!((&start, &frame), (Some(s), Some(f))
+            if s.buffer == f.buffer() && s.sequence == f.sequence());
+        report.check(
+            same,
+            format_args!(
+                "a reader blocked in next_or_start was woken by the frame start alone ({took:?}), \
+                 then given its frame (start {start:?}, frame {:?})",
+                frame.as_ref().map(|f| (f.buffer(), f.sequence()))
+            ),
+        );
         if let Some(frame) = frame {
             step("release a frame", progress.release(frame))?;
         }
