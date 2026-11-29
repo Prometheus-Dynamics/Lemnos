@@ -6,9 +6,9 @@
 #
 #   build-uboot.sh <directory> <version>
 #
-# <version> is one of the releases pinned below. The release tag's source archive is fetched from the U-Boot
-# project's GitLab (source.denx.de, the tag v<version>; it redirects to git.u-boot-project.org) into <directory>
-# (once; a cached copy is checked again), checked against the sha256 pinned here, and extracted. Leaves the
+# <version> is one of the releases pinned below. The release tag's source archive, from the U-Boot project's
+# GitLab (source.denx.de, the tag v<version>; it redirects to git.u-boot-project.org), is put into <directory> by
+# scripts/pin-fetch.sh (once: a cache, or that host as the last source; a cached copy is checked again), checked against the sha256 pinned here, and extracted. Leaves the
 # bootloader at <directory>/u-boot-<version>/u-boot.bin, the device tree at <directory>/u-boot-<version>/rpi3-test.dtb, and
 # the host mkimage at <directory>/u-boot-<version>/tools/mkimage.
 #
@@ -27,10 +27,7 @@ cross="${CROSS_COMPILE:-aarch64-linux-gnu-}"
 mkdir -p "$out"
 out="$(cd "$out" && pwd)"
 tarball="$out/u-boot-v$version.tar.bz2"
-if [[ ! -f "$tarball" ]]; then
-  curl -fsSL --retry 3 -o "$tarball.part" "https://source.denx.de/u-boot/u-boot/-/archive/v$version/u-boot-v$version.tar.bz2"
-  mv "$tarball.part" "$tarball"
-fi
+"$(dirname "${BASH_SOURCE[0]}")/../../scripts/pin-fetch.sh" "$tarball"
 echo "${sha256[$version]}  $tarball" | sha256sum -c - >&2
 
 src="$out/u-boot-$version"
