@@ -33,6 +33,43 @@ struct Pongs {
     seen: Mutex<Vec<u64>>,
 }
 
+/// When bytes last crossed the link each way, in milliseconds since the session's start (0: not
+/// yet): said with a loss, so it tells whether the whole link went quiet or only the node did.
+struct Traffic {
+    start: Instant,
+    last_in_ms: std::sync::atomic::AtomicU64,
+    last_out_ms: std::sync::atomic::AtomicU64,
+}
+
+impl Traffic {
+    fn now_ms(&self) -> u64 {
+        u64::try_from(self.start.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    /// How long ago, in milliseconds, a last-crossed time was, or `None` when nothing crossed.
+    fn ago(&self, at: &std::sync::atomic::AtomicU64) -> Option<u64> {
+        match at.load(std::sync::atomic::Ordering::Relaxed) {
+            0 => None,
+            at => Some(self.now_ms().saturating_sub(at)),
+        }
+    }
+}
+
+/// The controller's state as the kernel shows it: each UDC's `state`, for a loss's line.
+fn udc_states() -> String {
+    let Ok(dir) = std::fs::read_dir("/sys/class/udc") else {
+        return "no /sys/class/udc".to_string();
+    };
+    let mut said = Vec::new();
+    for entry in dir.flatten() {
+        let state = std::fs::read_to_string(entry.path().join("state"))
+            .map(|s| s.trim().to_string())
+            .unwrap_or_else(|error| format!("<{error}>"));
+        said.push(format!("{}={state}", entry.file_name().to_string_lossy()));
+    }
+    said.join(" ")
+}
+
 /// The host side. `true` when the session came up and every round trip came back.
 /// `hello_after` is the time between claiming the link's interface and sending the first HELLO: the
 /// test-only knob for the order of the host's hello and the bridge's re-offer after a bounce.
@@ -71,10 +108,16 @@ pub fn run(rounds: u64, hello_after: Duration, pace: Duration) -> bool {
         }
     };
     let pongs = Arc::new(Pongs::default());
+    let traffic = Arc::new(Traffic {
+        start: Instant::now(),
+        last_in_ms: std::sync::atomic::AtomicU64::new(0),
+        last_out_ms: std::sync::atomic::AtomicU64::new(0),
+    });
     // The device to the session, through the tap.
     {
         let usb = Arc::clone(&usb);
         let pongs = Arc::clone(&pongs);
+        let traffic = Arc::clone(&traffic);
         let mut to_session = match shim.try_clone() {
             Ok(stream) => stream,
             Err(error) => {
@@ -86,6 +129,10 @@ pub fn run(rounds: u64, hello_after: Duration, pace: Duration) -> bool {
             let mut tap = Tap::new();
             let mut buffer = vec![0u8; TRANSFER];
             while let Ok(len) = usb.bulk_in(EP_IN, &mut buffer, 0) {
+                traffic.last_in_ms.store(
+                    traffic.now_ms().max(1),
+                    std::sync::atomic::Ordering::Relaxed,
+                );
                 tap.watch(&buffer[..len], &pongs);
                 if std::io::Write::write_all(&mut to_session, &buffer[..len]).is_err() {
                     break;
@@ -96,6 +143,7 @@ pub fn run(rounds: u64, hello_after: Duration, pace: Duration) -> bool {
     // The session to the device.
     {
         let usb = Arc::clone(&usb);
+        let traffic = Arc::clone(&traffic);
         let mut from_session = shim;
         std::thread::spawn(move || {
             let mut buffer = vec![0u8; TRANSFER];
@@ -103,6 +151,10 @@ pub fn run(rounds: u64, hello_after: Duration, pace: Duration) -> bool {
                 if len == 0 || usb.bulk_out(EP_OUT, &buffer[..len], 30_000).is_err() {
                     break;
                 }
+                traffic.last_out_ms.store(
+                    traffic.now_ms().max(1),
+                    std::sync::atomic::Ordering::Relaxed,
+                );
             }
         });
     }
@@ -133,12 +185,21 @@ pub fn run(rounds: u64, hello_after: Duration, pace: Duration) -> bool {
     // a loss tells whether the node went silent or the link refused a write.
     let mut last_pong = Instant::now();
     let mut last_ping = Instant::now();
-    let at_loss = |last_pong: Instant, last_ping: Instant| {
+    // Each round's ping-to-pong time in milliseconds, the last few said with a loss.
+    let mut took_ms: Vec<u128> = Vec::new();
+    let at_loss = |last_pong: Instant, last_ping: Instant, took_ms: &[u128]| {
         say!(
             "     host: at the loss: the last pong came {} ms before, the last ping went {} ms before, heartbeat {:?}",
             last_pong.elapsed().as_millis(),
             last_ping.elapsed().as_millis(),
             welcomed.heartbeat
+        );
+        say!(
+            "     host: at the loss: bytes last came in {:?} ms before and went out {:?} ms before; the last rounds took {:?} ms; UDC {}",
+            traffic.ago(&traffic.last_in_ms),
+            traffic.ago(&traffic.last_out_ms),
+            &took_ms[took_ms.len().saturating_sub(8)..],
+            udc_states()
         );
     };
     for round in 0..rounds {
@@ -149,7 +210,7 @@ pub fn run(rounds: u64, hello_after: Duration, pace: Duration) -> bool {
         let now_ms = BASE + round;
         if let Err(error) = session.send(&Ping { now_ms }) {
             say!("FAIL host: ping {round} not sent: {error:?}");
-            at_loss(last_pong, last_ping);
+            at_loss(last_pong, last_ping, &took_ms);
             return false;
         }
         last_ping = Instant::now();
@@ -158,7 +219,7 @@ pub fn run(rounds: u64, hello_after: Duration, pace: Duration) -> bool {
             // The session reads the link too: it answers the node's pings and keeps the heartbeat.
             if let Err(error) = session.next(Duration::from_millis(10)) {
                 say!("FAIL host: the session failed at round {round}: {error:?}");
-                at_loss(last_pong, last_ping);
+                at_loss(last_pong, last_ping, &took_ms);
                 return false;
             }
             if pongs
@@ -168,21 +229,25 @@ pub fn run(rounds: u64, hello_after: Duration, pace: Duration) -> bool {
                 .contains(&now_ms)
             {
                 last_pong = Instant::now();
+                took_ms.push(last_pong.duration_since(last_ping).as_millis());
                 break;
             }
             if Instant::now() >= until {
                 say!("FAIL host: no pong for ping {round}");
-                at_loss(last_pong, last_ping);
+                at_loss(last_pong, last_ping, &took_ms);
                 return false;
             }
         }
         if !pace.is_zero() {
-            say!("     {ROUND}{round}");
+            say!(
+                "     {ROUND}{round} (pong after {} ms)",
+                took_ms.last().copied().unwrap_or_default()
+            );
             let next = Instant::now() + pace;
             while Instant::now() < next {
                 if let Err(error) = session.next(Duration::from_millis(10)) {
                     say!("FAIL host: the session failed after round {round}: {error:?}");
-                    at_loss(last_pong, last_ping);
+                    at_loss(last_pong, last_ping, &took_ms);
                     return false;
                 }
             }

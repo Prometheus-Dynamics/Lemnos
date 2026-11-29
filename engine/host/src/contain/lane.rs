@@ -323,7 +323,9 @@ impl Lane {
         // How much later than `asked` the caller got to look: time it was not let run.
         let late = now.saturating_duration_since(asked);
         let Some((count, on)) = chain(&self.shared) else {
-            if held(&self.shared.counts).is_some() {
+            // A lane given up has no thread to read once its call returns: that is no news of
+            // the kernel's counts.
+            if held(&self.shared.counts).is_some() && !self.shared.lock().stop {
                 say_unreadable();
             }
             return Past::Hung;
@@ -367,8 +369,13 @@ impl Lane {
         let mut state = shared.lock();
 
         // Queued behind other work: the lane's thread waiting for a CPU does not use this deadline
-        // up either. Past it, by the same rule, this work never starts.
+        // up either. Past it, by the same rule, this work never starts. A lane given up (its call
+        // judged hung) never serves again: queued work is refused at once, and never judged by
+        // that lane's thread, which ends when its call returns.
         while state.busy {
+            if state.stop {
+                return Err(LaneError::Busy);
+            }
             let now = Instant::now();
             let mut left = until.saturating_duration_since(now);
             if left.is_zero() {
@@ -421,8 +428,10 @@ impl Lane {
                         left = until.saturating_duration_since(Instant::now());
                     }
                     Past::Hung => {
-                        // Whatever the driver is doing, this lane never serves again.
+                        // Whatever the driver is doing, this lane never serves again, and the
+                        // work queued behind it is told so now.
                         state.stop = true;
+                        shared.changed.notify_all();
                         return Err(LaneError::Deadline);
                     }
                 }
@@ -787,6 +796,50 @@ mod tests {
         assert!(
             took < DEADLINE + DEADLINE / SAMPLE_DIVISOR + Duration::from_millis(400),
             "refused only after {took:?}"
+        );
+    }
+
+    /// A call queued behind a call judged hung is refused when the lane is given up, not at its own
+    /// deadline: the lane never serves again. With the real counts, the queued call is not judged
+    /// by reading the given-up lane's thread, which has exited once its call returned (train 31's
+    /// "can't be read" line came from such a read).
+    #[test]
+    fn a_call_queued_on_a_lane_given_up_is_refused_when_the_lane_is_given_up() {
+        let lane = Arc::new(Lane::spawn("lane-test".into(), 256 * 1024).unwrap());
+        let (release, gate) = mpsc::channel::<()>();
+        let stuck = {
+            let lane = Arc::clone(&lane);
+            thread::spawn(move || {
+                let work = Work::Once(Box::new(move |_: &[u8], _: &mut [u8]| {
+                    let _ = gate.recv();
+                    Ok(0)
+                }));
+                lane.run(&[], &mut [], DEADLINE, work)
+            })
+        };
+        while !lane.shared.lock().busy {
+            thread::yield_now();
+        }
+        let queued_deadline = Duration::from_secs(3);
+        let queued = {
+            let lane = Arc::clone(&lane);
+            thread::spawn(move || {
+                let quick = Work::Once(Box::new(|_: &[u8], _: &mut [u8]| Ok(7)));
+                let got = lane.run(&[], &mut [], queued_deadline, quick);
+                (got, Instant::now())
+            })
+        };
+        let hung = stuck.join().unwrap();
+        let given_up = Instant::now();
+        assert_eq!(hung.err(), Some(LaneError::Deadline));
+        // The stuck call returns and the lane's thread ends.
+        release.send(()).unwrap();
+        let (got, at) = queued.join().unwrap();
+        assert_eq!(got.err(), Some(LaneError::Busy));
+        let after = at.saturating_duration_since(given_up);
+        assert!(
+            after < queued_deadline / 2,
+            "the queued call was refused {after:?} after the lane was given up, not at once"
         );
     }
 
