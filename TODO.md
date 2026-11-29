@@ -131,6 +131,13 @@ one thing it needs is named), **parked** (in `PARKED.md`).
 - [ ] USB VBUS physical check (blocked: the user's hands; optional, since `off` now cuts the port).
 - [ ] `EEPROM-COMPARE` (blocked: the coordinator's approval; a candidate, not approved).
 
+## Later
+
+- `LAND-LANES`: the lander runs the whole gate for a train of docs and comments (ltrain 35: 237 s). Select
+  lanes by the files a train touches.
+- `CTL-DATA-PARTITION-SLOW`: the `lemnos-ctl` `data_partition` test binary takes about 143 s alone, over the
+  one-minute rule.
+
 ## Dropped
 
 - `G22`, `G23` (dropped from the board #2 completion scope, 2026-11-28): their scope note, `notes/G22-23-scope.md`, was never
