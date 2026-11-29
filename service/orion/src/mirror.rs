@@ -538,7 +538,7 @@ mod tests {
                 .map(|name| ItemSpec {
                     name: (*name).to_owned(),
                     unit: String::new(),
-                    plain: Plain::Number,
+                    plain: Plain::Number { float: true },
                 })
                 .collect(),
             unpublished: Vec::new(),

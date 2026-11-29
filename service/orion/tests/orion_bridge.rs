@@ -2774,3 +2774,100 @@ fn a_silent_caller_with_a_run_in_flight_keeps_its_run_and_hold_and_one_without_i
     drop(busy);
     drop(idle);
 }
+
+/// The imu's values topic, read by a held subscriber: `live` (the last field, after x, y, z) and x.
+/// `live` is `None` before the topic has a sample.
+fn imu_live(held: &mut Subscriber) -> (Option<bool>, Option<f64>) {
+    let live = latest(held, 3).map(|bytes| bytes.first() == Some(&1));
+    let x = latest(held, 0).and_then(|bytes| float(&bytes));
+    (live, x)
+}
+
+/// LIVE: a held subscriber to a device's values reads `live` false and every number at its
+/// placeholder (NaN) once lemnosd stops and the device is removed, never the last real value (1.5).
+/// Fails before the change: no `live` field, and the last value stayed live.
+#[test]
+fn a_held_values_topic_reads_not_live_and_placeholders_when_the_device_goes() {
+    let dir = dir("live-gone");
+    let lemnosd = lemnos_socket_dir::socket(&dir, "lemnosd.sock").unwrap();
+    let board = Board::start_for_node(&dir);
+    let _logic = Logic::start(&dir);
+    let service = start_lemnosd(&lemnosd);
+    let _bridge = start_bridge(&lemnosd, board.socket(), None);
+    let dashboard = dashboard(board.socket());
+    let mut held = dashboard.subscribe("lemnos.imu.values").expect("subscribe");
+    wait_for("the imu live at its real value", || {
+        let _ = held.wait(Duration::from_millis(50));
+        (imu_live(&mut held) == (Some(true), Some(1.5))).then_some(())
+    });
+
+    drop(service);
+    wait_for("the imu not live, its values placeholders", || {
+        let (live, x) = imu_live(&mut held);
+        (live == Some(false) && x.is_some_and(f64::is_nan)).then_some(())
+    });
+    let (live, x) = imu_live(&mut held);
+    assert_eq!((live, x.map(f64::is_nan)), (Some(false), Some(true)));
+}
+
+/// LIVE: a bridge that stops says every value at its placeholder and `live` false, to a held
+/// subscriber. Fails before the change: the stopped bridge's last values stayed.
+#[test]
+fn a_held_values_topic_reads_not_live_and_placeholders_when_the_bridge_stops() {
+    let dir = dir("live-stop");
+    let lemnosd = lemnos_socket_dir::socket(&dir, "lemnosd.sock").unwrap();
+    let board = Board::start_for_node(&dir);
+    let _logic = Logic::start(&dir);
+    let _service = start_lemnosd(&lemnosd);
+    let bridge = start_bridge(&lemnosd, board.socket(), None);
+    let dashboard = dashboard(board.socket());
+    let mut held = dashboard.subscribe("lemnos.imu.values").expect("subscribe");
+    wait_for("the imu live at its real value", || {
+        let _ = held.wait(Duration::from_millis(50));
+        (imu_live(&mut held) == (Some(true), Some(1.5))).then_some(())
+    });
+
+    drop(bridge);
+    wait_for("the stopped bridge's values not live, placeholders", || {
+        let _ = held.wait(Duration::from_millis(50));
+        let (live, x) = imu_live(&mut held);
+        (live == Some(false) && x.is_some_and(f64::is_nan)).then_some(())
+    });
+}
+
+/// LIVE: after a bridge restart the values topic stays not live until the new bridge has a real
+/// reading: no real value reads live while lemnosd is down, and the first live reading is a real
+/// one. Fails before the change: no `live` field.
+#[test]
+fn after_a_bridge_restart_live_stays_false_until_the_first_real_read() {
+    let dir = dir("live-restart");
+    let lemnosd = lemnos_socket_dir::socket(&dir, "lemnosd.sock").unwrap();
+    let board = Board::start_for_node(&dir);
+    let _logic = Logic::start(&dir);
+    let service = start_lemnosd(&lemnosd);
+    let first = start_bridge(&lemnosd, board.socket(), None);
+    let dashboard = dashboard(board.socket());
+    let mut held = dashboard.subscribe("lemnos.imu.values").expect("subscribe");
+    wait_for("the imu live", || {
+        let _ = held.wait(Duration::from_millis(50));
+        (imu_live(&mut held) == (Some(true), Some(1.5))).then_some(())
+    });
+    drop(first);
+    drop(service);
+    let _second = start_bridge(&lemnosd, board.socket(), None);
+    // No lemnosd: the new bridge reads nothing, so nothing is live.
+    for _ in 0..10 {
+        let _ = held.wait(Duration::from_millis(50));
+        let (live, x) = imu_live(&mut held);
+        assert_ne!(live, Some(true), "live without a real read");
+        assert!(
+            x.is_none_or(f64::is_nan),
+            "a last real value {x:?} while not live"
+        );
+    }
+    let _service = start_lemnosd(&lemnosd);
+    wait_for("live again from a real read", || {
+        let _ = held.wait(Duration::from_millis(50));
+        (imu_live(&mut held) == (Some(true), Some(1.5))).then_some(())
+    });
+}
