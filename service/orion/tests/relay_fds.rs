@@ -12,11 +12,28 @@ use std::time::{Duration, Instant};
 
 const WAIT: Duration = Duration::from_secs(60);
 
-fn dir(test: &str) -> std::path::PathBuf {
+/// The test's scratch directory under TMPDIR, removed when the test ends, passed or panicked. Declared
+/// first in the test, so it is dropped last, after the relay and the sockets in it.
+struct Scratch(std::path::PathBuf);
+
+impl std::ops::Deref for Scratch {
+    type Target = std::path::Path;
+    fn deref(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn dir(test: &str) -> Scratch {
     let dir = std::env::temp_dir().join(format!("lemnos-relay-fds-{test}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("scratch");
-    dir
+    Scratch(dir)
 }
 
 #[test]
