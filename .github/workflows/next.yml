@@ -12,9 +12,11 @@ on:
       - next
   workflow_dispatch:
 
+# Every commit landed on next gets its own conclusion: a push to next has a group of its own (its SHA) and
+# is never cancelled. Pull requests and other refs keep one run per ref, the newest.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.ref == 'refs/heads/next' && github.sha || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/next' }}
 
 # scripts/gate.sh runs in parts: the checks, and four shards of the workspace tests. The gate job at
 # the end is the one check to require: it passes only when every part passed.
