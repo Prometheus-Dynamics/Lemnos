@@ -194,6 +194,21 @@ part() { # <name> <key> <command...>: runs it unless already green for its key; 
 # the QEMU guests (2 vCPUs each) ran on the same cores: since the gate went parallel (2026-11-18),
 # guest checks with waits in guest time failed here and there with no kernel change in the stack
 # (irq, pisp_fe, pisp_be, gadget). Gate 6-23, modules harness 24-27, modules-off 28-31.
+# Quiet watch (2026-11-29, ltrain 40): land.sh refuses to start while heavy work runs, but a worker unit can
+# start mid-gate. Every 10 s, an active unit with a LAND_QUIET_UNITS prefix (default w-) or a QEMU guest outside
+# this train is written to quiet.log with its time, once per name; the verdict prints them, so a red is judged
+# at once. It stops nothing.
+( q() { systemctl --user list-units --no-legend --plain --state=active --type=service 2>/dev/null |
+    awk -v pfx="${LAND_QUIET_UNITS:-w-}" 'BEGIN{n=split(pfx,p," ")} {for(i=1;i<=n;i++) if(index($1,p[i])==1) print $1}'
+    for pid in $(ps -C qemu-system-x86_64,qemu-system-aarch64 -o pid= 2>/dev/null); do
+      u=$(grep -o '[^/]*\.service' "/proc/$pid/cgroup" 2>/dev/null | tail -1)
+      case "$u" in "$LAND_UNIT_PREFIX"*) ;; *) echo "qemu-pid-$pid(${u:-no-unit})";; esac; done; }
+  : > "$L/quiet.log"
+  while [ ! -e "$L/quiet.stop" ]; do
+    for x in $(q); do grep -q -- " $x\$" "$L/quiet.log" || echo "$(date +%T) $x" >> "$L/quiet.log"; done
+    sleep 10
+  done ) &
+quiet_pid=$!
 # The notes checks: what reads the notes, run every train (seconds).
 ( { scripts/check-boundaries.sh && python3 scripts/check-docs.py --list >/dev/null; } > "$L/notes.log" 2>&1; echo $? > "$L/notes.rc" ) &
 ( part gate "$gate_key" gate_attempts "$L" bash -c 'CARGO_HOME=$6 GATE_LANE_HOMES=$7 CARGO_TARGET_DIR=$0/target CARGO_BUILD_JOBS=$3 BUSYBOX_DIR=$1 taskset -c $4 /usr/bin/time -o "$2/gate.time" -f "%e %U %S" timeout -k 30 $5 ./scripts/gate.sh; r=$?; [ $r = 124 -o $r = 137 ] && echo "lander: gate exceeded its bound of $5 s (killed)"; exit $r' "$W" "$LAND_BUSYBOX_DIR" "$L" "$LAND_JOBS_GATE" "$LAND_CPUS_GATE" "$GATE_BACKSTOP_S" "$LAND_CARGO_HOME" "$lane_homes" ) &
@@ -240,7 +255,9 @@ ccomp_part() { ln -sf consumer-compile.log "$L/ccomp.log"; "$CCS" "$base" "$head
 CCS=$(cd "$(dirname "$0")" && pwd)/consumer-compile.sh
 # Keyed by the code key and the base: what it compares is base against head.
 ( part ccomp "$code_key-$base" ccomp_part ) &
-wait
+for j in $(jobs -p); do [ "$j" = "$quiet_pid" ] || wait "$j"; done
+touch "$L/quiet.stop"; wait "$quiet_pid" 2>/dev/null
+if [ -s "$L/quiet.log" ]; then echo "quiet: heavy work ran during this train:"; sed 's/^/  /' "$L/quiet.log"; else echo "quiet: nothing heavy ran during this train"; fi
 # Each train has its own TMPDIR (2026-11-18: leaked test dirs filled the shared one to 9.8 GB and an
 # install test failed for space). Record what the tests left behind, then remove it.
 echo "tmp left: $(find "$TMPDIR" -mindepth 1 -maxdepth 1 | wc -l) entries, $(du -sh "$TMPDIR" 2>/dev/null | cut -f1)"; find "$TMPDIR" -mindepth 1 -maxdepth 1 -printf '  left: %f %s\n' 2>/dev/null | head -10; rm -rf -- "$TMPDIR"
