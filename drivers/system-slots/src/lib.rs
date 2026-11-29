@@ -58,8 +58,8 @@
 //! - `boots_keep`: how many boots the boot history keeps (`lemnos/boots`), 16 by default.
 //! - `crash_log`: the pstore mount (`/sys/fs/pstore`) a board declares a crash-log region in. Unset,
 //!   there is no crash log. Set, the previous boot's record is stored in the boot history's crash
-//!   index and pstore is cleared (see [`crash`], `docs/slots.md`, "The crash log"). `crash_bytes`
-//!   bounds the stored tail (8192 by default, at most 65536).
+//!   index, and the next start's root phase clears pstore of it (see [`crash`], `docs/slots.md`,
+//!   "The crash log"). `crash_bytes` bounds the stored tail (8192 by default, at most 65536).
 //! - `reset_reason`: a file holding the board's reset reason, read at each boot for the history;
 //!   unset, the first watchdog's `bootstatus` is read.
 //!   The `system-reboot` driver's `data` (`/data` by default) is where it leaves the request
@@ -378,9 +378,30 @@ fn boot_node_of(cfg: &Config<'_>) -> core::result::Result<PathBuf, String> {
 /// read only, and the environment's own partition (the GPT form) or named device is handed over, read-write
 /// unless the boot partition holds the FAT environment ([`uboot::root_phase`]). Raw NAND's volumes come and
 /// go and are not handed over: under the daemon's own user their writes fail, by name, in health. Returns one
-/// line for the daemon's log.
+/// line for the daemon's log. A declared crash log (`crash_log`) is read here too, as root: its records are
+/// listed and the one the log keeps is opened, and pstore is cleared of the records the index holds
+/// ([`crash::hold`]). The record step after the drop stores what was held.
 #[must_use]
 pub fn root_phase(cfg: &Config<'_>) -> String {
+    let record = record_root_phase(cfg);
+    match cfg
+        .str("crash_log")
+        .filter(|dir| Path::new(dir).is_absolute())
+    {
+        Some(dir) => {
+            let mounted = crash::is_mounted(Path::new(dir));
+            let (layout, _) = layout_of(cfg);
+            format!(
+                "{record}; crash log: {}",
+                crash::hold(Path::new(dir), &layout, mounted)
+            )
+        }
+        None => record,
+    }
+}
+
+/// The record's part of [`root_phase`]: the boot partition, the environment, the firmware mailbox.
+fn record_root_phase(cfg: &Config<'_>) -> String {
     use lemnos_slot_store::boot_raw::{Prepared, prepare};
     match cfg.str("record").unwrap_or("tryboot") {
         "tryboot" => {
