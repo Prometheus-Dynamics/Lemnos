@@ -303,7 +303,13 @@ if [[ "$mode" == split ]]; then
 fi
 pids=()
 for i in "${!words[@]}"; do
-  boot "${words[$i]}" >"$work/console-$i.log" 2>&1 </dev/null &
+  # The console goes through a pipe, never straight into a file. QEMU writes the guest's serial
+  # output from the vCPU, holding its big lock: a write into a file on a busy disk waits there,
+  # and the whole guest stands still with it (the orion-link stanza's host session Lost after
+  # 15 s of silence while nothing in the guest was stuck; STUCK-CALL-LINK-LOST). A pipe that is full
+  # makes QEMU hold the byte and try again, and the guest runs on; only its console writers wait.
+  # In a subshell so its pid is waited for below, and pipefail (above) makes QEMU's status its own.
+  (boot "${words[$i]}" 2>&1 </dev/null | cat >"$work/console-$i.log") &
   pids+=($!)
 done
 failed=0
