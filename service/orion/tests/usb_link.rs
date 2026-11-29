@@ -29,9 +29,12 @@ use orion_keys::{Keys, KeysConfig, SharedKeys};
 use orion_link_serial::StreamCarrier;
 use orion_link_usb::UsbLinks;
 use orion_msg_session::{Hello, Ping, Pong};
-use orion_server::{Comm as CommCore, Limits, Roles, Security};
+use orion_server::{
+    Checked, Comm as CommCore, Cx, Error as CommError, Incoming, Limits, Policy, Roles, Security,
+    Service as CommService, SessionId, Sessions, What,
+};
 use orion_unix::UnixCarrier;
-use orion_wire::{Body, Decode, StreamDecoder, encode_body, encode_frame, kind};
+use orion_wire::{Body, Decode, FrameView, StreamDecoder, encode_body, encode_frame, kind};
 
 const WAIT: Duration = Duration::from_secs(20);
 
@@ -67,7 +70,45 @@ struct CommThread {
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
+/// Says each time the comm core finds a local session quiet past its idle time: the milliseconds it
+/// was quiet for. A session that is pumped is never quiet, so nothing is sent.
+struct QuietProbe(mpsc::Sender<u64>);
+
+impl CommService for QuietProbe {
+    fn kinds(&self) -> &'static [u8] {
+        &[]
+    }
+
+    fn asks<'a>(&self, _frame: &FrameView<'a>) -> Result<(What<'a>, Policy), CommError> {
+        Err(CommError::Internal)
+    }
+
+    fn handle(
+        &mut self,
+        _request: Checked<Incoming<'_>>,
+        _cx: &mut Cx<'_>,
+    ) -> Result<(), CommError> {
+        Err(CommError::Internal)
+    }
+
+    fn quiet(&mut self, _session: SessionId, quiet_ms: u64, _sessions: &mut Sessions) {
+        if quiet_ms > 0 {
+            let _ = self.0.send(quiet_ms);
+        }
+    }
+}
+
 fn start_comm(socket: &Path, links: &[&str]) -> CommThread {
+    start_comm_with(socket, links, Limits::default(), mpsc::channel().0)
+}
+
+/// As [`start_comm`], with the comm core's `limits` and its quiet sessions told to `quiet`.
+fn start_comm_with(
+    socket: &Path,
+    links: &[&str],
+    limits: Limits,
+    quiet: mpsc::Sender<u64>,
+) -> CommThread {
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let (ready, started) = mpsc::channel();
     let (path, names): (PathBuf, Vec<String>) = (
@@ -84,12 +125,8 @@ fn start_comm(socket: &Path, links: &[&str]) -> CommThread {
             let keys = SharedKeys::new(
                 Keys::open(KeysConfig::in_memory("lab"), Security::Off).expect("keys"),
             );
-            let comm = CommCore::new(
-                node,
-                Security::Off,
-                Some(Rc::new(keys.clone())),
-                Limits::default(),
-            );
+            let comm = CommCore::new(node, Security::Off, Some(Rc::new(keys.clone())), limits);
+            comm.add_service(QuietProbe(quiet));
             comm.add_service(HelloService::new(
                 "board".parse().expect("name"),
                 keys.clone(),
@@ -390,6 +427,45 @@ fn a_hold_ends_when_the_device_is_switched_off_and_the_pair_is_offered_again() {
     assert!(
         again.try_recv().is_err(),
         "the pair is offered again, and the second hold stands"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A held link's comm session is pumped while the hold waits: with the comm core's idle time short,
+/// nothing is ever quiet past it. Before the pump the session was quiet from the offer on, so the
+/// comm core found it past its idle time and said so. The bounds are the comm core's own: a 400 ms
+/// heartbeat gives a 1200 ms idle time (three heartbeats), and the bridge pings every 200 ms, so a
+/// session is quiet only if the bridge's thread stops for over a second. The watch is
+/// 2.5 s long, twice the idle time, so the failure shows before the end of it.
+#[test]
+fn a_held_links_comm_session_is_pumped_while_the_hold_waits() {
+    let dir = dir("pumped-while-held");
+    let (out_device, _out_host) = UnixStream::pair().expect("pair");
+    let (in_device, _in_host) = UnixStream::pair().expect("pair");
+    let function =
+        MockUsbFunction::with_endpoint_files(OwnedFd::from(out_device), OwnedFd::from(in_device));
+    let lemnosd = lemnos_socket_dir::socket(&dir, "lemnosd.sock").unwrap();
+    let _service = start_lemnosd(&lemnosd, &function);
+    keep_configured(&function);
+    let orion = lemnos_socket_dir::socket(&dir, "orion.sock").unwrap();
+    let (quiet, quiet_seen) = mpsc::channel();
+    let limits = Limits {
+        heartbeat_ms: 400,
+        idle_ms: 0,
+        ..Limits::default()
+    };
+    let _comm = start_comm_with(&orion, &["usb0"], limits, quiet);
+    let config = bridge_config(&lemnosd, &orion);
+    let hold = spawn_hold(config, "usb0");
+
+    // The hold has offered the pair and waits on it: an offer that failed would have ended the hold.
+    assert!(
+        hold.recv_timeout(Duration::from_millis(2500)).is_err(),
+        "the hold ended before the controller let go: the offer did not stand"
+    );
+    assert!(
+        quiet_seen.try_recv().is_err(),
+        "the comm core found the held link's session quiet past its idle time"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
