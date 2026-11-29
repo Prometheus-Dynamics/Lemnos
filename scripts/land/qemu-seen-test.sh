@@ -12,15 +12,32 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/qemu-seen.sh" || exit 2
 t=$(mktemp -d) || exit 2
 mkdir -p "$t/outside" "$t/other"
-cp /bin/sleep "$t/qemu-seen-fake" || exit 2
-(cd "$t/outside" && exec "$t/qemu-seen-fake" 60) & a=$!
-(cd "$t/other" && exec "$t/qemu-seen-fake" 60) & b=$!
+# The fakes name themselves with prctl(PR_SET_NAME) (15), so their comm is qemu-seen-fake whatever the
+# host's coreutils is. (2026-11-29, CI on 871e26cf: the runner's coreutils is a multi-call binary that
+# dispatches on its name, so a qemu-named copy of sleep printed "coreutils: unknown program
+# 'qemu-seen-fake'" and never ran.) python3 is what the gate's other self-tests already run on.
+fake='import ctypes, time
+if ctypes.CDLL(None, use_errno=True).prctl(15, b"qemu-seen-fake", 0, 0, 0) != 0:
+    raise SystemExit("prctl(PR_SET_NAME) failed")
+time.sleep(60)'
+(cd "$t/outside" && exec python3 -I -c "$fake") & a=$!
+(cd "$t/other" && exec python3 -I -c "$fake") & b=$!
 fail=0
-# Wait until both have exec'd (comm is the file name), at most 50 tries.
-for _ in $(seq 50); do
-  [ "$(cat /proc/$a/comm 2>/dev/null)" = qemu-seen-fake ] && [ "$(cat /proc/$b/comm 2>/dev/null)" = qemu-seen-fake ] && break
-  read -r -t 0.1 _ < <(:) || true
-done
+# Wait until both have exec'd and named themselves: 0.1 s steps, at most 10 s, in python3 so the wait does
+# not depend on the host's sleep either (2026-11-29: the first form waited with `read -t 0.1 < <(:)`, which
+# returns at once on the closed pipe, so its 50 tries took about 70 ms; and not every sleep takes 0.1). Not
+# started in 10 s is a failure of its own, named as such.
+started=
+python3 -I -c 'import sys, time
+for _ in range(100):
+    try:
+        if all(open("/proc/%s/comm" % p).read().strip() == "qemu-seen-fake" for p in sys.argv[1:]):
+            sys.exit(0)
+    except OSError:
+        pass
+    time.sleep(0.1)
+sys.exit(1)' "$a" "$b" && started=1
+[ -n "$started" ] || { echo "FAIL: the two qemu-named processes had not started within 10 s"; fail=1; }
 out=$(LAND_UNIT_PREFIX=no-such-unit- LAND_OUTSIDE_LOAD="tst=$t/outside/" qemu_seen 2>"$t/err")
 words=(); for x in $out; do words+=("$x"); done   # the watch's split
 got_a=0; got_b=0
