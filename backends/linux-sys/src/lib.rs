@@ -21,6 +21,7 @@ pub mod gpio;
 pub mod guest;
 pub mod i2c;
 pub mod inotify;
+pub mod landlock;
 pub mod listen;
 pub mod media;
 pub mod mount;

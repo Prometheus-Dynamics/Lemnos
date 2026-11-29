@@ -1,0 +1,5 @@
+# What each package's tests read inside the repository beyond the workspace packages they build
+# from (see scripts/test-reuse.py). Repository paths; a directory covers everything under it.
+# The gate's test launcher (testing/crates/test-inputs) refuses a test any other read inside the
+# repository, and a build that reads an undeclared file fails the gate: a missing entry is a red,
+# never a result kept under the wrong key.

@@ -1,0 +1,17 @@
+[package]
+name = "lemnos-test-inputs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "The gate's test launcher: runs one test process able to read, inside the repository, only what its crate's tests declare (Landlock)"
+
+[[bin]]
+name = "lemnos-test-inputs"
+path = "src/main.rs"
+
+[dependencies]
+lemnos-linux-sys = { path = "../../../backends/linux-sys" }
+
+[lints]
+workspace = true

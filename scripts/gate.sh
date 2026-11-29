@@ -188,14 +188,34 @@ cargo_lane() {
   # The tail lane waits for the tests to be built and running: nextest says "Starting N tests"
   # when its build is over and cargo's lock is free. tests.over is there once the step has ended,
   # whichever way, so the tail lane never waits on a build that failed.
+  # With cargo-nextest the tests are reused per package by content (scripts/test-reuse.py): a
+  # package whose tests passed with exactly these inputs is not run again, and every test process
+  # runs under lemnos-test-inputs, which lets it read inside the repository only what its package
+  # declares (testing/test-inputs.toml). The green records are kept under the target directory.
   workspace_tests() {
-    local rc=0 watcher
+    local rc=0 watcher plan="$gate_out/test-reuse" cache="${CARGO_TARGET_DIR:-target}/test-reuse" run=()
     if [ "$use_nextest" = 1 ]; then
+      cargo metadata --locked --format-version 1 >"$gate_out/metadata.json"
+      python3 scripts/test-reuse.py plan "$gate_out/metadata.json" "$cache" "$plan"
+      mapfile -t run <"$plan/run"
+      echo "tests: ${#run[@]} packages to run, $(grep -c . "$plan/reused" || true) reused by content"
+      if [ "${#run[@]}" -eq 0 ]; then
+        touch "$gate_out/tests.running" "$gate_out/tests.over"
+        return 0
+      fi
+      local pkgs=()
+      for p in "${run[@]}"; do pkgs+=(-p "$p"); done
+      cargo build -q -p lemnos-test-inputs
+      cargo test --no-run "${pkgs[@]}" --message-format json-render-diagnostics >"$gate_out/test-build.json"
+      python3 scripts/test-reuse.py compiled "$gate_out/test-build.json" "$gate_out/metadata.json"
       (until grep -qE '^ *Starting [0-9]+ tests' "$unit_out" 2>/dev/null; do sleep 0.2; done
         touch "$gate_out/tests.running") &
       watcher=$!
-      cargo nextest run --workspace --no-fail-fast --test-threads "${GATE_TEST_JOBS:-$(test_jobs)}" || rc=$?
+      LEMNOS_TEST_REPO="$PWD" LEMNOS_TEST_INPUTS="$plan/allow" \
+        cargo nextest run --config-file testing/test-reuse/nextest.toml "${pkgs[@]}" --no-fail-fast \
+        --test-threads "${GATE_TEST_JOBS:-$(test_jobs)}" || rc=$?
       kill "$watcher" 2>/dev/null || true
+      [ "$rc" != 0 ] || python3 scripts/test-reuse.py mark "$plan" "$cache"
     else
       cargo test --workspace || rc=$?
     fi

@@ -1,0 +1,9 @@
+# The gate's workspace tests: every test process runs under lemnos-test-inputs (scripts/test-reuse.py).
+experimental = ["wrapper-scripts"]
+
+[scripts.wrapper.inputs]
+command = { command-line = "debug/lemnos-test-inputs", relative-to = "target" }
+
+[[profile.default.scripts]]
+filter = "all()"
+run-wrapper = "inputs"
