@@ -198,7 +198,7 @@ part() { # <name> <key> <command...>: runs it unless already green for its key; 
 # start mid-gate. Every 10 s, an active unit with a LAND_QUIET_UNITS prefix (default w-) or a QEMU guest outside
 # this train is written to quiet.log with its time, once per name; the verdict prints them, so a red is judged
 # at once. It stops nothing. A known outside load (LAND_OUTSIDE_LOAD, qemu-seen.sh) is written as
-# "outside:<name> ..." so the verdict names it as outside load, not unknown work.
+# "outside:<name>:qemu-pid-<pid>", one word, so the verdict names it as outside load, not unknown work.
 . "$HERE/qemu-seen.sh" || exit 2
 ( q() { systemctl --user list-units --no-legend --plain --state=active --type=service 2>/dev/null |
     awk -v pfx="${LAND_QUIET_UNITS:-w-}" 'BEGIN{n=split(pfx,p," ")} {for(i=1;i<=n;i++) if(index($1,p[i])==1) print $1}'
