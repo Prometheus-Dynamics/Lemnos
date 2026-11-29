@@ -398,6 +398,10 @@ side_lane() {
   # unit systemd does not know, mdev's status, the boundary fixtures' messages, notes, the dtc guard, one gate run
   # and Kconfig comparisons. 23 CPU-s measured (load 149, nice 10); bound 3 times that and more.
   cheap gate-lanes 180 testing/gate-lanes/check.sh
+  # The pinned tarballs (testing/pins/pins.txt) agree with the scripts that pin them, the vendored ones match, and
+  # scripts/pin-fetch.sh refuses offline what no cache holds, and names a failed upstream fetch as infrastructure.
+  # No network: its one upstream case runs a stand-in curl.
+  cheap pins 180 testing/pins/check.sh
   # The unit, udev and sysusers files; nothing is installed here.
   cheap packaging 180 scripts/check-packaging.sh
   # Every file under packaging/ is listed in packaging/files.txt (installed, or marked never), and the list is well formed.

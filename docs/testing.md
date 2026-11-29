@@ -53,6 +53,36 @@ scripts/check-boundaries.sh
 scripts/check-docs.py --list
 ```
 
+### Pinned sources and the network
+
+No gate step needs an upstream host. The release tarballs the gate builds from or runs (BusyBox 1.37.0 and 1.38.0,
+dtc 1.7.2, ShellCheck v0.11.0, U-Boot v2026.10) are listed with their sha256 in `testing/pins/pins.txt`, and every
+script that needs one gets it through `scripts/pin-fetch.sh`. Its sources, in order: the file already in place,
+`LEMNOS_PINS_DIR` (a cache of the tarballs), the copy vendored in `testing/pins/` (each one under about 5 MB, the
+upstream release byte for byte), and the upstream URL last. Every copy is checked against the sha256, wherever it came
+from. With `LEMNOS_OFFLINE=1` the last source is never tried: a tarball no cache holds is refused, naming its path.
+An upstream fetch that fails is reported as an infrastructure failure, never as a check's result. `testing/pins/check.sh`
+(the gate's `pins` step) checks the list against the scripts' own pins and the vendored copies against the list, and
+runs those cases. The gate-lanes packaging case runs offline everywhere.
+
+On CI (`.github/workflows/next.yml`) each tarball has an actions cache of its own, keyed by its sha256. The pins step
+fills a cold one and is the only step that may reach an upstream host. The `Crates` step does the same for cargo's
+crates (`cargo fetch --locked`), and dtmerge is cached on its pinned commit. The gate and every step after the pins
+step run with `LEMNOS_OFFLINE=1`, and the gate also runs with `CARGO_NET_OFFLINE`.
+
+The floor: a cold cache needs its upstream host once, in the step that fills it. That is source.denx.de for U-Boot
+(35 MB, not vendored), github.com for the aarch64 ShellCheck (6.8 MB, not vendored; CI does not use it), crates.io and
+github.com for cargo's crates and the Orion git dependency, and github.com for dtmerge's source. The vendored tarballs
+need nothing. Outside the gate, and not vendored: rustup (the toolchain), apt (the packages CI installs), pip (the
+ziglang wheel), and cargo's registry. A local gate reaches the network only for a tarball none of its sources holds.
+It does not set `LEMNOS_OFFLINE` itself.
+
+One known upstream fetch is left: `testing/qemu/build-kernel.sh` (the QEMU guest kernel, `next-kernel.yml` and the
+lander's kernel builds) still fetches its tarball from cdn.kernel.org on a kernel-cache miss. It is not in the Next
+gate, and the lander supplies the tarball from its own cache. Moving it to `scripts/pin-fetch.sh` changes the script
+and so both kernel cache keys, which forces a full kernel rebuild on CI and on the lander once. It is folded in with
+the next change that moves those keys anyway.
+
 ### How the Rust tests reach hardware they do not have
 
 - **The simulated board** (`backends/sim`): buses whose chips are register files a test fills in,

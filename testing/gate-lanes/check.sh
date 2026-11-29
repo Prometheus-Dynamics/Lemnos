@@ -17,6 +17,7 @@
 #   shipped        cargo tree fails for the licence list      old: the list was empty, the step held
 #   libraries      cargo tree fails for an shm crate          old: no dependency seen, the step held
 #   packaging      systemd-analyze verify: a unit not found   old: "skipped", "packaging: ok", exit 0
+#                  (run offline, LEMNOS_OFFLINE=1)           old: fetched BusyBox and ShellCheck upstream
 #   mdev-status    mdev fails and leaves the nodes as placed  old: inner.sh exited 0
 #   boundary-rule  a fixture caught by a different rule       old: any failure counted as caught
 #   notes-command  a runnable command block in notes/         old: --list ran nothing and held
@@ -156,7 +157,10 @@ rc=0; (cd "$copy" && PATH="$bin:$PATH" PLANT_CARGO_DEPTH_FAILS=1 bash scripts/ch
 verdict libraries "$rc" "$work/libraries.out" nonzero "error: planted"
 
 # ---- packaging ---------------------------------------------------------------------------------------------
-rc=0; (cd "$copy" && PATH="$bin:$PATH" bash scripts/check-packaging.sh) >"$work/packaging.out" 2>&1 || rc=$?
+# With LEMNOS_OFFLINE=1, as CI's gate runs: the case reaches its planted check with no fetch (the BusyBox and
+# ShellCheck tarballs come from a cache or testing/pins, never from an upstream host; CI on 23e38509 was NOT
+# CAUGHT here on "curl: (28) Failed to connect to busybox.net").
+rc=0; (cd "$copy" && PATH="$bin:$PATH" LEMNOS_OFFLINE=1 bash scripts/check-packaging.sh) >"$work/packaging.out" 2>&1 || rc=$?
 verdict packaging "$rc" "$work/packaging.out" 1 "Unit planted.target not found."
 
 # ---- mdev --------------------------------------------------------------------------------------------------

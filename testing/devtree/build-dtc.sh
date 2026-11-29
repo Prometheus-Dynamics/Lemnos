@@ -4,8 +4,9 @@
 #
 #   build-dtc.sh <directory> <version>
 #
-# <version> is one of the releases pinned below. The tarball is fetched from kernel.org into
-# <directory> (once; a cached copy is checked again), checked against the sha256 pinned here (the
+# <version> is one of the releases pinned below. The tarball (kernel.org) is put into <directory>
+# by scripts/pin-fetch.sh (once: a cache, the vendored copy, or kernel.org as the last source; a cached copy is
+# checked again), checked against the sha256 pinned here (the
 # value in the release's sha256sums.asc on kernel.org), and extracted. Leaves the binaries at
 # <directory>/dtc-<version>/{dtc,fdtoverlay,fdtget}.
 #
@@ -25,10 +26,7 @@ jobs="${JOBS:-$(nproc)}"
 mkdir -p "$out"
 out="$(cd "$out" && pwd)"
 tarball="$out/dtc-$version.tar.xz"
-if [[ ! -f "$tarball" ]]; then
-  curl -fsSL -o "$tarball.part" "https://www.kernel.org/pub/software/utils/dtc/dtc-$version.tar.xz"
-  mv "$tarball.part" "$tarball"
-fi
+"$(dirname "${BASH_SOURCE[0]}")/../../scripts/pin-fetch.sh" "$tarball"
 echo "${sha256[$version]}  $tarball" | sha256sum -c - >&2
 
 src="$out/dtc-$version"

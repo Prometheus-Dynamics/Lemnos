@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Fetches the pinned ShellCheck release for this machine into <directory> (once; a cached copy is
-# checked again) and prints the binary's path. The sha256 pins are the digests GitHub publishes
+# Puts the pinned ShellCheck release for this machine into <directory> (once, through scripts/pin-fetch.sh:
+# a cache, the vendored copy, or github.com as the last source; a cached copy is checked again) and prints the
+# binary's path. The sha256 pins are the digests GitHub publishes
 # for the release assets of koalaman/shellcheck, the project's own releases.
 #
 #   fetch-shellcheck.sh <directory>
@@ -20,10 +21,7 @@ exec 9>"$out/.fetch-shellcheck.lock"
 flock 9
 name="shellcheck-$version.linux.$arch.tar.xz"
 tarball="$out/$name"
-if [[ ! -f "$tarball" ]]; then
-  curl -fsSL -o "$tarball.part" "https://github.com/koalaman/shellcheck/releases/download/$version/$name"
-  mv "$tarball.part" "$tarball"
-fi
+"$(dirname "${BASH_SOURCE[0]}")/pin-fetch.sh" "$tarball"
 echo "${sha256[$arch]}  $tarball" | sha256sum -c - >&2
 bin="$out/shellcheck-$version/shellcheck"
 if [[ ! -x "$bin" ]]; then

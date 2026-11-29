@@ -66,6 +66,78 @@ jobs:
       # release tarballs (sha256 pinned in testing/mdev/build-busybox.sh) with zig as the C compiler: the
       # pinned ziglang wheel, in a venv of its own.
       - run: python3 -m venv "$RUNNER_TEMP/zig" && "$RUNNER_TEMP/zig/bin/pip" install ziglang==0.15.2
+      # The pinned tarballs (testing/pins/pins.txt), one actions cache each, keyed by its sha256, in LEMNOS_PINS_DIR.
+      # The pins step fills a cold one, and is the only step that may reach an upstream host: scripts/pin-fetch.sh
+      # takes the vendored copy in testing/pins where there is one, and the upstream URL of the pin only after that. A
+      # fetch that fails there is an infrastructure failure (pin-fetch.sh names it so, as an ::error:: titled infra),
+      # never a check's result. Every step after it runs with LEMNOS_OFFLINE=1: a tarball no cache holds is refused by
+      # path, never fetched (run 46269035728: the gate-lanes packaging case NOT CAUGHT on "curl: (28) Failed to connect
+      # to busybox.net port 443").
+      - name: The pins' sha256s
+        id: pins
+        run: |
+          # A name pins.txt does not list (or a malformed sha256) stops the job here.
+          for pin in bb137=busybox-1.37.0.tar.bz2 bb138=busybox-1.38.0.tar.bz2 dtc=dtc-1.7.2.tar.xz \
+            shellcheck=shellcheck-v0.11.0.linux.x86_64.tar.xz uboot=u-boot-v2026.10.tar.bz2; do
+            sha=$(awk -v n="${pin#*=}" '$1 == n { print $2 }' testing/pins/pins.txt | grep -xE '[0-9a-f]{64}')
+            echo "${pin%%=*}=$sha" >> "$GITHUB_OUTPUT"
+          done
+      - uses: actions/cache/restore@v4
+        id: pin-bb137
+        with:
+          path: ${{ runner.temp }}/pins/busybox-1.37.0.tar.bz2
+          key: pin-busybox-1.37.0.tar.bz2-${{ steps.pins.outputs.bb137 }}
+      - uses: actions/cache/restore@v4
+        id: pin-bb138
+        with:
+          path: ${{ runner.temp }}/pins/busybox-1.38.0.tar.bz2
+          key: pin-busybox-1.38.0.tar.bz2-${{ steps.pins.outputs.bb138 }}
+      - uses: actions/cache/restore@v4
+        id: pin-dtc
+        with:
+          path: ${{ runner.temp }}/pins/dtc-1.7.2.tar.xz
+          key: pin-dtc-1.7.2.tar.xz-${{ steps.pins.outputs.dtc }}
+      - uses: actions/cache/restore@v4
+        id: pin-shellcheck
+        with:
+          path: ${{ runner.temp }}/pins/shellcheck-v0.11.0.linux.x86_64.tar.xz
+          key: pin-shellcheck-v0.11.0.linux.x86_64.tar.xz-${{ steps.pins.outputs.shellcheck }}
+      - uses: actions/cache/restore@v4
+        id: pin-uboot
+        with:
+          path: ${{ runner.temp }}/pins/u-boot-v2026.10.tar.bz2
+          key: pin-u-boot-v2026.10.tar.bz2-${{ steps.pins.outputs.uboot }}
+      - name: Pins (a cold cache only; upstream after the vendored copies - busybox.net, www.kernel.org, github.com, source.denx.de)
+        run: scripts/pin-fetch.sh --fill "$RUNNER_TEMP/pins" busybox-1.37.0.tar.bz2 busybox-1.38.0.tar.bz2 dtc-1.7.2.tar.xz shellcheck-v0.11.0.linux.x86_64.tar.xz u-boot-v2026.10.tar.bz2
+      - uses: actions/cache/save@v4
+        if: steps.pin-bb137.outputs.cache-hit != 'true'
+        with:
+          path: ${{ runner.temp }}/pins/busybox-1.37.0.tar.bz2
+          key: ${{ steps.pin-bb137.outputs.cache-primary-key }}
+      - uses: actions/cache/save@v4
+        if: steps.pin-bb138.outputs.cache-hit != 'true'
+        with:
+          path: ${{ runner.temp }}/pins/busybox-1.38.0.tar.bz2
+          key: ${{ steps.pin-bb138.outputs.cache-primary-key }}
+      - uses: actions/cache/save@v4
+        if: steps.pin-dtc.outputs.cache-hit != 'true'
+        with:
+          path: ${{ runner.temp }}/pins/dtc-1.7.2.tar.xz
+          key: ${{ steps.pin-dtc.outputs.cache-primary-key }}
+      - uses: actions/cache/save@v4
+        if: steps.pin-shellcheck.outputs.cache-hit != 'true'
+        with:
+          path: ${{ runner.temp }}/pins/shellcheck-v0.11.0.linux.x86_64.tar.xz
+          key: ${{ steps.pin-shellcheck.outputs.cache-primary-key }}
+      - uses: actions/cache/save@v4
+        if: steps.pin-uboot.outputs.cache-hit != 'true'
+        with:
+          path: ${{ runner.temp }}/pins/u-boot-v2026.10.tar.bz2
+          key: ${{ steps.pin-uboot.outputs.cache-primary-key }}
+      # The crates (crates.io, and the Orion git dependency on github.com): fetched here on a cold cargo cache only. The
+      # gate runs with CARGO_NET_OFFLINE, so no cargo command in it reaches the network.
+      - name: Crates (a cold cargo cache only; crates.io and github.com)
+        run: cargo fetch --locked
       # Cached on the build script, as the kernel job caches its build: a warm cache builds nothing.
       - uses: actions/cache/restore@v4
         id: busybox
@@ -77,6 +149,8 @@ jobs:
           testing/mdev/build-busybox.sh "$RUNNER_TEMP/busybox/1.38.0" 1.38.0
         env:
           ZIG_CC: ${{ runner.temp }}/zig/bin/python -m ziglang cc
+          LEMNOS_OFFLINE: "1"
+          LEMNOS_PINS_DIR: ${{ runner.temp }}/pins
       - uses: actions/cache/save@v4
         if: steps.busybox.outputs.cache-hit != 'true'
         with:
@@ -93,6 +167,9 @@ jobs:
           path: ${{ runner.temp }}/uboot
           key: uboot-${{ hashFiles('testing/uboot/build-uboot.sh') }}
       - run: testing/uboot/build-uboot.sh "$RUNNER_TEMP/uboot" 2026.10
+        env:
+          LEMNOS_OFFLINE: "1"
+          LEMNOS_PINS_DIR: ${{ runner.temp }}/pins
       - uses: actions/cache/save@v4
         if: steps.uboot.outputs.cache-hit != 'true'
         with:
@@ -104,6 +181,9 @@ jobs:
           BUSYBOX_DIR: ${{ runner.temp }}/busybox
           UBOOT_DIR: ${{ runner.temp }}/uboot
           ZIG_CC: ${{ runner.temp }}/zig/bin/python -m ziglang cc
+          LEMNOS_OFFLINE: "1"
+          LEMNOS_PINS_DIR: ${{ runner.temp }}/pins
+          CARGO_NET_OFFLINE: "true"
 
   tests:
     runs-on: ubuntu-latest
@@ -157,21 +237,44 @@ jobs:
       # __overrides__ test runs only there (CI is set, so a missing tool fails the job).
       - run: sudo apt-get install -y libfdt-dev cmake
         if: matrix.shard == 1
-      - name: Build dtmerge at the pinned commit
+      # The built dtmerge is cached on the commit (and the recipe below, v1): the fetch from github.com runs on a cold
+      # cache only, never on a hit.
+      - uses: actions/cache/restore@v4
         if: matrix.shard == 1
+        id: dtmerge
+        with:
+          path: ${{ runner.temp }}/dtmerge
+          key: dtmerge-3f5fa2965292168b7e428976044f1ac2da50130a-v1-${{ runner.os }}
+      - name: Build dtmerge at the pinned commit (a cold cache only; github.com)
+        if: matrix.shard == 1 && steps.dtmerge.outputs.cache-hit != 'true'
         run: |
           git init -q "$RUNNER_TEMP/utils"
           git -C "$RUNNER_TEMP/utils" fetch -q --depth 1 https://github.com/raspberrypi/utils.git 3f5fa2965292168b7e428976044f1ac2da50130a
           git -C "$RUNNER_TEMP/utils" checkout -q FETCH_HEAD
           cmake -S "$RUNNER_TEMP/utils/dtmerge" -B "$RUNNER_TEMP/dtmerge-build"
           cmake --build "$RUNNER_TEMP/dtmerge-build" --target dtmerge
-          echo "LEMNOS_DTMERGE=$RUNNER_TEMP/dtmerge-build/dtmerge" >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/dtmerge"
+          cp "$RUNNER_TEMP/dtmerge-build/dtmerge" "$RUNNER_TEMP/dtmerge/dtmerge"
+      - uses: actions/cache/save@v4
+        if: matrix.shard == 1 && steps.dtmerge.outputs.cache-hit != 'true'
+        with:
+          path: ${{ runner.temp }}/dtmerge
+          key: ${{ steps.dtmerge.outputs.cache-primary-key }}
+      - if: matrix.shard == 1
+        run: |
+          test -x "$RUNNER_TEMP/dtmerge/dtmerge"
+          echo "LEMNOS_DTMERGE=$RUNNER_TEMP/dtmerge/dtmerge" >> "$GITHUB_ENV"
+      # The crates (crates.io, and the Orion git dependency on github.com): fetched here on a cold cargo cache only.
+      - name: Crates (a cold cargo cache only; crates.io and github.com)
+        run: cargo fetch --locked
       # The K230 USB-boot stage's entry is bare-metal RISC-V, which the gate's host build does not cover.
       - run: rustup target add riscv64imac-unknown-none-elf
       - run: cargo build -p lemnos-driver-k230-usbboot-sys -p lemnos-k230-usbboot-stage --target riscv64imac-unknown-none-elf
       - run: ./scripts/gate.sh
         env:
           GATE_PART: tests:${{ matrix.shard }}/4
+          LEMNOS_OFFLINE: "1"
+          CARGO_NET_OFFLINE: "true"
 
   # The one check to require. It passes only when every part above passed.
   # The shipped programs built in two cargo homes are byte-identical and hold no builder path
