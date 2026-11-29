@@ -3435,6 +3435,11 @@ A cancel ends the job at once; the writer stops after the piece it is on, and th
 are dropped unwritten. `write` is refused with `BUSY` ("the last write's writer is still ending its piece")
 until it has, so a new write never shares the target with an old one. The job's end is read at the host's tick, not inside a call.
 
+`manifest` is refused with `BUSY` while a write or a verify runs, except for the job's own manifest: the same
+manifest (the same bytes and record, by digest) pushed again while its job runs is answered `OK` and changes
+nothing, and the job goes on to its own result. A different manifest is `BUSY` until the job ends. After the job
+ends `manifest` is as it was: it takes any manifest.
+
 ### Safety
 
 - The target is named only in the board file. No method takes a device path.
