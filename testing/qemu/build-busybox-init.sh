@@ -21,6 +21,14 @@ jobs="${JOBS:-$(nproc)}"
 mkdir -p "$out"
 out="$(cd "$out" && pwd)"
 tarball="$out/busybox-$version.tar.bz2"
+# testing/mdev/build-busybox.sh keeps the same pinned tarball at <directory>/<version>/ (the layout CI caches,
+# next.yml): take it from there before fetching. (2026-11-29, CI on 23e38509: the cache held only that layout, so
+# every CI run fetched from busybox.net, and the gate-lanes copy failed on "curl: (28) Failed to connect to
+# busybox.net port 443".) The sha256 is checked below either way.
+if [[ ! -f "$tarball" && -f "$out/$version/busybox-$version.tar.bz2" ]]; then
+  cp "$out/$version/busybox-$version.tar.bz2" "$tarball.part"
+  mv "$tarball.part" "$tarball"
+fi
 if [[ ! -f "$tarball" ]]; then
   curl -fsSL -o "$tarball.part" "https://busybox.net/downloads/busybox-$version.tar.bz2"
   mv "$tarball.part" "$tarball"
