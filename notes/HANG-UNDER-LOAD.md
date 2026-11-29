@@ -140,3 +140,15 @@ runs past its deadline" is the gadget's own tick (`its tick ran past its 2000 ms
 `pair_lent` call. The rebind then starts on new lane threads about 3 s after the freeze, while the frozen ones are
 still stopped (state t). In train 15 the counted line was the daemon's own `usb.function.state` call. Whether the
 stanza counts the right line is a question about the test as well as about the product. The check is unchanged.
+
+## BRIDGE-LINKS-PUMP's first train (ltrain 36, 2026-11-29): a whole-guest 7 s freeze under host load
+
+The gate ran 1262 s at load 55 to 64. The load was the coordinator's own: four agents building and a QEMU
+reproduction loop on the gate's cores. Three host tests missed timing bounds (the fan hand-back within 2000 ms,
+and two controller cases waiting for control to resume), and the orion-link guest lost its paced host session at
+round 86. In the guest log lemnosd's SLOT-TICK trace, written every 20 ms, has nothing from guest time 36.41 to
+43.46, while the UDC stayed configured and the last rounds took 10 to 30 ms: the whole guest was not scheduled,
+no Lemnos thread was stuck. The session's loss has the same signature as ltrain 27. The fix is the scheduling:
+`land.sh` refuses to start while a heavy worker unit or a QEMU guest outside a train runs. The candidate was
+gated again alone.
+
