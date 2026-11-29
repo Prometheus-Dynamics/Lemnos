@@ -20,6 +20,8 @@ scripts/gate.sh
 Before a push, `scripts/prepush.sh [CRATE...]` runs the gate's cheap part (`GATE_PART=cheap`: every step the gate
 marks `cheap`, the ones that take seconds), then the lint and the tests of the crates named with a temporary directory
 that must be empty afterwards. A step the gate adds with `cheap` is in it. What it leaves is what needs the whole gate.
+`JOBS` caps every parallel build it starts (the BusyBox builds and cargo); unset, it is half the CPUs the script
+may run on, at least 1.
 
 ```sh needs:the-gate-itself
 scripts/prepush.sh lemnos-orion
