@@ -104,7 +104,9 @@ ccache_growth() {
 # when the caller set LEMNOS_TEST_RAM_DIR: the tests then use the temp directory, as before.
 ram_dir="" ram_sampler=0
 ram_stop() {
-  [ "$ram_sampler" != 0 ] && kill -TERM "$ram_sampler" 2>/dev/null && wait "$ram_sampler" 2>/dev/null
+  # The sampler ends on TERM, so its wait returns 143; under set -e that status, last in an && list, would end
+  # the gate with it after "gate passed" (seen with GATE_PART=cheap and a RAM directory, 2026-11-29).
+  if [ "$ram_sampler" != 0 ]; then kill -TERM "$ram_sampler" 2>/dev/null; wait "$ram_sampler" 2>/dev/null || true; fi
   ram_sampler=0
   [ -n "$ram_dir" ] && rm -rf -- "$ram_dir"
   return 0
@@ -142,6 +144,9 @@ step lockfile 180 lockfile
 #   unset or "all"   everything, in order (what to run locally)
 #   "checks"         everything except the workspace tests
 #   "tests:K/N"      the workspace tests of shard K of N
+#   "cheap"          only the steps marked `cheap` below: the ones that take seconds (scripts/prepush.sh runs
+#                    this part before a push, so a train's red can only come from what needs the whole gate).
+#                    A step added with `cheap` is in it.
 # The shards are balanced by measured test time (CI-SPLIT, 2026-11-17). Shard 1 holds lemnos-ctl,
 # whose host-merge tests need the real dtmerge (CI builds it in that shard only), and lemnos-slot-init,
 # the longest by far. The other long ones (`slow`, longest first) are dealt out over shards 2..N, then
@@ -149,7 +154,7 @@ step lockfile 180 lockfile
 # lists only order them. A shard with no package in it fails: a part that tests nothing is never a pass.
 part="${GATE_PART:-all}"
 case "$part" in
-  all | checks) ;;
+  all | checks | cheap) ;;
   tests:[1-9]*/[1-9]*)
     k="${part#tests:}"; n="${k#*/}"; k="${k%/*}"
     if [ "$k" -gt "$n" ]; then echo "GATE_PART=$part: shard $k of $n does not exist" >&2; exit 1; fi
@@ -186,7 +191,7 @@ case "$part" in
     echo "gate part $part passed"
     exit 0
     ;;
-  *) echo "GATE_PART=$part: expected all, checks or tests:K/N" >&2; exit 1 ;;
+  *) echo "GATE_PART=$part: expected all, checks, cheap or tests:K/N" >&2; exit 1 ;;
 esac
 
 # The steps run in four lanes at once. Cargo holds a target directory's lock for the whole of each
@@ -223,11 +228,15 @@ lane_home() {
 }
 if [ "${GATE_TESTS:-nextest}" = nextest ] && cargo nextest --version >/dev/null 2>&1; then use_nextest=1; fi
 
+# cheap <label> <bound> <command...>: a lane step that takes seconds; it runs in every part that runs its lane, and
+# it is the only kind GATE_PART=cheap runs.
+cheap() { cheap_ok=1; lane_step "$@"; local r=$?; cheap_ok=0; return "$r"; }
+
 cargo_lane() {
   local n=0
   lane_home cargo
   # lane_step <label> <bound> <command...>
-  lane_step() { n=$((n + 1)); unit "c$(printf %03d "$n")" "$@"; }
+  lane_step() { [ "$part" = cheap ] && [ "${cheap_ok:-0}" != 1 ] && return 0; n=$((n + 1)); unit "c$(printf %03d "$n")" "$@"; }
   lane_step clippy 1032 cargo clippy --workspace --all-targets -- -D warnings
   # The tail lane builds beside the running tests, so a thread per core oversubscribes the cores and
   # the contention is paid in CPU time. Measured warm on 18 cores (lander, fcaae491, 2 runs each):
@@ -289,13 +298,13 @@ cargo_lane() {
 
   # The generated overlays compile with the dtc the contract names (built from its pinned release) with
   # every warning class an error, and apply to a base built from their SoC map (testing/devtree/check.sh).
-  lane_step devtree 180 testing/devtree/check.sh
+  cheap devtree 180 testing/devtree/check.sh
   # Every command in the documents runs against the simulated board, and every link leads somewhere.
-  lane_step documents 222 scripts/check-docs.py
+  cheap documents 222 scripts/check-docs.py
   # The mdev.conf that `lemnos-ctl tree --mdev` writes is run by BusyBox 1.37.0 and 1.38.0 (their
   # mdev, built from the pinned release tarballs), in a namespace, and each node's owner, group and mode
   # are checked against the udev rule for the same device. CI builds them first (BUSYBOX_DIR, cached).
-  lane_step mdev 180 testing/mdev/check.sh
+  cheap mdev 180 testing/mdev/check.sh
 }
 
 # The cargo steps that can run beside the workspace tests. None builds a program the tests start,
@@ -307,9 +316,9 @@ tail_lane() {
   local n=0
   lane_home tail
   # lane_step <label> <bound> <command...>
-  lane_step() { n=$((n + 1)); unit "t$(printf %03d "$n")" "$@"; }
+  lane_step() { [ "$part" = cheap ] && [ "${cheap_ok:-0}" != 1 ] && return 0; n=$((n + 1)); unit "t$(printf %03d "$n")" "$@"; }
   CARGO_TARGET_DIR="$(lane_target tail)"; export CARGO_TARGET_DIR
-  if [ "$part" != checks ]; then
+  if [ "$part" != checks ] && [ "$part" != cheap ]; then
     until [ -f "$gate_out/tests.running" ] || [ -f "$gate_out/tests.over" ]; do sleep 0.2; done
   fi
 
@@ -347,9 +356,9 @@ features_lane() {
   local n=0
   lane_home features
   # lane_step <label> <bound> <command...>
-  lane_step() { n=$((n + 1)); unit "f$(printf %03d "$n")" "$@"; }
+  lane_step() { [ "$part" = cheap ] && [ "${cheap_ok:-0}" != 1 ] && return 0; n=$((n + 1)); unit "f$(printf %03d "$n")" "$@"; }
   CARGO_TARGET_DIR="$(lane_target features)"; export CARGO_TARGET_DIR
-  if [ "$part" != checks ]; then
+  if [ "$part" != checks ] && [ "$part" != cheap ]; then
     until [ -f "$gate_out/tests.running" ] || [ -f "$gate_out/tests.over" ]; do sleep 0.2; done
   fi
     lane_step features 1449 scripts/check-features.sh
@@ -359,55 +368,55 @@ side_lane() {
   local n=0
   lane_home side
   # lane_step <label> <bound> <command...>
-  lane_step() { n=$((n + 1)); unit "s$(printf %03d "$n")" "$@"; }
-  lane_step format 180 cargo fmt --all --check
+  lane_step() { [ "$part" = cheap ] && [ "${cheap_ok:-0}" != 1 ] && return 0; n=$((n + 1)); unit "s$(printf %03d "$n")" "$@"; }
+  cheap format 180 cargo fmt --all --check
   # The steps below are the gate's checks that run the same as before, in this lane: none builds.
-  lane_step boundaries 180 scripts/check-boundaries.sh
+  cheap boundaries 180 scripts/check-boundaries.sh
   # No script in the repository signals -1, 0 or a negative pid without a guard, or runs pkill, killall, fuser -k or a
   # pgrep fed to kill (scripts/check-signals.py). Its own cases (testing/signals) plant text fixtures and run the checker by path.
-  lane_step signals 180 scripts/check-signals.py
-  lane_step signals-tests 180 python3 -I testing/signals/test_check_signals.py
+  cheap signals 180 scripts/check-signals.py
+  cheap signals-tests 180 python3 -I testing/signals/test_check_signals.py
   # Test reuse by key, its parts (the tests step uses them): the binary key by what loads (scripts/elf-alloc-key.py,
   # objcopy plants that must move it and must not), and which packages' tests read only what that key and their declared
   # inputs hold (scripts/test-reach.py: its cases and a planted repository, then the real tree, where a declared input
   # that does not exist fails).
-  lane_step elf-alloc-key 180 python3 -I scripts/elf-alloc-key.py --self-test
-  lane_step test-reach-tests 180 python3 -I scripts/test-reach.py --self-test
-  lane_step test-reach 180 python3 -I scripts/test-reach.py
-  lane_step test-reuse-tests 180 python3 -I scripts/test-reuse.py --self-test
+  cheap elf-alloc-key 180 python3 -I scripts/elf-alloc-key.py --self-test
+  cheap test-reach-tests 180 python3 -I scripts/test-reach.py --self-test
+  cheap test-reach 180 python3 -I scripts/test-reach.py
+  cheap test-reuse-tests 180 python3 -I scripts/test-reuse.py --self-test
   # The bridge and Orion share one copy of each shm-* crate (the root Cargo.toml's patch of the Orion source).
-  lane_step orion-copies 180 scripts/check-orion-copies.sh
+  cheap orion-copies 180 scripts/check-orion-copies.sh
   # The consumer-lock checkers (scripts/check-lemnos-pin.sh, scripts/check-shm-one-source.sh) pass the pinned fixture lock
   # and fail the stray one, listing its strays (testing/lock-checks/). No lander measurement yet.
-  lane_step lock-checks 180 testing/lock-checks/check.sh
+  cheap lock-checks 180 testing/lock-checks/check.sh
   # Each lane that once could pass on a failure fails on a planted one, with its own message (testing/gate-lanes/):
   # the trigger, error and cache reads of the consumer compile, cargo tree in the shipped and library checks, a
   # unit systemd does not know, mdev's status, the boundary fixtures' messages, notes, the dtc guard, one gate run
   # and Kconfig comparisons. 23 CPU-s measured (load 149, nice 10); bound 3 times that and more.
-  lane_step gate-lanes 180 testing/gate-lanes/check.sh
+  cheap gate-lanes 180 testing/gate-lanes/check.sh
   # The unit, udev and sysusers files; nothing is installed here.
-  lane_step packaging 180 scripts/check-packaging.sh
+  cheap packaging 180 scripts/check-packaging.sh
   # Every file under packaging/ is listed in packaging/files.txt (installed, or marked never), and the list is well formed.
-  lane_step packaging-files 180 scripts/check-packaging-files.py
+  cheap packaging-files 180 scripts/check-packaging-files.py
   # The grants the packaged unit and udev rules make (packaging/systemd/grants.toml) against the paths the daemon's crates
   # reach, and the checker's own cases (testing/unit-grants: each planted change must fail by name; the real tree holds).
-  lane_step unit-grants 180 scripts/check-unit-grants.py
-  lane_step unit-grants-tests 180 python3 -I testing/unit-grants/test_check_unit_grants.py
+  cheap unit-grants 180 scripts/check-unit-grants.py
+  cheap unit-grants-tests 180 python3 -I testing/unit-grants/test_check_unit_grants.py
   # Every QEMU stanza that starts lemnosd starts it through the unit launcher, or says why it is root.
-  lane_step root-stanzas 180 scripts/check-root-stanzas.py
+  cheap root-stanzas 180 scripts/check-root-stanzas.py
   # Each crate the tail lane checks in a merged cargo call has there the features it has alone
   # (scripts/check-merged-sets.sh, keyed on the manifests), and the checker fails its planted drifts
   # (testing/merged-sets/check.sh). Only cargo's resolver runs. Cold: the check 37 s (lander, load 85), the cases
   # 31 s side by side (load 92, ten cores); warm, a lookup each.
-  lane_step merged-sets 180 scripts/check-merged-sets.sh
-  lane_step merged-sets-tests 180 testing/merged-sets/check.sh
+  cheap merged-sets 180 scripts/check-merged-sets.sh
+  cheap merged-sets-tests 180 testing/merged-sets/check.sh
   # The shipped programs (packaging/shipped.txt) pull in no C: no C compiler crate, no foreign -sys crate.
   # Also checks that docs/building.md lists each of them.
-  lane_step shipped 180 scripts/check-shipped.sh
+  cheap shipped 180 scripts/check-shipped.sh
   # The module's CONFIG_ symbols are all in docs/kernel-config.md, and the QEMU harness enables the required ones.
-  lane_step kernel-config 180 scripts/check-kernel-config.py
+  cheap kernel-config 180 scripts/check-kernel-config.py
   # The module's C is one capped file of one-line shims (kernel/lemnos_helpers.c); nothing else.
-  lane_step kernel-helpers 180 scripts/check-kernel-helpers.py
+  cheap kernel-helpers 180 scripts/check-kernel-helpers.py
   # packaging/uboot/boot.cmd run by U-Boot itself: stock U-Boot v2026.10 under QEMU's raspi3b (the Pi 64-bit build from its pinned release
   # (testing/uboot/build-uboot.sh, cached in UBOOT_DIR), with the disk image as the SD card, runs the script over disk images with the slot files and
   # the uboot-env partition, boot by boot, and checks the slot each boot starts, the environment it leaves, and

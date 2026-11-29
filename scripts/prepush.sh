@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# Before a push: the gate's cheap part (GATE_PART=cheap: every step scripts/gate.sh marks `cheap`, the ones that
+# take seconds), then the lint and the tests of the crates named, with a temporary directory of their own that
+# must be empty afterwards, as the gate's leak check wants it. What is left to a lander's train is what needs
+# the whole gate: the workspace tests, the doc tests, the feature, library and product sets, the other targets,
+# U-Boot, the QEMU guests and the consumers.
+#
+#   scripts/prepush.sh [CRATE...]
+#
+# Run from the tree to push. Prints the gate's lines, then one line per crate step, and ends
+# "prepush: passed" or "prepush: FAILED: <steps>" (exit 1).
+set -uo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")/.." || exit 2
+failed=()
+GATE_PART=cheap ./scripts/gate.sh || failed+=(gate-cheap)
+if [ "$#" -gt 0 ]; then
+  packages=(); for crate in "$@"; do packages+=(-p "$crate"); done
+  cargo clippy -q "${packages[@]}" --all-targets -- -D warnings || failed+=(clippy)
+  scratch="$(mktemp -d "${TMPDIR:-/tmp}/prepush.XXXXXX")" || exit 2
+  TMPDIR="$scratch" cargo test -q "${packages[@]}" --no-fail-fast || failed+=(tests)
+  left="$(find "$scratch" -mindepth 1 -maxdepth 1 -printf '%f\n' | head -5)"
+  if [ -n "$left" ]; then echo "prepush: the tests left in their temporary directory:"; printf '  %s\n' $left; failed+=(tmp-left); fi
+  rm -rf -- "$scratch"
+fi
+[ "${#failed[@]}" = 0 ] && { echo "prepush: passed"; exit 0; }
+echo "prepush: FAILED: ${failed[*]}"; exit 1
