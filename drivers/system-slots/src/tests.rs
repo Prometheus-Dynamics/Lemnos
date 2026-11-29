@@ -7150,3 +7150,60 @@ fn a_bundle_rebuilt_from_the_kept_manifest_and_slot_sig_installs_with_the_switch
     assert_eq!(fs::read(second.layout().signature("os-2")).unwrap(), kept);
     security::set_view_for_thread(None);
 }
+
+#[test]
+fn a_fallen_back_trial_records_the_reason_it_fell_back_in_its_entry() {
+    let mut board = trial_board();
+    board.baseline("a", "dev builtin\n");
+    board.next_boot(1);
+    for _ in 0..3 {
+        board.told.boot();
+    }
+    board.next_boot(4);
+    let entries = history(&board);
+    let trial = entries.iter().find(|e| e.slot == "b").unwrap();
+    let reason = resolved(&board).reason;
+    assert!(!reason.is_empty(), "the resolution has a reason");
+    assert_eq!(
+        trial.reason,
+        lemnos_slot_store::boots::field(&reason),
+        "the entry names the reason the resolution gives"
+    );
+}
+
+#[test]
+fn a_boot_with_no_rtc_and_no_time_sync_records_its_clock_as_unknown() {
+    let mut board = trial_board();
+    let dir = TempDir::new("clock-unknown");
+    // An empty RTC class and no sync marker: nothing set the clock.
+    board.slots.clock_sources = crate::boot::ClockSources {
+        rtc_class: dir.0.join("rtc"),
+        synced: dir.0.join("synchronized"),
+    };
+    board.next_boot(1);
+    assert_eq!(history(&board).last().unwrap().utc_unknown, Some(true));
+}
+
+#[test]
+fn a_boot_whose_clock_an_rtc_or_time_sync_set_records_it_as_known() {
+    let mut board = trial_board();
+    let dir = TempDir::new("clock-known");
+    let rtc = dir.0.join("rtc/rtc0");
+    std::fs::create_dir_all(&rtc).unwrap();
+    std::fs::write(rtc.join("hctosys"), "1\n").unwrap();
+    board.slots.clock_sources = crate::boot::ClockSources {
+        rtc_class: dir.0.join("rtc"),
+        synced: dir.0.join("synchronized"),
+    };
+    board.next_boot(1);
+    assert_eq!(history(&board).last().unwrap().utc_unknown, Some(false));
+
+    let dir = TempDir::new("clock-synced");
+    std::fs::write(dir.0.join("synchronized"), "").unwrap();
+    board.slots.clock_sources = crate::boot::ClockSources {
+        rtc_class: dir.0.join("rtc"),
+        synced: dir.0.join("synchronized"),
+    };
+    board.next_boot(2);
+    assert_eq!(history(&board).last().unwrap().utc_unknown, Some(false));
+}

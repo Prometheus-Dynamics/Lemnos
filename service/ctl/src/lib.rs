@@ -41,6 +41,8 @@ lemnos-ctl [--socket PATH] COMMAND
   call DEVICE METHOD [ARG...]    any method, as NAME or TAG:NAME; a job method runs as a
                                  long job, its progress printed until it ends (interrupting
                                  the tool cancels it)
+  call DEVICE boots --json       the boot history of a system-slots device as a JSON array,
+                                 oldest first (the method's text, parsed; docs/slots.md)
   off DEVICE | on DEVICE
   security DEVICE state          the board's security switch: on or off, its generation, the view
   security DEVICE on             change the switch on (the device's `set`: its precheck first)
@@ -348,6 +350,9 @@ pub fn run_with_stderr(args: &[String], out: &mut dyn Write, err: &mut dyn Write
         ("read", [device, item]) => tool.read_one(device, item),
         ("watch", [device, item, options @ ..]) => tool.watch(device, item, options),
         ("set", [device, item, values @ ..]) => tool.set(device, item, values),
+        ("call", [device, method, flag]) if method == "boots" && flag == "--json" => {
+            tool.boots_json(device)
+        }
         ("call", [device, method, values @ ..]) => tool.call(device, method, values),
         ("off", [device]) => tool.power(device, false),
         ("on", [device]) => tool.power(device, true),
@@ -1551,6 +1556,22 @@ impl Tool<'_> {
             line(self.out, format_args!("{value}"))?;
         }
         Ok(())
+    }
+
+    /// The boot history (`boots`) as a JSON array: the method's text, read back into its entries.
+    fn boots_json(&mut self, name: &str) -> Outcome {
+        let (_, description) = self.description(name)?;
+        let (contract, method) = find_method(&description, "boots")?;
+        let no_values: &[String] = &[];
+        let call = encode_call(method, no_values)?;
+        let Some(reply) = self.invoke(name, &description, contract, method, &call)? else {
+            return Ok(());
+        };
+        let text = render_reply(method, &reply)?;
+        line(
+            self.out,
+            format_args!("{}", lemnos_slot_store::boots::render_json_text(&text)),
+        )
     }
 
     fn power(&mut self, name: &str, on: bool) -> Outcome {

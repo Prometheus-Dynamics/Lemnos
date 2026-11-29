@@ -117,6 +117,8 @@ pub struct Start<'a> {
     pub outcome: &'a str,
     pub reset: &'a str,
     pub requested: &'a str,
+    /// Whether the board's clock was unknown when the boot began (the history's `utc-unknown`).
+    pub utc_unknown: bool,
     pub keep: usize,
 }
 
@@ -245,6 +247,7 @@ fn append(layout: &Layout, start: &Start) -> io::Result<bool> {
         start.outcome,
         start.reset,
         start.requested,
+        start.utc_unknown,
         start.keep,
     )
 }
