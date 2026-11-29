@@ -94,8 +94,13 @@ fn resolve(dir: &Path, text: &str) -> PathBuf {
     }
 }
 
-/// The commit `HEAD` names in `dir`, when `dir` is in a git repository.
+/// The commit `HEAD` names in `dir`, when `dir` is a checkout of this crate.
+///
+/// Git walks up from `dir`, so a copy extracted inside some other repository (a tarball unpacked
+/// under an image builder's checkout) would get that repository's commit. Only a repository that
+/// tracks this crate's own `Cargo.toml` counts; anything else is "no git".
 pub fn git_head(dir: &Path) -> Option<String> {
+    git(dir, &["ls-files", "--error-unmatch", "Cargo.toml"])?;
     git(dir, &["rev-parse", "HEAD"])
 }
 
@@ -215,5 +220,72 @@ mod tests {
         assert!(!strict_from(Some("0")));
         assert!(!strict_from(Some("")));
         assert!(!strict_from(None));
+    }
+
+    /// Runs git in `dir` with fixed identity and dates, and no global or system configuration.
+    fn run_git(dir: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+            .env("GIT_AUTHOR_DATE", "1700000000 +0000")
+            .env("GIT_COMMITTER_DATE", "1700000000 +0000")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    }
+
+    /// Removes its directory when the test ends, whether it passed or not.
+    struct Cleanup(PathBuf);
+
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// A copy of the crate inside another repository gets no commit; once the crate's
+    /// `Cargo.toml` is committed in its own right, the commit is its own.
+    #[test]
+    fn copy_inside_another_repository_has_no_git_commit() {
+        // `std::env::temp_dir` reads TMPDIR, which the build wrapper points at its own directory.
+        let root =
+            std::env::temp_dir().join(format!("lemnos-source-rev-{}-copy", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let _cleanup = Cleanup(root.clone());
+        let copy = root.join("inner");
+        std::fs::create_dir_all(&copy).unwrap();
+
+        run_git(&root, &["init", "-q"]);
+        std::fs::write(root.join("README"), "the enclosing repository\n").unwrap();
+        run_git(&root, &["add", "README"]);
+        run_git(&root, &["commit", "-q", "-m", "outer"]);
+        let outer = run_git(&root, &["rev-parse", "HEAD"]);
+
+        // Untracked: git finds the enclosing repository, which must not be used.
+        std::fs::write(copy.join("Cargo.toml"), "[package]\nname = \"copy\"\n").unwrap();
+        assert_eq!(
+            git_head(&copy),
+            None,
+            "an untracked copy must not take the outer commit"
+        );
+
+        // Tracked: the copy's own manifest is in the repository, so the commit is accepted.
+        run_git(&root, &["add", "inner/Cargo.toml"]);
+        run_git(&root, &["commit", "-q", "-m", "inner"]);
+        let inner = run_git(&root, &["rev-parse", "HEAD"]);
+        assert_ne!(inner, outer);
+        assert_eq!(git_head(&copy).as_deref(), Some(inner.as_str()));
     }
 }
