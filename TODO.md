@@ -23,10 +23,10 @@ one thing it needs is named), **parked** (in `PARKED.md`).
 - [ ] `READ-WHEN-WATCHED` (blocked: the Orion pin move to `a3e42986` (I99); `origin/next` pins Orion at
       `172054f4`): a device's values are read only while its Orion topic has a subscriber. Give values
       topics an `expiry_ms`.
-- [ ] `USB-LINK-WEDGE` (next): the reproduction is not run. `GADGET-REBIND-VISIBLE` closes the rebind
-      part only. Run the 10-run off-board QEMU reproduction (comm core holds the FunctionFS pair, traffic,
-      restart `lemnosd`, 90 s watch) and record the capture list. Not closed by the rebind fix alone.
-- [ ] `GADGET-STUCK-RECONNECT` (blocked: the `USB-LINK-WEDGE` cause or its reproduction attempt): the
+- [ ] `USB-LINK-WEDGE` (next, real USB only): the 10-run off-board QEMU reproduction ran with no wedge
+      (`notes/USB-LINK-WEDGE.md`). That is `dummy_udc` and an emulated host: QEMU evidence only, not a
+      close. Open for real USB, the October hub and supply stall on board #2.
+- [ ] `GADGET-STUCK-RECONNECT` (next, design first; the reproduction attempt ran and did not wedge): the
       three-part witness and one soft reconnect on backoff. It must be shown not to fire for an absent
       or sleeping host.
 - [ ] `FFS-HELD-ERRNO` (next): case 6 prints the errno; `docs/wire.md` and `R1f.md` name EBADFD where
