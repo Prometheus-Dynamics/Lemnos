@@ -21,9 +21,11 @@ on:
       - "LICENSE-*"
   workflow_dispatch:
 
+# Every commit landed on next gets its own conclusion: a push to next has a group of its own (its SHA) and
+# is never cancelled. Pull requests and other refs keep one run per ref, the newest.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.ref == 'refs/heads/next' && github.sha || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/next' }}
 
 jobs:
   qemu:
