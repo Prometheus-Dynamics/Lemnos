@@ -197,12 +197,12 @@ part() { # <name> <key> <command...>: runs it unless already green for its key; 
 # Quiet watch (2026-11-29, ltrain 40): land.sh refuses to start while heavy work runs, but a worker unit can
 # start mid-gate. Every 10 s, an active unit with a LAND_QUIET_UNITS prefix (default w-) or a QEMU guest outside
 # this train is written to quiet.log with its time, once per name; the verdict prints them, so a red is judged
-# at once. It stops nothing.
+# at once. It stops nothing. A known outside load (LAND_OUTSIDE_LOAD, qemu-seen.sh) is written as
+# "outside:<name> ..." so the verdict names it as outside load, not unknown work.
+. "$HERE/qemu-seen.sh" || exit 2
 ( q() { systemctl --user list-units --no-legend --plain --state=active --type=service 2>/dev/null |
     awk -v pfx="${LAND_QUIET_UNITS:-w-}" 'BEGIN{n=split(pfx,p," ")} {for(i=1;i<=n;i++) if(index($1,p[i])==1) print $1}'
-    for pid in $(ps -C qemu-system-x86_64,qemu-system-aarch64 -o pid= 2>/dev/null); do
-      u=$(grep -o '[^/]*\.service' "/proc/$pid/cgroup" 2>/dev/null | tail -1)
-      case "$u" in "$LAND_UNIT_PREFIX"*) ;; *) echo "qemu-pid-$pid(${u:-no-unit})";; esac; done; }
+    qemu_seen; }
   : > "$L/quiet.log"
   while [ ! -e "$L/quiet.stop" ]; do
     for x in $(q); do grep -q -- " $x\$" "$L/quiet.log" || echo "$(date +%T) $x" >> "$L/quiet.log"; done
@@ -257,7 +257,9 @@ CCS=$(cd "$(dirname "$0")" && pwd)/consumer-compile.sh
 ( part ccomp "$code_key-$base" ccomp_part ) &
 for j in $(jobs -p); do [ "$j" = "$quiet_pid" ] || wait "$j"; done
 touch "$L/quiet.stop"; wait "$quiet_pid" 2>/dev/null
-if [ -s "$L/quiet.log" ]; then echo "quiet: heavy work ran during this train:"; sed 's/^/  /' "$L/quiet.log"; else echo "quiet: nothing heavy ran during this train"; fi
+if grep -q -v ' outside:' "$L/quiet.log" 2>/dev/null; then echo "quiet: heavy work ran during this train:"; grep -v ' outside:' "$L/quiet.log" | sed 's/^/  /'
+else echo "quiet: nothing heavy of ours or unknown ran during this train"; fi
+grep -q ' outside:' "$L/quiet.log" 2>/dev/null && { echo "quiet: outside load seen (named, not ours):"; grep ' outside:' "$L/quiet.log" | sed 's/^/  /'; }
 # Each train has its own TMPDIR (2026-11-18: leaked test dirs filled the shared one to 9.8 GB and an
 # install test failed for space). Record what the tests left behind, then remove it.
 echo "tmp left: $(find "$TMPDIR" -mindepth 1 -maxdepth 1 | wc -l) entries, $(du -sh "$TMPDIR" 2>/dev/null | cut -f1)"; find "$TMPDIR" -mindepth 1 -maxdepth 1 -printf '  left: %f %s\n' 2>/dev/null | head -10; rm -rf -- "$TMPDIR"

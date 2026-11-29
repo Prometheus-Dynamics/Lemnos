@@ -11,9 +11,11 @@ u=$1; shift
 # names what is running; it never stops anything itself.
 busy=$(systemctl --user list-units --no-legend --plain --state=active --type=service 2>/dev/null |
   awk -v pfx="${LAND_QUIET_UNITS:-w-}" 'BEGIN{n=split(pfx,p," ")} {for(i=1;i<=n;i++) if(index($1,p[i])==1) print $1}')
-guests=$(for pid in $(ps -C qemu-system-x86_64,qemu-system-aarch64 -o pid= 2>/dev/null); do
-  unit=$(grep -o '[^/]*\.service' "/proc/$pid/cgroup" 2>/dev/null | tail -1)
-  case "$unit" in "$LAND_UNIT_PREFIX"*) ;; *) echo "qemu pid $pid (${unit:-no unit})";; esac; done)
+. "$HERE/qemu-seen.sh" || exit 2
+seen=$(qemu_seen)
+guests=$(printf '%s\n' "$seen" | grep -v '^outside:' | grep .)
+outside=$(printf '%s\n' "$seen" | grep '^outside:')
+[ -n "$outside" ] && printf 'land: outside load (logged, not refused): %s\n' $outside >&2
 if [ -n "$busy$guests" ]; then
   echo "land: refused: heavy work is running; a gate runs alone:" >&2
   printf '  %s\n' $busy >&2; [ -n "$guests" ] && printf '  %s\n' "$guests" >&2
