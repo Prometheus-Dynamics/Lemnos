@@ -1062,7 +1062,7 @@ fn stuck_call_keeps_the_link(
         held.len() == threads.len(),
         &named("every lane thread of the daemon stands still"),
     );
-    // Diagnostics (train 15's stuck call 1, open under HANG-UNDER-LOAD): the guest's times of each step
+    // Diagnostics (train 15's stuck call 1, see notes/HANG-UNDER-LOAD.md): the guest's times of each step
     // from here, which deadline lines came and from whom, the binds, and the held threads' state when the
     // deadline line is seen. Printed once the steps are done; nothing here is checked.
     let frozen = Instant::now();
