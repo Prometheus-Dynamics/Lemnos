@@ -112,6 +112,27 @@ tool. Each result is `stripped` and of the right word size (`file`).
 
 Not run: the glibc targets; the vendored build of `lemnos-slot-init`; a board.
 
+## The source revision
+
+`lemnosd`, `lemnos-ctl` and `lemnos-slot-init` embed the Lemnos source commit they were built from.
+`lemnosd --version` and `lemnos-ctl --version` print `<program> <version> (<commit>)`, with the full
+40-digit commit. Each start of `lemnosd` writes that same line first on the error output, and
+`lemnos-slot-init` writes it as its first log line.
+
+The commit is chosen in this order, by `engine/source-rev`:
+
+1. `LEMNOS_SOURCE_REV`, set by the image builder to the locked commit. It must be exactly 40 lowercase
+   hex digits. Any other value, including an empty one, fails the build.
+2. Otherwise `git rev-parse HEAD` in the package directory. No network. Works in a git worktree.
+3. Otherwise the literal `unknown`, so a build with no git and no variable still succeeds.
+
+An image builder sets both `LEMNOS_SOURCE_REV=<locked commit>` and `LEMNOS_REQUIRE_SOURCE_REV=1`. With the
+second one set to `1`, a build that finds neither a valid `LEMNOS_SOURCE_REV` nor a git commit fails
+instead of falling back to `unknown`. Only `1` counts as set.
+
+The build does not add a dirty marker: the commit alone is what a reproducible build depends on. Rebuilds
+run when the variable changes or when HEAD moves, not on every build.
+
 ## One build, the same programs
 
 `lemnosd`, `lemnos-ctl`, `lemnos-orion` and `lemnos-slot-init` must not depend on which of them are built

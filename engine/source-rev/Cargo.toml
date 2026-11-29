@@ -1,0 +1,16 @@
+[package]
+name = "lemnos-source-rev"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish = false
+description = "Build-script helper: embeds the Lemnos source commit in a binary's version line"
+
+[lints]
+workspace = true
+
+# No dependencies: the build scripts that use it run with nothing but the standard library and git.
+[dependencies]

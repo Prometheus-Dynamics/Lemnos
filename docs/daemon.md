@@ -7,10 +7,13 @@ It has no code for any device: everything it shows comes from the device's own d
 ## lemnosd
 
 ```text
-lemnosd [--sim] [--board PATH] [--socket PATH] [--check]
+lemnosd [--version] [--sim] [--board PATH] [--socket PATH] [--check]
         [--packages DIR] [--package-keys FILE] [--package-mode signed|open]
         [--user USER] [--group GROUP]
 ```
+
+`--version` prints `lemnosd <version> (<commit>)` and exits. The commit is the source the binary was built
+from ([the source revision](building.md#the-source-revision)); each start writes the same line first.
 
 | Flag | Environment | Default | Meaning |
 |---|---|---|---|

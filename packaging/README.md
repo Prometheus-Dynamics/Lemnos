@@ -6,6 +6,10 @@ image build installs them where `files.txt` says. Nothing here names a board or 
 `scripts/check-packaging.sh` checks every file, and the gate runs it. It installs nothing, enables
 nothing, and starts nothing.
 
+**Which source an image carries.** Set `LEMNOS_SOURCE_REV` to the locked commit and `LEMNOS_REQUIRE_SOURCE_REV=1`
+when building the programs; `lemnosd --version` and `lemnos-ctl --version` then print that commit. See
+[the source revision](../docs/building.md#the-source-revision).
+
 **What an image installs is listed in [`files.txt`](files.txt)**, one line per file under this directory:
 its source, the path it installs to, its mode, and when (`always`, `systemd`, `busybox`, `udev`, `orion`,
 `gadget`, `kmod`, `uboot`, `ubi`, `soc`), or `never` for the documents and the lists themselves. A packager reads that

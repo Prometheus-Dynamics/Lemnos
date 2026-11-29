@@ -95,3 +95,7 @@ lemnos-fake-devices = { path = "../../testing/crates/fake-devices" }
 lemnos-sim = { path = "../../backends/sim" }
 lemnos-camera-sim = { path = "../../testing/crates/camera-sim" }
 lemnos-sim-walk = { path = "../../testing/crates/sim-walk" }
+
+[build-dependencies]
+# The commit the binary's version line carries (`--version`, the first journal line).
+lemnos-source-rev = { path = "../../engine/source-rev" }
