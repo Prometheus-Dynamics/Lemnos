@@ -11,11 +11,16 @@
 //! `on-trial`, `confirmed`, `fell-back` or `unknown`; `reset` is the raw reset reason (`none` when
 //! unreadable); `requested` is `by:<caller>` when the previous run asked for the restart through
 //! `system.reboot`, else `-`. `reason` is why a trial fell back (the resolution's reason, cut to
-//! [`MAX_REASON`] bytes), else `-`. `utc-unknown` is `yes` when the board's clock was not known to
+//! [`MAX_FIELD`] bytes), else `-`. `utc-unknown` is `yes` when the board's clock was not known to
 //! be set when the boot began (no RTC had set it and time sync had not), `no` when it was.
 //! A line of the first seven fields, from before `reason` and `utc-unknown`, still reads: its
 //! reason is `-` and its flag is not recorded ([`Entry::utc_unknown`] is `None`).
 //! [`render_json`] is the same entries as a JSON array. Nothing secret is stored.
+//!
+//! The file is served as the named file `lemnos/boots`, bounded by [`FILE_BOUND`]. Every free-text
+//! field is cut to [`MAX_FIELD`] bytes, so a line is at most [`MAX_LINE`] bytes and the most boots
+//! the history can keep is [`MAX_KEEP`]: the board file's `boots_keep` is refused above it, by
+//! [`KEEP_REFUSAL`].
 
 use std::fs;
 use std::io;
@@ -32,8 +37,104 @@ pub const BOOT_FILE: &str = "boot-history";
 pub const DEFAULT_KEEP: usize = 16;
 /// The outcome an entry has while its trial is still running.
 pub const ON_TRIAL: &str = "on-trial";
-/// The most bytes of a fall-back reason an entry keeps: the history stays inside its file bound.
-pub const MAX_REASON: usize = 96;
+/// The most bytes `lemnos/boots` may take (its named-file bound; `named-files` serves it with this).
+pub const FILE_BOUND: usize = 16 << 10;
+/// The most bytes of any free-text field: a slot id, an outcome, a reset reason, a request, a boot
+/// id, or a fall-back reason. A longer value is cut to this (see [`field`]).
+pub const MAX_FIELD: usize = 96;
+/// The width of a timestamp, `YYYY-MM-DDTHH:MM:SSZ`, as `now_utc` writes it.
+pub const UTC_LEN: usize = 20;
+/// The most digits of a boot number (a `u64`).
+const NUMBER_LEN: usize = u64::MAX.ilog10() as usize + 1;
+/// The width of the flag, `yes` or `no` (or `-`).
+const FLAG_LEN: usize = 3;
+/// The most bytes of one line: the number, the timestamp, the six free-text fields at their cut,
+/// the flag, eight separators and the newline.
+pub const MAX_LINE: usize = NUMBER_LEN + UTC_LEN + 6 * MAX_FIELD + FLAG_LEN + 8 + 1;
+/// The most boots the history keeps: every entry at its full size still fits [`FILE_BOUND`].
+pub const MAX_KEEP: usize = FILE_BOUND / MAX_LINE;
+
+/// `n` in decimal as ASCII, with its length, for the refusal text built at compile time.
+const fn digits(n: usize) -> ([u8; NUMBER_LEN], usize) {
+    let mut len = 0;
+    let mut rest = n;
+    loop {
+        len += 1;
+        rest /= 10;
+        if rest == 0 {
+            break;
+        }
+    }
+    let mut out = [0u8; NUMBER_LEN];
+    let mut rest = n;
+    let mut i = len;
+    loop {
+        i -= 1;
+        out[i] = b'0' + (rest % 10) as u8;
+        rest /= 10;
+        if i == 0 {
+            break;
+        }
+    }
+    (out, len)
+}
+
+const KEEP_DIGITS: ([u8; NUMBER_LEN], usize) = digits(MAX_KEEP);
+const BOUND_DIGITS: ([u8; NUMBER_LEN], usize) = digits(FILE_BOUND);
+const LINE_DIGITS: ([u8; NUMBER_LEN], usize) = digits(MAX_LINE);
+const REFUSAL_HEAD: &[u8] = b"must be at most ";
+const REFUSAL_BOUND: &[u8] = b": lemnos/boots is ";
+const REFUSAL_LINE: &[u8] = b" bytes and a boot is at most ";
+const REFUSAL_END: &[u8] = b" bytes";
+const REFUSAL_LEN: usize = REFUSAL_HEAD.len()
+    + KEEP_DIGITS.1
+    + REFUSAL_BOUND.len()
+    + BOUND_DIGITS.1
+    + REFUSAL_LINE.len()
+    + LINE_DIGITS.1
+    + REFUSAL_END.len();
+
+const fn put(out: &mut [u8; REFUSAL_LEN], mut at: usize, src: &[u8]) -> usize {
+    let mut i = 0;
+    while i < src.len() {
+        out[at] = src[i];
+        at += 1;
+        i += 1;
+    }
+    at
+}
+
+const fn put_digits(
+    out: &mut [u8; REFUSAL_LEN],
+    mut at: usize,
+    number: ([u8; NUMBER_LEN], usize),
+) -> usize {
+    let mut i = 0;
+    while i < number.1 {
+        out[at] = number.0[i];
+        at += 1;
+        i += 1;
+    }
+    at
+}
+
+const REFUSAL_BYTES: [u8; REFUSAL_LEN] = {
+    let mut out = [0u8; REFUSAL_LEN];
+    let mut at = put(&mut out, 0, REFUSAL_HEAD);
+    at = put_digits(&mut out, at, KEEP_DIGITS);
+    at = put(&mut out, at, REFUSAL_BOUND);
+    at = put_digits(&mut out, at, BOUND_DIGITS);
+    at = put(&mut out, at, REFUSAL_LINE);
+    at = put_digits(&mut out, at, LINE_DIGITS);
+    let _ = put(&mut out, at, REFUSAL_END);
+    out
+};
+
+/// Why a `boots_keep` above [`MAX_KEEP`] is refused: the limit, and the bound it comes from.
+pub const KEEP_REFUSAL: &str = match core::str::from_utf8(&REFUSAL_BYTES) {
+    Ok(text) => text,
+    Err(_) => panic!("the refusal text is ASCII"),
+};
 
 /// One boot's entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,8 +158,7 @@ pub struct Entry {
 
 /// A value as one field: whitespace becomes `_`, an empty value `-`.
 pub fn field(value: &str) -> String {
-    let text: String = value
-        .trim()
+    let text: String = clip(value.trim())
         .chars()
         .map(|c| if c.is_whitespace() { '_' } else { c })
         .collect();
@@ -255,7 +355,7 @@ pub fn annotate(layout: &Layout, boot: &str, outcome: &str) -> io::Result<bool> 
 }
 
 /// Sets the outcome and reason of the newest entry for `slot` that is still on trial, so a fall
-/// back says why (`reason` is cut to [`MAX_REASON`] bytes; a confirm passes `""`). A slot with no
+/// back says why (`reason` is a [`field`], cut to [`MAX_FIELD`] bytes; a confirm passes `""`). A slot with no
 /// such entry is left alone.
 pub fn set_outcome(layout: &Layout, slot: &str, outcome: &str, reason: &str) -> io::Result<()> {
     let mut entries = load(layout);
@@ -267,13 +367,13 @@ pub fn set_outcome(layout: &Layout, slot: &str, outcome: &str, reason: &str) -> 
         return Ok(());
     };
     entry.outcome = field(outcome);
-    entry.reason = field(clip(reason));
+    entry.reason = field(reason);
     save(layout, &entries)
 }
 
-/// The longest prefix of `text` that is at most [`MAX_REASON`] bytes, cut on a character.
+/// The longest prefix of `text` that is at most [`MAX_FIELD`] bytes, cut on a character.
 fn clip(text: &str) -> &str {
-    let mut end = text.len().min(MAX_REASON);
+    let mut end = text.len().min(MAX_FIELD);
     while !text.is_char_boundary(end) {
         end -= 1;
     }
@@ -420,7 +520,7 @@ mod tests {
         append(&layout, "boot-1", "t", ON_TRIAL, "none", "-", false, 16).unwrap();
         set_outcome(&layout, "t", "fell-back", &"x".repeat(500)).unwrap();
         let reason = &load(&layout)[0].reason;
-        assert_eq!(reason.len(), MAX_REASON);
+        assert_eq!(reason.len(), MAX_FIELD);
     }
 
     #[test]
@@ -443,5 +543,72 @@ mod tests {
             "[{\"n\":1,\"utc\":\"2026-09-04T00:00:00Z\",\"slot\":\"\",\"outcome\":\"unknown\",\"reset\":\"none\",\"requested\":\"\",\"boot\":\"b1\",\"reason\":\"\",\"utc_unknown\":null},{\"n\":2,\"utc\":\"2026-09-04T00:00:09Z\",\"slot\":\"a\",\"outcome\":\"fell-back\",\"reset\":\"wdt_32\",\"requested\":\"by:7\",\"boot\":\"b2\",\"reason\":\"power_lost_before_daemon\",\"utc_unknown\":true}]"
         );
         assert_eq!(render_json_text(""), "[]");
+    }
+
+    /// One entry with every free-text field at its cut, the longest number, and the flag.
+    fn full_entry(n: u64) -> Entry {
+        let full = "x".repeat(MAX_FIELD);
+        Entry {
+            n,
+            utc: "9999-12-31T23:59:59Z".into(),
+            slot: full.clone(),
+            outcome: full.clone(),
+            reset: full.clone(),
+            requested: full.clone(),
+            boot: full.clone(),
+            reason: full,
+            utc_unknown: Some(true),
+        }
+    }
+
+    #[test]
+    fn the_largest_keep_at_full_entry_size_fits_the_file_bound() {
+        let entries: Vec<Entry> = (0..MAX_KEEP as u64)
+            .map(|i| full_entry(u64::MAX - i))
+            .collect();
+        let text = render(&entries);
+        assert_eq!(text.len(), MAX_KEEP * MAX_LINE, "every line at its worst");
+        assert!(text.len() <= FILE_BOUND, "{} over {FILE_BOUND}", text.len());
+    }
+
+    #[test]
+    fn one_more_than_the_largest_keep_at_full_entry_size_does_not_fit() {
+        let entries: Vec<Entry> = (0..=MAX_KEEP as u64)
+            .map(|i| full_entry(u64::MAX - i))
+            .collect();
+        assert!(render(&entries).len() > FILE_BOUND);
+    }
+
+    #[test]
+    fn the_refusal_names_the_limit_and_the_bound() {
+        assert_eq!(
+            KEEP_REFUSAL,
+            format!(
+                "must be at most {MAX_KEEP}: lemnos/boots is {FILE_BOUND} bytes and a boot is at most {MAX_LINE} bytes"
+            )
+        );
+    }
+
+    #[test]
+    fn a_history_of_the_largest_keep_at_full_size_is_written_inside_the_bound() {
+        let dir = TempDir::new("boots-full-size");
+        let layout = layout(&dir);
+        let full = "x".repeat(MAX_FIELD);
+        for i in 0..MAX_KEEP as u64 + 3 {
+            let boot = format!("boot-{i}-{full}");
+            append(
+                &layout, &boot, &full, ON_TRIAL, &full, &full, true, MAX_KEEP,
+            )
+            .unwrap();
+            set_outcome(&layout, &full, "fell-back", &full).unwrap();
+        }
+        assert_eq!(load(&layout).len(), MAX_KEEP);
+        let on_disk = fs::metadata(data_path(&layout)).unwrap().len();
+        assert!(on_disk <= FILE_BOUND as u64, "{on_disk} over {FILE_BOUND}");
+    }
+
+    #[test]
+    fn a_clock_utc_is_the_width_the_line_is_sized_for() {
+        assert_eq!(crate::store::now_utc().len(), UTC_LEN);
     }
 }

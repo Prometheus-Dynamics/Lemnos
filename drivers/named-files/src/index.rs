@@ -56,7 +56,7 @@ impl Name {
     /// The most bytes this name's file may take. A file over its bound is refused.
     pub fn bound(self) -> usize {
         match self {
-            Name::Boots => 16 << 10,
+            Name::Boots => lemnos_slot_store::boots::FILE_BOUND,
             Name::Storage => 4 << 10,
             Name::TrialReason => 4 << 10,
             Name::TreeOverlay => 256 << 10,

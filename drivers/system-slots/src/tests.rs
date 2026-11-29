@@ -7207,3 +7207,27 @@ fn a_boot_whose_clock_an_rtc_or_time_sync_set_records_it_as_known() {
     board.next_boot(2);
     assert_eq!(history(&board).last().unwrap().utc_unknown, Some(false));
 }
+
+#[test]
+fn boots_keep_is_refused_above_the_largest_the_history_file_holds_and_names_it() {
+    use crate::boots;
+    use lemnos_core::{Config, ConfigValue, Lifecycle};
+    fn check(
+        entries: &'static [(&'static str, ConfigValue<'static>)],
+    ) -> core::result::Result<(), lemnos_core::ConfigError<'static>> {
+        <SystemSlots as Lifecycle>::check_config(&Config::new(entries))
+    }
+    let largest = boots::MAX_KEEP as i64;
+    // The bare config is refused for its other settings; the largest value is not refused for its own.
+    let fits = check(&[("boots_keep", ConfigValue::Int(boots::MAX_KEEP as i64))]);
+    assert!(
+        fits.err().is_none_or(|err| err.key != "boots_keep"),
+        "the largest value that fits is not refused under boots_keep"
+    );
+    let refused =
+        check(&[("boots_keep", ConfigValue::Int(boots::MAX_KEEP as i64 + 1))]).unwrap_err();
+    assert_eq!(refused.key, "boots_keep");
+    let text = refused.to_string();
+    assert!(text.contains(&largest.to_string()), "{text}");
+    assert!(text.contains(&boots::FILE_BOUND.to_string()), "{text}");
+}
