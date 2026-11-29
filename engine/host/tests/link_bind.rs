@@ -227,6 +227,9 @@ impl CameraSensor for LinkedConsumer {
     fn set_frame_length(&mut self, _lines: u32) -> Result<Landing> {
         Err(Status::NOT_SUPPORTED)
     }
+    fn post_values_for(&mut self, _frame: u64, _values: FrameValues) -> Result<Landing> {
+        Err(Status::NOT_SUPPORTED)
+    }
     fn info(&mut self) -> Result<SensorInfo> {
         Err(Status::NOT_SUPPORTED)
     }

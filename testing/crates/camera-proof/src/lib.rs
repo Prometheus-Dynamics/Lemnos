@@ -437,6 +437,16 @@ impl<B: Bus> Camera<'_, B> {
         )
     }
 
+    /// Values for frame `frame`, held by the sensor's driver and written in frame
+    /// `frame - delay`, and the frame each control first shows on (`camera.sensor`
+    /// `post_values_for`).
+    pub fn post_values_for(&mut self, frame: u64, values: FrameValues) -> Result<Landing, Error> {
+        step(
+            "sensor.post_values_for",
+            self.sensor_api.post_values_for(frame, values),
+        )
+    }
+
     /// The last post and where it landed (`camera.sensor` `applied_landing`).
     pub fn applied_landing(&mut self) -> Result<Option<AppliedLanding>, Error> {
         step("sensor.applied_landing", self.sensor_api.applied_landing())

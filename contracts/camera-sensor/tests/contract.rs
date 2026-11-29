@@ -3,6 +3,7 @@ use lemnos_contract_camera_sensor::{
     GainLaw, GainRange, InForce, Landing, LinkCheck, LinkConfig, MAX_IDENTITY_NAME, Mode, Rect,
     SensorInfo, check_link, landing_of, launch_frame,
 };
+use lemnos_contract_camera_sensor::{HeldPost, HeldPosts, MAX_HELD_POSTS, write_frame};
 use lemnos_core::{
     Bound, Caller, Contract, Decode, Encode, LOCAL_ARGS, REPLY_INLINE, Reader, Reply, Result,
     Shape, Status, Writer,
@@ -117,6 +118,7 @@ fn the_tag_and_numbers_are_stable() {
             ("set_exposure", 16),
             ("set_analogue_gain", 17),
             ("set_frame_length", 18),
+            ("post_values_for", 19),
         ]
     );
     assert!(!INFO.methods[12].has_out_buffer);
@@ -469,6 +471,97 @@ impl CameraSensor for Mock {
     fn set_frame_length(&mut self, _lines: u32) -> Result<Landing> {
         Err(Status::NOT_SUPPORTED)
     }
+    fn post_values_for(&mut self, _frame: u64, _values: FrameValues) -> Result<Landing> {
+        Err(Status::NOT_SUPPORTED)
+    }
+}
+
+fn controls(exposure: Option<u32>, gain: Option<u32>, frame_length: Option<u32>) -> Controls {
+    Controls {
+        exposure,
+        analogue_gain: gain,
+        digital_gain: None,
+        frame_length,
+    }
+}
+
+#[test]
+fn a_post_for_a_frame_is_written_its_delay_before_it() {
+    let all = controls(Some(800), Some(32), Some(1000));
+    assert_eq!(write_frame(10, [2, 2, 2], &all), Ok(8));
+    assert_eq!(write_frame(2, [2, 2, 2], &all), Ok(0));
+    // Too early in the stream: no frame lands it.
+    assert_eq!(
+        write_frame(1, [2, 2, 2], &all),
+        Err(Status::INVALID_ARGUMENT)
+    );
+    // One control alone takes its own delay; unequal delays in one post are refused.
+    let gain = controls(None, Some(32), None);
+    assert_eq!(write_frame(10, [3, 1, 2], &gain), Ok(9));
+    assert_eq!(
+        write_frame(10, [3, 1, 2], &all),
+        Err(Status::INVALID_ARGUMENT)
+    );
+    // Nothing with a delay named: no frame to write in.
+    assert_eq!(
+        write_frame(10, [2, 2, 2], &Controls::default()),
+        Err(Status::INVALID_ARGUMENT)
+    );
+}
+
+fn held(frame: u64, identity: u64, c: Controls) -> HeldPost {
+    HeldPost {
+        frame,
+        write_in: frame - 2,
+        values: FrameValues {
+            identity,
+            controls: c,
+        },
+    }
+}
+
+#[test]
+fn held_posts_come_out_in_write_order_when_due_and_merge_by_frame() {
+    let mut posts = HeldPosts::new();
+    assert!(posts.is_empty());
+    posts
+        .hold(held(12, 1, controls(Some(800), None, None)))
+        .unwrap();
+    posts
+        .hold(held(10, 2, controls(None, Some(32), None)))
+        .unwrap();
+    // A second post for frame 12 merges: its gain is added, its exposure replaces the held one.
+    posts
+        .hold(held(12, 3, controls(Some(900), Some(48), None)))
+        .unwrap();
+    // Nothing is due before frame 8, the write frame of the post for 10.
+    assert_eq!(posts.take_due(7), None);
+    let first = posts.take_due(9).unwrap();
+    assert_eq!((first.frame, first.values.identity), (10, 2));
+    assert_eq!(posts.take_due(9), None, "12 is written in 10");
+    let second = posts.take_due(10).unwrap();
+    assert_eq!((second.frame, second.values.identity), (12, 3));
+    assert_eq!(second.values.controls, controls(Some(900), Some(48), None));
+    assert!(posts.is_empty());
+}
+
+#[test]
+fn a_full_table_of_held_posts_refuses_one_more_and_a_clear_empties_it() {
+    let mut posts = HeldPosts::new();
+    for i in 0..MAX_HELD_POSTS as u64 {
+        posts
+            .hold(held(10 + i, i, controls(Some(800), None, None)))
+            .unwrap();
+    }
+    let one_more = held(100, 99, controls(Some(800), None, None));
+    assert_eq!(posts.hold(one_more), Err(Status::BUSY));
+    // A post for a frame already held still merges.
+    posts
+        .hold(held(10, 7, controls(None, Some(16), None)))
+        .unwrap();
+    posts.clear();
+    assert!(posts.is_empty());
+    posts.hold(one_more).unwrap();
 }
 
 #[test]

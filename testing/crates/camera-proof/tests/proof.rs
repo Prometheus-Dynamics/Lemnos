@@ -1,5 +1,6 @@
 //! The camera proof, against simulated drivers on an in-process host with simulated time.
 
+mod frame_post;
 mod sim;
 
 use std::io::Write;

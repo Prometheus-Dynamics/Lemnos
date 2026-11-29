@@ -2246,3 +2246,129 @@ fn a_record_that_is_not_of_this_layout_or_names_no_mode_is_not_restored() {
         );
     }
 }
+
+// Frame-addressed posts. Each tick reads the count twice before a write (the silence watch, then
+// the held posts), and a write reads it before and after its group, as `post` does.
+
+#[test]
+fn a_post_for_a_frame_is_held_and_written_by_the_tick_in_its_write_frame() {
+    let (mut s, bus) = streaming_sensor(Some(counting_receiver(vec![
+        // The post: frame 4 in progress; frame 8 is written in 6.
+        starts(5),
+        // A tick in frame 5: not yet.
+        starts(6),
+        starts(6),
+        // A tick in frame 6: written, and the group's counts say it launched in 6.
+        starts(7),
+        starts(7),
+        starts(7),
+        starts(7),
+    ])));
+    let planned = s.post_values_for(8, exposure_post(11)).unwrap();
+    assert_eq!(planned.exposure, Some(8));
+    assert_eq!(planned.latest, 8);
+    assert!(
+        writes(&bus).is_empty(),
+        "held, not written: {:?}",
+        writes(&bus)
+    );
+    assert_eq!(s.applied_landing(), Ok(None));
+
+    let mut now = 40_000_000;
+    let due = Lifecycle::tick(&mut s, now).unwrap();
+    assert!(writes(&bus).is_empty(), "frame 5 is not the write frame");
+    assert_eq!(
+        due,
+        now + s.held_poll_ns(),
+        "it looks again a quarter frame later"
+    );
+    assert!(s.held_poll_ns() < RECEIVER_WATCH_NS);
+
+    now += 8_000_000;
+    Lifecycle::tick(&mut s, now);
+    assert!(!writes(&bus).is_empty(), "written in frame 6");
+    let applied = s.applied_landing().unwrap().unwrap();
+    assert_eq!(applied.values.identity, 11);
+    assert_eq!(
+        applied.landing.latest, 8,
+        "it lands on the frame it was posted for"
+    );
+    assert!(s.held.is_empty());
+}
+
+#[test]
+fn a_post_whose_write_frame_is_in_progress_is_written_at_once() {
+    let (mut s, bus) = streaming_sensor(Some(counting_receiver(vec![
+        starts(7),
+        starts(7),
+        starts(7),
+    ])));
+    let landing = s.post_values_for(8, exposure_post(12)).unwrap();
+    assert_eq!(landing.latest, 8);
+    assert!(!writes(&bus).is_empty());
+    assert!(s.held.is_empty());
+}
+
+#[test]
+fn a_post_too_late_for_its_frame_is_refused_and_nothing_is_written() {
+    // Frame 7 in progress: frame 8's write frame, 6, has ended.
+    let (mut s, bus) = streaming_sensor(Some(counting_receiver(vec![starts(8)])));
+    assert_eq!(
+        s.post_values_for(8, exposure_post(13)),
+        Err(Status::INVALID_ARGUMENT)
+    );
+    assert!(writes(&bus).is_empty());
+    assert!(s.held.is_empty());
+    // Too early in the stream for any frame to land it: refused the same way.
+    assert_eq!(
+        s.post_values_for(1, exposure_post(13)),
+        Err(Status::INVALID_ARGUMENT)
+    );
+}
+
+#[test]
+fn a_held_post_the_driver_reaches_late_is_written_and_says_where_it_landed() {
+    let (mut s, _bus) = streaming_sensor(Some(counting_receiver(vec![
+        starts(5),
+        // The driver's own tick comes in frame 7, past the write frame 6.
+        starts(8),
+        starts(8),
+        starts(8),
+        starts(8),
+    ])));
+    s.post_values_for(8, exposure_post(14)).unwrap();
+    Lifecycle::tick(&mut s, 64_000_000);
+    let applied = s.applied_landing().unwrap().unwrap();
+    assert_eq!(applied.values.identity, 14);
+    assert_eq!(
+        applied.landing.latest, 9,
+        "written late, it lands late and says so"
+    );
+}
+
+#[test]
+fn held_posts_need_a_counting_receiver_and_a_stream_and_go_with_a_stop() {
+    let (mut unlinked, _bus) = streaming_sensor(None);
+    assert_eq!(
+        unlinked.post_values_for(8, exposure_post(15)),
+        Err(Status::NOT_SUPPORTED)
+    );
+    let (mut uncounted, _bus) = streaming_sensor(Some(counting_receiver(vec![Ok(None)])));
+    assert_eq!(
+        uncounted.post_values_for(8, exposure_post(15)),
+        Err(Status::BUSY)
+    );
+
+    let (mut s, bus) = streaming_sensor(Some(counting_receiver(vec![starts(5)])));
+    s.post_values_for(8, exposure_post(15)).unwrap();
+    assert!(!s.held.is_empty());
+    s.stop().unwrap();
+    assert!(s.held.is_empty(), "a stop drops what is held");
+    clear(&bus);
+    assert_eq!(
+        s.post_values_for(8, exposure_post(15)),
+        Err(Status::INVALID_ARGUMENT),
+        "not streaming"
+    );
+    assert!(writes(&bus).is_empty());
+}
