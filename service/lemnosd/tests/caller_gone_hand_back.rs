@@ -17,6 +17,8 @@
 
 mod common;
 
+use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -115,6 +117,46 @@ fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
     }
 }
 
+/// A fan's sysfs attributes, read the way a sysfs attribute is read. A real attribute never reads empty: a read sees
+/// the old value or the new one. The fake is a plain file on tmpfs, and the hwmon driver's write truncates it before
+/// writing the new value (as `echo 115 > pwm1` does), so a read between the two is empty. The attribute still holds
+/// the value it held before that write, which is the last whole value read here, so an empty read gives that value.
+/// It is exact where the test reads a value it has waited for before it reads again, as these tests do.
+struct Sysfs {
+    dir: PathBuf,
+    last: RefCell<BTreeMap<String, String>>,
+}
+
+impl Sysfs {
+    /// The attributes of `dir`, each seeded with the value the test wrote, so an attribute always has one.
+    fn new(dir: &Path, seeded: &[(&str, &str)]) -> Self {
+        let last = seeded
+            .iter()
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+            .collect();
+        Self {
+            dir: dir.to_path_buf(),
+            last: RefCell::new(last),
+        }
+    }
+
+    fn read(&self, name: &str) -> String {
+        let text = fs::read_to_string(self.dir.join(name))
+            .unwrap()
+            .trim()
+            .to_string();
+        let mut last = self.last.borrow_mut();
+        if text.is_empty() {
+            return last
+                .get(name)
+                .cloned()
+                .unwrap_or_else(|| panic!("{name} read empty with no value before it"));
+        }
+        last.insert(name.to_string(), text.clone());
+        text
+    }
+}
+
 /// A scratch directory for one test, removed when the test starts.
 fn scratch(name: &str) -> lemnos_scratch::Scratch {
     let dir = lemnos_scratch::Scratch::adopt(
@@ -165,12 +207,8 @@ fn a_killed_client_hands_the_hwmon_fan_back_within_the_bound() {
     let client = Client::connect(&running.socket, "test").unwrap();
     wait_for("the fan is bound", || client.open::<dyn Fan>("fan").is_ok());
 
-    let read = |name: &str| {
-        fs::read_to_string(fan_dir.join(name))
-            .unwrap()
-            .trim()
-            .to_string()
-    };
+    let sysfs = Sysfs::new(&fan_dir, &[("pwm1", "77"), ("pwm1_enable", "2")]);
+    let read = |name: &str| sysfs.read(name);
     let mut child = spawn_client(&running.socket, "fan");
     wait_for("the client's override is on the fan", || {
         read("pwm1") == "153"
@@ -276,12 +314,8 @@ fn a_killed_override_under_a_controller_leaves_the_controller_in_charge() {
     let client = Client::connect(&running.socket, "test").unwrap();
     let mut control = client.open::<dyn FanControl>("fan-control").unwrap();
 
-    let read = |name: &str| {
-        fs::read_to_string(fan_dir.join(name))
-            .unwrap()
-            .trim()
-            .to_string()
-    };
+    let sysfs = Sysfs::new(&fan_dir, &[("pwm1", "77"), ("pwm1_enable", "2")]);
+    let read = |name: &str| sysfs.read(name);
     wait_for("the controller holds the fan at its curve", || {
         read("pwm1") == "115" && control.state().map(|s| s.duty) == Ok(450)
     });
@@ -408,12 +442,8 @@ fn a_client_killed_before_the_controllers_next_step_leaves_the_controller_in_cha
     let (running, _lines) = logged(&board, drivers, SimBoard::new());
     let client = Client::connect(&running.socket, "test").unwrap();
     let mut control = client.open::<dyn FanControl>("fan-control").unwrap();
-    let read = |name: &str| {
-        fs::read_to_string(fan_dir.join(name))
-            .unwrap()
-            .trim()
-            .to_string()
-    };
+    let sysfs = Sysfs::new(&fan_dir, &[("pwm1", "77"), ("pwm1_enable", "2")]);
+    let read = |name: &str| sysfs.read(name);
     wait_for("the controller holds the fan at its curve", || {
         read("pwm1") == "115" && control.state().map(|s| s.duty) == Ok(450)
     });
