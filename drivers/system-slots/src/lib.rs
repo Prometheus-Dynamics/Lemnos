@@ -2219,8 +2219,11 @@ impl Lifecycle for SystemSlots {
             u32::try_from(keep).map_err(|_| ConfigError::new("keep", "must be 0 to 4294967295"))?;
         }
         if let Some(keep) = cfg.int("boots_keep") {
-            usize::try_from(keep)
+            let keep = usize::try_from(keep)
                 .map_err(|_| ConfigError::new("boots_keep", "must not be negative"))?;
+            if keep > boots::MAX_KEEP {
+                return Err(ConfigError::new("boots_keep", boots::KEEP_REFUSAL));
+            }
         }
         if let Some(dir) = cfg.str("crash_log")
             && !dir.starts_with('/')

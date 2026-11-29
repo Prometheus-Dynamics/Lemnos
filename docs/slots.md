@@ -2886,8 +2886,8 @@ Each line is nine space-separated fields, a value's whitespace replaced by `_`:
 - `boot`: the kernel's boot id. A boot writes one entry, so a driver started again within a
   boot writes none.
 - `reason`: why a trial fell back, when its entry is `fell-back`: the resolution's reason (the
-  same text `resolved` shows), cut to 96 bytes so the history stays inside its file bound. `-`
-  for every other entry, and for a `fell-back` reason that is empty.
+  same text `resolved` shows), cut to 96 bytes. `-` for every other entry, and for a `fell-back`
+  reason that is empty.
 - `utc-unknown`: `yes` when the board's clock was not known to be set when the boot began, `no`
   when it was, `-` for a line from before the field. The clock is known when an RTC had set the
   system clock (`/sys/class/rtc/*/hctosys` reads 1) or time sync had already synchronised
@@ -2913,7 +2913,16 @@ line from before the flag. The `reason` keeps the file's form, so its spaces rea
 `resolved` field of `list` has the text as written. The method's own reply stays the text
 lines (the form `lemnos/boots` serves); the JSON is that text read back, not a second store.
 
-The history keeps the newest `boots_keep` boots (16 by default). It is written at the driver's
+**The size bound.** `lemnos/boots` is served within 16 KiB (`lemnos_slot_store::boots::FILE_BOUND`), so
+the history is bounded per entry, not only by count. Each free-text field (`slot`, `outcome`, `reset`,
+`requested`, `boot`, `reason`) is cut to 96 bytes (`MAX_FIELD`), the timestamp is its fixed 20 bytes, and
+the number at most 20 digits. A line is then at most 628 bytes (`MAX_LINE`), so the most boots the
+history keeps is 26 (`MAX_KEEP` = 16384 / 628). The board file's `boots_keep` above 26 is refused at
+check and start, and the refusal reads `must be at most 26: lemnos/boots is 16384 bytes and a boot is at
+most 628 bytes`. The cut is the same whichever form is read: the text the file and the `boots` method
+serve, and the JSON `lemnos-ctl call DEVICE boots --json` builds from it.
+
+The history keeps the newest `boots_keep` boots (16 by default, at most 26). It is written at the driver's
 start, once per boot, after the trial's accounting. It is a record like the slot records: the
 rule that drivers keep no state across restarts is about run-time state, not this.
 

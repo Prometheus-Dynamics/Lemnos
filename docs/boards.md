@@ -224,7 +224,7 @@ These keys are optional. [Slots](slots.md#boot-history) says what the history ho
 
 | Driver | Key | Default | Range | Meaning |
 |---|---|---|---|---|
-| `system-slots` | `boots_keep` | `16` | at least 1 | How many boots the boot history keeps (`lemnos/boots`), newest kept |
+| `system-slots` | `boots_keep` | `16` | 1 to 26 | How many boots the boot history keeps (`lemnos/boots`), newest kept. 26 is the most a board may set: `lemnos/boots` is served within 16 KiB, and a boot entry at its largest is 628 bytes (`docs/slots.md`, "Boot history"). A larger value is refused by the driver's settings check, before any device is made, and the refusal names both limits |
 | `system-slots` | `reset_reason` | unset | an absolute path | A file the board writes its reset reason to. Read at each boot for the history; unset, the first watchdog's `bootstatus` is read |
 | `system-reboot` | `data` | `/data` | an absolute path | The data partition: where a restart through `system.reboot` leaves the request the next boot's history names as `requested` |
 | `system-slots` | `crash_log` | unset | an absolute path | The pstore mount the board's crash-log region is read from (`/sys/fs/pstore`). Set, the previous boot's crash record is stored in the crash index, and pstore is cleared by the next start's root phase once the index holds the record. The root phase reads pstore before the daemon drops to its user ([Slots: the crash log](slots.md#the-crash-log)). Unset, there is no crash log. Requires the board's kernel to build `CONFIG_PSTORE`, `CONFIG_PSTORE_RAM` and `CONFIG_PSTORE_CONSOLE` in (`docs/kernel-config.md`, "Crash log: built in") |
