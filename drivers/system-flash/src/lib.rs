@@ -107,6 +107,18 @@ struct Accepted {
     manifest: Manifest,
     record: Vec<u8>,
     outcome: Outcome,
+    /// The digest of the manifest and record as they were given, see [`manifest_digest`].
+    digest: [u8; 32],
+}
+
+/// The digest of a manifest and its record, as given: the length of the manifest, then its bytes,
+/// then the record's. A manifest pushed again with the same digest is the same manifest.
+fn manifest_digest(manifest: &[u8], record: &[u8]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update((manifest.len() as u64).to_le_bytes());
+    hasher.update(manifest);
+    hasher.update(record);
+    hasher.finalize().into()
 }
 
 /// A write, or a verify: the job's work.
@@ -155,6 +167,8 @@ struct Finished {
 struct Written {
     manifest: Manifest,
     expect: [u8; 32],
+    /// The digest of the manifest the write ran from.
+    digest: [u8; 32],
 }
 
 /// The pieces of a write's stream that may wait for the writer at once. `data` copies each piece into one
@@ -370,6 +384,8 @@ struct Job {
     work: Work,
     /// The write's signature outcome code, the result's `outcome` field.
     code: u8,
+    /// The digest of the manifest the job runs from (see [`manifest_digest`]).
+    digest: [u8; 32],
     /// The stream's bytes (for a write) or the image's (for a verify), and how many are taken.
     size: u64,
     got: u64,
@@ -709,9 +725,11 @@ impl SystemFlash {
         match (end, manifest) {
             (Ok(done), Some(manifest)) => {
                 self.corrected = done.corrected;
+                let digest = self.job.as_ref().map_or([0; 32], |job| job.digest);
                 self.written = Some(Written {
                     manifest,
                     expect: done.expect,
+                    digest,
                 });
                 self.error.clear();
                 self.note_partition_table();
@@ -1359,7 +1377,13 @@ impl Flash for SystemFlash {
     }
 
     fn manifest(&mut self, manifest: &[u8], record: &[u8]) -> Result<()> {
-        if self.job.is_some() {
+        let digest = manifest_digest(manifest, record);
+        if let Some(job) = self.job.as_ref() {
+            // The same manifest again while its job runs is the job's own manifest: it is answered OK
+            // and changes nothing. A different one is refused until the job ends.
+            if job.end.is_none() && job.digest == digest {
+                return Ok(());
+            }
             return Err(self.refuse(Status::BUSY, "a write or verify is running"));
         }
         let text = match std::str::from_utf8(manifest) {
@@ -1400,6 +1424,7 @@ impl Flash for SystemFlash {
                     manifest: parsed,
                     record: record.to_vec(),
                     outcome,
+                    digest,
                 });
                 Ok(())
             }
@@ -1490,6 +1515,7 @@ impl Flash for SystemFlash {
             starter: self.calling,
             work: Work::Write(Box::new(pipe)),
             code: accepted.outcome.code(),
+            digest: accepted.digest,
             size,
             got: 0,
             end: None,
@@ -1561,6 +1587,7 @@ impl Flash for SystemFlash {
             starter: self.calling,
             work,
             code: 0,
+            digest: written.digest,
             size: image_size,
             got: 0,
             end: None,

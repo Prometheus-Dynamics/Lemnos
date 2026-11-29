@@ -49,8 +49,6 @@ one thing it needs is named), **parked** (in `PARKED.md`).
 - [ ] `SIM-SYNTH-SENSOR` (next, after `LOG-LEVEL`).
 - [ ] `SIM-CAMERA-CONTRACT` (next, after `SIM-SYNTH-SENSOR`).
 - [ ] `SIM-PISP-INSTANCE` (next, after `SIM-CAMERA-CONTRACT`).
-- [ ] `SAME-DIGEST-REPUSH` (next): a same-digest manifest re-push answers OK while its job runs. Folded
-      into the next flash row; no flash row is open yet.
 
 ## Flakes and their confirmation
 
