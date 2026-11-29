@@ -58,6 +58,34 @@ default `hung_task_timeout_secs`, and a red names the time waited, the load, and
 filesystem the file is on. A planted 0 s bound shows the line: "the flush did not return: waited
 0.0 s; load 36.42 49.55 54.03 ...; .../device on /dev/nvme1n1p1 (btrfs) mounted at /mnt/nvme-wd".
 
+## FAN-SLEW's second train (ltrain 31, 2026-11-29): stuck call 1's session Lost, and a false "can't be read"
+
+Red in QEMU guest 1 (orion-link), load about 66 to 71, gate 423.20 s wall. Not rerun. Two FAIL lines, both
+stuck call 1: "host: the session failed after round 6: Lost" (the last pong 7352 ms before, heartbeat 2 s) and
+the paced session's check. Stuck call 1's other checks passed (UDC stayed set, the kept instance was not let go
+early, no second offer). The deadline line came at +7630 ms and the release at +10639 ms, where an unloaded
+guest shows +2262 ms and +5269 ms: the guest was starved by the host's load, and the judge's lateness extended
+the deadline as the HANG-UNDER-LOAD rule says. The poison stanza that runs after it ("udc dummy_udc.0: failed
+to start ... -2") passed every check: that line is the kernel fault it provokes on purpose, not this fault.
+
+**The "can't be read" line.** The guest kernel has `CONFIG_SCHED_INFO` (the lander's cached kernel config:
+TASKSTATS, TASK_DELAY_ACCT, SCHED_INFO and SCHEDSTATS all `=y`). The line came from a lane given up: when a
+call is judged hung its lane is marked stopped, but work queued behind it was not woken. Once the abandoned
+call returned, the lane's thread ended, and the queued call waited out its own deadline and was judged by
+reading that ended thread's schedstat (`ESRCH`), which said "can't be read". Fixed in
+`engine/host/src/contain/lane.rs`: work queued on a lane given up is refused at once (the lane never serves
+again), and an unreadable count on a lane given up is not reported as the kernel's. Fail-before:
+`a_call_queued_on_a_lane_given_up_is_refused_when_the_lane_is_given_up`, red before ("refused 2.909894653s
+after the lane was given up, not at once", at its 3 s deadline), green after.
+
+**The lost session: not reproduced.** The stanza alone on the base tree: unloaded, passed (deadline +2262 ms);
+under `CPUQuota=60%` on the guest's own unit, passed; under `CPUQuota=25%`, stuck call 1's deadline came at
++6251 ms as in train 31 and the session lived, but "restart with a control request: the daemon stopped on
+SIGTERM" failed (the daemon did not stop inside the unit's 5 s stop bound at a quarter of the CPU), a
+different signature. Diagnostics only, from this train on: each paced round says its ping-to-pong time, and a
+loss says when bytes last crossed the link each way, the last rounds' times and each UDC's state, so a
+recurrence shows whether the link went quiet or only the node did. The Train 15 row stays open.
+
 ## Train 15 (ltrain 15, 2026-11-27): stuck call 1, open, not reproduced
 
 The log is the lander's state/15/qemu.log, guest 1, the orion-link stanza at a host load of 74-80.
