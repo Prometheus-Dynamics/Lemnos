@@ -49,16 +49,22 @@ and board runs.
   Inherit shared dependencies with `workspace = true`. `Cargo.lock` is tracked: a change to a manifest
   updates it in the same change, and the gate fails until it does (docs/building.md).
 - After adding a driver, run `python3 scripts/generate-builtins.py` so the daemon lists it.
+- Orion is a git dependency, pinned by `rev` (`172054f4`) in five manifests: `service/orion`,
+  `service/shipped-features`, `drivers/orion-precheck`, `testing/crates/flasher-check` and
+  `testing/crates/orion-link-check`. The rev is an ancestor of Orion's `next` (checked 2026-11-29,
+  Orion `next` at `8d8c0a8`).
 - Nothing is frozen. A shared interface (`engine/abi`, `engine/hal`, `engine/core`,
   `engine/macros`, `engine/wire`, the kernel interface, the board format) may change when the work
   needs it, in the same change, as long as every implementation, test and document follows.
-- Keep the documents true. A change that alters behaviour alters the page that describes it, and
-  `scripts/check-docs.py` runs every command the documents show.
+- Keep the documents true. A change that alters behaviour alters the page that describes it.
+  `scripts/check-docs.py` runs every command block the documents show, except those tagged
+  `needs:REASON` (they need a board, root or a kernel tree) and the `slow` ones without `--slow`.
 
 ## Rules
 
 - **Lemnos is only the engine.** Nothing in `engine/` or `service/` may know what a kind of
-  hardware is. `engine/` never imports `contracts/`, `drivers/`, `backends/` or `service/`.
+  hardware is. `engine/` never imports `contracts/`, `drivers/`, `backends/` or `service/`, except
+  that `engine/capi` depends on `backends/linux-stream`, the operating system's half of a frame stream.
 - **No vendor libraries.** Nothing closed is linked, loaded or copied. The dynamic loader is used
   only for Lemnos's own driver packages. Per the 2026-11-13 ruling, register facts may be transcribed
   from open-source vendor user-space code with provenance (source file and version); the libraries
@@ -67,8 +73,10 @@ and board runs.
   knowing what it means. A job the block cannot do fails. It is never done on the CPU instead.
 - **The failure rule, in every driver.** Never give up on hardware: reconnect, with a wait capped
   at 8 s. No automatic off. A caller's request is never redone and never replaced.
-- **`unsafe` only in** `engine/abi`, `engine/capi`, `engine/measure`, `backends/linux-sys` and
-  crates named `drivers/*-sys`, with one operation per block and a `SAFETY` comment.
+- **`unsafe` only in** `engine/abi`, `engine/capi`, `engine/measure`, `backends/linux-sys`, crates
+  named `drivers/*-sys`, and the shared-memory crates `shm/sample-time`, `shm/ring`,
+  `shm/ring-buffers`, `shm/ring-holds`, `shm/ring-doorbell`, `shm/fdpass` and `shm/measure`, with
+  one operation per block and a `SAFETY` comment.
 - **A caller's bytes are never trusted.** Every address, offset, size, descriptor or handle that
   comes from a caller is checked against memory the caller really holds, with arithmetic that
   cannot overflow, before hardware sees it. If a kernel interface makes that impossible, the

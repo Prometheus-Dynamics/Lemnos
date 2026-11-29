@@ -154,7 +154,10 @@ Unsupported: a scsi or UFS boot device on a U-Boot board is refused by name (the
 name it). A raw NAND board (`record = "ubi"`) has no disk and no `boot_sources`.
 
 **Board facts from PC-side repo and Gaia (BB-FACTS, read only, nothing run on a board).** The PC-side repo is at
-`79e0c8ff` (`origin/next`); Gaia is `Gaia-Image-Builder` at `d1993f1d` (`b8-k230d`, the K230D branch).
+`79e0c8ff`, an ancestor of its `next` (checked 2026-11-29, when that `next` was at `85bd7dc`). Gaia is `Gaia-Image-Builder`
+at `d1993f1d` (`b8-k230d`, the K230D branch). On 2026-11-29 `d1993f1d` was not found in that repository, so the K230D
+lines below are not checked against it. On Gaia's `next` (`31268fa`) the "SD card ONLY" sentence is at
+`examples/products/k230d-ai-cam/product.toml:5`.
 
 - **K230D AI-CAM (the Canaan junroc board, Gaia's `k230d-ai-cam`).** The boot source is the microSD only. Gaia's product says so
   (`examples/products/k230d-ai-cam/product.toml:4`, "an SD card ONLY"), the family gives `medium = "sd"` (`examples/boards/k230/family.toml:110-111`),
@@ -173,7 +176,9 @@ name it). A raw NAND board (`record = "ubi"`) has no disk and no `boot_sources`.
 - **The rk35xx environment rev (GPT form):** Gaia's PR #150, merge `2f3c7058`, carries `CONFIG_ENV_MMC_DEVICE_INDEX=1`, the GPT
   `uboot-env` and the two copies (`examples/boards/rk35xx/assets/u-boot.fragment:9-13` at `2f3c7058`). It is in `d1993f1d` and in
   `c0d084fa` (Gaia `next` at PR G12, as PC-side repo names it in `devices/README.md:277`). At the time read it was not an ancestor of
-  Gaia's local `next` (`b3c3b9ce`). The two RK slot boards (`testing/boards/rk3566-slots.toml`, `rk3588-slots.toml`) name this rev.
+  Gaia's local `next` (`b3c3b9ce`). Checked 2026-11-29: `2f3c7058` and `c0d084fa` are both ancestors of Gaia's `next` (`31268fa`), and
+  `examples/boards/rk35xx/assets/u-boot.fragment` lines 9-13 at `next` set `CONFIG_ENV_REDUNDANT=y`, `CONFIG_PARTITION_TYPE_GUID=y`,
+  `CONFIG_ENV_IS_IN_MMC=y` and `CONFIG_ENV_MMC_DEVICE_INDEX=1`. The two RK slot boards (`testing/boards/rk3566-slots.toml`, `rk3588-slots.toml`) name this rev.
 - **Radxa CUBIE A7A and A7Z (PC-side repo, candidate, never booted).** The A7A's board file (`devices/boards/radxa-cubie-a7a/board.toml:22-27`)
   gives one Type-C OTG/power port as the only device-capable port, with its PHY index and VBUS unknown. The A7Z's
   (`devices/boards/radxa-cubie-a7z/board.toml:16-18`) says no dts and no U-Boot defconfig exist in any public source it read. PC-side repo's
