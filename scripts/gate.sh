@@ -390,6 +390,9 @@ side_lane() {
   # The consumer-lock checkers (scripts/check-lemnos-pin.sh, scripts/check-shm-one-source.sh) pass the pinned fixture lock
   # and fail the stray one, listing its strays (testing/lock-checks/). No lander measurement yet.
   cheap lock-checks 180 testing/lock-checks/check.sh
+  # The lander's QEMU census (scripts/land/qemu-seen.sh): one word per process through the quiet watch's split, and a
+  # pid gone mid-read silent (two real qemu-named sleeps it starts and stops by pid).
+  cheap qemu-seen 60 bash scripts/land/qemu-seen-test.sh
   # Each lane that once could pass on a failure fails on a planted one, with its own message (testing/gate-lanes/):
   # the trigger, error and cache reads of the consumer compile, cargo tree in the shipped and library checks, a
   # unit systemd does not know, mdev's status, the boundary fixtures' messages, notes, the dtc guard, one gate run
