@@ -28,9 +28,9 @@ const STARVED_NS: u64 = 16_000_000;
 /// The exposure posted, which no frame shows before it lands.
 const POSTED: u32 = 777;
 
-/// Every frame's shown exposure, by sequence.
+/// Every frame's shown exposure and gain, by sequence.
 struct Run {
-    shown: Vec<Option<u32>>,
+    shown: Vec<Option<(u32, u32)>>,
 }
 
 impl Run {
@@ -56,7 +56,7 @@ impl Run {
                 if self.shown.len() <= at {
                     self.shown.resize(at + 1, None);
                 }
-                self.shown[at] = Some(seen.exposure);
+                self.shown[at] = Some((seen.exposure, seen.gain));
                 embedded.release(frame).unwrap();
             }
             while let Some(frame) = frames.pop().unwrap() {
@@ -146,7 +146,7 @@ fn starved_caller(config: &str, caller: Caller) -> Found {
     let shown_on = run
         .shown
         .iter()
-        .position(|shown| *shown == Some(POSTED))
+        .position(|shown| shown.map(|s| s.0) == Some(POSTED))
         .expect("a frame shows the posted value") as u64;
     Found {
         target,
@@ -199,5 +199,71 @@ fn a_driver_that_writes_a_frame_addressed_post_at_once_fails_the_check() {
     assert_ne!(
         found.shown_on, found.target,
         "the check the fix passes must fail here"
+    );
+}
+
+/// A board whose exposure and gain have unequal delays (2 and 1).
+const UNEQUAL: &str = "free_running = true, period_us = 10000, write_us = 3000, \
+    exposure_delay = 2, gain_delay = 1, frame_length_delay = 2, embedded = true";
+/// The gain code posted with the exposure, which no frame shows before it lands.
+const POSTED_GAIN: u32 = 99;
+
+/// An exposure post and a gain post for the same frame, made one after the other well ahead of it,
+/// on a board whose delays differ: each is written in its own write frame, and both show on `F`.
+#[test]
+fn an_exposure_and_a_gain_for_one_frame_with_unequal_delays_both_land_on_it() {
+    let _serial = sim::serial();
+    let mut run = Run { shown: Vec::new() };
+    let bus = sim::bus(&sim::board_with(Some("csi0"), UNEQUAL, true));
+    let mut camera = assemble(&bus, &Options::default()).unwrap();
+    camera.start().unwrap();
+    let mut receiver = bus.open::<dyn CameraReceiver>(camera.receiver()).unwrap();
+    let mut name = [0u8; MAX_EMBEDDED_STREAM_NAME];
+    let len = receiver.embedded_stream(&mut name).unwrap();
+    let embedded_name = std::str::from_utf8(&name[..len]).unwrap().to_owned();
+    let mut embedded = bus.open_frames(camera.receiver(), &embedded_name).unwrap();
+    let mut frames = bus.open_frames(camera.receiver(), camera.stream()).unwrap();
+    let start = bus.now_ns();
+    run.run_to(&bus, &mut *embedded, &mut *frames, start + 50_000_000);
+    let starts = camera.frame_starts().unwrap().expect("frames are counted");
+    let c = starts.count;
+    let target = c + 3;
+    run.run_to(
+        &bus,
+        &mut *embedded,
+        &mut *frames,
+        starts.latest_ns + PERIOD_NS + READY_NS,
+    );
+    let gain = FrameValues {
+        identity: 2,
+        controls: Controls {
+            exposure: None,
+            analogue_gain: Some(POSTED_GAIN),
+            digital_gain: None,
+            frame_length: None,
+        },
+    };
+    let exposure_landing = camera.post_values_for(target, exposure(POSTED)).unwrap();
+    let gain_landing = camera.post_values_for(target, gain).unwrap();
+    assert_eq!(exposure_landing.exposure, Some(target));
+    assert_eq!(gain_landing.analogue_gain, Some(target));
+    let until = bus.now_ns() + 8 * PERIOD_NS;
+    run.run_to(&bus, &mut *embedded, &mut *frames, until);
+    camera.stop().unwrap();
+    let first = |pick: fn((u32, u32)) -> u32, value: u32| {
+        run.shown
+            .iter()
+            .position(|shown| shown.map(pick) == Some(value))
+            .map(|at| at as u64)
+    };
+    assert_eq!(
+        first(|s| s.0, POSTED),
+        Some(target),
+        "the exposure shows on F"
+    );
+    assert_eq!(
+        first(|s| s.1, POSTED_GAIN),
+        Some(target),
+        "the gain shows on F, written in F - 1"
     );
 }

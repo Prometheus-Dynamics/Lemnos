@@ -76,8 +76,10 @@
 //! The answer is the landing that write gives when it is made in that frame. Where the values did
 //! land is `applied_landing`'s once they are written: a group the driver itself could only write
 //! later (its own thread held off past that whole frame) lands later, and says so there. A driver
-//! holds up to [`MAX_HELD_POSTS`] posts ([`HeldPosts`]); a post for a frame already held merges
-//! into it (each control it names replaces the held one), and one more is `BUSY`. Held posts are
+//! holds up to [`MAX_HELD_POSTS`] posts ([`HeldPosts`]); a post for a frame already held with the
+//! same write frame merges into it (each control it names replaces the held one), posts for one
+//! frame whose controls have unequal delays are held apart, each written in its own write frame,
+//! and one more is `BUSY`. Held posts are
 //! dropped by `stop`, `start`, a mode change and a recovery, as a values ring's jobs are. Refused
 //! before anything is held or written: `NOT_SUPPORTED` and `BUSY` as `post_values_at` refuses;
 //! `INVALID_ARGUMENT` when the sensor is not streaming, when the controls' delays differ, and when
@@ -401,14 +403,16 @@ impl HeldPosts {
         }
     }
 
-    /// Holds `post`. A post for a frame already held merges into it: each control it names
-    /// replaces the held one, and its identity is the post's. `BUSY` when the table is full.
+    /// Holds `post`. A post for a frame already held with the same write frame merges into it: each
+    /// control it names replaces the held one, and its identity is the post's. Posts for one frame
+    /// with different write frames (controls of unequal delays) are held apart, so each is written
+    /// in its own write frame. `BUSY` when the table is full.
     pub fn hold(&mut self, post: HeldPost) -> Result<()> {
         if let Some(held) = self
             .posts
             .iter_mut()
             .flatten()
-            .find(|h| h.frame == post.frame)
+            .find(|h| h.frame == post.frame && h.write_in == post.write_in)
         {
             let (old, new) = (held.values.controls, post.values.controls);
             held.values = FrameValues {
