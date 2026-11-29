@@ -25,6 +25,9 @@ use orion_node_app::{Node, NodeSettings};
 use orion_stubs::Board;
 use tokio::sync::oneshot;
 
+#[path = "support/proxy.rs"]
+mod proxy;
+
 const WAIT: Duration = Duration::from_secs(60);
 /// The status topic's `pushes` field: the fifth, after `state`, `health`, `reason`, `refusal`.
 const PUSHES: u16 = 4;
@@ -363,6 +366,32 @@ fn a_subscriber_held_across_a_bridge_restart_reads_not_ready_until_the_new_sink_
     let _third = start_bridge(config(&s.socket, s._board.socket(), files));
     wait_for("accepted from the third bridge", || {
         (says(&mut held)? == pushes::ACCEPTED).then_some(())
+    });
+}
+
+/// PROXY-PASSES-FDS: a topic arrives through a proxy. Orion passes the descriptors a topic's samples
+/// are read from with the frames that carry them, so a proxy that drops those descriptors leaves a
+/// dashboard that reaches the node through it with nothing to read: the status topic never says
+/// `accepted` there. Through the proxy it must say so, as it does through the socket itself.
+#[test]
+fn a_topic_arrives_through_a_proxy_that_passes_descriptors() {
+    let s = setup("through-proxy", &["slots"]);
+    let through = proxy::Proxy::start(&s.dir.join("dashboard-proxy.sock"), s._board.socket());
+    let dashboard = wait_for("a dashboard session through the proxy", || {
+        Orion::connect_once(
+            &Address::Local(through.path().to_path_buf()),
+            "dashboard",
+            orion::Options::default(),
+        )
+        .ok()
+    });
+    let mut subscriber: Subscriber = wait_for("the status topic through the proxy", || {
+        dashboard.subscribe("lemnos.slots.status").ok()
+    });
+    wait_for("accepted through the proxy", || {
+        let _ = subscriber.wait(Duration::from_millis(50));
+        let bytes = subscriber.latest(FieldId(PUSHES))?.payload.to_vec();
+        (String::from_utf8(bytes).ok()? == pushes::ACCEPTED).then_some(())
     });
 }
 
