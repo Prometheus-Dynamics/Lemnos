@@ -3317,6 +3317,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "lemnos-usb-board-check"
+version = "2.0.1-dev"
+dependencies = [
+ "lemnos-hal",
+ "lemnos-linux-sys",
+ "lemnos-measure",
+ "lemnos-usb",
+]
+
+[[package]]
 name = "lemnos-usb-echo"
 version = "2.0.1-dev"
 dependencies = [

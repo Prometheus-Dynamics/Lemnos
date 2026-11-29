@@ -618,7 +618,13 @@ impl State {
             }));
         };
         let queued = self.ready.pop_front();
-        let Some(crafted) = queued.as_ref().or(self.steady_urb.as_ref()) else {
+        // A device that has left completes nothing new: only what was already queued comes back.
+        let steady = if self.gone {
+            None
+        } else {
+            self.steady_urb.as_ref()
+        };
+        let Some(crafted) = queued.as_ref().or(steady) else {
             return Err(errno(if self.gone {
                 libc::ENODEV
             } else {
