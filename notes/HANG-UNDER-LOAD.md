@@ -178,3 +178,7 @@ Fix: the console goes through a pipe (`| cat > console-N.log`, in a subshell so 
 for). When the file write stalls, `cat` waits and the pipe fills, QEMU holds the byte and tries again, and the guest
 runs on. The same shim on `cat`: 4 of 4 pass, the 15 s block confirmed each time; a plain run passes as well.
 `run-crash.sh` also writes its console straight into a file. It times nothing, so it is left as it is.
+
+Known residual: the fix removes the disk stall only. A guest-wide stall from CPU starvation alone (QEMU's
+threads not scheduled for seconds) still stops the lanes, the bridge and the host session together and fails
+this check the same way. Accepted as it is; the off-hook run_delay diagnostic tells the two apart.

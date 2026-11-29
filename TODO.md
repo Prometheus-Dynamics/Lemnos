@@ -26,9 +26,6 @@ one thing it needs is named), **parked** (in `PARKED.md`).
 - [ ] `USB-LINK-WEDGE` (next, real USB only): the 10-run off-board QEMU reproduction ran with no wedge
       (`notes/USB-LINK-WEDGE.md`). That is `dummy_udc` and an emulated host: QEMU evidence only, not a
       close. Open for real USB, the October hub and supply stall on board #2.
-- [ ] `GADGET-STUCK-RECONNECT` (next, design first; the reproduction attempt ran and did not wedge): the
-      three-part witness and one soft reconnect on backoff. It must be shown not to fire for an absent
-      or sleeping host.
 - [ ] `FFS-HELD-ERRNO` (next): case 6 prints the errno; `docs/wire.md` and `R1f.md` name EBADFD where
       `ESRCH` was seen; a same-namespace enable refusal says "still held".
 - [ ] `HEALTH-UP` (next): the scope is not written down; name it when it is picked up.
@@ -86,6 +83,11 @@ one thing it needs is named), **parked** (in `PARKED.md`).
 
 ## Blocked
 
+- [ ] `GADGET-STUCK-RECONNECT` (parked: reopens only with a real-USB capture of the wedge): the three-part
+      witness and one soft reconnect on backoff. No witness exists without a new interface: FunctionFS
+      endpoint files have no poll, `FUNCTIONFS_FIFO_STATUS` is the controller's FIFO, and the daemon cannot
+      read OUT without taking the holder's bytes. A holder read count on the comm pong would need an Orion
+      interface change (not made), and it misses the October shape (board TX dead, RX alive: reads go on).
 - [ ] `MR1` (blocked: the flasher session's RK3566 471 sender subcommand; then the coordinator's go for step E, which reboots the ZERO 3E).
 - [ ] `K230-USB` (blocked: the other session retiring `crates/flash/k230`).
 - [ ] `BENCHREF` (blocked: the user's yes for the write run of `bench.sh --real` on board #2).
