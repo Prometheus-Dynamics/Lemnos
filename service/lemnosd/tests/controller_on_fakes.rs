@@ -153,27 +153,46 @@ fn the_controller_binds_to_the_fakes_and_follows_its_curve() {
 
     // 70 °C is two thirds up the last segment: 600 + (10 / 15) * 400, which is 866.67.
     set_temp(&zone, 70_000);
+    // The last reading that did not yet show 866 or 867: the tick that made it came after.
+    let mut not_yet = Instant::now();
     wait_for("70 C near 867", || {
-        let duty = state(&mut control).duty;
-        (866..=867).contains(&duty)
+        let at = Instant::now();
+        let there = (866..=867).contains(&state(&mut control).duty);
+        if !there {
+            not_yet = at;
+        }
+        there
     });
     assert_eq!(fan.duty().unwrap(), state(&mut control).duty as u16);
 
-    // Cooling: the duty falls, and never by more than the slew limit per second. Each reading is
-    // taken a little after the one before, so the bound is 50 per second of the gap, with one
-    // second of slack for the step that may fall between two readings.
+    // Cooling: the duty falls, and each step by no more than the slew limit (50 per second) times
+    // the time since the controller's tick before it. The test cannot see the ticks, so it bounds
+    // that time from its readings: the tick that made a step came after the reading before the one
+    // that first showed it, and the tick before that came after the reading before the one that
+    // first showed the step before. So a step first seen at `now` is at most
+    // 50 * (now - `before_last`), plus one for the law's whole-number step. It holds however far
+    // apart the ticks are (a starved controller ticks seldom and steps further), and a step past
+    // the limit fails it.
     set_temp(&zone, 30_000);
-    let mut last = (Instant::now(), state(&mut control).duty);
+    let mut before_last = not_yet;
+    let mut reading = (Instant::now(), state(&mut control).duty);
     wait_for("cooled to the floor of 300", || {
         let now = Instant::now();
         let duty = state(&mut control).duty;
-        let gap = now.duration_since(last.0).as_secs_f64();
+        let (before, from) = reading;
         assert!(
-            duty <= last.1 && f64::from(last.1 - duty) <= 50.0 * (gap + 1.0),
-            "the duty fell from {} to {duty} in {gap:.2} s",
-            last.1
+            duty <= from,
+            "the duty rose from {from} to {duty} while cooling"
         );
-        last = (now, duty);
+        if duty < from {
+            let since = now.duration_since(before_last).as_secs_f64();
+            assert!(
+                f64::from(from - duty) <= 50.0 * since + 1.0,
+                "the duty fell from {from} to {duty} in {since:.2} s since the tick before"
+            );
+            before_last = before;
+        }
+        reading = (now, duty);
         duty == 300
     });
     let _ = fs::remove_dir_all(&dir);

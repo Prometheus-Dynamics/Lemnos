@@ -18,7 +18,7 @@ long stretch on the run queue). No load was added. "Before" is next fa6296f1, be
 |---|---|---|
 | 0.3% | 3 of 3 FAIL: 9 calls judged hung, a rebind, "the duty fell from 816 to 300" | 3 of 3 pass, no deadline line, one bind |
 | 0.2% | 7 of 7 FAIL: 10 judged hung, rebinds | 10 of 10 pass, no deadline line, one bind |
-| 0.1% | t8's own line: fan-control bound 3 times, "the duty fell from 816 to 300 in 0.10 s" | no deadline line, one bind; the slew check fails ("fell from 716 to 616 in 0.10 s"): the controller ticks about every 2 s at 0.1%, and one 2 s step of the 50/s slew is past the check's one second of slack. Not a rebind |
+| 0.1% | t8's own line: fan-control bound 3 times, "the duty fell from 816 to 300 in 0.10 s" | no deadline line, one bind; the slew check fails ("fell from 716 to 616 in 0.10 s"): the controller ticks about every 2 s at 0.1%, and one 2 s step of the 50/s slew is past the check's one second of slack. Not a rebind. Since FAN-SLEW the check bounds each step by 50/s times the time since the tick before it, measured from its readings: 3 of 3 pass at 0.1%, and a planted law that steps 3 times too far, or jumps, still fails |
 
 Before, a starved call was judged hung at its wall deadline and the controller rebound, starting
 again at the curve. The rule's first form (landed in 91447a64) still let three cases through,
