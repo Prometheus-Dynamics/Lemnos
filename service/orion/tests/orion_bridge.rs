@@ -2784,10 +2784,11 @@ fn imu_live(held: &mut Subscriber) -> (Option<bool>, Option<f64>) {
 }
 
 /// LIVE: a held subscriber to a device's values reads `live` false and every number at its
-/// placeholder (NaN) once lemnosd stops and the device is removed, never the last real value (1.5).
+/// placeholder (NaN) once lemnosd stops (the bridge then removes every device), never the last real
+/// value (1.5).
 /// Fails before the change: no `live` field, and the last value stayed live.
 #[test]
-fn a_held_values_topic_reads_not_live_and_placeholders_when_the_device_goes() {
+fn a_held_values_topic_reads_not_live_and_placeholders_when_lemnosd_goes() {
     let dir = dir("live-gone");
     let lemnosd = lemnos_socket_dir::socket(&dir, "lemnosd.sock").unwrap();
     let board = Board::start_for_node(&dir);
@@ -2870,4 +2871,54 @@ fn after_a_bridge_restart_live_stays_false_until_the_first_real_read() {
         let _ = held.wait(Duration::from_millis(50));
         (imu_live(&mut held) == (Some(true), Some(1.5))).then_some(())
     });
+}
+
+/// Board B: board A without the imu.
+const BOARD_WITHOUT_IMU: &str = "format = \"lemnos.board\"\nschema_version = 1\n[board]\nid = \"t\"\n\
+    [[devices]]\nid = \"thing\"\ndriver = \"fake-counter\"\n[devices.config]\nstart = 41\n";
+
+/// LIVE, device-gone: lemnosd restarts with a board that no longer has the imu. A held subscriber
+/// on the imu's values reads `live` false with NaN placeholders and never its last real value. The
+/// counter's held subscriber goes live again with real values. Fails before the change: no `live`
+/// field, so the imu's last value stayed live.
+#[test]
+fn a_board_that_drops_the_imu_says_it_gone_and_the_counter_live_again() {
+    let dir = dir("live-board-b");
+    let lemnosd = lemnos_socket_dir::socket(&dir, "lemnosd.sock").unwrap();
+    let board = Board::start_for_node(&dir);
+    let _logic = Logic::start(&dir);
+    let service = start_lemnosd(&lemnosd);
+    let _bridge = start_bridge(&lemnosd, board.socket(), None);
+    let dashboard = dashboard(board.socket());
+    let mut imu = dashboard.subscribe("lemnos.imu.values").expect("subscribe");
+    let mut counter = dashboard
+        .subscribe("lemnos.thing.values")
+        .expect("subscribe");
+    wait_for("the imu live at its real value", || {
+        let _ = imu.wait(Duration::from_millis(50));
+        (imu_live(&mut imu) == (Some(true), Some(1.5))).then_some(())
+    });
+    wait_for("the counter live", || {
+        let _ = counter.wait(Duration::from_millis(50));
+        (latest(&mut counter, 1).map(|bytes| bytes.first() == Some(&1)) == Some(true)).then_some(())
+    });
+
+    // lemnosd restarts with board B: the bridge reconnects and the imu is not in its list.
+    drop(service);
+    let _service = start_lemnosd_with(&lemnosd, BOARD_WITHOUT_IMU, vec![entry::<FakeCounter>()]);
+    wait_for("the imu not live, its values placeholders", || {
+        let _ = imu.wait(Duration::from_millis(50));
+        let (live, x) = imu_live(&mut imu);
+        (live == Some(false) && x.is_some_and(f64::is_nan)).then_some(())
+    });
+    wait_for("the counter live again with a real count", || {
+        let _ = counter.wait(Duration::from_millis(50));
+        let live = latest(&mut counter, 1)?.first() == Some(&1);
+        let count = latest(&mut counter, 0).and_then(|bytes| float(&bytes))?;
+        (live && count.is_finite() && count >= 41.0).then_some(())
+    });
+    // The imu is never live again on this board: its values stay placeholders.
+    let _ = imu.wait(Duration::from_millis(50));
+    let (live, x) = imu_live(&mut imu);
+    assert_eq!((live, x.map(f64::is_nan)), (Some(false), Some(true)));
 }
