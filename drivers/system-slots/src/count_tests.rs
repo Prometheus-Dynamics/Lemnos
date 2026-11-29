@@ -316,7 +316,7 @@ fn fixture(label: &str, boot: &str) -> (Dir, Layout) {
     }
     .save(&layout)
     .unwrap();
-    boots::append(&layout, boot, "b", "unknown", "power-on", "", 16).unwrap();
+    boots::append(&layout, boot, "b", "unknown", "power-on", "", false, 16).unwrap();
     (dir, layout)
 }
 

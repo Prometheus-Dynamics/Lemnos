@@ -296,6 +296,8 @@ pub struct SystemSlots {
     crash_note: String,
     /// Where the board's reset reason is read from, when the board file names a file for it.
     reset_reason: Option<PathBuf>,
+    /// Where the boot's clock is looked at, for the history's `utc-unknown` flag (see [`boot`]).
+    clock_sources: boot::ClockSources,
     /// The last install's signature result, and the slot it made (`""` when it was refused):
     /// `info` shows it.
     last_signed: Option<(String, std::result::Result<Outcome, String>)>,
@@ -745,6 +747,7 @@ impl SystemSlots {
             crash_bytes: crash::DEFAULT_BYTES,
             crash_note: String::new(),
             reset_reason: None,
+            clock_sources: boot::ClockSources::board(),
             last_signed: None,
             attempt: None,
             check: None,
@@ -2881,8 +2884,8 @@ impl SystemSlots {
 
 impl SystemSlots {
     /// Records this boot in the boot history, once per boot: its slot (on trial, when a trial is
-    /// running), the reset reason, and the restart `system.reboot` requested, which is then
-    /// taken away. Called once at start, after the trial's accounting.
+    /// running), the reset reason, whether the clock was known, and the restart `system.reboot`
+    /// requested, which is then taken away. Called once at start, after the trial's accounting.
     fn record_boot(&mut self) {
         let state = self.state();
         let running = self.running();
@@ -2898,12 +2901,14 @@ impl SystemSlots {
         };
         let requested = boot::read_request(&self.layout.state_dir());
         let reset = boot::reset_reason(self.reset_reason.as_deref());
+        let utc_unknown = !boot::utc_known(&self.clock_sources);
         let start = crash::Start {
             boot: &self.boot,
             slot: &slot,
             outcome,
             reset: &reset,
             requested: &requested,
+            utc_unknown,
             keep: self.boots_keep,
         };
         let pstore = self

@@ -1005,7 +1005,7 @@ copy that is never written back. `--verify DIR --layout-of BOARD` reads the tree
 | `remove(id)` | Removes a slot. The running, default, trial and pinned slots are refused |
 | `pin(id, pinned)` | Keeps a slot from housekeeping and from `remove` |
 | `set_keep(n)` | How many slots housekeeping keeps; 0 keeps every slot |
-| `boots` | The boot history: one line per boot kept, oldest first (see [Boot history](#boot-history)) |
+| `boots` | The boot history: one line per boot kept, oldest first (see [Boot history](#boot-history)). `lemnos-ctl call DEVICE boots --json` prints it as a JSON array |
 | `reboot` (`system.reboot/1`) | Restarts the board |
 | `reboot_to(target)` (`system.reboot/1`, added) | Restarts the board into its way back, when the board declares one (see [The way back on request](#the-way-back-on-request)) |
 
@@ -2870,10 +2870,10 @@ The history is `lemnos/boots`: one line per boot, kept with the slot records in
 history is kept on the boot partition as `boot-history`, beside `reason.rec`; the reader takes
 the copy with the later boot. The loader never reads it.
 
-Each line is seven space-separated fields, a value's whitespace replaced by `_`:
+Each line is nine space-separated fields, a value's whitespace replaced by `_`:
 
 ```text
-<n> <utc> <slot> <outcome> <reset> <requested> <boot>
+<n> <utc> <slot> <outcome> <reset> <requested> <boot> <reason> <utc-unknown>
 ```
 
 - `n`: a monotonic boot number, starting at 1.
@@ -2885,6 +2885,33 @@ Each line is seven space-separated fields, a value's whitespace replaced by `_`:
 - `requested`: `by:<caller>` when the previous run restarted through `system.reboot`, else `-`.
 - `boot`: the kernel's boot id. A boot writes one entry, so a driver started again within a
   boot writes none.
+- `reason`: why a trial fell back, when its entry is `fell-back`: the resolution's reason (the
+  same text `resolved` shows), cut to 96 bytes so the history stays inside its file bound. `-`
+  for every other entry, and for a `fell-back` reason that is empty.
+- `utc-unknown`: `yes` when the board's clock was not known to be set when the boot began, `no`
+  when it was, `-` for a line from before the field. The clock is known when an RTC had set the
+  system clock (`/sys/class/rtc/*/hctosys` reads 1) or time sync had already synchronised
+  (`/run/systemd/timesync/synchronized` exists). A board with no RTC reads its
+  clock as the last value it was given until time sync runs, so its boots before that are `yes`:
+  the `utc` of such an entry is not the wall time. The flag is read when the entry is written,
+  at the driver's start, so a clock set later in the boot still reads `yes` for that boot.
+
+A line of the first seven fields, written before `reason` and `utc-unknown`, still reads: its
+reason is `-` and its flag is not recorded. The reader never rejects a line for lacking the
+two fields, and the next write rewrites the line with them.
+
+**The JSON form.** `lemnos-ctl call DEVICE boots --json` (the system-slots device, `slots` on a
+board) prints the same entries as one JSON array, oldest first, in the order the lines are kept:
+
+```json
+[{"n":1,"utc":"2026-11-27T09:00:00Z","slot":"a","outcome":"confirmed","reset":"none","requested":"","boot":"8f2c","reason":"","utc_unknown":false},
+ {"n":2,"utc":"2026-09-04T00:00:12Z","slot":"b","outcome":"fell-back","reset":"wdt_32","requested":"","boot":"c31d","reason":"slot_b_did_not_reach_a_running_daemon_in_3_boots","utc_unknown":true}]
+```
+
+A missing value is `""` (the file's `-`), and `utc_unknown` is `true`, `false`, or `null` for a
+line from before the flag. The `reason` keeps the file's form, so its spaces read as `_`; the
+`resolved` field of `list` has the text as written. The method's own reply stays the text
+lines (the form `lemnos/boots` serves); the JSON is that text read back, not a second store.
 
 The history keeps the newest `boots_keep` boots (16 by default). It is written at the driver's
 start, once per boot, after the trial's accounting. It is a record like the slot records: the

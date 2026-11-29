@@ -44,6 +44,7 @@ fn main() -> ExitCode {
         outcome: "unknown",
         reset: "none",
         requested: "-",
+        utc_unknown: false,
         keep: 16,
     };
     let recorded = crash::record(

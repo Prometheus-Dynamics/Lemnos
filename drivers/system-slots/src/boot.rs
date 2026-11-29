@@ -939,6 +939,40 @@ pub fn read_request(state_dir: &Path) -> String {
         .unwrap_or_else(|| "-".to_string())
 }
 
+/// Where the boot's clock is looked at: the RTC class (`/sys/class/rtc`) and the file time sync
+/// writes once the clock is synchronised. A test stands in its own.
+#[derive(Debug, Clone)]
+pub struct ClockSources {
+    pub rtc_class: PathBuf,
+    pub synced: PathBuf,
+}
+
+impl ClockSources {
+    /// The board's own paths.
+    pub fn board() -> Self {
+        Self {
+            rtc_class: PathBuf::from("/sys/class/rtc"),
+            synced: PathBuf::from("/run/systemd/timesync/synchronized"),
+        }
+    }
+}
+
+/// Whether the board's clock was known when the boot began: an RTC had set the system clock
+/// (`hctosys` reads 1), or time sync had already synchronised. A board with neither (no RTC, and
+/// the network clock not yet read) has a clock that reads whatever it was last given, so its
+/// boots are recorded as unknown.
+pub fn utc_known(sources: &ClockSources) -> bool {
+    if sources.synced.exists() {
+        return true;
+    }
+    let Ok(dirs) = fs::read_dir(&sources.rtc_class) else {
+        return false;
+    };
+    dirs.flatten().any(|entry| {
+        fs::read_to_string(entry.path().join("hctosys")).is_ok_and(|text| text.trim() == "1")
+    })
+}
+
 /// The reset reason, as the board reports it: the file the board file's `reset_reason` names,
 /// else the first watchdog's `bootstatus`. The raw text; `none` when nothing reads.
 pub fn reset_reason(path: Option<&Path>) -> String {
