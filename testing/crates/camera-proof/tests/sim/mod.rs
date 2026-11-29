@@ -30,6 +30,12 @@
 //! `camera.sensor` docs. The sim's physics is the frame in progress when the write ends; a test
 //! checks the answer against what the embedded data shows. `naive_landing = true` answers from the
 //! read before the write alone, a negative control the proofs must fail on.
+//!
+//! Frame-addressed posts. `post_values_for(F)` holds the values and the sensor's tick writes them
+//! once frame `F - delay` is in progress, as the OV9782 driver does. On a free-running board the
+//! sensor ticks every millisecond, so its posts are written from the host's present.
+//! `frame_post_at_once = true` writes a frame-addressed post when it is made, a negative control
+//! the frame-post proof must fail on.
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -42,8 +48,9 @@ use lemnos_contract_camera_receiver::{
     MAX_EMBEDDED_STREAM_NAME, MAX_STREAM_NAME, Packing,
 };
 use lemnos_contract_camera_sensor::{
-    AppliedLanding, CameraSensor, Controls, EmbeddedData, FrameValues, GainLaw, GainRange, InForce,
-    Landing, Mode, Rect, SensorInfo, landing_of, launch_frame,
+    AppliedLanding, CameraSensor, Controls, EmbeddedData, FrameValues, GainLaw, GainRange,
+    HeldPost, HeldPosts, InForce, Landing, Mode, Rect, SensorInfo, landing_of, launch_frame,
+    write_frame,
 };
 use lemnos_core::{
     Config, ConfigError, ConfigValue, Dev, Key, Kind, Lifecycle, Result, Status, StreamHandle,
@@ -100,6 +107,9 @@ pub struct SimConfig {
     /// A negative control: the sensor answers its landing from the frame count read before the
     /// write, as a driver without the straddle rule would. Board `naive_landing = true`.
     pub naive_landing: bool,
+    /// A negative control: a frame-addressed post is written when it is posted, not in its write
+    /// frame, as a driver that ignored the frame it names would. Board `frame_post_at_once = true`.
+    pub frame_post_at_once: bool,
 }
 
 impl SimConfig {
@@ -112,6 +122,7 @@ impl SimConfig {
         period_ns: None,
         write_ns: 0,
         naive_landing: false,
+        frame_post_at_once: false,
     };
 
     fn from_config(cfg: &Config<'_>) -> Result<Self> {
@@ -157,6 +168,7 @@ impl SimConfig {
             period_ns,
             write_ns,
             naive_landing: flag("naive_landing")?,
+            frame_post_at_once: flag("frame_post_at_once")?,
         })
     }
 }
@@ -403,6 +415,9 @@ enum Outcome {
     Unsupported,
 }
 
+/// How often a free-running board's sensor follows the host's clock.
+const CLOCK_TICK_NS: u64 = 1_000_000;
+
 #[driver("sim-sensor", provides = [CameraSensor])]
 pub struct SimSensor {
     selected: Option<u16>,
@@ -411,6 +426,8 @@ pub struct SimSensor {
     /// The last post accepted, with what its landing was.
     last: Option<(FrameValues, Outcome)>,
     config: SimConfig,
+    /// Frame-addressed posts waiting for their write frame (`post_values_for`).
+    held: HeldPosts,
     /// The receiver the board links this sensor to: where landings read the frame count from.
     #[link]
     _receiver: Option<Dev<dyn CameraReceiver>>,
@@ -430,6 +447,7 @@ impl Lifecycle for SimSensor {
             Key::optional("drop_frames", Kind::Int),
             Key::optional("embedded", Kind::Bool),
             Key::optional("naive_landing", Kind::Bool),
+            Key::optional("frame_post_at_once", Kind::Bool),
         ])
     }
 
@@ -442,9 +460,32 @@ impl Lifecycle for SimSensor {
             applied: None,
             last: None,
             config,
+            held: HeldPosts::new(),
             _receiver: needs._receiver,
         })
     }
+
+    /// Keeps the shared clock at the host's time, so a post is written from when it is made, and
+    /// writes every held post whose write frame is in progress. On a free-running board, whose
+    /// frames do not wait for anyone's tick, it ticks every [`CLOCK_TICK_NS`]; otherwise a
+    /// quarter frame apart while it holds posts (the OV9782 driver's poll), and when a call asks.
+    fn tick(&mut self, now_ns: u64) -> Option<u64> {
+        {
+            let mut p = pipeline();
+            p.now_ns = p.now_ns.max(now_ns);
+        }
+        self.write_held();
+        if self.config.free_running {
+            return Some(now_ns.saturating_add(CLOCK_TICK_NS));
+        }
+        if self.held.is_empty() {
+            return None;
+        }
+        let quarter = u64::try_from(pipeline().period_ps() / 4000).unwrap_or(u64::MAX);
+        Some(now_ns.saturating_add(quarter.max(1)))
+    }
+
+    const TICKS: bool = true;
 }
 
 impl CameraSensor for SimSensor {
@@ -474,6 +515,7 @@ impl CameraSensor for SimSensor {
             return Err(Status::NOT_FOUND);
         }
         log("sensor.select_mode");
+        self.held.clear();
         pipeline().mode = mode(usize::from(index), self.config);
         self.selected = Some(index);
         Ok(())
@@ -488,12 +530,14 @@ impl CameraSensor for SimSensor {
             return Err(Status::INVALID_ARGUMENT);
         }
         log("sensor.start");
+        self.held.clear();
         self.streaming = true;
         Ok(())
     }
 
     fn stop(&mut self) -> Result<()> {
         log("sensor.stop");
+        self.held.clear();
         self.streaming = false;
         Ok(())
     }
@@ -521,6 +565,39 @@ impl CameraSensor for SimSensor {
             Outcome::Unknown => Err(Status::BUSY),
             Outcome::Unsupported => Err(Status::NOT_SUPPORTED),
         }
+    }
+
+    /// Held until frame `frame - delay` is in progress, then written by the tick, as the
+    /// `camera.sensor` contract says. A post whose write frame is in progress is written at once,
+    /// and one whose write frame has ended is refused.
+    fn post_values_for(&mut self, frame: u64, values: FrameValues) -> Result<Landing> {
+        if self.selected.is_none() || !self.streaming {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+        check_limits(&values.controls)?;
+        let delays = self.config.delays;
+        let write_in = write_frame(frame, delays, &values.controls)?;
+        if self.config.frame_post_at_once {
+            return self.post_values_at(values);
+        }
+        let now = pipeline().now_ns;
+        let in_progress = match self.probe(now)? {
+            Probe::Count(starts) => starts.count.checked_sub(1).ok_or(Status::BUSY)?,
+            Probe::Unknown => return Err(Status::BUSY),
+            Probe::Unsupported => return Err(Status::NOT_SUPPORTED),
+        };
+        if in_progress > write_in {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+        if in_progress == write_in {
+            return self.post_values_at(values);
+        }
+        self.held.hold(HeldPost {
+            frame,
+            write_in,
+            values,
+        })?;
+        Ok(landing_of(write_in, delays, &values.controls))
     }
 
     fn applied(&mut self) -> Result<Option<FrameValues>> {
@@ -566,6 +643,23 @@ impl CameraSensor for SimSensor {
 }
 
 impl SimSensor {
+    /// Writes every held post whose write frame is in progress, in write order.
+    fn write_held(&mut self) {
+        if self.held.is_empty() || !self.streaming {
+            return;
+        }
+        let now = pipeline().now_ns;
+        let Ok(Probe::Count(starts)) = self.probe(now) else {
+            return;
+        };
+        let Some(current) = starts.count.checked_sub(1) else {
+            return;
+        };
+        while let Some(post) = self.held.take_due(current) {
+            let _ = self.post(post.values, false);
+        }
+    }
+
     /// Reads the receiver's frame count as of `at_ns`, through the link.
     fn probe(&mut self, at_ns: u64) -> Result<Probe> {
         let Some(receiver) = self._receiver.as_mut() else {
