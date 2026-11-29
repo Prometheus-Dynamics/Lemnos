@@ -2350,7 +2350,7 @@ in the order a boot passes them:
 | 2 | Kernel probe to the first open | the kernel, with `CONFIG_WATCHDOG_HANDLE_BOOT_ENABLED` | `CONFIG_WATCHDOG_OPEN_TIMEOUT`, 30 s from the driver's probe. After it the kernel stops feeding | reset at the device's period after the last kernel feed |
 | 3 | Slot-init from its open to `switch_root` | slot-init, at each log line and each wait (`service/slot-init/src/sys.rs`) | the applied period, read back from the device: 15 s asked, at most 30 s allowed (`service/slot-init/src/dog.rs`). A feed every min(5 s, half the applied period) | reset at the applied period after the last feed; the boot counters decide the next slot |
 | 4 | Unfed hand-over: from slot-init's last feed before the exec to lemnosd's root-phase feed | nobody. The exec closes slot-init's descriptor without the magic close, so the device keeps running with no feeder. The gap holds systemd's start up to lemnosd's exec and lemnosd's root phase | the applied period. The gap must be well under it (below) | reset; the restart starts the default or the previous slot |
-| 5 | lemnosd's root-phase feed to its first healthy tick | nobody. The root phase opens the keep-alive watchdog as root and feeds it once; the host then binds the board (the watchdog's bind takes the root phase's descriptor) and the first tick waits until the daemon is healthy | the same applied period, from the root-phase feed; the daemon's healthy test (`service/lemnosd/src/liveness.rs`) | reset at the applied period after the root-phase feed, if lemnosd never becomes healthy |
+| 5 | lemnosd's root-phase feed to its first healthy tick | the start feeds it, after each bind, while the root phase permits it (a first start, or a restart that took back a descriptor from a healthy daemon). The root phase opens the keep-alive watchdog as root and feeds it once; the host binds the keep-alive devices first, and after each bind ticks a keep-alive device whose tick is due. Once the start is over only a healthy daemon feeds (`service/lemnosd/src/liveness.rs`) | the gap between two feeds is at most one bind's call deadline (2 s by default); a start that stops feeds nothing, and the applied period runs from its last feed | reset at the applied period after the last feed, if lemnosd never becomes healthy |
 | 6 | Steady running | lemnosd, at half its timeout, only while it is healthy | `timeout_s` on the `hw-watchdog` device (15 s by default, read back) | a daemon that stops being healthy stops feeding: reset at `timeout_s` |
 
 The first-flash chain (below) has the same windows 1, 2, 5 and 6, and an unknown window 3.
@@ -2403,7 +2403,11 @@ phase, before it was healthy, would be fed by each restart's open, for good, and
 it. So the root phase keeps the descriptor it fed in the service manager's file descriptor store
 (`FDSTORE=1`, `FDNAME=lemnos-watchdog`, `service/lemnosd/src/privilege.rs`, `keep_in_store`), and the next start
 takes it back from `LISTEN_FDS` and feeds nothing (`lemnos_linux_sys::listen::take`,
-`LinuxBoard::hold_before_drop`). The root phase logs `adopted, not fed` for that start. The store is the only
+`LinuxBoard::hold_before_drop`). The root phase logs `adopted, not fed` for that start. A descriptor kept while the daemon was not yet healthy is
+stored as `lemnos-watchdog`; once the daemon is healthy it is stored again as `lemnos-watchdog-healthy` (the new name
+first, then the plain one is let go: `privilege::mark_healthy`). A restart that takes back the healthy name feeds
+during its start, as the daemon before it did, and re-marks the descriptor plain first thing (`keep_in_store`), so a
+restart that dies before it is healthy is taken back as plain and is not fed during its start. The store is the only
 marker of a restart: the runtime directory does not tell a restart from a first start (the unit keeps it across
 restarts only for the boot-good mark, which names the boot, not the start; see "Boot good once a boot"), and nothing
 else does.
@@ -2411,7 +2415,9 @@ else does.
 The store's rules, each tested on the lifecycle the service manager gives it:
 
 - **A crash and a restart** keep the descriptor. The restart adopts it; a restart that dies before healthy is fed
-  by nothing, and the watchdog resets the board one period after the last feed (QEMU `daemon-loop-bind`).
+  by nothing, and the watchdog resets the board one period after the last feed (QEMU `daemon-loop-bind`). A restart
+  that adopts a healthy descriptor feeds during its start, and is re-marked plain before it binds; a restart that
+  adopts a plain one does not feed during its start (`privilege::feeding_permitted`).
 - **A failed unit** drops the store, as systemd does for a unit that ends in `failed`. Nothing feeds the watchdog
   after that, and the board resets one period after the last feed. The next start of the board is a boot's first
   start, and the reset is what the operator sees.
@@ -2453,13 +2459,16 @@ right after that device's `bind <id> ok` or `bind <id> failed` line. The check w
 stopped process's stderr: every line up to the stop point, and nothing after it (a line after the stop point fails
 the check). It is honoured only with `LEMNOSD_START_TRACE` set, and is a test seam: no unit sets it.
 
-**Window 5.** A keep-alive device is not ticked while the daemon is not healthy (`engine/host/src/host.rs`,
-`may_tick`). Healthy means the daemon's main loop turns and its socket answers; neither starts before the host has
-made or cut every bind of the board. So the first tick comes at the first healthy turn after the start, and the
-root-phase feed is what covers the start: one applied period from it. There is no feeder in between on purpose. A
-feeder that ran while the daemon is not healthy would feed a lemnosd that hangs, which is the hang the watchdog is
-for. A bind that does not return is cut at the host's call deadline (2 s by default, `call_deadline_ms` in the
-board), and the next bind begins. The QEMU check proves both ends: a bind hung ahead of the watchdog is cut and the
+**Window 5.** A keep-alive device is ticked while the daemon is not yet healthy only by the host's start, and only
+while the root phase permits it (`engine/host/src/host.rs`, `feed_at_start` and `may_tick`; `Options::feed_keepalive_at_start`,
+set by lemnosd from `privilege::feeding_permitted`). The start's feed runs after each bind: the keep-alive devices bind
+first (`board::bind_order`), and each bind is either finished or cut at the host's call deadline (2 s by default,
+`call_deadline_ms` in the board) before the feed. So a board whose binds together take longer than the watchdog's
+timeout stays fed throughout the start, and the gap between two feeds is at most one bind's deadline. The start's
+feed is the start loop's: it stops when the start does, and a start that is stuck feeds nothing. After the start, a
+keep-alive device is ticked only while the daemon is healthy, as before. Healthy means the daemon's main loop turns
+and its socket answers. A feeder that ran while the daemon is not healthy, after its start, would feed a lemnosd that
+hangs, which is the hang the watchdog is for. The QEMU check proves both ends: a bind hung ahead of the watchdog is cut and the
 watchdog is fed after it (`daemon-hang`: the watchdog's bind began 2.46 s and its first tick 2.55 s after the hook's
 last feed), a lemnosd stopped right after its root-phase feed is reset one period later (`daemon-stop`: 15.1 s),
 and a lemnosd killed at the end of its root phase on every start and restarted is fed only by the first start

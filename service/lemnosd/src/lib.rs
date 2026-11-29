@@ -355,6 +355,19 @@ impl Service {
                 "lemnosd-liveness",
                 Box::new(move || liveness::probe(&probing, &probed, &socket)),
             )?);
+            // The watchdogs this start holds are kept as healthy once the daemon is healthy, so a
+            // restart may feed them during its start (see `privilege::mark_healthy`).
+            let marking = Arc::clone(&core);
+            let marked = Arc::clone(&liveness);
+            let manager = Arc::clone(&notifier);
+            threads.push(spawn(
+                "lemnosd-keep-healthy",
+                Box::new(move || {
+                    liveness::mark_when_healthy(&marking, &marked, || {
+                        privilege::mark_healthy(&*manager, &lemnos_linux::held_watchdogs());
+                    });
+                }),
+            )?);
         }
         let keeping = Arc::clone(&core);
         let watching = Arc::clone(&notifier);

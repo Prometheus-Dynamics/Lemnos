@@ -1550,11 +1550,13 @@ impl CallTrace {
 pub(crate) struct TickWork {
     inner: &'static Inner,
     slot: Arc<Slot>,
+    /// The tick is the start's feed (see [`Inner::feed_at_start`]), which may feed a keep-alive device.
+    from_start: bool,
 }
 
 impl TickWork {
     pub(crate) fn run(self) -> Result<usize> {
-        self.inner.tick_here(&self.slot);
+        self.inner.tick_here(&self.slot, self.from_start);
         Ok(0)
     }
 }
@@ -2068,7 +2070,9 @@ impl Inner {
     /// at. Read from the job table alone. None for a device that is not ticked now (see
     /// [`Inner::may_tick`]): its jobs are looked at when it is.
     fn job_due(&self, slot: &Slot) -> Option<u64> {
-        if !slot.runs_jobs() || slot.open_jobs.load(Ordering::Acquire) == 0 || !self.may_tick(slot)
+        if !slot.runs_jobs()
+            || slot.open_jobs.load(Ordering::Acquire) == 0
+            || !self.may_tick(slot, false)
         {
             return None;
         }
@@ -2545,20 +2549,38 @@ impl Inner {
         self.liveness.get().is_some_and(|liveness| liveness.alive())
     }
 
-    /// Whether a device may be ticked now: any device, or a keep-alive one while the daemon is
-    /// healthy. Every tick goes through here, so a keep-alive device is never fed by a call.
-    fn may_tick(&self, slot: &Slot) -> bool {
-        !slot.spec.keepalive || self.alive()
+    /// Whether a device may be ticked now: any device, a keep-alive one while the daemon is healthy,
+    /// or a keep-alive one by the start's feed (`from_start`, see [`Inner::feed_at_start`]). Every
+    /// tick goes through here, so a keep-alive device is never fed by a call.
+    fn may_tick(&self, slot: &Slot, from_start: bool) -> bool {
+        !slot.spec.keepalive || from_start || self.alive()
+    }
+
+    /// The start's feed: after each bind, ticks every running keep-alive device whose tick is due,
+    /// through the normal tick path. A start whose binds together take longer than a watchdog's
+    /// timeout is fed throughout, since the start loop goes on as long as the start does; a start
+    /// that is stuck feeds nothing. Called only by the start loop, and only when
+    /// [`Options::feed_keepalive_at_start`] is set, so it ends when the start does.
+    fn feed_at_start(&'static self, slots: &[Arc<Slot>]) {
+        let now = self.clock.now_ns();
+        for slot in slots {
+            if slot.spec.keepalive
+                && slot.is_running()
+                && slot.next_tick_ns.load(Ordering::Acquire) <= now
+            {
+                self.tick_from(Arc::clone(slot), true);
+            }
+        }
     }
 
     /// Ticks a device on this thread, inside the panic boundary.
-    fn tick_here(&self, slot: &Slot) {
+    fn tick_here(&self, slot: &Slot, from_start: bool) {
         if slot.hung.load(Ordering::Acquire) {
             return;
         }
         // A keep-alive device is not ticked while the daemon is not healthy. It is asked again in
         // a short while, so it resumes as soon as the daemon is.
-        if !self.may_tick(slot) {
+        if !self.may_tick(slot, from_start) {
             self.set_next_tick(
                 slot,
                 Some(self.clock.now_ns().saturating_add(GATED_POLL_NS)),
@@ -2601,12 +2623,18 @@ impl Inner {
 
     /// Ticks a device on its lane. A busy lane leaves the tick due, for next time.
     fn tick(&'static self, slot: Arc<Slot>) {
+        self.tick_from(slot, false);
+    }
+
+    /// [`Inner::tick`], as the start's feed when `from_start` (see [`Inner::feed_at_start`]).
+    fn tick_from(&'static self, slot: Arc<Slot>, from_start: bool) {
         let Ok(lane) = self.lane(&slot) else {
             return;
         };
         let work = Work::Tick(TickWork {
             inner: self,
             slot: Arc::clone(&slot),
+            from_start,
         });
         if let Err(LaneError::Deadline) = lane.run(&[], &mut [], self.options.call_deadline, work) {
             self.on_deadline(&slot, Ran::Tick);
@@ -2715,7 +2743,7 @@ impl Inner {
                     _ => Status::IO,
                 };
             }
-            if ticks && self.may_tick(slot) {
+            if ticks && self.may_tick(slot, false) {
                 let now = self.clock.now_ns();
                 self.settle(slot, self.tick_instance(slot, instance.as_mut(), now));
             }
@@ -2893,7 +2921,7 @@ impl Inner {
             let outcome = catch_unwind(AssertUnwindSafe(|| {
                 work(instance.as_mut());
                 self.stamp_running_ok(&target, instance.as_ref(), target.is_running());
-                let next = (target.ticks() && self.may_tick(&target)).then(|| {
+                let next = (target.ticks() && self.may_tick(&target, false)).then(|| {
                     let now = self.clock.now_ns();
                     self.tick_instance(&target, instance.as_mut(), now)
                 });
@@ -4028,9 +4056,13 @@ impl Host {
         let _ = inner.routes.set(Box::leak(Box::new(Routes(inner))));
         let host = Self { inner };
         let slots = inner.all();
+        let feed = inner.options.feed_keepalive_at_start;
         for at in order {
             if !board.devices[at].disabled {
                 inner.bind(Arc::clone(&slots[at]));
+            }
+            if feed {
+                inner.feed_at_start(&slots);
             }
         }
         // After the board's own devices, which keep what they name from every rule.

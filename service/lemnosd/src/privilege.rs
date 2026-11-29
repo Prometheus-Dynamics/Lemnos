@@ -200,25 +200,72 @@ fn driver_root_phases(cx: &Context<'_>) -> io::Result<Refusals> {
     Ok(Vec::new())
 }
 
-/// The file descriptor store's name for a held watchdog. A restart is handed back the descriptors
-/// stored under it (`LISTEN_FDNAMES`).
+/// The file descriptor store's name for a held watchdog that the daemon that kept it had not yet been
+/// healthy with. A restart that takes it back does not feed the watchdog during its start: the daemon
+/// before it died before it was healthy, so that daemon's feeding is not trusted to go on.
 pub const WATCHDOG_STORE_NAME: &str = "lemnos-watchdog";
 
+/// The name for a held watchdog that the daemon that kept it had been healthy with. A restart that
+/// takes it back may feed the watchdog during its start, as that daemon did, and re-marks it plain
+/// first thing (see [`keep_in_store`]).
+pub const WATCHDOG_HEALTHY_STORE_NAME: &str = "lemnos-watchdog-healthy";
+
+/// How far the daemon that kept a watchdog descriptor got.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mark {
+    /// Kept before the daemon was healthy ([`WATCHDOG_STORE_NAME`]).
+    Plain,
+    /// Kept by a daemon that was healthy ([`WATCHDOG_HEALTHY_STORE_NAME`]).
+    Healthy,
+}
+
+/// The watchdog descriptors the service manager kept for this start, as one list with how far the
+/// daemon that kept them got. `None` when nothing was kept.
+struct KeptWatchdogs {
+    files: Vec<std::fs::File>,
+    mark: Option<Mark>,
+}
+
+/// The kept list a start takes: the healthy descriptors when there are any, else the plain ones. A
+/// plain descriptor beside a healthy one is the copy a run left before it was healthy, and is closed.
+fn choose_watchdogs(healthy: Vec<std::fs::File>, plain: Vec<std::fs::File>) -> KeptWatchdogs {
+    if !healthy.is_empty() {
+        drop(plain);
+        KeptWatchdogs {
+            files: healthy,
+            mark: Some(Mark::Healthy),
+        }
+    } else if !plain.is_empty() {
+        KeptWatchdogs {
+            files: plain,
+            mark: Some(Mark::Plain),
+        }
+    } else {
+        KeptWatchdogs {
+            files: Vec::new(),
+            mark: None,
+        }
+    }
+}
+
 /// Takes the descriptors the service manager kept for this process, as root before the drop: the
-/// watchdogs (`WATCHDOG_STORE_NAME`), and the USB gadgets' FunctionFS files with their names
+/// watchdogs (both names, `choose_watchdogs`), and the USB gadgets' FunctionFS files with their names
 /// (`lemnos_linux::is_kept_name`), which the daemon takes up after the drop. Any other descriptor the
 /// manager passed is closed here.
-fn stored() -> (Vec<std::fs::File>, Vec<(String, std::os::fd::OwnedFd)>) {
-    let mut watchdogs = Vec::new();
+fn stored() -> (KeptWatchdogs, Vec<(String, std::os::fd::OwnedFd)>) {
+    let mut healthy = Vec::new();
+    let mut plain = Vec::new();
     let mut gadgets = Vec::new();
     for (name, fd) in lemnos_linux_sys::listen::take() {
-        if name == WATCHDOG_STORE_NAME {
-            watchdogs.push(std::fs::File::from(fd));
+        if name == WATCHDOG_HEALTHY_STORE_NAME {
+            healthy.push(std::fs::File::from(fd));
+        } else if name == WATCHDOG_STORE_NAME {
+            plain.push(std::fs::File::from(fd));
         } else if lemnos_linux::is_kept_name(&name) || crate::ends::is_end_name(&name) {
             gadgets.push((name, fd));
         }
     }
-    (watchdogs, gadgets)
+    (choose_watchdogs(healthy, plain), gadgets)
 }
 
 /// Claims, as root, every node the board gives to the kernel module (`[[hardware]]` with `module`):
@@ -298,14 +345,14 @@ pub fn claim_module_nodes(
 ///   died before it was healthy would otherwise be fed by each restart's open, for good.
 ///
 /// A stored descriptor that is not a character device with a keep-alive node's device number is
-/// refused by name, and the node is opened as the first start does. Returns the nodes this start
-/// opened and fed: their descriptors are the ones to keep in the store ([`keep_in_store`]).
+/// refused by name, and the node is opened as the first start does. Returns each node held, with
+/// whether this start fed it or took it from the store ([`feeding_permitted`], [`keep_in_store`]).
 fn hold_keepalive_nodes(
     board: &BoardFile,
     linux: &lemnos_linux::LinuxBoard,
     stored: &mut Vec<std::fs::File>,
-) -> Vec<std::path::PathBuf> {
-    let mut fed = Vec::new();
+) -> Vec<lemnos_linux::Hold> {
+    let mut holds = Vec::new();
     for device in board
         .devices
         .iter()
@@ -324,9 +371,7 @@ fn hold_keepalive_nodes(
                         format!("root phase: {} adopted, not fed", device.id)
                     };
                     crate::start_trace_line(&event);
-                    if hold.fed {
-                        fed.push(hold.path);
-                    }
+                    holds.push(hold);
                 }
                 Ok(None) => {}
                 Err(why) => {
@@ -338,24 +383,46 @@ fn hold_keepalive_nodes(
             }
         }
     }
-    fed
+    holds
 }
 
-/// Keeps the descriptors of the nodes this start fed in the service manager's store, so the next start
-/// takes them back ([`hold_keepalive_nodes`]). Without a manager, nothing is kept and a restart opens
-/// its node by name, as a BusyBox init's does. A store that refuses a descriptor is named, and the
-/// node is then opened by name at a restart, which feeds it.
-fn keep_in_store(fed: &[std::path::PathBuf], notifier: &crate::notify::Notifier) {
-    for (path, file) in lemnos_linux::held_watchdogs() {
-        if !fed.contains(&path) {
+/// Whether the daemon may feed its keep-alive devices during its start (`Options::feed_keepalive_at_start`).
+/// A node taken back from a plain descriptor is not: that daemon was never healthy, so the start is
+/// unfed until this one is. A node taken back from a healthy one is, and so is every first start.
+#[must_use]
+pub fn feeding_permitted(holds: &[lemnos_linux::Hold], mark: Option<Mark>) -> bool {
+    holds.iter().all(|hold| hold.fed) || mark == Some(Mark::Healthy)
+}
+
+/// Keeps the descriptors of this start's watchdogs in the service manager's store, so the next start
+/// takes them back ([`stored`]). A node this start fed is kept plain. A node taken back from a healthy
+/// descriptor is re-marked plain, and the healthy one is let go, in that order: the store has the copy
+/// before the old name is removed. A node taken back from a plain descriptor is left as the store has
+/// it. Without a manager, nothing is kept and a restart opens its node by name, as a BusyBox init's
+/// does. A store that refuses a descriptor is named, and nothing is removed.
+pub fn keep_in_store(
+    holds: &[lemnos_linux::Hold],
+    mark: Option<Mark>,
+    held: &[(std::path::PathBuf, std::fs::File)],
+    store: &dyn lemnos_linux::FdStore,
+) {
+    for (path, file) in held {
+        let Some(hold) = holds.iter().find(|hold| &hold.path == path) else {
+            continue;
+        };
+        let re_mark = !hold.fed && mark == Some(Mark::Healthy);
+        if !hold.fed && !re_mark {
             continue;
         }
-        match notifier.store(WATCHDOG_STORE_NAME, std::os::fd::AsFd::as_fd(&file)) {
+        match store.keep(WATCHDOG_STORE_NAME, std::os::fd::AsFd::as_fd(file)) {
             Ok(true) => {
                 lemnos_linux_sys::stderr::line(&format!(
                     "lemnosd: root phase: {}: kept in the service's descriptor store, for a restart to take back",
                     path.display()
                 ));
+                if re_mark {
+                    store.let_go(WATCHDOG_HEALTHY_STORE_NAME);
+                }
             }
             Ok(false) => {
                 lemnos_linux_sys::stderr::line(&format!(
@@ -370,6 +437,38 @@ fn keep_in_store(fed: &[std::path::PathBuf], notifier: &crate::notify::Notifier)
                 ));
             }
         }
+    }
+}
+
+/// Re-keeps this daemon's watchdogs as healthy, once it is healthy (the first time): each is stored
+/// under [`WATCHDOG_HEALTHY_STORE_NAME`], and only when every one was taken is the plain name let go.
+/// Stored first, then removed, so the store always has a copy. Nothing happens without a manager.
+pub fn mark_healthy(
+    store: &dyn lemnos_linux::FdStore,
+    held: &[(std::path::PathBuf, std::fs::File)],
+) {
+    if held.is_empty() {
+        return;
+    }
+    let mut all = true;
+    for (path, file) in held {
+        match store.keep(WATCHDOG_HEALTHY_STORE_NAME, std::os::fd::AsFd::as_fd(file)) {
+            Ok(true) => lemnos_linux_sys::stderr::line(&format!(
+                "lemnosd: {}: healthy: kept as healthy in the service's descriptor store",
+                path.display()
+            )),
+            Ok(false) => all = false,
+            Err(error) => {
+                all = false;
+                lemnos_linux_sys::stderr::line(&format!(
+                    "lemnosd: {}: not kept as healthy in the service's descriptor store ({error})",
+                    path.display()
+                ));
+            }
+        }
+    }
+    if all {
+        store.let_go(WATCHDOG_STORE_NAME);
     }
 }
 
@@ -414,6 +513,9 @@ pub struct Started {
     /// The USB gadgets' files the service manager kept for this start, with their names: the
     /// gadgets a daemon before this one left bound.
     pub kept_gadgets: Vec<(String, std::os::fd::OwnedFd)>,
+    /// Whether the daemon may feed its keep-alive devices during its start (see
+    /// [`feeding_permitted`]); the host's `Options::feed_keepalive_at_start`.
+    pub start_feeding: bool,
 }
 
 /// Runs every step of `steps` in order, as root, and returns the devices they refused.
@@ -456,7 +558,7 @@ pub fn start(
         uid,
         gid,
     };
-    let (mut stored, kept_gadgets) = stored();
+    let (mut kept, kept_gadgets) = stored();
     let mut refused = run_steps(STEPS, &cx)?;
     let client = if helper {
         let (client, invalid) = crate::gadget::spawn(board, lemnos_linux::Owner { uid, gid })?;
@@ -474,14 +576,20 @@ pub fn start(
     }
     // What still needs root to read (the live-tree check reads debugfs), after the claim.
     before_drop();
-    let fed = hold_keepalive_nodes(board, &lemnos_linux::LinuxBoard::new(), &mut stored);
-    for file in stored.drain(..) {
+    let holds = hold_keepalive_nodes(board, &lemnos_linux::LinuxBoard::new(), &mut kept.files);
+    for file in kept.files.drain(..) {
         lemnos_linux_sys::stderr::line(
             "lemnosd: root phase: refused a stored watchdog descriptor: it is not a character device with a keep-alive node's device number; closed, and a node not adopted is opened by name",
         );
         drop(file);
     }
-    keep_in_store(&fed, &crate::notify::Notifier::from_env());
+    let start_feeding = feeding_permitted(&holds, kept.mark);
+    keep_in_store(
+        &holds,
+        kept.mark,
+        &lemnos_linux::held_watchdogs(),
+        &crate::notify::Notifier::from_env(),
+    );
     let plan = Plan {
         uid,
         gid,
@@ -507,6 +615,7 @@ pub fn start(
         warnings,
         helper: client,
         kept_gadgets,
+        start_feeding,
     })
 }
 
@@ -771,5 +880,220 @@ mod node_tests {
         assert!(check_nodes(std::slice::from_ref(&path), 987_654, gid + 1, "lemnos").is_ok());
         let (_dir, path, _uid, gid) = node("other-r", 0o604);
         assert!(check_nodes(std::slice::from_ref(&path), 987_654, gid + 1, "lemnos").is_err());
+    }
+}
+
+/// The watchdog descriptor store across restarts: what the service manager keeps for the daemon's
+/// successive processes. Each process gets copies of what the manager kept, as a restart does.
+#[cfg(test)]
+mod keep_tests {
+    use std::fs::File;
+    use std::os::fd::BorrowedFd;
+    use std::path::PathBuf;
+    use std::sync::Mutex;
+
+    use lemnos_linux::{FdStore, Hold};
+
+    use super::{
+        Mark, WATCHDOG_HEALTHY_STORE_NAME, WATCHDOG_STORE_NAME, choose_watchdogs,
+        feeding_permitted, keep_in_store, mark_healthy,
+    };
+
+    /// A service manager of the test's own: it keeps copies of what it is given, and the names it
+    /// keeps them under are what the test checks at each step.
+    #[derive(Default)]
+    struct Manager {
+        kept: Mutex<Vec<(String, File)>>,
+        ops: Mutex<Vec<String>>,
+    }
+
+    impl Manager {
+        fn names(&self) -> Vec<String> {
+            let kept = self.kept.lock().unwrap();
+            let mut names: Vec<String> = kept.iter().map(|(name, _)| name.clone()).collect();
+            names.dedup();
+            names
+        }
+
+        /// What a process given the manager's copies starts with: the healthy ones, else the plain.
+        fn kept_for_start(&self) -> super::KeptWatchdogs {
+            let kept = self.kept.lock().unwrap();
+            let copies = |name: &str| -> Vec<File> {
+                kept.iter()
+                    .filter(|(kept, _)| kept == name)
+                    .map(|(_, file)| file.try_clone().unwrap())
+                    .collect()
+            };
+            choose_watchdogs(
+                copies(WATCHDOG_HEALTHY_STORE_NAME),
+                copies(WATCHDOG_STORE_NAME),
+            )
+        }
+
+        fn take_ops(&self) -> Vec<String> {
+            std::mem::take(&mut *self.ops.lock().unwrap())
+        }
+    }
+
+    impl FdStore for Manager {
+        fn keep(&self, name: &str, fd: BorrowedFd<'_>) -> std::io::Result<bool> {
+            self.ops.lock().unwrap().push(format!("keep {name}"));
+            self.kept
+                .lock()
+                .unwrap()
+                .push((name.to_string(), File::from(fd.try_clone_to_owned()?)));
+            Ok(true)
+        }
+
+        fn let_go(&self, name: &str) {
+            self.ops.lock().unwrap().push(format!("let_go {name}"));
+            self.kept.lock().unwrap().retain(|(kept, _)| kept != name);
+        }
+
+        fn barrier(&self) -> Option<std::os::fd::OwnedFd> {
+            None
+        }
+    }
+
+    /// The daemon's held node: its path, and the descriptor it holds (a file of the test's own).
+    fn held(file: &File) -> Vec<(PathBuf, File)> {
+        vec![(
+            PathBuf::from("/fake/dev/watchdog0"),
+            file.try_clone().unwrap(),
+        )]
+    }
+
+    /// The hold a start makes of the node: fed when nothing was kept, else taken from what the
+    /// manager kept (the real take is `watchdog::hold`, which adopts a stored descriptor for the
+    /// node's device number; that needs a character device and is tested there).
+    fn hold(kept: &mut super::KeptWatchdogs) -> Vec<Hold> {
+        let path = PathBuf::from("/fake/dev/watchdog0");
+        let fed = kept.files.is_empty();
+        if !fed {
+            kept.files.swap_remove(0);
+        }
+        vec![Hold {
+            line: String::new(),
+            path,
+            fed,
+        }]
+    }
+
+    #[test]
+    fn a_first_start_feeds_and_keeps_plain_and_a_healthy_daemon_marks_it_healthy() {
+        let dir = lemnos_socket_dir::scratch_dir().unwrap();
+        let path = dir.join("held");
+        std::fs::write(&path, b"").unwrap();
+        let file = File::options().write(true).open(&path).unwrap();
+        let manager = Manager::default();
+        let mut kept = manager.kept_for_start();
+        assert_eq!(kept.mark, None, "nothing kept before the first start");
+        let holds = hold(&mut kept);
+        assert!(feeding_permitted(&holds, kept.mark), "a first start feeds");
+        keep_in_store(&holds, kept.mark, &held(&file), &manager);
+        assert_eq!(
+            manager.take_ops(),
+            ["keep ".to_string() + WATCHDOG_STORE_NAME]
+        );
+        assert_eq!(manager.names(), [WATCHDOG_STORE_NAME]);
+
+        mark_healthy(&manager, &held(&file));
+        assert_eq!(
+            manager.take_ops(),
+            [
+                "keep ".to_string() + WATCHDOG_HEALTHY_STORE_NAME,
+                "let_go ".to_string() + WATCHDOG_STORE_NAME,
+            ],
+            "the healthy name is stored first, then the plain one is removed"
+        );
+        assert_eq!(manager.names(), [WATCHDOG_HEALTHY_STORE_NAME]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_plain_descriptor_beside_a_healthy_one_is_closed_and_healthy_wins() {
+        let dir = lemnos_socket_dir::scratch_dir().unwrap();
+        let path = dir.join("plain");
+        std::fs::write(&path, b"").unwrap();
+        let plain = File::options().write(true).open(&path).unwrap();
+        let healthy = File::options().write(true).open(&path).unwrap();
+        let kept = choose_watchdogs(vec![healthy], vec![plain]);
+        assert_eq!(kept.mark, Some(Mark::Healthy));
+        assert_eq!(kept.files.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Three processes of one board, each the next start of the one before. The first gets healthy and
+    /// dies. The second takes the healthy descriptor back (it may feed during its start), re-marks it
+    /// plain, and dies before it is healthy. The third takes the plain one: no feed during its start,
+    /// and it is healthy only once it is itself.
+    #[test]
+    fn a_healthy_run_then_a_run_that_dies_then_a_restart_is_fed_only_as_far_as_it_was_healthy() {
+        let dir = lemnos_socket_dir::scratch_dir().unwrap();
+        let path = dir.join("held");
+        std::fs::write(&path, b"").unwrap();
+        let file = File::options().write(true).open(&path).unwrap();
+        let manager = Manager::default();
+
+        // Start 1: nothing kept. Fed by the root phase, kept plain. Healthy: kept healthy, plain let go.
+        let mut kept = manager.kept_for_start();
+        let holds = hold(&mut kept);
+        assert!(
+            feeding_permitted(&holds, kept.mark),
+            "first start: start feeding"
+        );
+        keep_in_store(&holds, kept.mark, &held(&file), &manager);
+        assert_eq!(manager.names(), [WATCHDOG_STORE_NAME], "start 1 kept plain");
+        mark_healthy(&manager, &held(&file));
+        assert_eq!(
+            manager.names(),
+            [WATCHDOG_HEALTHY_STORE_NAME],
+            "start 1 healthy"
+        );
+        manager.take_ops();
+
+        // Start 2: takes the healthy copy back. Start feeding is permitted; the copy is re-marked
+        // plain before anything else, and the healthy name let go. Then it dies before healthy.
+        let mut kept = manager.kept_for_start();
+        assert_eq!(kept.mark, Some(Mark::Healthy), "start 2 adopts healthy");
+        let holds = hold(&mut kept);
+        assert!(!holds[0].fed, "start 2 takes the descriptor, not feeds it");
+        assert!(
+            feeding_permitted(&holds, kept.mark),
+            "start 2: start feeding"
+        );
+        keep_in_store(&holds, kept.mark, &held(&file), &manager);
+        assert_eq!(
+            manager.take_ops(),
+            [
+                "keep ".to_string() + WATCHDOG_STORE_NAME,
+                "let_go ".to_string() + WATCHDOG_HEALTHY_STORE_NAME,
+            ],
+            "start 2 re-marks plain first"
+        );
+        assert_eq!(manager.names(), [WATCHDOG_STORE_NAME], "start 2 kept plain");
+        // (start 2 dies before it is healthy: mark_healthy is never called for it)
+
+        // Start 3: takes the plain copy. No start feeding; nothing kept changes until it is healthy.
+        let mut kept = manager.kept_for_start();
+        assert_eq!(kept.mark, Some(Mark::Plain), "start 3 adopts plain");
+        let holds = hold(&mut kept);
+        assert!(
+            !feeding_permitted(&holds, kept.mark),
+            "start 3: no start feeding"
+        );
+        keep_in_store(&holds, kept.mark, &held(&file), &manager);
+        assert!(
+            manager.take_ops().is_empty(),
+            "start 3 keeps nothing while not healthy"
+        );
+        assert_eq!(manager.names(), [WATCHDOG_STORE_NAME]);
+        mark_healthy(&manager, &held(&file));
+        assert_eq!(
+            manager.names(),
+            [WATCHDOG_HEALTHY_STORE_NAME],
+            "start 3 healthy"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

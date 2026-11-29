@@ -32,6 +32,11 @@ pub struct Options {
     /// they ask for. A reading with nobody subscribed is not read at all. Held to
     /// [`MIN_READ_FLOOR`]: a shorter one counts as that. See [`Options::read_floor`].
     pub read_floor: Duration,
+    /// Whether the start feeds keep-alive devices while it binds the board: after each bind, a
+    /// keep-alive device whose tick is due is ticked (see `Host::start_keeping`). The daemon sets it
+    /// when the root phase may feed the watchdog across the start (a first start, or a restart of a
+    /// daemon that was healthy). Off by default: nothing is fed until the daemon is alive.
+    pub feed_keepalive_at_start: bool,
 }
 
 /// The shortest [`Options::read_floor`]: 1 ms, at most a thousand reads a second of one reading.
@@ -49,6 +54,7 @@ impl Default for Options {
             lane_stack: 256 * 1024,
             hint_gap: Duration::from_millis(250),
             read_floor: Duration::from_millis(10),
+            feed_keepalive_at_start: false,
         }
     }
 }

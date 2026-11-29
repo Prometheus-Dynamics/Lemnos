@@ -169,8 +169,8 @@ driver = "hwmon-fan"
 owner = "host"
 config = { name = "pwmfan", max_rpm = 3000, warn_below_rpm = 200 }
 
-# The daemon's keep-alive: a hardware watchdog, set to 15 s. The daemon feeds it only while it is
-# healthy; see docs/daemon.md, "If the daemon dies".
+# The daemon's keep-alive: a hardware watchdog, set to 15 s. The daemon feeds it through its
+# start, and after the start only while it is healthy; see docs/daemon.md, "If the daemon dies".
 [[devices]]
 id = "watchdog"
 driver = "hw-watchdog"
