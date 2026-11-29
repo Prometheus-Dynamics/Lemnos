@@ -1,6 +1,46 @@
-# HANG-UNDER-LOAD: open faults in the orion-link stanza under a starved guest
+# HANG-UNDER-LOAD: a working device judged hung under load
 
-For the user. Product behaviour under starvation, not fixed here. The TODO row is `HANG-UNDER-LOAD`.
+The TODO row `HANG-UNDER-LOAD` is closed: a call is hung only after its deadline of time it could
+have run (engine/host/src/contain/lane.rs, docs/daemon.md "A deadline on a loaded machine"), with
+the cap at 8 times the deadline. The sections after this one are the orion-link stanza's history
+from before the fix.
+
+## The fan case (lander t8), red before and green after
+
+`service/lemnosd/tests/controller_on_fakes.rs`
+`the_controller_binds_to_the_fakes_and_follows_its_curve`, with its board at the harness's 500 ms
+deadline (stricter than the product's 2 s; SPIN-SWEEP's 60 s raise taken out), alone in a user unit
+under `CPUQuota` with `CPUQuotaPeriodSec=1s` (the kernel's longest period, so each throttle is a
+long stretch on the run queue). No load was added. "Before" is next fa6296f1, before the rule;
+"after" is this change. Host warnings go to the test's output.
+
+| quota | before | after |
+|---|---|---|
+| 0.3% | 3 of 3 FAIL: 9 calls judged hung, a rebind, "the duty fell from 816 to 300" | 3 of 3 pass, no deadline line, one bind |
+| 0.2% | 7 of 7 FAIL: 10 judged hung, rebinds | 10 of 10 pass, no deadline line, one bind |
+| 0.1% | t8's own line: fan-control bound 3 times, "the duty fell from 816 to 300 in 0.10 s" | no deadline line, one bind; the slew check fails ("fell from 716 to 616 in 0.10 s"): the controller ticks about every 2 s at 0.1%, and one 2 s step of the 50/s slew is past the check's one second of slack. Not a rebind |
+
+Before, a starved call was judged hung at its wall deadline and the controller rebound, starting
+again at the curve. The rule's first form (landed in 91447a64) still let three cases through,
+found by these runs and fixed here:
+
+- The kernel adds a run-queue wait only at the thread's next turn on a CPU, so a lane thread
+  starved for the whole sample window showed no growth. A thread runnable (`R` in its own
+  `/proc/thread-self/stat`) with no CPU time in the window has waited the whole window.
+- A caller queued behind a starved lane was refused `TIMED_OUT` at its wall deadline (the client's
+  `open`, "the device can't be described now"). It now waits by the same rule.
+- fan-control's lane thread, in a call on the fan's or the zone's lane, is asleep waiting for it;
+  and a lane thread can be asleep on a lock a starved thread holds. The counts of the lanes it is in
+  a call on are taken with its own, and the judging thread's own lateness (it looked later than it
+  asked, so the process was not let run) extends the deadline.
+
+A real hang is still reported: asleep in its driver, one window after its deadline
+(`a_real_call_asleep_is_hung_one_window_after_its_deadline`, the kernel's own counts); running and
+never returning, within the cap (`a_real_call_that_runs_and_never_returns_is_hung_within_the_cap`);
+waiting on a hung lane, one window after its own deadline. Without counts (no `CONFIG_SCHED_INFO`)
+the wall deadline holds (`a_lane_without_its_schedstat_keeps_the_wall_deadline`,
+`an_unreadable_wait_keeps_the_wall_deadline`). Each new branch was taken out once and its test
+failed.
 
 ## Train 15 (ltrain 15, 2026-11-27): stuck call 1, open, not reproduced
 

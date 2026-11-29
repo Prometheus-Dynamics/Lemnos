@@ -40,7 +40,7 @@ fn board(zone: &Path, fan_extra: &str, zone_extra: &str, max_age_ms: u32) -> Str
     let fan = fan.display();
     let zone = zone.display();
     format!(
-        "[host]\ncall_deadline_ms = 60000\n[[devices]]\nid = \"fan\"\ndriver = \"fake-fan\"\nconfig = {{ duty = {BASELINE}, file = \"{fan}\"{fan_extra} }}\n\
+        "[host]\ncall_deadline_ms = 2000\n[[devices]]\nid = \"fan\"\ndriver = \"fake-fan\"\nconfig = {{ duty = {BASELINE}, file = \"{fan}\"{fan_extra} }}\n\
          [[devices]]\nid = \"cpu-thermal\"\ndriver = \"fake-thermal-zone\"\n\
          config = {{ path = \"{zone}\"{zone_extra} }}\n\
          [[devices]]\nid = \"fan-control\"\ndriver = \"fan-control\"\n\
@@ -118,6 +118,11 @@ fn index_of(client: &Client, name: &str) -> u32 {
 
 #[test]
 fn the_controller_binds_to_the_fakes_and_follows_its_curve() {
+    // A deadline or rebind under load names itself in the test's output.
+    lemnos_host::set_warning_sink(|line| {
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), "host warning: {line}");
+    });
     let dir = scratch("curve");
     let zone = dir.join("zone");
     set_temp(&zone, 45_000);

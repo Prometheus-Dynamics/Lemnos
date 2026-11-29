@@ -128,8 +128,9 @@ passes the new one:
   "the duty fell from 816 to 300 in 0.10 s", with the controller bound twice in its stderr. A call
   past the host's 2 s call deadline is a hung device: the host abandons the instance and binds it
   again. The old instance's drop hands the fan back, and the new controller starts at the curve, so
-  the slew cannot hold across it. The board file in these tests sets `call_deadline_ms = 60000`:
-  they follow the curve and the slew, not the hang path. Plant: one 2.5 s tick stall during the
+  the slew cannot hold across it. The board file in these tests set `call_deadline_ms = 60000`:
+  they follow the curve and the slew, not the hang path (taken out again by HANG-UNDER-LOAD's fix,
+  see notes/HANG-UNDER-LOAD.md). Plant: one 2.5 s tick stall during the
   fall; old fails with two binds and "fell from 866 to 300 in 0.10 s", new binds once and passes.
   The product side (a working device declared hung under load) is `HANG-UNDER-LOAD` in TODO.md.
   t7's `NO_DEVICE` in `case_3` was most likely this same hung path, not a call before the bind;
