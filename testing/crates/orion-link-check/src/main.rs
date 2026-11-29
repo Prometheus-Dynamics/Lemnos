@@ -774,6 +774,9 @@ fn keep_through_restarts(
         went_on(check, &named, before);
     }
 
+    // The post-restart watch (USB-LINK-WEDGE): the held-pair restart, then TAIL_SECS of traffic.
+    held_restart_tail(check, daemon, &session, link.stream, bridge);
+
     // 8. A kill while it runs, then a kill at each step of the next start.
     let kills = kills_asked();
     for &at in &kills {
@@ -816,6 +819,126 @@ fn keep_through_restarts(
     check(
         host_session(me, 70, 0),
         "after the restarts and kills: a host session comes up, and the round trips with the node",
+    );
+}
+
+/// How long the watch after the held-pair restart runs (USB-LINK-WEDGE): the board's wedge came
+/// about 38 s after a restart, so 90 s covers it with margin.
+const TAIL_SECS: u64 = 90;
+/// The longest silence the watch accepts on the link, on either channel: the Orion session's pong
+/// (its pings go every 100 ms) or the TCP echo (every 50 ms). A link that goes this long without
+/// either is the wedge's signature.
+const SILENCE: Duration = Duration::from_secs(2);
+/// The seconds after the restart at which the UDC state is recorded besides the start and the
+/// restart itself.
+const TAIL_UDC_AT: [u64; 3] = [30, 60, 90];
+
+/// The gadget's UDC attribute as the watch records it: the controller it is bound to, or `clear`.
+fn udc_state() -> String {
+    match fs::read_to_string(format!("{GADGET_DIR}/UDC")) {
+        Ok(text) if text.trim().is_empty() => "clear".to_owned(),
+        Ok(text) => format!("set ({})", text.trim()),
+        Err(error) => format!("unreadable ({error})"),
+    }
+}
+
+/// Whether the daemon's description says the gadget's pair is lent now (a fresh session each time).
+fn lent_now(daemon: &Lemnosd) -> bool {
+    daemon.connect("restart-tail").ok().and_then(|mut session| {
+        let device = session.find("usb.function/1").ok()??.index;
+        pair_lent(&mut session, device)
+    }) == Some(true)
+}
+
+/// USB-LINK-WEDGE's watch: the restart of the daemon while the comm core holds the FunctionFS
+/// pair and an Orion session and a TCP connection carry traffic, then [`TAIL_SECS`] of watching.
+/// Each second it says the ages of the last Orion pong, the last Orion ping sent and the last TCP
+/// echo, and records the first second with a silence over [`SILENCE`] on either channel. It records
+/// the UDC state at the start, at the restart and at each of [`TAIL_UDC_AT`]. A silence fails the
+/// check: that is the reproduction, not a harness fault.
+fn held_restart_tail(
+    check: &mut dyn FnMut(bool, &str) -> bool,
+    daemon: &mut Lemnosd,
+    session: &HostRun,
+    stream: &net::Stream,
+    bridge: &Bridge,
+) {
+    let lent_before = lent_now(&*daemon);
+    let offers_before = bridge.count(OFFERED);
+    say!(
+        "     tail: start: UDC {}; pair lent {lent_before}; offers so far {offers_before}",
+        udc_state()
+    );
+    let restart_at = Instant::now();
+    say!("     tail: restart at +0 s: UDC {}", udc_state());
+    let restarted = daemon.restart(say_left_behind);
+    let Ok((_, clean)) = restarted else {
+        check(
+            false,
+            &format!(
+                "tail: the daemon restarts: {}",
+                restarted.err().unwrap_or_default()
+            ),
+        );
+        return;
+    };
+    check(
+        clean,
+        "tail: the daemon stopped on SIGTERM inside the unit's 5 s stop bound",
+    );
+    let mut first: Option<String> = None;
+    for second in 1..=TAIL_SECS {
+        let due = restart_at + Duration::from_secs(second);
+        let now = Instant::now();
+        if due > now {
+            std::thread::sleep(due - now);
+        }
+        let now = Instant::now();
+        let age = |at: Option<Instant>| {
+            at.map_or_else(
+                || now.saturating_duration_since(restart_at),
+                |at| now.saturating_duration_since(at),
+            )
+        };
+        let pong = age(session.last_at(host::ROUND));
+        let ping = age(session.last_at(host::PING_SENT));
+        let echo = age(stream.last_echo());
+        if TAIL_UDC_AT.contains(&second) {
+            say!("     tail: UDC at +{second} s: {}", udc_state());
+        }
+        say!(
+            "     tail: +{second} s: orion pong {} ms, orion ping sent {} ms, tcp echo {} ms",
+            pong.as_millis(),
+            ping.as_millis(),
+            echo.as_millis()
+        );
+        if first.is_none() && (pong > SILENCE || echo > SILENCE) {
+            first = Some(format!(
+                "+{second} s: orion pong {} ms, tcp echo {} ms",
+                pong.as_millis(),
+                echo.as_millis()
+            ));
+            say!(
+                "     tail: first silence over 2 s: {}",
+                first.as_deref().unwrap_or_default()
+            );
+        }
+    }
+    check(
+        first.is_none(),
+        &format!(
+            "tail: no silence over 2 s on the link for {TAIL_SECS} s after the held-pair restart (first: {})",
+            first.as_deref().unwrap_or("none")
+        ),
+    );
+    let lent_after = wait_until(LONG, || lent_now(&*daemon));
+    check(lent_after, "tail: the pair is lent again after the restart");
+    check(
+        bridge.count(OFFERED) == offers_before,
+        &format!(
+            "tail: no second offer across the held-pair restart ({offers_before} before, {} after)",
+            bridge.count(OFFERED)
+        ),
     );
 }
 
@@ -1441,6 +1564,17 @@ impl HostRun {
             lines,
             reader,
         })
+    }
+
+    /// When the last line that contains `text` came, if one has.
+    fn last_at(&self, text: &str) -> Option<Instant> {
+        self.lines
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .rev()
+            .find(|(_, line)| line.contains(text))
+            .map(|(at, _)| *at)
     }
 
     /// How many lines so far contain `text`.

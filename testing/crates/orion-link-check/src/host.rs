@@ -24,6 +24,9 @@ use crate::{EP_IN, EP_OUT, LINK_INTERFACE};
 const TRANSFER: usize = 16 * 1024;
 /// What a paced session says after each round trip, before its number.
 pub const ROUND: &str = "host: round trip ";
+/// What a paced session says when it sends a ping, before its number (USB-LINK-WEDGE's watch
+/// reads the last one for the outgoing age).
+pub const PING_SENT: &str = "host: ping sent: ";
 /// The first number the pings carry.
 const BASE: u64 = 7_000_000;
 
@@ -214,6 +217,9 @@ pub fn run(rounds: u64, hello_after: Duration, pace: Duration) -> bool {
             return false;
         }
         last_ping = Instant::now();
+        if !pace.is_zero() {
+            say!("     {PING_SENT}{round}");
+        }
         let until = Instant::now() + Duration::from_secs(10);
         loop {
             // The session reads the link too: it answers the node's pings and keeps the heartbeat.

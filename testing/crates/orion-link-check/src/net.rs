@@ -400,6 +400,15 @@ impl Stream {
             .clone()
     }
 
+    /// When the last echo came, if one has.
+    pub fn last_echo(&self) -> Option<Instant> {
+        self.echoes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .last()
+            .copied()
+    }
+
     /// How many echoes came after `since`.
     pub fn echoes_since(&self, since: Instant) -> usize {
         self.echoes
