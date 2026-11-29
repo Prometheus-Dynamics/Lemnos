@@ -104,9 +104,10 @@ ccache_growth() {
 # when the caller set LEMNOS_TEST_RAM_DIR: the tests then use the temp directory, as before.
 ram_dir="" ram_sampler=0
 ram_stop() {
-  # The sampler ends on TERM, so its wait returns 143; under set -e that status, last in an && list, would end
-  # the gate with it after "gate passed" (seen with GATE_PART=cheap and a RAM directory, 2026-11-29).
-  if [ "$ram_sampler" != 0 ]; then kill -TERM "$ram_sampler" 2>/dev/null; wait "$ram_sampler" 2>/dev/null || true; fi
+  # Under set -e neither status may end the gate after "gate passed": the sampler ends on TERM, so its wait
+  # returns 143 (seen with GATE_PART=cheap, 2026-11-29), and it may be gone already, so the kill fails
+  # (ltrain 45).
+  if [ "$ram_sampler" != 0 ]; then kill -TERM "$ram_sampler" 2>/dev/null || true; wait "$ram_sampler" 2>/dev/null || true; fi
   ram_sampler=0
   [ -n "$ram_dir" ] && rm -rf -- "$ram_dir"
   return 0
