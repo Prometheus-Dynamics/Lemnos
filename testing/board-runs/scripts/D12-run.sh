@@ -194,6 +194,19 @@ restore() {
   say "results: $RESULTS   log: $LOG"
 }
 
+# Summary, after the restore (the EXIT trap below), so the restore's own verdicts count too. Defined
+# before the trap is set: an early exit (a start that fails) runs it too.
+summary() {
+  fails=$(awk '$2=="FAIL"' "$RESULTS" | wc -l)
+  hands=$(awk '$2=="HAND"' "$RESULTS" | wc -l)
+  notrun=$(awk '$2=="NOT-RUN"' "$RESULTS" | wc -l)
+  passed=$(awk '$2=="ok"' "$RESULTS" | wc -l)
+  say "== summary: $passed ok, $fails FAIL, $hands HAND (by hand), $notrun NOT-RUN"
+  if test "$fails" = 0 && test "$hands" = 0 && test "$notrun" = 0; then say "== RESULT: all checks passed"; return 0; fi
+  say "== RESULT: not passed"
+  return 1
+}
+
 interrupted() { log "interrupted by signal: restoring"; exit 130; }
 trap 'st=$?; restore; summary || { test "$st" = 0 && st=1; }; exit $st' EXIT
 trap interrupted INT TERM HUP
@@ -310,7 +323,9 @@ start_second() {
   echo $! >"$PID_FILE"
   P=$(cat "$PID_FILE")
   n=0
-  while test ! -S "$SOCK" && test "$n" -lt 30 && alive "$P" lemnosd; do sleep 1; n=$((n + 1)); done
+  # Until the socket is there: while the child lives (right after the fork it is still this shell,
+  # so its command line does not name lemnosd yet; alive is checked once it has had the time).
+  while test ! -S "$SOCK" && test "$n" -lt 30 && test -d "/proc/$P"; do sleep 1; n=$((n + 1)); done
   if test -S "$SOCK" && alive "$P" lemnosd; then
     verdict "$2" ok "second lemnosd pid $P on $SOCK, board $(basename "$1")"
   else
@@ -568,15 +583,3 @@ elif usbmon_start "$mon"; then
 else
   verdict check9 NOT-RUN "$NO_USBMON: the alternate 0 on stop is not checked"
 fi
-
-# Summary, after the restore (the EXIT trap below), so the restore's own verdicts count too.
-summary() {
-  fails=$(awk '$2=="FAIL"' "$RESULTS" | wc -l)
-  hands=$(awk '$2=="HAND"' "$RESULTS" | wc -l)
-  notrun=$(awk '$2=="NOT-RUN"' "$RESULTS" | wc -l)
-  passed=$(awk '$2=="ok"' "$RESULTS" | wc -l)
-  say "== summary: $passed ok, $fails FAIL, $hands HAND (by hand), $notrun NOT-RUN"
-  if test "$fails" = 0 && test "$hands" = 0 && test "$notrun" = 0; then say "== RESULT: all checks passed"; return 0; fi
-  say "== RESULT: not passed"
-  return 1
-}

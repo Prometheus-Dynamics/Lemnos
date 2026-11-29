@@ -31,7 +31,8 @@ REAL_LEMNOSD=${REAL_LEMNOSD:-}
 REAL_CONSUMER=${REAL_CONSUMER:-}
 SHIP=${SHIP:?SHIP: the shipped busybox (x86 build)}
 BOARD_BB=${BOARD_BB:?BOARD_BB: the board-list busybox (x86 build)}
-W=/run/user/1000/tp/D12/rehearse-$case_
+# D12_REHEARSE_ROOT keeps one session's worlds apart from another's (each case removes its own).
+W=${D12_REHEARSE_ROOT:-/run/user/1000/tp/D12}/rehearse-$case_
 rm -rf "$W"; mkdir -p "$W"/bin "$W"/boardbin "$W"/state "$W/sys/bus/usb/devices" "$W/sys/bus/usb/drivers/uvcvideo" "$W/run" "$W/runs" "$logdir"
 
 # The camera, at port 3-1 with two interfaces (the SPCA2650 as sysfs shows it), and another device at
@@ -137,8 +138,8 @@ echo "== case $case_ exit $rc run $rundir"
 cp "$out" "$logdir/output-full.txt" 2>/dev/null
 tail -n 40 "$out"
 res=$rundir/results
-pidsock="pgrep -f $W/run/lemnos.sock >/dev/null"
-gone() { ! $pidsock; }
+# No process with this world's socket on its command line (pgrep: 1 is no match, anything else fails).
+gone() { pgrep -f "$W/run/lemnos.sock" >/dev/null; test $? = 1; }
 case_untouched() { [ -e "$OTHER/idVendor" ] && [ "$(cat "$OTHER/idVendor")" = 1a6e ] && [ "$(cat "$OTHER/idProduct")" = 089a ]; }
 case $case_ in
 success)
