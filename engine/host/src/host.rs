@@ -1588,6 +1588,26 @@ fn describe_fault(instance: &dyn Instance, manifest: &Manifest) -> Option<String
             return Some(format!("item {}: two items have this name", item.name));
         }
     }
+    // A value item names a method the manifest's contract gives. One the contract does not give
+    // is answered by nothing: a read of it could never say a value, so the bind refuses it by name.
+    // An item whose contract the manifest does not provide is judged by its description alone.
+    for item in items.iter().filter(|item| item.kind == ItemKind::Value) {
+        let Some(contract) = manifest.provides.get(usize::from(item.method.contract)) else {
+            continue;
+        };
+        if !contract
+            .methods
+            .iter()
+            .any(|method| method.id == item.method.method)
+        {
+            return Some(format!(
+                "item {}: no method answers {}/{}",
+                item.name,
+                contract.tag.as_str(),
+                item.method.method
+            ));
+        }
+    }
     items
         .into_iter()
         .find(|item| {
