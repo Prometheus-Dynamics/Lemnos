@@ -778,6 +778,27 @@ impl StreamHost {
         Some(buffer)
     }
 
+    /// Announces a frame start in the frame ring's frame-starts field (field 1), as the host does
+    /// for a producer's `publish_start`, and rings the consumer's bell. `false` if refused.
+    pub fn push_start(&mut self, buffer: u32, sequence: u64, start_ns: u64, state: u32) -> bool {
+        let record = lemnos_wire::ring::StartRecord {
+            buffer,
+            state,
+            sequence,
+            start_ns,
+        };
+        let published = self
+            .publisher
+            .publish_other(
+                FieldId(lemnos_wire::ring::starts::FIELD),
+                SampleTime::from_nanos(start_ns),
+                &record.encode(),
+            )
+            .is_ok();
+        self.bell.ring();
+        published
+    }
+
     /// Rings the consumer's bell, as the host does after each frame it publishes: a sleeping
     /// consumer wakes. `publish` does not ring, so a test that wants a sleeper woken rings after it.
     pub fn ring(&mut self) {

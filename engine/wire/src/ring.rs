@@ -992,6 +992,13 @@ impl StartReader {
         None
     }
 
+    /// Whether a record is waiting: the frame-starts lane has one this reader has not looked at.
+    /// Reads only the lane's head, so a wait can ask it after arming the doorbell.
+    #[must_use]
+    pub fn pending(&self) -> bool {
+        self.reader.lane_head(FieldId(starts::FIELD)) > self.next
+    }
+
     /// Records the ring wrote over before this reader read them.
     #[must_use]
     pub const fn missed(&self) -> u64 {
@@ -1548,6 +1555,13 @@ impl Consumer {
     #[must_use]
     pub const fn has_starts(&self) -> bool {
         self.starts.is_some()
+    }
+
+    /// The frame-starts field's reader, to look at without reading. `None` as for
+    /// [`starts_mut`](Self::starts_mut).
+    #[must_use]
+    pub const fn starts(&self) -> Option<&StartReader> {
+        self.starts.as_ref()
     }
 
     /// The frame-starts field's reader, or `None` on a ring without that field (a host from before
