@@ -135,16 +135,27 @@ expect() {
 }
 
 # sched_sample MODE OUT: diagnostic only. Samples the host scheduler's view of this mode's QEMU process every 0.25 s
-# until it exits: "<host stamp> <run_delay ns> <run ns>", summed over its threads (/proc/<pid>/task/*/schedstat:
-# time on a CPU, time runnable and waiting). A late reset with a large run_delay rise is the host not running the
+# until it exits: one line per thread, "<host stamp> <tid> <run_delay ns> <run ns>" (/proc/<pid>/task/*/schedstat:
+# time on a CPU, time runnable and waiting). Threads come and go, so totals are summed from each thread's own
+# increments between samples, never from a sum of the threads alive at two moments. A late reset with a large run_delay rise is the host not running the
 # guest; with none, it is the guest's own. Nothing is decided by it.
 sched_sample() {
   local mode="$1" out="$2" pid="" i
-  for i in $(seq 1 80); do pid="$(pgrep -n -f -- "$work/initramfs-$mode" 2>/dev/null)" && [[ -n "$pid" ]] && break; sleep 0.05; done
+  # Found by its command line in /proc, not by pgrep: the lander's PATH guards pgrep (kills by pattern).
+  local p
+  for i in $(seq 1 80); do
+    for p in /proc/[0-9]*; do
+      [[ "$(tr '\0' ' ' <"$p/cmdline" 2>/dev/null)" == qemu-system-*"$work/initramfs-$mode "* ]] && { pid="${p#/proc/}"; break; }
+    done
+    [[ -n "$pid" ]] && break; sleep 0.05
+  done
   [[ -n "$pid" ]] || return 0
   : >"$out"
   while [[ -d "/proc/$pid" ]]; do
-    cat /proc/"$pid"/task/*/schedstat 2>/dev/null | awk -v t="$(date +%s.%N)" '{r+=$1; d+=$2} END{if (NR) printf "%s %d %d\n", t, d, r}' >>"$out"
+    local t task; t="$(date +%s.%N)"
+    for task in /proc/"$pid"/task/*; do
+      read -r run delay _ <"$task/schedstat" 2>/dev/null && echo "$t ${task##*/} $delay $run"
+    done >>"$out"
     sleep 0.25
   done
 }
@@ -152,8 +163,10 @@ sched_sample() {
 # sched_between MODE FROM TO: the run_delay and run time QEMU's threads gathered between two host stamps, from
 # the samples nearest inside them; prints "run_delay X ms, on CPU Y ms over Z s" or nothing without samples.
 sched_between() {
-  awk -v a="$2" -v b="$3" '$1>=a && !s {s=1; d0=$2; r0=$3; t0=$1} $1<=b {d1=$2; r1=$3; t1=$1}
-    END{if (s && t1>t0) printf "run_delay %.0f ms, on CPU %.0f ms over %.1f s", (d1-d0)/1e6, (r1-r0)/1e6, t1-t0}' "$work/sched-$1.log" 2>/dev/null
+  awk -v a="$2" -v b="$3" '$1<a || $1>b {next}
+    !t0 {t0=$1} {t1=$1}
+    ($2 in d) {dd+=$3-d[$2]; rr+=$4-r[$2]} {d[$2]=$3; r[$2]=$4}
+    END{if (t1>t0) printf "run_delay %.0f ms, on CPU %.0f ms over %.1f s", dd/1e6, rr/1e6, t1-t0}' "$work/sched-$1.log" 2>/dev/null
 }
 
 # One guest per mode: its /init and its command line, and the stand-in when there is one.
