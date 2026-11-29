@@ -10,8 +10,9 @@ use super::{Shared, with};
 use crate::ErrorKind;
 use crate::blocks::{
     BufferHandle, BufferKind, Clocks, ControlSetup, DmaBuffer, DmaBuffers, Interrupt,
-    InterruptEvent, IsoPacket, Registers, Reset, StreamEndpoint, StreamFrame, TookUp, Uart,
-    UartFormat, UsbDevice, UsbDeviceId, UsbDeviceInfo, UsbFunction, UsbFunctionEvent, UsbHost,
+    InterruptEvent, IsoPacket, Registers, Reset, StreamEndpoint, StreamFrame, StreamStart, TookUp,
+    Uart, UartFormat, UsbDevice, UsbDeviceId, UsbDeviceInfo, UsbFunction, UsbFunctionEvent,
+    UsbHost,
 };
 use crate::usb_descriptors::{self, UsbDescriptors, UsbEndpoint};
 
@@ -495,6 +496,8 @@ struct StreamState {
     faults: u32,
     /// Job ends the producer published: identity, reason and end time, in order.
     job_ends: VecDeque<(u64, u32, u64)>,
+    /// Frame starts the producer announced, in order.
+    starts: VecDeque<StreamStart>,
 }
 
 /// A stream with a test playing the consumer.
@@ -659,6 +662,11 @@ impl MockStream {
         with(&self.state, |s| s.job_ends.pop_front())
     }
 
+    /// The next frame start the producer announced ([`StreamEndpoint::publish_start`]).
+    pub fn take_start(&self) -> Option<StreamStart> {
+        with(&self.state, |s| s.starts.pop_front())
+    }
+
     /// Lets go of one hold on `buffer`: a consumer's (a frame taken with `take_frame`), or the
     /// producer's own (a buffer taken with `next_buffer` and given back unpublished, as the shared
     /// ring's writer reclaims one). The buffer goes back to the producer when its last hold is let
@@ -717,6 +725,16 @@ impl StreamEndpoint for MockStream {
             s.job_ends.push_back((identity, reason, end_ns))
         });
         Ok(())
+    }
+
+    fn publish_start(&mut self, start: StreamStart) -> Result<(), ErrorKind> {
+        with(&self.state, |s| {
+            if start.buffer >= s.buffers {
+                return Err(ErrorKind::InvalidInput);
+            }
+            s.starts.push_back(start);
+            Ok(())
+        })
     }
 
     fn publish(&mut self, frame: StreamFrame) -> Result<(), ErrorKind> {

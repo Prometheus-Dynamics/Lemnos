@@ -2305,6 +2305,7 @@ dependencies = [
  "lemnos-sim",
  "lemnos-test-options",
  "lemnos-wire",
+ "shm-ring",
 ]
 
 [[package]]

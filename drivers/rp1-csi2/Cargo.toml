@@ -24,6 +24,7 @@ lemnos-test-options = { path = "../../testing/crates/test-options" }
 lemnos-wire = { path = "../../engine/wire" }
 lemnos-fake-devices = { path = "../../testing/crates/fake-devices" }
 lemnos-linux-sys = { path = "../../backends/linux-sys" }
+shm-ring = { path = "../../shm/ring" }
 
 [package.metadata.lemnos]
 driver = "Rp1Csi2"

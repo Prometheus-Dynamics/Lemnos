@@ -89,6 +89,29 @@ impl<M: MemMut> BufferWriter<M> {
         self.publish_named(&[], time, meta)
     }
 
+    /// Publishes `payload` on another field of the same ring, `field`: a sample that names no
+    /// buffer and is no entry of this topic, for a side channel the topic's readers pass over
+    /// (a [`BufferReader`](crate::BufferReader) reads its own field only). Takes nothing from the
+    /// pool. Memory writes only.
+    ///
+    /// # Errors
+    ///
+    /// [`BufferError::Count`] for this topic's own field, and [`BufferError::TooLarge`] if the
+    /// ring refuses the sample (a field outside the ring, or a payload past its limit).
+    pub fn publish_other(
+        &mut self,
+        field: FieldId,
+        time: SampleTime,
+        payload: &[u8],
+    ) -> Result<u64, BufferError> {
+        if field == self.field {
+            return Err(BufferError::Count);
+        }
+        self.writer
+            .publish(field, time, Flags::NONE, payload)
+            .map_err(|_| BufferError::TooLarge)
+    }
+
     fn publish_named(
         &mut self,
         buffers: &[BufferIndex],

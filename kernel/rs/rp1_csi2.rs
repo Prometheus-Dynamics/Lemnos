@@ -392,6 +392,9 @@ pub(crate) struct LrcDev {
     pub(crate) next: LrcFrame,
     /// The latest frame start, armed or not (0 before one).
     pub(crate) fs_ns: u64,
+    /// The buffer the latest frame start's frame is written into, plus one; 0 when none was armed
+    /// for it, or before the first start. Latched at the start (LEMNOS_RP1_CSI2_IOC_FRAME_STARTS).
+    pub(crate) fs_buf: u32,
     /// The channel's line count at the last frame end.
     pub(crate) fe_line: u16,
     pub(crate) start: lb::lemnos_rp1_csi2_start,
@@ -846,6 +849,7 @@ frame_fields! {
     cur: LrcFrame => cur;
     next: LrcFrame => next;
     fs_ns: u64 => fs_ns;
+    fs_buf: u32 => fs_buf;
     fe_line: u16 => fe_line;
     frames: u64 => frames;
     written: u64 => written;
@@ -1005,15 +1009,24 @@ impl Frame {
         // is `l->cur = l->next`.
         unsafe { ptr::copy_nonoverlapping(next, cur, 1) };
         self.next().valid = false;
-        // The latest start, armed or not: LEMNOS_RP1_CSI2_IOC_FRAME_STARTS names it.
+        // The latest start, armed or not: LEMNOS_RP1_CSI2_IOC_FRAME_STARTS names it, and the buffer
+        // its frame goes to (the one the channel latched at this start), plus one.
         *self.fs_ns() = now;
-        if !self.cur().valid {
+        *self.fs_buf() = if self.cur().valid {
+            self.cur().slot.job.buffer.wrapping_add(1)
+        } else {
             *self.dropped() += 1;
-        }
+            0
+        };
         *self.frames() += 1;
         *self.fs_int() = true;
         *self.fe_int() = false;
         self.arm();
+        // Whoever reads the stream learns at once that a frame began: the stream's doorbell, the
+        // same wake a finished frame makes. A frame with no buffer has nothing to say.
+        if self.cur().valid {
+            Handle(self.stream()).wake();
+        }
     }
 
     /// The embedded channel's frame start. Its line goes to the buffer armed for it, and that
@@ -1648,6 +1661,7 @@ fn start(ctl: &mut Ctl, s: &lb::lemnos_rp1_csi2_start) -> Result {
         *f.dropped() = 0;
         *f.errors() = 0;
         *f.fs_ns() = 0;
+        *f.fs_buf() = 0;
         *f.fs_int() = false;
         *f.fe_int() = false;
         *f.fe_line() = 0; // the line count is cleared below
@@ -1904,11 +1918,12 @@ fn frame_starts(l: Lrc, arg: c_ulong) -> Result {
     {
         let _ctl = l.ctl();
         let mut f = l.frame();
-        let valid = f.streaming() && f.next().valid;
-        fs.valid = u32::from(valid);
-        if valid {
+        let streaming = f.streaming();
+        fs.valid = u32::from(streaming && f.next().valid);
+        if streaming {
             fs.frames = *f.frames();
             fs.latest_ns = *f.fs_ns();
+            fs.start_buffer = *f.fs_buf();
         }
     }
     write_user(arg, &fs)

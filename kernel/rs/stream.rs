@@ -121,6 +121,14 @@ impl Handle {
         unsafe { lem_stream_complete(self.0, slot, bytes, sequence, timestamp_ns) };
     }
 
+    /// Wakes whoever waits on the stream, as a completion does (its doorbell and its waiters), with
+    /// nothing published: the block has news the reader asks for itself. Any context.
+    pub(crate) fn wake(self) {
+        // SAFETY: the stream is alive (see Handle); waking takes only the eventfd's and the queue's own
+        // locks.
+        unsafe { (*self.0).wake() };
+    }
+
     /// As complete, with the frame's end time.
     pub(crate) fn complete_at(
         self,

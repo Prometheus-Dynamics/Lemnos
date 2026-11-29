@@ -42,7 +42,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use lemnos_client::{Client, FrameStream, HeldFrame, Next, ProducerState, Stall};
+use lemnos_client::{
+    Client, FrameStart, FrameStream, HeldFrame, Next, ProducerState, Stall, StartState,
+};
 use lemnos_contract_camera_receiver::{CameraReceiver, LinkConfig, MAX_STREAM_NAME, Packing};
 use lemnos_daemon_ready::Ready;
 use lemnos_linux_stream::LinuxStreams;
@@ -244,6 +246,18 @@ fn start_daemon(lemnosd: &Path, dir: &Path, board: &str) -> Result<(Daemon, Path
     let mut daemon = Daemon(step("start lemnosd", command.spawn())?);
     ready.wait(&mut daemon.0, READY_WAIT)?;
     Ok((daemon, socket))
+}
+
+/// The next frame start the stream tells, waiting up to two seconds for it.
+fn wait_start(stream: &mut FrameStream) -> Result<Option<FrameStart>, String> {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        if let Some(start) = stream.next_start() {
+            return Ok(Some(start));
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    Ok(None)
 }
 
 /// Fires frames at the fake receiver until told to stop. Returns the frames it fired.
@@ -550,8 +564,87 @@ fn run(lemnosd: &Path, receiver: &str, heap: &str, report: &mut Report) -> Resul
             }
         ),
     );
+    // Frames in progress: each frame start alone, then its end. The client is told at the start
+    // which buffer the block is writing and the sequence the frame will carry, before the frame;
+    // the frame then comes in that buffer with that sequence. A start the receiver's stop cuts off
+    // is told abandoned.
+    let mut progress = step(
+        "open the frame stream for the frames in progress",
+        client.open_stream(index, &name, Arc::new(LinuxStreams)),
+    )?;
+    report.check(
+        progress.starts_offered(),
+        "the frame stream says when a frame begins (the frame-starts part, field 1 of its ring)",
+    );
+    let node = step(
+        "open the fake receiver",
+        OpenOptions::new().read(true).write(true).open(TEST_NODE),
+    )?;
+    // The new consumer's buffers reach the block only once the driver has taken them: frames are
+    // fired until one comes through, and the starts said for them are passed over.
+    let mut through = false;
+    for _ in 0..50 {
+        step("fire a frame", fire(node.as_fd(), FS | FE_ACK))?;
+        if let Some(frame) = step(
+            "read a frame",
+            progress.next_frame(Duration::from_millis(100)),
+        )? {
+            step("release a frame", progress.release(frame))?;
+            through = true;
+            break;
+        }
+    }
+    report.check(
+        through,
+        "frames reach the new stream before its starts are watched",
+    );
+    while progress.next_start().is_some() {}
+    let mut matched = 0;
+    for n in 0..3 {
+        step("fire a frame start", fire(node.as_fd(), FS))?;
+        let start = wait_start(&mut progress)?;
+        step("fire a frame end", fire(node.as_fd(), FE_ACK))?;
+        let frame = step(
+            "read the frame",
+            progress.next_frame(Duration::from_secs(2)),
+        )?;
+        let same = match (&start, &frame) {
+            (Some(s), Some(f)) => {
+                s.state == StartState::Started
+                    && s.buffer == f.buffer()
+                    && s.sequence == f.sequence()
+                    && s.start_ns == f.timestamp_ns()
+            }
+            _ => false,
+        };
+        report.check(
+            same,
+            format_args!(
+                "frame start {n} named the buffer, sequence and time its frame came with (start {:?}, frame {:?})",
+                start,
+                frame.as_ref().map(|f| (f.buffer(), f.sequence(), f.timestamp_ns()))
+            ),
+        );
+        matched += u32::from(same);
+        if let Some(frame) = frame {
+            step("release a frame", progress.release(frame))?;
+        }
+    }
+    step("fire a frame start", fire(node.as_fd(), FS))?;
+    let cut = wait_start(&mut progress)?;
     step("stop", camera.stop())?;
     let finished = step("read the clock", monotonic_ns())?;
+    let ended = wait_start(&mut progress)?;
+    report.check(
+        matches!((&cut, &ended), (Some(c), Some(e))
+            if c.state == StartState::Started
+                && e.state == StartState::Abandoned
+                && (c.buffer, c.sequence) == (e.buffer, e.sequence)),
+        format_args!(
+            "a frame begun when the receiver stopped is told abandoned (start {cut:?}, then {ended:?}; {matched} of 3 matched before)"
+        ),
+    );
+    drop(progress);
 
     report.check(
         frames.len() >= FRAMES,

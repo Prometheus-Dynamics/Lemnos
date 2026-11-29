@@ -49,6 +49,8 @@ struct Mock {
     /// Whether the block is receiving, and the frame starts it has counted since it went.
     receiving: bool,
     starts: FrameStarts,
+    /// What `in_progress` answers while receiving.
+    in_progress: Option<crate::hw::InProgress>,
     /// The embedded stream's, the same way: its buffers given memory, what the module says to
     /// one, its finished lines, and what was given back.
     emb_set: Vec<u32>,
@@ -216,6 +218,10 @@ impl Hardware for Hw {
 
     fn frame_starts(&mut self) -> Result<Option<FrameStarts>> {
         Ok(self.with(|m| m.receiving.then_some(m.starts)))
+    }
+
+    fn in_progress(&mut self) -> Result<Option<crate::hw::InProgress>> {
+        Ok(self.with(|m| m.in_progress.filter(|_| m.receiving)))
     }
 
     fn dma(&mut self) -> Result<Option<sys::Dma>> {
@@ -1719,4 +1725,219 @@ fn a_wedged_block_fails_health_refuses_start_with_words_and_recovers_when_the_ke
     assert_eq!(d.health(), Health::Ok);
     d.start().unwrap();
     assert_eq!(d.state, crate::State::Streaming { next_check: None });
+}
+
+/// A relay over a stream of `buffers` buffers, every one taken and settled, as the driver has them
+/// after a start: each is the driver's on the consumer's memory.
+fn settled_relay(buffers: u32) -> (crate::relay::Relay, MockStream, Hw) {
+    let frames = stream(buffers);
+    let mut hw = Hw::default();
+    hw.make(&StartParams {
+        lanes: 2,
+        mbps: 800,
+        vc: 0,
+        data_type: 0x2b,
+        width: 64,
+        height: 32,
+        stride: 80,
+        size: 2560,
+        unpack16: false,
+        buffers,
+        frame_slots: 8,
+        embedded_buffers: 0,
+        embedded_frame_slots: 0,
+        embedded_bytes: 0,
+    })
+    .unwrap();
+    let mut relay = crate::relay::Relay::new(Channel::Image);
+    relay.restart(buffers);
+    let mut endpoint = frames.clone();
+    relay.take(&mut endpoint, &mut hw).unwrap();
+    (relay, frames, hw)
+}
+
+fn begun(count: u64, buffer: Option<u32>) -> crate::hw::InProgress {
+    crate::hw::InProgress {
+        count,
+        start_ns: 7_000 + count,
+        buffer,
+    }
+}
+
+/// A finished frame of `buffer` with its sequence and length, stamped from the start time.
+fn finished_at(buffer: u32, sequence: u64, bytes: u32) -> Finished {
+    Finished {
+        buffer,
+        bytes,
+        sequence,
+        timestamp_ns: 7_001 + sequence,
+        fence: 1,
+    }
+}
+
+/// Moves `f` through the block's stand-in ring to the relay, as the pump does.
+fn finish(relay: &mut crate::relay::Relay, frames: &MockStream, hw: &mut Hw, f: Finished) -> bool {
+    hw.with(|m| m.finished.push(f));
+    let taken = hw.next_frame(Channel::Image).unwrap().unwrap();
+    let mut endpoint = frames.clone();
+    relay.finished(&taken, &mut endpoint, hw).unwrap()
+}
+
+fn starts_said(frames: &MockStream) -> Vec<(u32, u64, lemnos_hal::StartState)> {
+    std::iter::from_fn(|| frames.take_start())
+        .map(|s| (s.buffer, s.sequence, s.state))
+        .collect()
+}
+
+#[test]
+fn a_frame_start_is_said_once_with_its_buffer_and_sequence_and_ends_with_its_frame() {
+    use lemnos_hal::StartState::Started;
+    let (mut relay, frames, mut hw) = settled_relay(4);
+    let mut endpoint = frames.clone();
+    relay.started(&begun(1, Some(2)), &mut endpoint);
+    let said: Vec<_> = std::iter::from_fn(|| frames.take_start()).collect();
+    assert_eq!(
+        said,
+        [lemnos_hal::StreamStart {
+            buffer: 2,
+            sequence: 0,
+            start_ns: 7_001,
+            state: Started
+        }]
+    );
+    // Read again before the frame ends: the same start, not said again.
+    relay.started(&begun(1, Some(2)), &mut endpoint);
+    assert!(starts_said(&frames).is_empty(), "a start is said once");
+    assert!(finish(
+        &mut relay,
+        &frames,
+        &mut hw,
+        finished_at(2, 0, 2560)
+    ));
+    let frame = frames.take_frame().expect("the frame");
+    assert_eq!((frame.buffer, frame.sequence), (2, 0));
+    assert!(
+        starts_said(&frames).is_empty(),
+        "the published frame ends its start: nothing more is said"
+    );
+    // A start read after its frame finished is not said: the frame was.
+    relay.started(&begun(1, Some(2)), &mut endpoint);
+    assert!(starts_said(&frames).is_empty());
+}
+
+#[test]
+fn a_start_with_no_buffer_or_one_the_driver_does_not_hold_is_not_said() {
+    let (mut relay, frames, mut hw) = settled_relay(4);
+    let mut endpoint = frames.clone();
+    relay.started(&begun(1, None), &mut endpoint);
+    assert!(
+        starts_said(&frames).is_empty(),
+        "a start with no buffer is a drop: nothing to say"
+    );
+    // Frame 1 is published into buffer 3 and the consumer keeps it: a start naming buffer 3 now
+    // could not be the consumer's frame.
+    assert!(finish(
+        &mut relay,
+        &frames,
+        &mut hw,
+        finished_at(3, 1, 2560)
+    ));
+    assert!(frames.take_frame().is_some());
+    relay.started(&begun(3, Some(3)), &mut endpoint);
+    assert!(
+        starts_said(&frames).is_empty(),
+        "the driver does not hold buffer 3"
+    );
+}
+
+#[test]
+fn a_start_whose_frame_is_not_published_is_said_abandoned() {
+    use lemnos_hal::StartState::{Abandoned, Started};
+    // Five buffers, so the ring lets the driver have two frames in hand.
+    let (mut relay, frames, mut hw) = settled_relay(5);
+    let mut endpoint = frames.clone();
+    // Frame 0 starts into buffer 1; the consumer leaves while the block writes it, so its frame
+    // reaches no one.
+    relay.started(&begun(1, Some(1)), &mut endpoint);
+    frames.change_consumer();
+    assert!(!finish(
+        &mut relay,
+        &frames,
+        &mut hw,
+        finished_at(1, 0, 2560)
+    ));
+    assert_eq!(starts_said(&frames), [(1, 0, Started), (1, 0, Abandoned)]);
+}
+
+#[test]
+fn a_newer_frame_ends_every_older_start_and_a_stop_ends_the_rest() {
+    use lemnos_hal::StartState::{Abandoned, Started};
+    let (mut relay, frames, mut hw) = settled_relay(5);
+    let mut endpoint = frames.clone();
+    relay.started(&begun(1, Some(0)), &mut endpoint);
+    relay.started(&begun(2, Some(1)), &mut endpoint);
+    assert_eq!(starts_said(&frames), [(0, 0, Started), (1, 1, Started)]);
+    // Frame 1 finishes and frame 0's finish never came: frames go out in rising sequence, so
+    // frame 0 will not be published, and its start ends.
+    assert!(finish(
+        &mut relay,
+        &frames,
+        &mut hw,
+        finished_at(1, 1, 2560)
+    ));
+    assert_eq!(starts_said(&frames), [(0, 0, Abandoned)]);
+    assert_eq!(frames.take_frame().map(|f| f.sequence), Some(1));
+    relay.started(&begun(3, Some(2)), &mut endpoint);
+    relay.started(&begun(4, Some(3)), &mut endpoint);
+    assert_eq!(starts_said(&frames), [(2, 2, Started), (3, 3, Started)]);
+    relay.abandon_open(&mut endpoint);
+    assert_eq!(
+        starts_said(&frames),
+        [(2, 2, Abandoned), (3, 3, Abandoned)],
+        "a stop ends every open start, oldest first"
+    );
+    relay.abandon_open(&mut endpoint);
+    assert!(starts_said(&frames).is_empty(), "and each once");
+}
+
+#[test]
+fn a_full_table_of_open_starts_ends_its_oldest() {
+    use lemnos_hal::StartState::{Abandoned, Started};
+    let (mut relay, frames, _hw) = settled_relay(8);
+    let mut endpoint = frames.clone();
+    for count in 1..=5u64 {
+        relay.started(&begun(count, Some(count as u32)), &mut endpoint);
+    }
+    let said = starts_said(&frames);
+    assert_eq!(
+        said,
+        [
+            (1, 0, Started),
+            (2, 1, Started),
+            (3, 2, Started),
+            (4, 3, Started),
+            (1, 0, Abandoned),
+            (5, 4, Started)
+        ],
+        "four starts open at most: the fifth ends the oldest first"
+    );
+}
+
+#[test]
+fn the_driver_says_each_start_from_its_pump_and_ends_open_ones_at_stop() {
+    use lemnos_hal::StartState::{Abandoned, Started};
+    let frames = stream(8);
+    let (mut d, hw) = driver_on(&frames);
+    d.configure(raw10(), Packing::Packed).unwrap();
+    d.start().unwrap();
+    hw.with(|m| m.in_progress = Some(begun(1, Some(0))));
+    d.tick(1).unwrap();
+    assert_eq!(starts_said(&frames), [(0, 0, Started)]);
+    // Steady state allocates nothing: a pump that reads the same start says nothing more.
+    let ((), allocated) = allocations(|| {
+        d.tick(2).unwrap();
+    });
+    assert_eq!(allocated, 0, "a pump that reads a start allocates nothing");
+    d.stop().unwrap();
+    assert_eq!(starts_said(&frames), [(0, 0, Abandoned)]);
 }

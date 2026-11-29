@@ -2469,7 +2469,9 @@ impl Session {
         }
         built.map(|stream| {
             let token = self.shared.holds.register(self.generation, device, name);
-            stream.with_hold(Hold::new(Arc::clone(&self.shared.holds), token))
+            stream
+                .with_starts(self.shared.features & feature::FRAME_STARTS != 0)
+                .with_hold(Hold::new(Arc::clone(&self.shared.holds), token))
         })
     }
 
