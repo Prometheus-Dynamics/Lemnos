@@ -437,11 +437,14 @@ fn spawn(
     let stderr = child.stderr.take().ok_or("no stderr")?;
     let kept = Arc::clone(lines);
     std::thread::spawn(move || {
+        // Stamped as read, then said: the console never ages a line (crate::console).
         for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-            say!("     lemnosd: {line}");
+            let at = Instant::now();
+            let said = format!("     lemnosd: {line}");
             kept.lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .push((Instant::now(), line));
+                .push((at, line));
+            crate::console::relay(at, said);
         }
     });
     Ok(child)

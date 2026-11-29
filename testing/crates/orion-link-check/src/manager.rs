@@ -89,24 +89,26 @@ impl Manager {
         if has("FDSTORE=1") && !fds.is_empty() {
             let count = fds.len();
             if state.store.len() + count > STORE_MAX {
-                say!(
+                crate::console::say(format!(
                     "     manager: the store is full ({STORE_MAX}): {count} descriptor(s) as {name} closed"
-                );
+                ));
                 fds.clear();
             } else {
                 state
                     .store
                     .extend(fds.drain(..).map(|fd| (name.clone(), fd)));
-                say!("     manager: stored {count} descriptor(s) as {name}");
+                crate::console::say(format!(
+                    "     manager: stored {count} descriptor(s) as {name}"
+                ));
             }
         }
         if has("FDSTOREREMOVE=1") {
             let before = state.store.len();
             state.store.retain(|(kept, _)| *kept != name);
-            say!(
+            crate::console::say(format!(
                 "     manager: removed {} descriptor(s) named {name}",
                 before - state.store.len()
-            );
+            ));
         }
         if has("READY=1") {
             state.ready += 1;

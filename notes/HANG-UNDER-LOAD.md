@@ -182,3 +182,37 @@ runs on. The same shim on `cat`: 4 of 4 pass, the 15 s block confirmed each time
 Known residual: the fix removes the disk stall only. A guest-wide stall from CPU starvation alone (QEMU's
 threads not scheduled for seconds) still stops the lanes, the bridge and the host session together and fails
 this check the same way. Accepted as it is; the off-hook run_delay diagnostic tells the two apart.
+
+## TAIL-CONSOLE-STAMP (train t49, 2026-11-29): a backed-up console aged the link's stamps
+
+Red: "FAIL tail: no silence over 2 s on the link for 90 s after the held-pair restart (first: +48 s: orion pong
+10656 ms, tcp echo 229 ms)". The daemon's start trace (a SLOT-TICK every 20 ms, stamped by the daemon) ran on
+across the gap, the Orion session's ping numbers went on at their pace, and the next second read "orion pong 0 ms".
+The link carried traffic; the check's stamps stopped.
+
+Cause: the check's reader threads (the host session's lines, the daemon's, the bridge's, the network peer's) wrote
+each line to the console before they stamped and kept it, and the stand-in service manager said its lines while it
+held its store's lock. When the host reads the guest's console slowly (the machine busy), the pipe fills, the guest's
+serial port backs up and its console writers wait. A reader that waited there took its stamps late, by as long as the
+console was backed up, and the tail watch read a stale pong when it sampled before the host reader got the console.
+Which thread got the console first after a backup decides it, so one long backup can pass (seen once) while a
+console that drains in bursts, as under load, fails.
+
+Fail-before (run.sh `LINK_CHECK_CONSOLE_STALL=5:20:12`, the guest's `cat` stopped 20 s from the watch's +5 s, then
+12 times 0.1 s on and 3 s stopped; `LINK_CHECK_TAIL_SECS=70`, one restart, no kills): "FAIL tail: ... (first: +22 s:
+orion pong 4721 ms, tcp echo 225 ms)" with "orion ping sent 0 ms" in the same line and the daemon's ticks continuous
+(largest step 160 ms) across it: t49's signature. The same stall with one 30 s stop and no bursts passed.
+
+Fix: every line from another thread is stamped as it is read, kept, and handed to one printer thread
+(`testing/crates/orion-link-check/src/console.rs`); no reader and not the manager waits on the console. The watch
+says the console's largest lag (a line's stamp to its print). Pass-after, the same stall: "ok tail: no silence over
+2 s ... (first: none; the console's largest lag 4323 ms)", the largest pong age 110 ms.
+
+A real silence still fails: `LINK_CHECK_TAIL_STOP=5:3000` (the check stops its own host session child for 3 s):
+"FAIL tail: ... (first: +7 s: orion pong 2079 ms, tcp echo 29 ms; the console's largest lag 4 ms)".
+
+The restart checks' gaps ("carried traffic throughout", 250 ms past the guest's own stall) judge the TCP echoes over
+the link and over loopback, stamped on threads that print nothing. Forced the same way
+(`LINK_CHECK_CONSOLE_STALL=restarts:35:10`, 30 restarts) on the code before the fix: all 30 pass, longest gaps under
+100 ms, while the Orion session's reported (not judged) longest stall read 11549 ms, the stale stamps again. After the
+fix: all pass, that stall 691 ms. They had no blind spot of their own.

@@ -58,6 +58,7 @@ macro_rules! say {
 
 mod bridge;
 mod comm;
+mod console;
 mod daemon;
 mod host;
 mod manager;
@@ -167,7 +168,10 @@ fn main() -> ExitCode {
         failures += usize::from(!ok);
         ok
     };
-    if let Err(message) = check_link(&mut check) {
+    let result = check_link(&mut check);
+    // What the readers handed the console goes out before the check's last line.
+    console::drain(Duration::from_secs(10));
+    if let Err(message) = result {
         say!("FAIL {message}");
         return ExitCode::FAILURE;
     }
@@ -718,7 +722,7 @@ fn keep_through_restarts(
     let bridge_lines = bridge.shared_lines();
     let on_lost: Box<dyn Fn() + Send> = Box::new(move || {
         for line in witness.report() {
-            say!("     at the loss: {line}");
+            console::say(format!("     at the loss: {line}"));
         }
         let lines = bridge_lines.lock().unwrap_or_else(PoisonError::into_inner);
         for line in lines
@@ -729,7 +733,7 @@ fn keep_through_restarts(
             .into_iter()
             .rev()
         {
-            say!("     at the loss: bridge: {line}");
+            console::say(format!("     at the loss: bridge: {line}"));
         }
     });
     let Some(session) = HostRun::start(me, 40, 0, 0, PACE_MS, Some(on_lost)) else {
@@ -823,8 +827,63 @@ fn keep_through_restarts(
 }
 
 /// How long the watch after the held-pair restart runs (USB-LINK-WEDGE): the board's wedge came
-/// about 38 s after a restart, so 90 s covers it with margin.
+/// about 38 s after a restart, so 90 s covers it with margin. A narrow run may ask for fewer with
+/// [`TAIL_SECS_WORD`] ([`tail_secs_asked`]); every gate run watches the whole 90 s.
 const TAIL_SECS: u64 = 90;
+/// The kernel command line's word for a shorter watch, `lemnos-qemu.link_tail_secs=N` (run.sh's
+/// `LINK_CHECK_TAIL_SECS`): for the forced runs that show the watch's fail-before and pass-after.
+const TAIL_SECS_WORD: &str = "lemnos-qemu.link_tail_secs=";
+/// The kernel command line's word for a forced real silence, `lemnos-qemu.link_tail_stop=S:MS`
+/// (run.sh's `LINK_CHECK_TAIL_STOP`): at second S of the watch the check stops its own host
+/// session's child (`SIGSTOP` to the pid it started, and no other) for MS milliseconds, then
+/// continues it. The session's traffic and its stamps really stop, so the watch must fail. Off
+/// unless asked; it shows that the watch still sees a silence.
+const TAIL_STOP_WORD: &str = "lemnos-qemu.link_tail_stop=";
+/// `SIGSTOP` and `SIGCONT` (the same numbers on every Linux the harness boots).
+const SIGSTOP: i32 = 19;
+const SIGCONT: i32 = 18;
+
+/// The watch's length: [`TAIL_SECS_WORD`] on the kernel command line, else [`TAIL_SECS`].
+fn tail_secs_asked() -> u64 {
+    cmdline_word(TAIL_SECS_WORD)
+        .and_then(|n| n.parse().ok())
+        .filter(|n| *n >= 1)
+        .unwrap_or(TAIL_SECS)
+}
+
+/// The forced silence [`TAIL_STOP_WORD`] asks for: at which second, for how long.
+fn tail_stop_asked() -> Option<(u64, Duration)> {
+    let word = cmdline_word(TAIL_STOP_WORD)?;
+    let (second, ms) = word.split_once(':')?;
+    Some((
+        second.parse().ok()?,
+        Duration::from_millis(ms.parse().ok()?),
+    ))
+}
+
+/// The value of the kernel command line's word that starts with `prefix`, if it has one.
+fn cmdline_word(prefix: &str) -> Option<String> {
+    fs::read_to_string("/proc/cmdline").ok().and_then(|line| {
+        line.split_whitespace()
+            .find_map(|word| word.strip_prefix(prefix).map(str::to_owned))
+    })
+}
+
+/// Stops the host session's child `pid` (the check's own) for `held`, then continues it, on a
+/// thread of its own so the watch goes on sampling.
+fn stop_host_child(pid: i32, held: Duration) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let stopped = lemnos_linux_sys::guest::kill(pid, SIGSTOP);
+        say!(
+            "     tail: forced silence: SIGSTOP to the host session's child (pid {pid}) for {} ms: {stopped:?}",
+            held.as_millis()
+        );
+        std::thread::sleep(held);
+        let continued = lemnos_linux_sys::guest::kill(pid, SIGCONT);
+        say!("     tail: forced silence: SIGCONT to pid {pid}: {continued:?}");
+    })
+}
+
 /// The longest silence the watch accepts on the link, on either channel: the Orion session's pong
 /// (its pings go every 100 ms) or the TCP echo (every 50 ms). A link that goes this long without
 /// either is the wedge's signature.
@@ -886,8 +945,15 @@ fn held_restart_tail(
         clean,
         "tail: the daemon stopped on SIGTERM inside the unit's 5 s stop bound",
     );
+    console::lag_mark();
+    let tail_secs = tail_secs_asked();
+    if tail_secs != TAIL_SECS {
+        say!("     tail: {tail_secs} s asked ({TAIL_SECS_WORD}), not {TAIL_SECS} s");
+    }
+    let stop = tail_stop_asked();
+    let mut stopper = None;
     let mut first: Option<String> = None;
-    for second in 1..=TAIL_SECS {
+    for second in 1..=tail_secs {
         let due = restart_at + Duration::from_secs(second);
         let now = Instant::now();
         if due > now {
@@ -903,6 +969,12 @@ fn held_restart_tail(
         let pong = age(session.last_at(host::ROUND));
         let ping = age(session.last_at(host::PING_SENT));
         let echo = age(stream.last_echo());
+        if let Some((at, held)) = stop
+            && at == second
+            && stopper.is_none()
+        {
+            stopper = Some(stop_host_child(session.pid(), held));
+        }
         if TAIL_UDC_AT.contains(&second) {
             say!("     tail: UDC at +{second} s: {}", udc_state());
         }
@@ -924,11 +996,22 @@ fn held_restart_tail(
             );
         }
     }
+    if let Some(stopper) = stopper {
+        let _ = stopper.join();
+    }
+    // The ages above are from stamps taken as each line was read, before any console write; the
+    // console's own lag over the watch is said beside them (a backed-up console is not the link's).
+    let lag = console::largest_lag();
+    say!(
+        "     tail: the console's largest lag over the watch (a line's stamp to its print): {} ms",
+        lag.as_millis()
+    );
     check(
         first.is_none(),
         &format!(
-            "tail: no silence over 2 s on the link for {TAIL_SECS} s after the held-pair restart (first: {})",
-            first.as_deref().unwrap_or("none")
+            "tail: no silence over 2 s on the link for {tail_secs} s after the held-pair restart (first: {}; the console's largest lag {} ms)",
+            first.as_deref().unwrap_or("none"),
+            lag.as_millis()
         ),
     );
     let lent_after = wait_until(LONG, || lent_now(&*daemon));
@@ -1543,18 +1626,20 @@ impl HostRun {
             std::thread::spawn(move || {
                 if let Some(stdout) = stdout {
                     let mut on_lost = on_lost;
+                    // Each line is stamped as read, kept, and only then said, through the relay: a
+                    // console that backs up never ages the session's traffic (crate::console).
                     for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                        say!("{line}");
-                        // A loss explains itself: what the daemon's side looked like, read now.
-                        if line.starts_with("FAIL host:")
-                            && let Some(report) = on_lost.take()
-                        {
-                            report();
-                        }
+                        let at = Instant::now();
+                        let lost = line.starts_with("FAIL host:");
                         lines
                             .lock()
                             .unwrap_or_else(PoisonError::into_inner)
-                            .push((Instant::now(), line));
+                            .push((at, line.clone()));
+                        console::relay(at, line);
+                        // A loss explains itself: what the daemon's side looked like, read now.
+                        if lost && let Some(report) = on_lost.take() {
+                            report();
+                        }
                     }
                 }
             })
@@ -1564,6 +1649,11 @@ impl HostRun {
             lines,
             reader,
         })
+    }
+
+    /// The child's pid: the process this check started for the session.
+    fn pid(&self) -> i32 {
+        i32::try_from(self.child.id()).unwrap_or(0)
     }
 
     /// When the last line that contains `text` came, if one has.

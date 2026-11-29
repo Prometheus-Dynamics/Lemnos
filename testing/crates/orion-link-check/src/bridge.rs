@@ -49,10 +49,12 @@ impl Bridge {
         let kept = Arc::clone(&lines);
         std::thread::spawn(move || {
             for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-                say!("     bridge: {line}");
+                let said = format!("     bridge: {line}");
                 kept.lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .push(line);
+                // Said through the relay: the bridge's output pipe never waits on the console.
+                crate::console::say(said);
             }
         });
         Ok(Self {
