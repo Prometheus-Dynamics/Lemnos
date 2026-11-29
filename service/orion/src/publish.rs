@@ -8,7 +8,10 @@
 //!   and `Pending` while it is switched off;
 //! - the topic `lemnos.<device>.values` has a field per value item that is a number (a float,
 //!   in the item's unit, scaled by its exponent) or a flag (a bool), published as it changes,
-//!   each sample at the time the driver read it;
+//!   each sample at the time the driver read it. An optional number also has a bool field
+//!   `<item>.present` beside it; while it is absent the number is a placeholder (NaN for a float,
+//!   0 for an integer) and `present` is false. An item the bridge cannot publish is declared in
+//!   no topic: its resource carries `lemnos.unpublished.<item>=<reason>` instead;
 //! - the topic `lemnos.<device>.status` has the fields `state`, `health`, `reason`, `refusal` and `pushes`, as
 //!   `lemnos-ctl list` names them, published as they change. `refusal` is the number the wire gives
 //!   the refusal kind in decimal: 0 none, 1 absent, 2 failed, and any other number as it came.
@@ -550,9 +553,50 @@ struct Fact {
 }
 
 /// One device as published.
+/// Where one value item's samples go: its number field, its `<item>.present` flag when it is an
+/// optional number, and the number an absent value publishes (NaN for a float, 0 for an integer).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Layout {
+    number: usize,
+    present: Option<usize>,
+    absent: f64,
+}
+
+/// One sample: its field, its payload bytes and their length.
+type Sample = (usize, [u8; 8], usize);
+
+/// The samples a reading makes, at most two. A present optional number sends its number and
+/// `present` true. An absent one sends the placeholder and `present` false, so the last real
+/// number is never the live value while it is absent.
+fn samples(layout: Layout, reading: Reading) -> [Option<Sample>; 2] {
+    match reading {
+        Reading::Number(value) => [
+            Some(number_sample(layout.number, value)),
+            layout.present.map(|field| flag_sample(field, true)),
+        ],
+        Reading::Flag(value) => [Some(flag_sample(layout.number, value)), None],
+        Reading::Absent => [
+            Some(number_sample(layout.number, layout.absent)),
+            layout.present.map(|field| flag_sample(field, false)),
+        ],
+    }
+}
+
+fn number_sample(field: usize, value: f64) -> Sample {
+    (field, value.to_le_bytes(), 8)
+}
+
+fn flag_sample(field: usize, value: bool) -> Sample {
+    let mut bytes = [0u8; 8];
+    bytes[0] = u8::from(value);
+    (field, bytes, 1)
+}
+
 struct Published {
     resource: Resource,
     values: Option<Publisher>,
+    /// Where each value item's samples go, by the item's index in the mirror.
+    layout: Vec<Layout>,
     status: Publisher,
     description: Publisher,
     /// The state the record says, and the one it should say.
@@ -1112,15 +1156,13 @@ impl Session {
             let Some(values) = device.values.as_mut() else {
                 continue;
             };
-            let bytes;
-            let payload: &[u8] = match reading {
-                Reading::Number(number) => {
-                    bytes = number.to_le_bytes();
-                    &bytes
-                }
-                Reading::Flag(flag) => &[u8::from(flag)],
+            let Some(&layout) = device.layout.get(item) else {
+                continue;
             };
-            sample(values, item, SampleTime::from_nanos(stamp), payload)?;
+            let time = SampleTime::from_nanos(stamp);
+            for (field, bytes, len) in samples(layout, reading).into_iter().flatten() {
+                sample(values, field, time, &bytes[..len])?;
+            }
         }
         Ok(())
     }
@@ -1343,22 +1385,55 @@ fn describe(
     for control in &spec.controls {
         describing = describing.label(&format!("lemnos.control.{}", control.name), &control.takes);
     }
+    for (item, reason) in &spec.unpublished {
+        describing = describing.label(&format!("lemnos.unpublished.{item}"), reason);
+    }
+    // An optional number's `<item>.present` flag is named here, so the fields can borrow it.
+    let presents: Vec<String> = spec
+        .items
+        .iter()
+        .map(|item| match item.plain {
+            Plain::Optional { .. } => format!("{}.present", item.name),
+            Plain::Number | Plain::Flag => String::new(),
+        })
+        .collect();
+    let mut layout = Vec::with_capacity(spec.items.len());
     let values = if spec.items.is_empty() {
         None
     } else {
-        let fields: Vec<Field<'_>> = spec
-            .items
-            .iter()
-            .map(|item| Field {
+        let mut fields: Vec<Field<'_>> = Vec::with_capacity(spec.items.len() * 2);
+        for (item, present) in spec.items.iter().zip(&presents) {
+            let number = fields.len();
+            fields.push(Field {
                 name: &item.name,
                 ty: match item.plain {
-                    Plain::Number => FieldType::Float,
+                    Plain::Number | Plain::Optional { .. } => FieldType::Float,
                     Plain::Flag => FieldType::Bool,
                 },
                 unit: &item.unit,
                 type_name: "",
-            })
-            .collect();
+            });
+            let flag = match item.plain {
+                Plain::Optional { float } => {
+                    fields.push(Field {
+                        name: present,
+                        ty: FieldType::Bool,
+                        unit: "",
+                        type_name: "",
+                    });
+                    Some((fields.len() - 1, float))
+                }
+                Plain::Number | Plain::Flag => None,
+            };
+            layout.push(Layout {
+                number,
+                present: flag.map(|(id, _)| id),
+                absent: match flag {
+                    Some((_, true)) => f64::NAN,
+                    _ => 0.0,
+                },
+            });
+        }
         Some(
             describing
                 .topic_with(&class_topic(&VALUES, &fields, 8))
@@ -1395,6 +1470,7 @@ fn describe(
         Published {
             resource,
             values,
+            layout,
             status,
             description,
             written: state,
@@ -1648,5 +1724,69 @@ mod tests {
         assert_eq!(cut("abc", 8), "abc");
         assert_eq!(cut("ab²c", 3), "ab");
         assert_eq!(cut("ab²c", 4), "ab²");
+    }
+
+    /// The samples of one optional number, read Some, then None, then Some again: the presence
+    /// flag flips with it, the number is NaN while it is absent, and the last real value is never
+    /// sent during the absence. Fails before the change: an optional number was not published.
+    #[test]
+    fn an_optional_number_flips_its_presence_and_never_resends_its_last_value() {
+        let layout = Layout {
+            number: 0,
+            present: Some(1),
+            absent: f64::NAN,
+        };
+        let last = 2.5f64.to_le_bytes();
+
+        let [Some((0, some, 8)), Some((1, present, 1))] = samples(layout, Reading::Number(2.5))
+        else {
+            panic!("Some sends its number and present true");
+        };
+        assert_eq!(some, last);
+        assert_eq!(present[0], 1);
+
+        let [Some((0, none, 8)), Some((1, absent, 1))] = samples(layout, Reading::Absent) else {
+            panic!("None sends a placeholder and present false");
+        };
+        assert!(
+            f64::from_le_bytes(none).is_nan(),
+            "a float is NaN while absent"
+        );
+        assert_ne!(none, last, "the last Some value is not live during None");
+        assert_eq!(absent[0], 0);
+
+        let [Some((0, again, 8)), Some((1, back, 1))] = samples(layout, Reading::Number(7.0))
+        else {
+            panic!("Some again sends its number and present true");
+        };
+        assert_eq!(f64::from_le_bytes(again), 7.0);
+        assert_eq!(back[0], 1);
+    }
+
+    /// An integer optional number's placeholder while absent is 0, not NaN.
+    #[test]
+    fn an_absent_integer_publishes_zero_with_present_false() {
+        let layout = Layout {
+            number: 3,
+            present: Some(4),
+            absent: 0.0,
+        };
+        let [Some((3, bytes, 8)), Some((4, flag, 1))] = samples(layout, Reading::Absent) else {
+            panic!("an absent integer sends zero and present false");
+        };
+        assert_eq!(f64::from_le_bytes(bytes), 0.0);
+        assert_eq!(flag[0], 0);
+    }
+
+    /// A plain number or flag has no presence field, so it sends one sample.
+    #[test]
+    fn a_plain_reading_sends_one_sample() {
+        let layout = Layout {
+            number: 0,
+            present: None,
+            absent: 0.0,
+        };
+        assert!(samples(layout, Reading::Number(1.0))[1].is_none());
+        assert!(samples(layout, Reading::Flag(true))[1].is_none());
     }
 }

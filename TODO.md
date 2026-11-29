@@ -31,9 +31,6 @@ one thing it needs is named), **parked** (in `PARKED.md`).
       or sleeping host.
 - [ ] `FFS-HELD-ERRNO` (next): case 6 prints the errno; `docs/wire.md` and `R1f.md` name EBADFD where
       `ESRCH` was seen; a same-namespace enable refusal says "still held".
-- [ ] `READINGS-AGREE` (next): an Option-of-number publishes when `Some` and is absent when `None`;
-      a value the bridge cannot publish is marked so, never listed live. A text value type needs its
-      encoding lines sent to the coordinator first.
 - [ ] `HEALTH-UP` (next): the scope is not written down; name it when it is picked up.
 - [ ] `SAMPLE-RETRY` (next): the scope is not written down; name it when it is picked up.
 - [ ] `BRIDGE-ENV-DOC` (next): `lemnos-ctl --bridge-env` writes only LINKS, FILES and STREAMS. The docs
@@ -141,3 +138,7 @@ one thing it needs is named), **parked** (in `PARKED.md`).
 - `DWC2-NPTX-FIFO`: dwc2 on board #2 logs "Invalid parameter g_np_tx_fifo_size=1024". The driver's own
   default is clamped to the hardware's 32 words, which hold ep0's 64-byte packets. Nothing sets it.
   Recorded only.
+
+## Later
+
+- [ ] `ORION-OPTIONAL-FIELD`: if Orion gains an optional/absent field type, move `.present` onto it. Not started.
