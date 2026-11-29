@@ -255,6 +255,36 @@ const STATUS_FIELDS: [Field<'static>; 5] = [
     text_field("pushes"),
 ];
 
+/// Says every field of a device's status at `time`: the one place the status topic's fields are written
+/// from a status, so a field cannot be left out of one of them.
+fn say_status(status: &mut Publisher, value: &Status, time: SampleTime) -> Result<(), Error> {
+    let mut refusal = [0u8; 3];
+    let texts = [
+        state_name(value.state),
+        health_name(value.health),
+        cut(&value.reason, STATUS_MAX),
+        refusal_text(value.refusal, &mut refusal),
+        cut(&value.pushes, STATUS_MAX),
+    ];
+    for (field, text) in texts.iter().enumerate() {
+        sample(status, field, time, text.as_bytes())?;
+    }
+    Ok(())
+}
+
+/// Says a device is gone on its status topic, for `why`. Every field is said, `pushes` included and
+/// empty: the topic's last value lingers after its publisher goes, so a `pushes` left as it was would
+/// read `accepted` from a bridge that is no longer receiving.
+fn say_gone(status: &mut Publisher, why: &str) {
+    let time = now();
+    // A device that is gone is refused by nothing: its refusal is `0`.
+    for (field, text) in [GONE, "", why, "0", ""].iter().enumerate() {
+        if sample(status, field, time, text.as_bytes()).is_err() {
+            break;
+        }
+    }
+}
+
 /// A refusal kind's number as the status topic says it, in decimal, written into `buf`. A `u8`
 /// has at most three digits, so nothing is allocated.
 fn refusal_text(refusal: u8, buf: &mut [u8; 3]) -> &str {
@@ -1059,17 +1089,7 @@ impl Session {
             let Some(device) = self.devices.get_mut(slot) else {
                 continue;
             };
-            let mut refusal = [0u8; 3];
-            let texts = [
-                state_name(status.state),
-                health_name(status.health),
-                cut(&status.reason, STATUS_MAX),
-                refusal_text(status.refusal, &mut refusal),
-                cut(&status.pushes, STATUS_MAX),
-            ];
-            for (field, text) in texts.iter().enumerate() {
-                sample(&mut device.status, field, time, text.as_bytes())?;
-            }
+            say_status(&mut device.status, status, time)?;
             device.wanted = resource_state(status);
             if device.wanted != device.written {
                 match device.resource.set_state(device.wanted) {
@@ -1111,13 +1131,7 @@ impl Session {
         let Some(mut device) = self.devices.remove(&slot) else {
             return Ok(());
         };
-        let time = now();
-        // A device that is gone is refused by nothing: its refusal is `0`.
-        for (field, text) in [GONE, "", DEVICE_GONE, "0"].iter().enumerate() {
-            if sample(&mut device.status, field, time, text.as_bytes()).is_err() {
-                break;
-            }
-        }
+        say_gone(&mut device.status, DEVICE_GONE);
         self.actions.retain(|_, (owner, _)| *owner != slot);
         let name = device_name(&device);
         match device.resource.withdraw() {
@@ -1223,13 +1237,8 @@ impl Session {
     /// Takes every device away, each with its status said `gone`, and ends the session. The
     /// facts' topics end with it: their subscribers are told the publisher is gone.
     fn withdraw(mut self, why: &str) {
-        let time = now();
         for device in self.devices.values_mut() {
-            for (field, text) in [GONE, "", why, "0"].iter().enumerate() {
-                if sample(&mut device.status, field, time, text.as_bytes()).is_err() {
-                    break;
-                }
-            }
+            say_gone(&mut device.status, why);
         }
         for (_, device) in self.devices.drain() {
             let name = device_name(&device);
@@ -1356,9 +1365,13 @@ fn describe(
                 .map_err(topic_refused)?,
         )
     };
-    let status = describing
+    let mut status = describing
         .topic_with(&class_topic(&STATUS, &STATUS_FIELDS, STATUS_MAX as u32))
         .map_err(topic_refused)?;
+    // The starting state, said as soon as the topic is declared and before anything else. A gone
+    // publisher's last value lingers in its topic while a subscriber holds it, so a restarted bridge
+    // would otherwise leave a held subscriber reading the last bridge's values until its first sample.
+    say_status(&mut status, &spec.status, now()).map_err(Refused::Session)?;
     let description = describing
         .topic_with(&class_topic(&DESCRIPTION, &GENERATION_FIELDS, 8))
         .map_err(topic_refused)?;
