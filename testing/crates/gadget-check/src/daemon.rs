@@ -107,6 +107,14 @@ impl Lemnosd {
         self.child.as_ref().map(Child::id)
     }
 
+    /// Whether the daemon this check started has ended (or was never started). Reaps it if it
+    /// has; nothing is signalled.
+    pub fn ended(&mut self) -> bool {
+        self.child
+            .as_mut()
+            .is_none_or(|child| !matches!(child.try_wait(), Ok(None)))
+    }
+
     /// Kills the daemon this check started, by the PID it recorded, and reaps it. A daemon that is
     /// already gone is not an error here.
     pub fn kill(&mut self) {

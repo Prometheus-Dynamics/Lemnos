@@ -198,6 +198,12 @@ pub const LINK_NOT_UP: &str = "the gadget did not come up again";
 /// [`STAGE_WAITING`] gives it.
 pub const STAGE_ABANDONED: &str = "the host abandoned a control request's data stage (request \
                                    as bmRequestType << 24 | bRequest << 16 | wLength)";
+/// Logged when a data stage from the host ends with the host's next request before its caller
+/// took the bytes (`control_out`), with the request as [`STAGE_WAITING`] gives it. Whether the
+/// host had sent them, the caller never has them.
+pub const STAGE_NOT_TAKEN: &str = "a control request's data stage from the host ended with the \
+                                   host's next request before its bytes were taken (request as \
+                                   bmRequestType << 24 | bRequest << 16 | wLength)";
 /// The name the data stream is opened by: its need's.
 const DATA_STREAM: &str = "data";
 
@@ -485,6 +491,31 @@ impl UsbGadget {
         }
     }
 
+    /// The host made a new request while a data stage was under way: that stage has ended. The
+    /// function holds events back while a stage runs, so it ended after this tick's
+    /// [`watch_stage`](Self::watch_stage) looked and before the request was read; its end is
+    /// learned and logged here as `watch_stage` would have, or it would go unlogged. A stage to
+    /// the host says how it ended. A stage from the host ends with its caller's `control_out`
+    /// taking its bytes; a new request before that call ends it with them not taken, whatever
+    /// the host did, so the note is that ([`STAGE_NOT_TAKEN`]) by its request, and no bytes are
+    /// read for it.
+    fn stage_ended_by_request(&mut self, now_ns: u64) {
+        let Some(stage) = self.stage else {
+            return;
+        };
+        if !stage.to_host {
+            self.stage = None;
+            self.notes.push(Note::with_value(
+                STAGE_NOT_TAKEN,
+                request_word(&self.request),
+            ));
+            return;
+        }
+        let seen = stage.seen_ns.unwrap_or(now_ns);
+        let taken = matches!(self.function.control_end(&mut []), Ok(Some(_)));
+        self.ended_stage(now_ns, seen, taken);
+    }
+
     fn keep_up(&mut self, now_ns: u64) -> u64 {
         if now_ns.saturating_sub(self.up_since_ns) >= self.retry_cap_ns {
             self.attempts = 0;
@@ -541,7 +572,7 @@ impl UsbGadget {
                 }
                 Ok(Some(UsbFunctionEvent::Setup { setup, length })) => {
                     // A new request: whatever stage was under way has ended with the old one.
-                    self.stage = None;
+                    self.stage_ended_by_request(now_ns);
                     self.request = Request {
                         request_type: setup.request_type,
                         request: setup.request,
