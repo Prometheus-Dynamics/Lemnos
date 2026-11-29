@@ -42,6 +42,22 @@ the wall deadline holds (`a_lane_without_its_schedstat_keeps_the_wall_deadline`,
 `an_unreadable_wait_keeps_the_wall_deadline`). Each new branch was taken out once and its test
 failed.
 
+## FAN-SLEW's first train (ltrain 30, 2026-11-29): red on a flush bound, not on the fan
+
+The first gate of FAN-SLEW went red in the features step on a test FAN-SLEW does not touch:
+`drivers/slot-store/src/flush.rs` `a_real_fdatasync_on_a_dup_of_the_file_completes`, a real
+`fdatasync` on a file in the train's TMPDIR (NVMe, btrfs) that had not returned within the test's
+fixed 5 s. Load was 61 (one, five and fifteen minutes: 60.98, 62.56, 58.24), none of it from this
+work. Gate 70.49 s wall. Nothing was pushed and the gate was not rerun.
+
+Not reproduced: the test alone, 30 runs on the same filesystem at load 44 to 58, all passed, the
+slowest in 13 ms. A flush on a shared disk waits behind every other writer and the filesystem's
+commit, so it has no time bound of its own, and a 5 s bound measured the disk. The test now proves
+what it is for (the flush on a dup returns, it does not hang) with a 120 s bound, the kernel's
+default `hung_task_timeout_secs`, and a red names the time waited, the load, and the device and
+filesystem the file is on. A planted 0 s bound shows the line: "the flush did not return: waited
+0.0 s; load 36.42 49.55 54.03 ...; .../device on /dev/nvme1n1p1 (btrfs) mounted at /mnt/nvme-wd".
+
 ## Train 15 (ltrain 15, 2026-11-27): stuck call 1, open, not reproduced
 
 The log is the lander's state/15/qemu.log, guest 1, the orion-link stanza at a host load of 74-80.
