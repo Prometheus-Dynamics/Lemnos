@@ -154,7 +154,9 @@ socket's directory. After the gadget helper is forked, the drivers' root phases 
 read-only, read whose records are on it, and open it read-write only when they are this system's; the
 descriptor is kept for the driver after the drop (`lemnos_slot_store::boot_node::hand_over`), so the node
 stays root's. `system-flash` opens its first-flash target read-write and hands it over the same way
-(`target::hand_over`; see [the target under the daemon's user](slots.md#the-target-under-the-daemons-user)). Each prints one line, `lemnosd: root phase: <driver>: <what it did>`. The U-Boot
+(`target::hand_over`; see [the target under the daemon's user](slots.md#the-target-under-the-daemons-user)). The `system-slots` root phase also reads a declared crash log (`crash_log`): it lists pstore, opens the record the
+log keeps, or clears the records its index already holds, as root, because pstore is root's (`docs/slots.md`, "The
+crash log"). Each prints one line, `lemnosd: root phase: <driver>: <what it did>`. The U-Boot
 environment is handed over too, by its own node: the `uboot` record's root phase (`uboot::root_phase`) hands the boot
 partition over read only, and the U-Boot environment's partition (the GPT form: the node the kernel names for the partition
 the environment's type GUID is on, found through sysfs; or the device a `uboot_env_device` names) read-write, or read only

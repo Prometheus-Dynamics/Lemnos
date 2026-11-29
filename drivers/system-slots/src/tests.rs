@@ -5592,7 +5592,7 @@ fn with_no_crash_log_declared_the_history_is_what_it_was() {
 }
 
 #[test]
-fn a_record_is_stored_for_the_boot_after_the_crash_and_only_then_cleared() {
+fn a_record_is_stored_for_the_boot_after_the_crash_and_left_for_the_next_start_to_clear() {
     let mut board = Board::new("a");
     let (pmem, source) = pmem_with("dmesg-ramoops-0", &[b'x'; 10_000], board.layout());
     pmem.lock().unwrap().mounted = true;
@@ -5603,14 +5603,14 @@ fn a_record_is_stored_for_the_boot_after_the_crash_and_only_then_cleared() {
     let pmem = pmem.lock().unwrap();
     assert_eq!(
         pmem.log,
-        vec![
-            "tail:dmesg-ramoops-0".to_string(),
-            format!("history:{n}"),
-            "remove:dmesg-ramoops-0".to_string(),
-        ],
-        "the tail is read, the history entry is written, and only then is the record removed"
+        vec!["tail:dmesg-ramoops-0".to_string()],
+        "the tail is read, and the record step removes nothing"
     );
-    assert!(pmem.records.is_empty(), "pstore is cleared");
+    assert_eq!(
+        pmem.records.len(),
+        1,
+        "pstore is not cleared by the record step: the next start's root phase does it"
+    );
     let index = crash_index(&board);
     assert_eq!(index.len(), 1, "one index row for the boot");
     let row: Vec<&str> = index[0].split(' ').collect();
@@ -5634,7 +5634,10 @@ fn a_record_is_stored_for_the_boot_after_the_crash_and_only_then_cleared() {
     );
     assert!(
         board.slots.crash_note.contains("stored dmesg-ramoops-0")
-            && board.slots.crash_note.contains("pstore cleared"),
+            && board
+                .slots
+                .crash_note
+                .contains("pstore is cleared at the next start"),
         "{}",
         board.slots.crash_note
     );
@@ -5683,20 +5686,15 @@ fn a_store_that_fails_keeps_the_record_on_pstore() {
 }
 
 #[test]
-fn a_refused_removal_is_stored_once_and_not_twice_on_the_next_boot() {
+fn a_record_stored_by_an_earlier_boot_is_not_stored_a_second_time() {
     let mut board = Board::new("a");
     let (pmem, source) = pmem_with("dmesg-ramoops-0", b"panic\n", board.layout());
-    pmem.lock().unwrap().fail_remove = true;
     board.slots.crash = Some(source);
     board.next_boot(1);
     assert_eq!(crash_index(&board).len(), 1);
-    assert!(
-        board.slots.crash_note.contains("not cleared"),
-        "{}",
-        board.slots.crash_note
-    );
 
-    pmem.lock().unwrap().fail_remove = false;
+    // The record is still on pstore: the record step does not clear it, so the next boot finds it again.
+    board.slots.crash = Some(Box::new(FakePstore(pmem.clone())));
     board.next_boot(2);
     let index = crash_index(&board);
     assert_eq!(
@@ -5709,10 +5707,7 @@ fn a_refused_removal_is_stored_once_and_not_twice_on_the_next_boot() {
         "{}",
         board.slots.crash_note
     );
-    assert!(
-        pmem.lock().unwrap().records.is_empty(),
-        "the second boot clears it"
-    );
+    assert_eq!(pmem.lock().unwrap().records.len(), 1);
 }
 
 #[test]
@@ -5747,6 +5742,188 @@ fn an_empty_pstore_is_recorded_as_no_record() {
         "crash log: no record from the last boot"
     );
     assert!(pmem.lock().unwrap().log.is_empty());
+}
+
+/// pstore as a fixture directory: real files, read and cleared as the driver reads and clears them.
+/// Its mount is said by the test (a plain directory is not a mount), so `mounted` is true here.
+struct Fixture(crate::crash::FsPstore);
+
+impl Pstore for Fixture {
+    fn dir(&self) -> PathBuf {
+        self.0.dir()
+    }
+
+    fn mounted(&self) -> bool {
+        true
+    }
+
+    fn records(&self) -> std::io::Result<Vec<Record>> {
+        self.0.records()
+    }
+
+    fn tail(&self, record: &Record, bytes: usize) -> std::io::Result<Vec<u8>> {
+        self.0.tail(record, bytes)
+    }
+
+    fn remove(&self, record: &Record) -> std::io::Result<()> {
+        self.0.remove(record)
+    }
+}
+
+/// A fixture directory's mode, put back when the guard goes so the temporary directory can be removed.
+struct Mode(PathBuf);
+
+impl Mode {
+    fn set(path: &Path, mode: u32) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+        Self(path.to_path_buf())
+    }
+}
+
+impl Drop for Mode {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+    }
+}
+
+fn fixture_pstore(label: &str, record: &str, body: &[u8]) -> TempDir {
+    let dir = TempDir::new(label);
+    fs::write(dir.0.join(record), body).unwrap();
+    dir
+}
+
+#[test]
+fn an_unreadable_pstore_is_named_unreadable_and_is_never_no_record() {
+    let dir = fixture_pstore("pstore-unreadable", "dmesg-ramoops-0", b"panic\n");
+    let _mode = Mode::set(&dir.0, 0o000);
+    assert!(
+        fs::read_dir(&dir.0).is_err(),
+        "the directory is not readable by this user"
+    );
+    let mut board = Board::new("a");
+    board.slots.crash = Some(Box::new(Fixture(crate::crash::FsPstore::new(&dir.0))));
+    board.next_boot(1);
+    let note = board.slots.crash_note.clone();
+    assert!(
+        note.starts_with("crash log: unreadable: permission denied on"),
+        "{note}"
+    );
+    assert!(!note.contains("no record"), "{note}");
+    assert!(crash_index(&board).is_empty(), "nothing is stored");
+}
+
+#[test]
+fn the_root_phase_holds_the_record_and_the_record_step_stores_it_with_pstore_unreadable() {
+    let dir = fixture_pstore("pstore-held", "dmesg-ramoops-0", &[b'x'; 10_000]);
+    let mut board = Board::new("a");
+    let line = crate::crash::hold(&dir.0, board.layout(), true);
+    assert_eq!(line, "crash log: dmesg-ramoops-0 kept for the record step");
+    let mode = Mode::set(&dir.0, 0o000);
+    board.slots.crash = Some(Box::new(Fixture(crate::crash::FsPstore::new(&dir.0))));
+    board.slots.crash_bytes = 4096;
+    board.next_boot(1);
+    let note = board.slots.crash_note.clone();
+    assert!(
+        note.contains("stored dmesg-ramoops-0")
+            && note.contains("pstore is cleared at the next start"),
+        "{note}"
+    );
+    let n = history(&board).last().unwrap().n;
+    let text = fs::read_to_string(board.layout().marker("crash").join(n.to_string())).unwrap();
+    assert!(
+        text.starts_with("cut: 5904 bytes before this not kept\n")
+            && text.len() == "cut: 5904 bytes before this not kept\n".len() + 4096,
+        "the held tail is stored with its cut said: {} bytes",
+        text.len()
+    );
+    assert_eq!(crash_index(&board).len(), 1);
+    drop(mode);
+    assert!(
+        dir.0.join("dmesg-ramoops-0").exists(),
+        "the record step removes nothing"
+    );
+}
+
+#[test]
+fn the_next_start_clears_a_record_the_index_holds_and_says_so() {
+    let dir = fixture_pstore("pstore-next", "dmesg-ramoops-0", b"panic\n");
+    let mut board = Board::new("a");
+    crate::crash::hold(&dir.0, board.layout(), true);
+    board.slots.crash = Some(Box::new(Fixture(crate::crash::FsPstore::new(&dir.0))));
+    board.next_boot(1);
+    assert!(
+        dir.0.join("dmesg-ramoops-0").exists(),
+        "kept after the store"
+    );
+
+    // The next start: the root phase finds the record in the index and clears it.
+    let line = crate::crash::hold(&dir.0, board.layout(), true);
+    assert_eq!(
+        line,
+        "crash log: dmesg-ramoops-0 was stored by an earlier run; pstore cleared"
+    );
+    assert!(!dir.0.join("dmesg-ramoops-0").exists(), "pstore is cleared");
+    board.next_boot(2);
+    assert!(
+        board
+            .slots
+            .crash_note
+            .contains("dmesg-ramoops-0 was stored by an earlier run"),
+        "{}",
+        board.slots.crash_note
+    );
+    assert_eq!(crash_index(&board).len(), 1, "still one row");
+}
+
+#[test]
+fn a_refused_clear_by_the_root_phase_is_said_and_the_record_stays() {
+    let dir = fixture_pstore("pstore-refused", "dmesg-ramoops-0", b"panic\n");
+    let mut board = Board::new("a");
+    crate::crash::hold(&dir.0, board.layout(), true);
+    board.slots.crash = Some(Box::new(Fixture(crate::crash::FsPstore::new(&dir.0))));
+    board.next_boot(1);
+    // Readable but not writable: the owner cannot remove a record from it.
+    let _mode = Mode::set(&dir.0, 0o500);
+    let line = crate::crash::hold(&dir.0, board.layout(), true);
+    assert!(line.contains("clearing pstore failed"), "{line}");
+    assert!(dir.0.join("dmesg-ramoops-0").exists());
+    board.next_boot(2);
+    assert!(
+        board.slots.crash_note.contains("clearing pstore failed"),
+        "{}",
+        board.slots.crash_note
+    );
+    assert_eq!(crash_index(&board).len(), 1, "not stored a second time");
+}
+
+#[test]
+fn a_mount_the_root_phase_is_not_told_of_is_never_listed_or_cleared() {
+    let dir = fixture_pstore("pstore-plain", "dmesg-ramoops-0", b"panic\n");
+    let board = Board::new("a");
+    let line = crate::crash::hold(&dir.0, board.layout(), false);
+    assert_eq!(
+        line,
+        format!("crash log: {} is not mounted", dir.0.display())
+    );
+    assert!(dir.0.join("dmesg-ramoops-0").exists());
+}
+
+#[test]
+fn an_empty_pstore_holds_nothing_and_is_no_record() {
+    let dir = TempDir::new("pstore-empty");
+    let mut board = Board::new("a");
+    assert_eq!(
+        crate::crash::hold(&dir.0, board.layout(), true),
+        "crash log: no record from the last boot"
+    );
+    board.slots.crash = Some(Box::new(Fixture(crate::crash::FsPstore::new(&dir.0))));
+    board.next_boot(1);
+    assert_eq!(
+        board.slots.crash_note,
+        "crash log: no record from the last boot"
+    );
 }
 
 #[test]
