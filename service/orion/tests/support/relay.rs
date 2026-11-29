@@ -9,6 +9,12 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
+
+/// Whole frames with their descriptors: the relay takes each frame in one receive and sends it on whole.
+#[path = "frames.rs"]
+pub mod frames;
+
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|poison| poison.into_inner())
 }
@@ -114,9 +120,6 @@ fn relay(client: UnixStream, to: &Path, stall: &Stall, stop: &AtomicBool) {
     let Ok(server) = UnixStream::connect(to) else {
         return;
     };
-    for stream in [&client, &server] {
-        let _ = stream.set_read_timeout(Some(Duration::from_millis(10)));
-    }
     let Ok(closer) = client
         .try_clone()
         .and_then(|c| Ok((c, server.try_clone()?)))
@@ -131,15 +134,11 @@ fn relay(client: UnixStream, to: &Path, stall: &Stall, stop: &AtomicBool) {
     });
 }
 
-/// Bytes and the file descriptors that come with them, one `recvmsg` at a time: Orion's transport
-/// passes descriptors (the shared rings and their doorbells) with the frames they belong to, so a
-/// relay that copied only the bytes would lose them.
-const FDS: usize = 16;
-
+/// Relays whole frames, each with the descriptors that belong to it (see [`frames`]). A direction waits
+/// for a frame to start, polling so that a stall or the stop is seen within a few milliseconds; once a
+/// frame has started it is taken whole, so its descriptors go with it.
 pub(crate) fn pump(from: &UnixStream, to: &UnixStream, stall: &AtomicBool, stop: &AtomicBool) {
-    let mut buffer = vec![0u8; 16 * 1024];
-    let mut received_space =
-        [std::mem::MaybeUninit::<u8>::uninit(); rustix::cmsg_space!(ScmRights(FDS))];
+    let mut frame = Vec::new();
     loop {
         if stop.load(Ordering::Acquire) {
             return;
@@ -148,57 +147,24 @@ pub(crate) fn pump(from: &UnixStream, to: &UnixStream, stall: &AtomicBool, stop:
             std::thread::sleep(Duration::from_millis(5));
             continue;
         }
-        let mut iov = [std::io::IoSliceMut::new(&mut buffer)];
-        let mut received = rustix::net::RecvAncillaryBuffer::new(&mut received_space);
-        let bytes = match rustix::net::recvmsg(
-            from,
-            &mut iov,
-            &mut received,
-            rustix::net::RecvFlags::empty(),
-        ) {
-            Ok(message) => message.bytes,
-            Err(error)
-                if matches!(
-                    std::io::Error::from(error).kind(),
-                    ErrorKind::WouldBlock | ErrorKind::TimedOut
-                ) =>
-            {
-                continue;
-            }
-            Err(_) => return,
-        };
-        let mut fds = Vec::new();
-        for message in received.drain() {
-            if let rustix::net::RecvAncillaryMessage::ScmRights(incoming) = message {
-                fds.extend(incoming);
-            }
+        if !readable(from) {
+            continue;
         }
-        if bytes == 0 && fds.is_empty() {
+        let Some(fds) = frames::receive(from, &mut frame) else {
+            return;
+        };
+        if !frames::send_all(to, &frame, fds) {
             return;
         }
-        let borrowed: Vec<std::os::fd::BorrowedFd<'_>> =
-            fds.iter().map(std::os::fd::AsFd::as_fd).collect();
-        let mut sent = 0;
-        let mut first = true;
-        while sent < bytes {
-            let mut sent_space =
-                [std::mem::MaybeUninit::<u8>::uninit(); rustix::cmsg_space!(ScmRights(FDS))];
-            let mut out = rustix::net::SendAncillaryBuffer::new(&mut sent_space);
-            if first && !borrowed.is_empty() {
-                out.push(rustix::net::SendAncillaryMessage::ScmRights(&borrowed));
-            }
-            match rustix::net::sendmsg(
-                to,
-                &[std::io::IoSlice::new(&buffer[sent..bytes])],
-                &mut out,
-                rustix::net::SendFlags::empty(),
-            ) {
-                Ok(n) => {
-                    sent += n;
-                    first = false;
-                }
-                Err(_) => return,
-            }
-        }
     }
+}
+
+/// Whether `stream` has something to read, waiting at most 10 ms for it.
+fn readable(stream: &UnixStream) -> bool {
+    let mut fds = [PollFd::new(stream, PollFlags::IN)];
+    let wait = Timespec {
+        tv_sec: 0,
+        tv_nsec: 10_000_000,
+    };
+    matches!(poll(&mut fds, Some(&wait)), Ok(n) if n > 0)
 }
