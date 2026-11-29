@@ -115,6 +115,8 @@ grant = [
   {path = "/sys/class/net", kind = "path", access = "ro", how = "none", drivers = ["backends/linux"], reason = "the gadget's network interface index (`<name>/ifindex`), read to say whether a restart kept it"},
   {path = "/sys/class/video4linux", kind = "path", access = "ro", how = "none", drivers = ["drivers/rkvpss"], reason = "the video nodes' sysfs names, read"},
   {path = "/sys/class/watchdog", kind = "path", access = "ro", how = "none", drivers = ["drivers/system-slots"], reason = "the watchdog's sysfs, read to name it"},
+  {path = "/sys/class/rtc", kind = "path", access = "ro", how = "none", drivers = ["drivers/system-slots"], reason = "the RTCs' hctosys flags, read to say whether the clock was known when the boot began"},
+  {path = "/run/systemd/timesync/synchronized", kind = "file", access = "ro", how = "none", drivers = ["drivers/system-slots"], reason = "systemd-timesyncd's mark that the clock is synchronized, read for the same flag"},
   {path = "/sys/class/regulator", kind = "path", access = "ro", how = "none", drivers = ["service/lemnosd"], reason = "regulator sysfs, read"},
   {path = "/sys/class/block", kind = "path", access = "ro", how = "none", drivers = ["drivers/slot-store"], reason = "block devices, read to find the boot and data partitions (the grow)"},
   {path = "/sys/block", kind = "path", access = "ro", how = "none", drivers = ["drivers/named-files", "drivers/slot-store", "drivers/system-slots"], reason = "block devices, read"},
