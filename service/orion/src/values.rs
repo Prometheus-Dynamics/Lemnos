@@ -19,7 +19,10 @@ pub enum Reading {
 /// What an item publishes as, found once from its method's shape.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Plain {
-    Number,
+    /// A number. `float` is whether it is a float (its placeholder is NaN) or an integer (0).
+    Number {
+        float: bool,
+    },
     Flag,
     /// An optional number: a number field and a `<item>.present` flag beside it. `float` is
     /// whether the number is a float, which decides the placeholder an absent value publishes.
@@ -61,7 +64,7 @@ pub fn plain_of(shape: &OwnedShape, field: Option<&str>) -> Option<Plain> {
     match shape {
         OwnedShape::Bool => Some(Plain::Flag),
         OwnedShape::Option(inner) => number_float(inner).map(|float| Plain::Optional { float }),
-        other => number_float(other).map(|_| Plain::Number),
+        other => number_float(other).map(|float| Plain::Number { float }),
     }
 }
 
@@ -272,12 +275,18 @@ mod tests {
 
     #[test]
     fn only_numbers_and_flags_are_plain() {
-        assert_eq!(plain_of(&OwnedShape::F32, None), Some(Plain::Number));
+        assert_eq!(
+            plain_of(&OwnedShape::F32, None),
+            Some(Plain::Number { float: true })
+        );
         assert_eq!(plain_of(&OwnedShape::Bool, None), Some(Plain::Flag));
         assert_eq!(plain_of(&OwnedShape::Str, None), None);
         assert_eq!(plain_of(&OwnedShape::Unit, None), None);
         let shape = record(&[("x", OwnedShape::F64), ("name", OwnedShape::Str)]);
-        assert_eq!(plain_of(&shape, Some("x")), Some(Plain::Number));
+        assert_eq!(
+            plain_of(&shape, Some("x")),
+            Some(Plain::Number { float: true })
+        );
         assert_eq!(plain_of(&shape, Some("name")), None);
         assert_eq!(plain_of(&shape, None), None);
     }
