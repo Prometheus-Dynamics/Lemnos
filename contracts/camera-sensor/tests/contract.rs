@@ -545,6 +545,32 @@ fn held_posts_come_out_in_write_order_when_due_and_merge_by_frame() {
     assert!(posts.is_empty());
 }
 
+/// Unequal delays (exposure 2, gain 1): an exposure post and a gain post for the same frame have
+/// different write frames, so they are held apart and each comes out in its own write frame.
+#[test]
+fn posts_for_one_frame_with_different_write_frames_are_held_apart() {
+    let delays = [2, 1, 2];
+    let exposure = controls(Some(800), None, None);
+    let gain = controls(None, Some(32), None);
+    let post = |identity, c: Controls| HeldPost {
+        frame: 12,
+        write_in: write_frame(12, delays, &c).unwrap(),
+        values: FrameValues {
+            identity,
+            controls: c,
+        },
+    };
+    let mut posts = HeldPosts::new();
+    posts.hold(post(1, exposure)).unwrap();
+    posts.hold(post(2, gain)).unwrap();
+    let first = posts.take_due(10).unwrap();
+    assert_eq!((first.write_in, first.values.controls), (10, exposure));
+    assert_eq!(posts.take_due(10), None, "the gain is not written in 10");
+    let second = posts.take_due(11).unwrap();
+    assert_eq!((second.write_in, second.values.controls), (11, gain));
+    assert!(posts.is_empty());
+}
+
 #[test]
 fn a_full_table_of_held_posts_refuses_one_more_and_a_clear_empties_it() {
     let mut posts = HeldPosts::new();
