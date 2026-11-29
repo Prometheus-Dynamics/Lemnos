@@ -152,3 +152,29 @@ no Lemnos thread was stuck. The session's loss has the same signature as ltrain 
 `land.sh` refuses to start while a heavy worker unit or a QEMU guest outside a train runs. The candidate was
 gated again alone.
 
+
+## STUCK-CALL-LINK-LOST (2026-11-29): the guest's console file stops the whole guest
+
+Lander state 46 (stuck call 2, Lost at round 40), 31, 15 and 36 share one signature: the host session hears
+nothing for 7 to 15 s while it keeps sending, UDC stays configured, the last rounds took 10 ms, and the host
+reports the loss later than its own 6 s idle window and 10 s pong bound allow. So the host session's own loop did
+not run either. In 46 the check's release came at +18755 ms instead of about +5250 ms, and the bridge logged
+"lemnosd: no answer in time; retrying" twice: its client's timeout firing after the clock jumped. That line is in
+reds 15, 31 and 46 and in none of the passing trains 40 to 45. Nothing in Lemnos was stuck: the whole guest stood
+still.
+
+Cause: in `--split` and `--only` mode, `testing/qemu/run.sh` sent QEMU's console straight into a file in the
+lander's scratch (NVMe btrfs). QEMU writes serial output from the vCPU thread with its big lock held. A write into
+a file on a disk the train is loading waits there, and the guest waits with it (the other vCPU stops at the
+UART's lock or at the next exit that needs the big lock). The whole-run mode already went through `tee`, a pipe.
+
+Reproduced with an `LD_PRELOAD` shim that makes one write to fd 1 sleep 15 s once the line "stuck call 1: every
+lane thread of the daemon stands still" has passed through. Shim on QEMU, run.sh as it was: 3 of 3 FAIL, "the
+session failed at round 3: Lost", "bytes last came in 15087/15153/15098 ms before", UDC configured, and the bridge's
+two "no answer in time" lines. A full pipe is not this: a console reader that stopped reading for 15 s, with the pipe
+cut to one page, gave a pass (only the check's printing thread waited).
+
+Fix: the console goes through a pipe (`| cat > console-N.log`, in a subshell so QEMU's status is the one waited
+for). When the file write stalls, `cat` waits and the pipe fills, QEMU holds the byte and tries again, and the guest
+runs on. The same shim on `cat`: 4 of 4 pass, the 15 s block confirmed each time; a plain run passes as well.
+`run-crash.sh` also writes its console straight into a file. It times nothing, so it is left as it is.
