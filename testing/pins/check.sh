@@ -53,10 +53,13 @@ done
 [ "$vendored" -gt 0 ] && ok "$vendored vendored tarballs match their pins"
 
 # ---- 3: pin-fetch.sh ----
-# case <label> <wanted exit> <needle> <command...>: the command's exit and output.
+# case <label> <wanted exit> <needle> <command...>: the command's exit and output. Each case runs with the
+# caller's LEMNOS_PINS_DIR and LEMNOS_OFFLINE cleared, so it has only what it sets itself. (2026-11-29, CI on
+# b8d0d225: the workflow exports LEMNOS_PINS_DIR, and the "vendored pin" case took the cache's copy, which comes
+# first, and failed.)
 case_() {
   local label="$1" want="$2" needle="$3" rc=0 out="$work/out"; shift 3
-  "$@" >"$out" 2>&1 || rc=$?
+  env -u LEMNOS_PINS_DIR -u LEMNOS_OFFLINE "$@" >"$out" 2>&1 || rc=$?
   if [ "$rc" = "$want" ] && grep -qF -- "$needle" "$out"; then ok "$label (exit $rc)"
   else bad "$label: exit $rc, wanted $want with: $needle"; sed 's/^/      | /' "$out" | tail -n 5; fi
 }
