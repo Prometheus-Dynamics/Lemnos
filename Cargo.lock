@@ -3344,6 +3344,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "lemnos-uvc-frames-check"
+version = "2.0.1-dev"
+dependencies = [
+ "lemnos-client",
+ "lemnos-linux-stream",
+]
+
+[[package]]
 name = "lemnos-v4l2"
 version = "2.0.1-dev"
 dependencies = [
