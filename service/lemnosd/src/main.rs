@@ -1,5 +1,8 @@
-//! `lemnosd [--sim] [--board PATH] [--socket PATH] [--check]
+//! `lemnosd [--version] [--sim] [--board PATH] [--socket PATH] [--check]
 //!          [--packages DIR] [--package-keys FILE] [--package-mode signed|open]`
+//!
+//! `--version` prints `lemnosd <version> (<commit>)` and exits. Every start writes that same line
+//! first on the error output, before anything else.
 //!
 //! Driver packages are off unless `--packages` (or `LEMNOSD_PACKAGES`) names a directory. They
 //! then load in signed mode, against the keys in `--package-keys` (`LEMNOSD_PACKAGE_KEYS`),
@@ -7,6 +10,7 @@
 //! loaded and what was refused goes to the error output, and to `lemnos-ctl packages`. A
 //! statically linked build loads none, and says so.
 
+use std::io::Write;
 use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -26,7 +30,10 @@ use lemnosd::packages::{PackageConfig, add_packages};
 use lemnosd::privilege;
 use lemnosd::{Config, DEFAULT_BOARD, DEFAULT_SOCKET, Service};
 
-const USAGE: &str = "lemnosd [--sim] [--board PATH] [--socket PATH] [--check] \
+/// The version line: the package version and the Lemnos source commit this binary was built from.
+const VERSION_LINE: &str = env!("LEMNOS_VERSION_LINE");
+
+const USAGE: &str = "lemnosd [--version] [--sim] [--board PATH] [--socket PATH] [--check] \
      [--packages DIR] [--package-keys FILE] [--package-mode signed|open]";
 
 /// Prints each way the live device tree differs from the board file, from the SoC map the board
@@ -160,6 +167,13 @@ fn test_boot_roots() {
 }
 
 fn main() -> ExitCode {
+    // The version line comes first: `--version` prints it and stops; a start writes it as its first
+    // line, before the trace, the signals or anything else.
+    if std::env::args().skip(1).any(|arg| arg == "--version") {
+        let _ = writeln!(std::io::stdout(), "{VERSION_LINE}");
+        return ExitCode::SUCCESS;
+    }
+    lemnos_linux_sys::stderr::line(VERSION_LINE);
     // The start trace (`LEMNOSD_START_TRACE=1`): the start's steps and each device's bind and first
     // tick, stamped, for the watchdog hand-over's gap to be measured in its pieces.
     let tracing = std::env::var_os("LEMNOSD_START_TRACE").is_some_and(|v| !v.is_empty());

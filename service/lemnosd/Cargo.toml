@@ -113,3 +113,7 @@ shm-ring-holds = { path = "../../shm/ring-holds" }
 shm-ring-doorbell = { path = "../../shm/ring-doorbell" }
 # Signs a package for the test that starts the daemon in signed mode.
 ed25519-dalek = { version = "2.2", default-features = false }
+
+[build-dependencies]
+# The commit the binary's version line carries (`--version`, the first journal line).
+lemnos-source-rev = { path = "../../engine/source-rev" }

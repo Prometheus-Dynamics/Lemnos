@@ -1465,6 +1465,7 @@ dependencies = [
  "lemnos-sim-walk",
  "lemnos-slot-store",
  "lemnos-socket-dir",
+ "lemnos-source-rev",
  "lemnos-test-options",
  "lemnos-wire",
  "lemnosd",
@@ -3205,6 +3206,7 @@ dependencies = [
  "lemnos-scratch",
  "lemnos-shipped-features",
  "lemnos-slot-store",
+ "lemnos-source-rev",
  "toml",
 ]
 
@@ -3234,6 +3236,10 @@ version = "2.0.1-dev"
 
 [[package]]
 name = "lemnos-socket-dir"
+version = "2.0.1-dev"
+
+[[package]]
+name = "lemnos-source-rev"
 version = "2.0.1-dev"
 
 [[package]]
@@ -3485,6 +3491,7 @@ dependencies = [
  "lemnos-sim",
  "lemnos-slot-store",
  "lemnos-socket-dir",
+ "lemnos-source-rev",
  "lemnos-test-options",
  "lemnos-wire",
  "shm-ring",
