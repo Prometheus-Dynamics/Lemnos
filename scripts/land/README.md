@@ -8,7 +8,9 @@ as a fast-forward. Nothing lands on red. GitHub CI does not gate a merge on `nex
 
 - `land.sh <suffix> <id>...` starts `l-train.sh` as a systemd user unit named `<LAND_UNIT_PREFIX><suffix>`. It refuses
   to start (exit 3, naming them) while a heavy worker unit (prefixes in `LAND_QUIET_UNITS`, default `w-`) or a
-  QEMU guest outside a train is running: a gate runs alone, and it never stops anything itself.
+  QEMU guest outside a train is running: a gate runs alone, and it never stops anything itself. During the train,
+  `l-train.sh` writes any such unit or guest that appears to the train's `quiet.log`, with its time, and the
+  verdict prints them (`quiet: ...`), so a red can be judged against them at once.
   The unit's log is `<LAND_STATE_DIR>/run-<suffix>.log`.
 - `l-train.sh <id>...` is the train. Each `<id>` is a branch `pr/<id>` on the remote.
 - `consumer-compile.sh <base> <cand> <logdir>` is the consumer-compile lane (below).
