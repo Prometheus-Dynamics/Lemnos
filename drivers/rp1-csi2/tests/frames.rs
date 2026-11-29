@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex};
 use lemnos_contract_camera_receiver::{CameraReceiver, Counters, FrameStarts, LinkConfig, Packing};
 use lemnos_core::{CallerId, Health, Lifecycle, Result, Status, StreamHandle};
 use lemnos_driver_rp1_csi2::relay::Set;
-use lemnos_driver_rp1_csi2::{Channel, Finished, Hardware, Rp1Csi2, StartParams};
+use lemnos_driver_rp1_csi2::{Channel, Finished, Hardware, InProgress, Rp1Csi2, StartParams};
 use lemnos_fake_devices::FakeCounter;
 use lemnos_host::board::parse;
 use lemnos_host::stream::{Buffers, MemfdAllocator, StreamAllocator};
@@ -27,7 +27,7 @@ use lemnos_host::{DeviceState, Host, entry};
 use lemnos_linux_sys::dma_buf::sealed_memfd;
 use lemnos_sim::SimBoard;
 use lemnos_wire::Planes;
-use lemnos_wire::ring::{Consumer, Layout};
+use lemnos_wire::ring::{Consumer, Layout, StartRecord, starts};
 
 const WIDTH: u32 = 64;
 const HEIGHT: u32 = 32;
@@ -151,6 +151,8 @@ struct Block {
     /// The frame being written: its buffer, the address the block was armed with, and its
     /// sequence, which is its own start's count less one.
     writing: Option<(u32, u64, u64)>,
+    /// The latest counted start's buffer, as the kernel latches it: `None` when it had none.
+    start_buffer: Option<u32>,
     finished: VecDeque<Finished>,
     /// Memory given, counting swaps.
     given: u32,
@@ -185,12 +187,14 @@ impl Block {
         // Otherwise every start is counted, a dropped one and one during a frame included.
         let sequence = self.starts;
         self.starts += 1;
+        self.start_buffer = None;
         if self.writing.is_some() {
             return false;
         }
         let Some(index) = free else {
             return false;
         };
+        self.start_buffer = Some(index as u32);
         let buffer = &mut self.buffers[index];
         buffer.at = Where::Block;
         let addr = buffer.memory.as_ref().map_or(0, |m| m.addr);
@@ -308,6 +312,18 @@ impl Hardware for Hw {
             b.going.then_some(FrameStarts {
                 count: b.starts,
                 latest_ns: if b.starts == 0 { 0 } else { b.starts * 1000 },
+            })
+        }))
+    }
+
+    /// The latest start and its buffer, as the kernel's start word gives them; the time is the
+    /// frame's own (the stand-in stamps frame `n` with `1000 + n`).
+    fn in_progress(&mut self) -> Result<Option<InProgress>> {
+        Ok(self.with(|b| {
+            (b.going && b.starts > 0).then(|| InProgress {
+                count: b.starts,
+                start_ns: 1000 + b.starts - 1,
+                buffer: b.start_buffer,
             })
         }))
     }
@@ -591,6 +607,115 @@ fn a_buffer_the_consumer_holds_is_not_filled_again() {
     // Five starts so far, the dropped one among them: this frame's start is the sixth.
     assert_eq!((frame.buffer, frame.sequence), (back.buffer, 5));
     assert!(frames.read(frame.buffer) == image(5));
+    assert_eq!(hw.with(|b| (b.stray, b.bad_returns)), (0, 0));
+}
+
+/// The frame-starts records the consumer's ring holds now, read from field 1 with the shm crates
+/// alone: a second reader of a duplicate of the frame ring's descriptor.
+fn start_records(ring: &OwnedFd, from: &mut u64) -> Vec<StartRecord> {
+    let mut reader = shm_ring::Reader::attach_from_start(ring.try_clone().unwrap()).unwrap();
+    let field = shm_ring::FieldId(starts::FIELD);
+    assert!(
+        reader.geometry().fields() > u32::from(starts::FIELD),
+        "the frame ring has no frame-starts field: {} field(s)",
+        reader.geometry().fields()
+    );
+    let mut out = Vec::new();
+    while *from < reader.lane_head(field) {
+        let sample = reader.at(field, *from).expect("a record still on the ring");
+        out.push(StartRecord::decode(sample.payload).expect("a 24-byte record"));
+        *from += 1;
+    }
+    out
+}
+
+/// The frame in progress, end to end: at each frame start the consumer's ring says which buffer
+/// the block is writing and the sequence its frame will carry, before the frame, and the frame
+/// then comes in that buffer with that sequence. A frame whose start was said and which never
+/// comes is said abandoned: here, the receiver stopping with it begun. A start the driver only
+/// reads after its frame has finished is not said: the frame says it all.
+#[test]
+fn each_frame_start_names_the_buffer_its_frame_comes_in() {
+    let host = host();
+    let hw = Hw::default();
+    let lease = host.stream_attach(0, "frames", CALLER).unwrap();
+    let ring_fd = lease.descriptors[lemnos_wire::ring::fds::RING]
+        .try_clone()
+        .unwrap();
+    let mut frames = Client {
+        handles: lease.handles.clone(),
+        ring: lease.consumer().unwrap(),
+    };
+    let mut receiver = driver(&host, &hw);
+    receiver.start().unwrap();
+    let mut seen = 0;
+    let mut now = 1;
+    for sequence in 0..6u64 {
+        assert!(
+            hw.with(Block::begin_frame),
+            "the block has a buffer for frame {sequence}"
+        );
+        let writing = hw.with(|b| b.start_buffer).unwrap();
+        now = receiver.tick(now).unwrap();
+        let records = start_records(&ring_fd, &mut seen);
+        assert_eq!(
+            records,
+            [StartRecord {
+                buffer: writing,
+                state: starts::STARTED,
+                sequence,
+                start_ns: 1000 + sequence,
+            }],
+            "frame {sequence}'s start, said before its end"
+        );
+        assert!(
+            pop(&mut frames).is_none(),
+            "no frame yet: only its start is out"
+        );
+        hw.with(Block::end_frame).unwrap();
+        now = receiver.tick(now).unwrap();
+        let frame = pop(&mut frames).expect("the frame");
+        assert_eq!(
+            (frame.buffer, frame.sequence, frame.timestamp_ns),
+            (writing, sequence, 1000 + sequence),
+            "the frame comes in the buffer its start named, with its sequence and start time"
+        );
+        assert!(
+            start_records(&ring_fd, &mut seen).is_empty(),
+            "no end record for a frame that came"
+        );
+        assert!(frames.ring.release(frame.buffer));
+        now = receiver.tick(now).unwrap();
+    }
+    // A frame that starts and ends before the driver reads: its start is not said.
+    hw.with(Block::frame).unwrap();
+    now = receiver.tick(now).unwrap();
+    assert!(start_records(&ring_fd, &mut seen).is_empty());
+    let frame = pop(&mut frames).expect("the frame");
+    assert_eq!(frame.sequence, 6);
+    assert!(frames.ring.release(frame.buffer));
+    now = receiver.tick(now).unwrap();
+    // A frame begun, said, and then the receiver stops: it never comes, and it is said abandoned.
+    assert!(hw.with(Block::begin_frame));
+    let writing = hw.with(|b| b.start_buffer).unwrap();
+    receiver.tick(now).unwrap();
+    assert_eq!(
+        start_records(&ring_fd, &mut seen)
+            .iter()
+            .map(|r| (r.buffer, r.state, r.sequence))
+            .collect::<Vec<_>>(),
+        [(writing, starts::STARTED, 7)]
+    );
+    receiver.stop().unwrap();
+    assert_eq!(
+        start_records(&ring_fd, &mut seen)
+            .iter()
+            .map(|r| (r.buffer, r.state, r.sequence))
+            .collect::<Vec<_>>(),
+        [(writing, starts::ABANDONED, 7)],
+        "the stop ends the begun frame's start"
+    );
+    assert!(pop(&mut frames).is_none(), "and its frame never comes");
     assert_eq!(hw.with(|b| (b.stray, b.bad_returns)), (0, 0));
 }
 

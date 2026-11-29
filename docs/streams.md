@@ -294,6 +294,41 @@ A camera receiver is a producer that takes no jobs, so it has nothing to name a 
 frames carry identity 0 and the sequence number is the frame's name. Its sequence counts from the
 receiver's start.
 
+### Frames in progress
+
+A consumer that works on a frame while it is still being read out (detection on the first rows,
+say) needs to know at the frame's start which buffer is being written. The frame stream says so
+ahead of the frame: a **start** record names the buffer, the sequence the frame will carry, and its
+start time on `CLOCK_MONOTONIC`. Later an **abandoned** record says that the start's frame won't
+come. They are samples on field 1 of the frame ring, and they belong to the `frame-starts` wire
+part ([`wire.md`](wire.md#frame-starts) gives the record and the exact rules). A consumer from
+before them reads frames exactly as before.
+
+In Rust: `FrameStream::starts_offered()` says whether the stream can announce starts, and
+`FrameStream::next_start()` returns the next `FrameStart { buffer, sequence, start_ns, state }`,
+with no wait and no allocation. The rows that have landed are read with `FrameStream::read(buffer,
+..)`, which brackets a dma-buf for the CPU. Which rows have landed is the consumer's to work out
+from `start_ns`, the sensor's line time and the frame's height. A start ends in one of three ways:
+its frame with the same buffer and sequence (possibly flagged failed); an abandoned record with
+them; or a frame or start with a higher sequence, a stall or the stream's end (frames go out in
+rising sequence). A consumer that hands out a lease at a start therefore never waits on a lease
+for ever.
+
+On `rp1-csi2` the buffer comes from the block itself. At the frame start the kernel module moves
+the buffer armed in the channel's shadow address into the frame being written (`cur = next`, as the
+stock `rp1-cfe` driver's `cfe_sof_isr_handler` does with `cur_frm = next_frm`). It latches that
+buffer as the start's `start_buffer` (`LEMNOS_RP1_CSI2_IOC_FRAME_STARTS`, the buffer plus one, 0
+when none was armed), and it wakes the stream's doorbell. The driver wakes, moves the frames that
+have finished, then reads the word. It announces the start only when the frame can still reach the
+consumer: not finished already, a buffer was armed, and the driver holds that buffer on the
+consumer's memory. The block writes module buffer *n* into the `frames` stream's buffer *n*, and the
+sequence is the module's start count less one plus the driver's carried base, as the finished frame
+has. So the start names the same buffer and sequence the frame is published with. The driver says
+**abandoned** when the finished frame is not published (lost, out of order, its consumer gone),
+when a newer frame finishes first, and for every open start at a stop or a recovery restart. When
+the driver is late by two starts, only the latest is announced. A module from before the word
+answers 0, and the driver then announces nothing.
+
 ### Embedded data
 
 A sensor may carry the register values in force for each frame (`camera.sensor/1`,
@@ -823,6 +858,12 @@ end of unknown kind.
 The descriptors of a stream of planes name each plane as its own pool buffer: buffer `b`'s plane `p`
 is pool buffer `b × planes + p`, and a frame names all of them in its entry. `FrameInfo` and the
 frame's first pool buffer are the whole frame as far as the shm crates are concerned.
+
+The frame ring has a second field, field 1, for the frame starts ([Frames in progress](#frames-in-progress)).
+A `BufferReader` on field 0 passes its samples over. To read them, a program opens a second
+`shm_ring::Reader` on a duplicate of descriptor 0 and reads field 1 one lane sequence at a time,
+`at(FieldId(1), n)` up to `lane_head(FieldId(1))`. Each payload is a 24-byte record
+(`lemnos_wire::ring::StartRecord`). A ring from a host before the field has one field.
 
 ## Reader tickets
 

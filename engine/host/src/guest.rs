@@ -534,6 +534,10 @@ impl StreamEndpoint for ReadOnly<StreamHandle> {
         self.0.publish(frame)
     }
 
+    fn publish_start(&mut self, start: lemnos_hal::StreamStart) -> Refusable<()> {
+        self.0.publish_start(start)
+    }
+
     fn next_buffer(&mut self) -> Refusable<Option<u32>> {
         self.0.next_buffer()
     }

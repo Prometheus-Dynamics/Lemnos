@@ -59,6 +59,18 @@ pub struct Finished {
     pub fence: u32,
 }
 
+/// The block's latest frame start, as [`Hardware::in_progress`] answers it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InProgress {
+    /// Frame starts since the module stream's start: the latest one's frame takes sequence
+    /// `count - 1`, as its [`Finished`] will.
+    pub count: u64,
+    /// When it started, `CLOCK_MONOTONIC` ns.
+    pub start_ns: u64,
+    /// The buffer its frame is written into: `None` when none was armed for it (a drop).
+    pub buffer: Option<u32>,
+}
+
 /// What the driver asks of the block. The real one is [`LinuxHardware`]; tests use a stand-in.
 pub trait Hardware: Send {
     /// Whether the block is there and answers, without claiming or changing it. The driver asks at
@@ -96,6 +108,13 @@ pub trait Hardware: Send {
     /// The frame-start count since the last start, or `None` while nothing is streaming (not
     /// started, or stopped): unknown, and not a count of zero.
     fn frame_starts(&mut self) -> Result<Option<FrameStarts>>;
+    /// The frame in progress: the latest frame start of the module's stream and the buffer its
+    /// frame is written into. `None` while nothing is streaming, before the first start, and where
+    /// the block cannot say (a module from before the word). Counted from the module stream's
+    /// start, as [`Finished::sequence`] is.
+    fn in_progress(&mut self) -> Result<Option<InProgress>> {
+        Ok(None)
+    }
     /// What the block's DMA holds and how each part's last stop ended (the kernel's
     /// `LEMNOS_RP1_CSI2_IOC_DMA`). `None` where the block can't say: a module without the call, or a
     /// node that is gone.
@@ -456,6 +475,20 @@ impl Hardware for LinuxHardware {
         Ok((fs.valid != 0).then_some(FrameStarts {
             count: fs.frames,
             latest_ns: fs.latest_ns,
+        }))
+    }
+
+    fn in_progress(&mut self) -> Result<Option<InProgress>> {
+        let fs = match self.node()?.frame_starts() {
+            Ok(fs) => fs,
+            Err(e) if e.raw_os_error() == Some(libc_errno::ENOTTY) => return Ok(None),
+            Err(e) => return Err(self.node_error(e)),
+        };
+        // A module from before the start word answers 0 in it, and so names no buffer.
+        Ok((fs.frames > 0).then(|| InProgress {
+            count: fs.frames,
+            start_ns: fs.latest_ns,
+            buffer: fs.start_buffer(),
         }))
     }
 }

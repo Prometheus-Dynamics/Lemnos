@@ -203,6 +203,29 @@ pub struct StreamFrame {
     pub end_ns: u64,
 }
 
+/// What became of a frame a producer announced at its start: see
+/// [`StreamEndpoint::publish_start`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartState {
+    /// The frame began: the producer is writing it into the buffer now, and it is published in
+    /// that buffer with that sequence when it is whole.
+    Started,
+    /// The frame that began will not be published: it was cut short, lost, or the producer
+    /// stopped. Nothing more comes of that start.
+    Abandoned,
+}
+
+/// A frame in progress: the buffer it is being written into, the sequence it will be published
+/// with, and when it began (`CLOCK_MONOTONIC` ns on Linux, the frame's own start, not the time of
+/// publishing).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamStart {
+    pub buffer: u32,
+    pub sequence: u64,
+    pub start_ns: u64,
+    pub state: StartState,
+}
+
 #[cfg(all(feature = "std", unix))]
 extern crate std;
 
@@ -381,6 +404,16 @@ pub trait StreamEndpoint {
         end_ns: u64,
     ) -> Result<(), Self::Error> {
         let _ = (identity, reason, end_ns);
+        Err(crate::ErrorKind::Unsupported.into())
+    }
+    /// Says, ahead of the frame, that a frame began or that one that began will not come (see
+    /// [`StreamStart`]): for a consumer that reads a frame while it is still being written. The
+    /// buffer is one the producer holds. It never changes what `publish` does: the frame, when
+    /// whole, is published as any other. Nothing is said when no consumer is attached, and that is
+    /// not an error. Allocates nothing. A stream that cannot say so refuses with `Unsupported`,
+    /// and a producer goes on without it.
+    fn publish_start(&mut self, start: StreamStart) -> Result<(), Self::Error> {
+        let _ = start;
         Err(crate::ErrorKind::Unsupported.into())
     }
     /// The next buffer the consumer has returned, if any. This is collection: finding none is

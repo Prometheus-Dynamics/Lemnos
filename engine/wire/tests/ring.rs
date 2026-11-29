@@ -173,3 +173,89 @@ fn a_dma_buf_style_stream_maps_one_descriptor_per_buffer() {
         .expect("frame");
     assert_eq!(frame.bytes, 16);
 }
+
+/// The frame-starts field: a record round-trips, the frame ring has the field, a reader of it reads
+/// each record once in order and passes over what is not one, counts what the ring wrote over, and a
+/// ring of one field (a host from before the field) has no reader. The frames' own reader passes
+/// the records over.
+#[test]
+fn the_frame_starts_field_is_read_by_its_own_lane() {
+    use lemnos_wire::ring::{StartReader, StartRecord, starts};
+    use shm_ring::{FieldId, Flags, Ring, SampleTime, Spec};
+
+    let record = |sequence: u64, state: u32| StartRecord {
+        buffer: 3,
+        state,
+        sequence,
+        start_ns: 1_000 + sequence,
+    };
+    let bytes = record(5, starts::STARTED).encode();
+    assert_eq!(bytes.len(), starts::RECORD_BYTES);
+    assert_eq!(&bytes[0..4], &3u32.to_le_bytes());
+    assert_eq!(&bytes[4..8], &starts::STARTED.to_le_bytes());
+    assert_eq!(&bytes[8..16], &5u64.to_le_bytes());
+    assert_eq!(&bytes[16..24], &1_005u64.to_le_bytes());
+    assert_eq!(
+        StartRecord::decode(&bytes),
+        Some(record(5, starts::STARTED))
+    );
+    assert_eq!(StartRecord::decode(&bytes[..23]), None);
+
+    let layout = layout(4);
+    assert_eq!(
+        layout.frame_spec().fields,
+        2,
+        "field 0 the frames, field 1 the starts"
+    );
+    let ring = Ring::create(&layout.frame_spec()).unwrap();
+    let mut writer = ring.writer().unwrap();
+    let field = FieldId(starts::FIELD);
+    let publish = |writer: &mut shm_ring::Writer<_>, r: StartRecord| {
+        writer
+            .publish(
+                field,
+                SampleTime::from_nanos(r.start_ns),
+                Flags::NONE,
+                &r.encode(),
+            )
+            .unwrap();
+    };
+    let mut reader = StartReader::attach(ring.read_fd().unwrap())
+        .unwrap()
+        .expect("a reader of the field");
+    assert_eq!(reader.next_record(), None);
+    publish(&mut writer, record(0, starts::STARTED));
+    writer
+        .publish(field, SampleTime::from_nanos(1), Flags::NONE, &[0; 7])
+        .unwrap();
+    publish(&mut writer, record(0, starts::ABANDONED));
+    assert_eq!(reader.next_record(), Some(record(0, starts::STARTED)));
+    assert_eq!(
+        reader.next_record(),
+        Some(record(0, starts::ABANDONED)),
+        "the short one is passed over"
+    );
+    assert_eq!(reader.next_record(), None);
+    // More than the field's history while nobody read: the oldest are counted, the rest read.
+    let history = u64::from(layout.frame_slots);
+    for sequence in 1..=history + 2 {
+        publish(&mut writer, record(sequence, starts::STARTED));
+    }
+    let read: Vec<u64> = std::iter::from_fn(|| reader.next_record())
+        .map(|r| r.sequence)
+        .collect();
+    assert_eq!(read, (3..=history + 2).collect::<Vec<_>>());
+    assert_eq!(reader.missed(), 2);
+
+    let one = Ring::create(&Spec {
+        fields: 1,
+        ..layout.frame_spec()
+    })
+    .unwrap();
+    assert!(
+        StartReader::attach(one.read_fd().unwrap())
+            .unwrap()
+            .is_none(),
+        "a ring of one field has no frame-starts reader"
+    );
+}

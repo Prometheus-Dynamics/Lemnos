@@ -139,7 +139,7 @@ use lemnos_core::{
 
 use lemnos_hal::blocks::BufferKind;
 
-pub use hw::{Channel, Finished, Hardware, LinuxHardware, Settings, StartParams};
+pub use hw::{Channel, Finished, Hardware, InProgress, LinuxHardware, Settings, StartParams};
 pub use lemnos_driver_rp1_csi2_sys as sys;
 use relay::{MAX_BUFFERS, Relay};
 
@@ -920,6 +920,11 @@ impl Rp1Csi2 {
             self.clock.frame(done.timestamp_ns);
             self.relay.finished(&done, &mut **frames, &mut *self.hw)?;
         }
+        // The frame in progress, after the finished ones: a start whose frame already came is
+        // passed over. A read that fails says nothing about the stream: the next pump reads again.
+        if let Ok(Some(now)) = self.hw.in_progress() {
+            self.relay.started(&now, &mut **frames);
+        }
         self.relay.sweep(&mut **frames);
         self.relay.take(&mut **frames, &mut *self.hw)
     }
@@ -959,6 +964,10 @@ impl Rp1Csi2 {
             }
         };
         // Whatever was running ends first; a failure here is not a reason to not try the start.
+        // A frame announced at its start and not finished never will be: the consumer is told.
+        if let Some(frames) = self.frames.as_mut() {
+            self.relay.abandon_open(&mut **frames);
+        }
         let _ = self.hw.stop();
         // A stop the kernel couldn't confirm wedges the block: then the start is refused, and why.
         self.look_at_dma();
@@ -1106,6 +1115,9 @@ impl CameraReceiver for Rp1Csi2 {
         self.last_frame_ns = None;
         self.frame_stopped = false;
         self.clock = FrameClock::default();
+        if let Some(frames) = self.frames.as_mut() {
+            self.relay.abandon_open(&mut **frames);
+        }
         let stopped = self.hw.stop();
         self.look_at_dma();
         stopped

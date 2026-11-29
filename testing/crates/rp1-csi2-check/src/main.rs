@@ -316,6 +316,8 @@ struct FrameStarts {
     frames: u64,
     latest_ns: u64,
     valid: u32,
+    /// The buffer the latest start's frame is written into, plus one; 0 when none was armed for it.
+    start_buffer: u32,
 }
 
 fn frame_starts(c: &Ctx) -> FrameStarts {
@@ -328,6 +330,7 @@ fn frame_starts(c: &Ctx) -> FrameStarts {
         frames: get64(&b, 0),
         latest_ns: get64(&b, 8),
         valid: get32(&b, 16),
+        start_buffer: get32(&b, 20),
     }
 }
 
@@ -585,6 +588,15 @@ fn frame_read(ring: &[AtomicU64], frame_slots: u32, seq: u64, f: &mut Frame) -> 
 
 /// `stream_open`: a stream on the receiver, with a pool (or none: each buffer a dma-buf of its own).
 fn stream_open(c: &Ctx, pool: Option<&OwnedFd>) -> Result<Stream, i32> {
+    stream_open_bell(c, pool, None)
+}
+
+/// `stream_open` with the stream's doorbell: the eventfd the module adds to when it wakes the driver.
+fn stream_open_bell(
+    c: &Ctx,
+    pool: Option<&OwnedFd>,
+    bell: Option<BorrowedFd<'_>>,
+) -> Result<Stream, i32> {
     let mut arg = [0u8; 56];
     put32(&mut arg, 4, if pool.is_none() { 1 } else { 0 });
     put32(&mut arg, 8, BUFFERS);
@@ -593,7 +605,7 @@ fn stream_open(c: &Ctx, pool: Option<&OwnedFd>) -> Result<Stream, i32> {
     put32(&mut arg, 20, JOB_SLOTS as u32);
     put32(&mut arg, 24, JOB_BYTES as u32);
     put_i32(&mut arg, 28, pool.map_or(-1, |p| p.as_raw_fd()));
-    put_i32(&mut arg, 32, -1);
+    put_i32(&mut arg, 32, bell.map_or(-1, |b| b.as_raw_fd()));
     let fd = guest::rp1_csi2_stream_create(ctl_fd(c).ok_or(-libc::EBADF)?, &mut arg)
         .map_err(|e| -errno_of(&e))?;
     let ring_bytes = get64(&arg, 40) as usize;
@@ -962,6 +974,66 @@ fn test_frame_starts(c: &mut Ctx, pool: &OwnedFd) {
     check!(stop(c) == 0, "STOP");
     let fs = frame_starts(c);
     check!(fs.valid == 0, "after STOP the count is not valid");
+    stream_close(s);
+}
+
+/// The frame in progress: each start names the buffer its frame is being written into (the start
+/// word, the buffer plus one), and that is the buffer the frame is published in. A start with no
+/// buffer armed names none (0), and the word stays the latest start's after its frame ends. Each start
+/// rings the stream's doorbell, so the driver can say at once that a frame began.
+fn test_frame_in_progress(c: &mut Ctx, pool: &OwnedFd) {
+    let Ok(bell) = lemnos_linux_sys::eventfd::create() else {
+        check!(false, "doorbell made");
+        return;
+    };
+    let Ok(mut s) = stream_open_bell(c, Some(pool), Some(bell.as_fd())) else {
+        check!(false, "stream made");
+        return;
+    };
+    check!(true, "stream made");
+    let mut f = Frame::default();
+    let a = good_start(s.fd.as_raw_fd());
+    check!(start(c, &a) == 0, "START");
+    let fs = frame_starts(c);
+    check!(
+        fs.start_buffer == 0,
+        "before any start no buffer is in progress (start word {})",
+        fs.start_buffer
+    );
+    for n in 0..2u32 {
+        lemnos_linux_sys::eventfd::drain(bell.as_fd());
+        fire(c, TCSI_FS);
+        let rung = lemnos_linux_sys::eventfd::drain(bell.as_fd());
+        check!(rung != 0, "frame start {n} rang the doorbell ({rung})");
+        let fs = frame_starts(c);
+        check!(
+            fs.start_buffer == n + 1,
+            "frame start {n} names buffer {n} (start word {})",
+            fs.start_buffer
+        );
+        fire(c, TCSI_FE_ACK);
+        let published = pop_frame(&mut s, &mut f);
+        check!(
+            published && f.buffer + 1 == fs.start_buffer && f.sequence == fs.frames - 1,
+            "frame {n} is published in the buffer its start named (buffer {} sequence {})",
+            f.buffer,
+            f.sequence
+        );
+        let after = frame_starts(c);
+        check!(
+            after.start_buffer == fs.start_buffer,
+            "the start word stays the latest start's after its end ({})",
+            after.start_buffer
+        );
+        give_back(&mut s, f.buffer);
+    }
+    check!(stop(c) == 0, "STOP");
+    let fs = frame_starts(c);
+    check!(
+        fs.start_buffer == 0,
+        "after STOP no buffer is in progress ({})",
+        fs.start_buffer
+    );
     stream_close(s);
 }
 
@@ -2316,6 +2388,7 @@ fn main() -> ExitCode {
     }
     test_frames(&mut c, &pool);
     test_frame_starts(&mut c, &pool);
+    test_frame_in_progress(&mut c, &pool);
     test_frame_starts_while_starved(&mut c, &pool);
     test_short_frame(&mut c, &pool);
     test_hostile_hw(&mut c, &pool);

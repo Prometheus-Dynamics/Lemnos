@@ -231,8 +231,20 @@ pub struct FrameStarts {
     pub latest_ns: u64,
     /// Nonzero while streaming with a buffer armed.
     pub valid: u32,
-    /// Zero.
-    pub reserved: u32,
+    /// The frame in progress: the buffer the latest start's frame is written into, plus one; 0
+    /// when none was armed for it, before the first start, when not streaming, and from a module
+    /// older than the word (it was reserved, zero). While streaming, `frames` and `latest_ns` are
+    /// filled whether or not `valid` is set.
+    pub start_buffer: u32,
+}
+
+impl FrameStarts {
+    /// The buffer the latest start's frame is written into: `None` when none was armed for it, or
+    /// the module does not say.
+    #[must_use]
+    pub const fn start_buffer(&self) -> Option<u32> {
+        self.start_buffer.checked_sub(1)
+    }
 }
 
 const IOC_INFO: u32 = ior::<Info>(b'L', 0xc0);
@@ -535,7 +547,7 @@ mod tests {
         assert_eq!(size_of::<FrameStarts>(), 24);
         assert_eq!(offset_of!(FrameStarts, latest_ns), 8);
         assert_eq!(offset_of!(FrameStarts, valid), 16);
-        assert_eq!(offset_of!(FrameStarts, reserved), 20);
+        assert_eq!(offset_of!(FrameStarts, start_buffer), 20);
         assert_eq!(IOC_FRAME_STARTS, 0x8018_4cc4);
         assert_eq!(size_of::<DmaPart>(), 32);
         assert_eq!(offset_of!(DmaPart, pinned_bytes), 24);

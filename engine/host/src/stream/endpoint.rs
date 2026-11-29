@@ -14,7 +14,7 @@ use lemnos_hal::{ErrorKind, StreamEndpoint};
 use lemnos_wire::Planes;
 use lemnos_wire::ring::{
     FrameInfo, JOB_ACK_BYTES, JobCollector, Layout, ProducerWords, RingError, STATE_CLOSED,
-    STATE_FAULT, fds, producer,
+    STATE_FAULT, StartRecord, fds, producer, starts,
 };
 use shm_ring::{
     FieldId, ReadMap, Ring, SampleTime, WriteMap, liveness_pipe, read_only, sealed_memfd,
@@ -1073,6 +1073,45 @@ impl StreamCore {
         }
     }
 
+    /// Puts a frame start on the frame ring's frame-starts field and rings the doorbell. A start
+    /// is said only for a buffer the producer holds on the memory in place; its abandonment for
+    /// any buffer of the stream, since by then the buffer may have gone back. Nothing when no
+    /// consumer is attached, or a start's buffer is not the producer's on this memory: it reaches
+    /// no one. Lock held; bounded; allocates nothing.
+    fn publish_start(&mut self, start: lemnos_hal::StreamStart) -> Result<(), ErrorKind> {
+        let state = self
+            .pool
+            .state(start.buffer)
+            .ok_or(ErrorKind::InvalidInput)?;
+        let current = matches!(state, BufferState::Producer { epoch } if epoch == self.epoch);
+        if start.state == lemnos_hal::StartState::Started && !current {
+            return Ok(());
+        }
+        let Some(attached) = self.attached.as_mut() else {
+            return Ok(());
+        };
+        let record = StartRecord {
+            buffer: start.buffer,
+            state: match start.state {
+                lemnos_hal::StartState::Started => starts::STARTED,
+                lemnos_hal::StartState::Abandoned => starts::ABANDONED,
+            },
+            sequence: start.sequence,
+            start_ns: start.start_ns,
+        }
+        .encode();
+        let time = SampleTime::from_nanos(start.start_ns);
+        if attached
+            .memory
+            .publisher
+            .publish_other(FieldId(starts::FIELD), time, &record)
+            .is_ok()
+        {
+            attached.bell.ring();
+        }
+        Ok(())
+    }
+
     /// Puts a job's end on the ring: no buffer, only the metadata, so the consumer learns the job
     /// ended and why. Lock held; bounded. Refused for a reason of 0, which is a result.
     fn publish_job_end(
@@ -1513,6 +1552,10 @@ impl StreamEndpoint for ProducerEndpoint {
         end_ns: u64,
     ) -> Result<(), ErrorKind> {
         lock(&self.core).publish_job_end(identity, reason, end_ns)
+    }
+
+    fn publish_start(&mut self, start: lemnos_hal::StreamStart) -> Result<(), ErrorKind> {
+        lock(&self.core).publish_start(start)
     }
 
     fn next_buffer(&mut self) -> Result<Option<u32>, ErrorKind> {

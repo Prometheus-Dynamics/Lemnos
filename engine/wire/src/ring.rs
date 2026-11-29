@@ -3,7 +3,7 @@
 //!
 //! | Object | Shm type | Written by | Read by |
 //! | --- | --- | --- | --- |
-//! | frames | `shm_ring::Ring`, one field, a frame's metadata as its payload | host | consumer |
+//! | frames | `shm_ring::Ring`: field 0 a frame's metadata as its payload, field 1 the frame-starts records ([`starts`]) | host | consumer |
 //! | pool | `shm_ring_buffers::Pool`, the buffers, one descriptor per plane of each buffer | host (and consumer, for a stream it fills) | consumer |
 //! | holds | a page of `shm_ring_holds::Marks`, one per consumer | consumer | host |
 //! | doorbell | `shm_ring_doorbell::Doorbell`: an eventfd and a page | consumer (page), host (eventfd) | consumer |
@@ -695,12 +695,13 @@ impl Layout {
         self.buffers as u64 * self.stride()
     }
 
-    /// The shape of the frame ring: one field, whose payloads are buffer entries naming up to
-    /// [`MAX_PLANES`] pool buffers and carrying a frame's metadata.
+    /// The shape of the frame ring: field 0, whose payloads are buffer entries naming up to
+    /// [`MAX_PLANES`] pool buffers and carrying a frame's metadata, and field [`starts::FIELD`],
+    /// the frame-starts records. A reader of field 0 alone passes the other field's samples over.
     #[must_use]
     pub const fn frame_spec(&self) -> Spec {
         Spec {
-            fields: 1,
+            fields: 2,
             history: self.frame_slots,
             max_payload: shm_ring_buffers::entry::len(MAX_PLANES, frame::META_BYTES) as u32,
             expiry_ms: 0,
@@ -861,6 +862,149 @@ impl FrameInfo {
             reason: u32::from_le_bytes(bytes[20..24].try_into().ok()?),
             end_ns: u64::from_le_bytes(bytes[24..32].try_into().ok()?),
         })
+    }
+}
+
+/// The frame-starts part: a frame announced at its start, before it is published, on field
+/// [`starts::FIELD`] of the frame ring. These constants are folded into that part's hash, and into
+/// no other, so a peer from before them keeps every other part.
+///
+/// One record per sample, [`starts::RECORD_BYTES`] bytes, little-endian:
+///
+/// | Bytes | Field |
+/// | --- | --- |
+/// | 0 to 3 | `buffer`: the stream buffer the frame is written into (not a pool index) |
+/// | 4 to 7 | `state`: [`starts::STARTED`] or [`starts::ABANDONED`]; another value is skipped |
+/// | 8 to 15 | `sequence`: the sequence the frame is published with |
+/// | 16 to 23 | `start_ns`: `CLOCK_MONOTONIC` nanoseconds of the frame's start |
+///
+/// The sample's time is `start_ns` too. A started record comes before the frame entry with the
+/// same buffer and sequence; an abandoned one says that start's frame will never be published.
+pub mod starts {
+    constants! {
+    /// The frame ring's field the records are on. Field 0 is the frames'.
+    pub const FIELD: u16 = 1;
+    /// Bytes of one record.
+    pub const RECORD_BYTES: usize = 24;
+    /// The frame began, into `buffer`.
+    pub const STARTED: u32 = 1;
+    /// The frame that began will not be published.
+    pub const ABANDONED: u32 = 2;
+    }
+}
+
+/// One record of the frame-starts field ([`starts`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StartRecord {
+    /// The stream buffer the frame is written into.
+    pub buffer: u32,
+    /// [`starts::STARTED`] or [`starts::ABANDONED`].
+    pub state: u32,
+    /// The sequence the frame is published with.
+    pub sequence: u64,
+    /// The frame's start, `CLOCK_MONOTONIC` nanoseconds.
+    pub start_ns: u64,
+}
+
+impl StartRecord {
+    #[must_use]
+    pub fn encode(self) -> [u8; starts::RECORD_BYTES] {
+        let mut out = [0_u8; starts::RECORD_BYTES];
+        out[0..4].copy_from_slice(&self.buffer.to_le_bytes());
+        out[4..8].copy_from_slice(&self.state.to_le_bytes());
+        out[8..16].copy_from_slice(&self.sequence.to_le_bytes());
+        out[16..24].copy_from_slice(&self.start_ns.to_le_bytes());
+        out
+    }
+
+    /// The record in `bytes`, or `None` if it is not exactly one.
+    #[must_use]
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        let bytes: &[u8; starts::RECORD_BYTES] = bytes.try_into().ok()?;
+        Some(Self {
+            buffer: u32::from_le_bytes(bytes[0..4].try_into().ok()?),
+            state: u32::from_le_bytes(bytes[4..8].try_into().ok()?),
+            sequence: u64::from_le_bytes(bytes[8..16].try_into().ok()?),
+            start_ns: u64::from_le_bytes(bytes[16..24].try_into().ok()?),
+        })
+    }
+}
+
+/// What the frame-starts part folds into its hash: the field, the record and its states.
+#[cfg_attr(not(feature = "protocol"), allow(dead_code))]
+pub(crate) const fn fold_frame_starts(hash: u64) -> u64 {
+    starts::fold_constants(hash)
+}
+
+/// Reads the frame-starts field of a frame ring, by its own lane: a second reader of the same
+/// memory, so the frame reader's order is untouched. Allocates nothing once made.
+pub struct StartReader {
+    reader: shm_ring::Reader<ReadMap>,
+    /// The lane sequence of the next record to read.
+    next: u64,
+    /// Records the ring wrote over before they were read.
+    missed: u64,
+}
+
+impl StartReader {
+    /// A reader over the ring `ring` names, from its first record. `None` when the ring has no
+    /// frame-starts field (a host from before it).
+    ///
+    /// # Errors
+    ///
+    /// [`RingError`] if the ring can't be mapped.
+    pub fn attach(ring: OwnedFd) -> Result<Option<Self>, RingError> {
+        let reader = shm_ring::Reader::attach_from_start(ring)?;
+        if reader.geometry().fields() <= u32::from(starts::FIELD) {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            reader,
+            next: 0,
+            missed: 0,
+        }))
+    }
+
+    /// The next record, or `None` when none is waiting. Records the ring wrote over before this
+    /// reader got to them are passed over and counted in [`missed`](Self::missed); a record that
+    /// is not one (wrong length) is passed over too.
+    pub fn next_record(&mut self) -> Option<StartRecord> {
+        let field = FieldId(starts::FIELD);
+        let head = self.reader.lane_head(field);
+        let history = u64::from(self.reader.geometry().history());
+        while self.next < head {
+            if head - self.next > history {
+                let oldest = head - history;
+                self.missed += oldest - self.next;
+                self.next = oldest;
+            }
+            let at = self.next;
+            self.next += 1;
+            match self.reader.at(field, at) {
+                Some(sample) => {
+                    if let Some(record) = StartRecord::decode(sample.payload) {
+                        return Some(record);
+                    }
+                }
+                None => self.missed += 1,
+            }
+        }
+        None
+    }
+
+    /// Records the ring wrote over before this reader read them.
+    #[must_use]
+    pub const fn missed(&self) -> u64 {
+        self.missed
+    }
+}
+
+impl core::fmt::Debug for StartReader {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("StartReader")
+            .field("next", &self.next)
+            .field("missed", &self.missed)
+            .finish_non_exhaustive()
     }
 }
 
@@ -1079,6 +1223,8 @@ pub struct Consumer {
     /// can hand them on. A mapped consumer's view owns them, and this is empty.
     pool_fds: Vec<OwnedFd>,
     frames: shm_ring_buffers::BufferReader<ReadMap, shm_ring_holds::Marks<WriteMap>>,
+    /// The frame-starts field's reader; `None` on a ring without that field.
+    starts: Option<StartReader>,
     /// The frames [`pop_entry`](Self::pop_entry) took and nobody has released, by buffer.
     held: Vec<Option<shm_ring_buffers::Held<shm_ring_holds::Marks<WriteMap>>>>,
     /// How many planes each buffer has: one, or each plane's pool buffer.
@@ -1191,6 +1337,7 @@ impl Consumer {
         // The ring is new for this attachment, so the consumer reads from its first sample: a
         // frame the host published on standby before this consumer could map the ring is still
         // there.
+        let starts = StartReader::attach(clone_owned(&ring)?)?;
         let reader = shm_ring::Reader::attach_from_start(ring)?;
         if reader.geometry().history() != layout.frame_slots {
             return Err(RingError::BadLayout);
@@ -1247,6 +1394,7 @@ impl Consumer {
             planes: planes.len().max(1) as u32,
             layout,
             frames,
+            starts,
             fills,
             jobs,
             bell,
@@ -1394,6 +1542,18 @@ impl Consumer {
         &self,
     ) -> &shm_ring_buffers::BufferReader<ReadMap, shm_ring_holds::Marks<WriteMap>> {
         &self.frames
+    }
+
+    /// Whether the frame ring has the frame-starts field.
+    #[must_use]
+    pub const fn has_starts(&self) -> bool {
+        self.starts.is_some()
+    }
+
+    /// The frame-starts field's reader, or `None` on a ring without that field (a host from before
+    /// the frame-starts part). See [`starts`].
+    pub fn starts_mut(&mut self) -> Option<&mut StartReader> {
+        self.starts.as_mut()
     }
 
     /// The buffer reader of the frame ring, to read frames from.

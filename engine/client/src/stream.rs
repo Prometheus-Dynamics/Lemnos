@@ -395,6 +395,27 @@ pub enum Next {
     Ended(StreamEnd),
 }
 
+/// What a frame start says: see [`FrameStream::next_start`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartState {
+    /// The frame began and is being written into the buffer.
+    Started,
+    /// The frame that began will not be published.
+    Abandoned,
+}
+
+/// A frame announced at its start, before it is published: [`FrameStream::next_start`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameStart {
+    /// The buffer the frame is written into.
+    pub buffer: u32,
+    /// The sequence the frame is published with.
+    pub sequence: u64,
+    /// The frame's start, `CLOCK_MONOTONIC` nanoseconds.
+    pub start_ns: u64,
+    pub state: StartState,
+}
+
 /// The consumer's end of a stream. A malformed peer is an error here and only here.
 #[derive(Debug)]
 pub struct FrameStream {
@@ -419,6 +440,9 @@ pub struct FrameStream {
     job_ends: u64,
     /// Whether the frames are job results (`StreamKind::JobDriven`), as the answer gave it.
     job_driven: bool,
+    /// Whether the host agreed the frame-starts part: only then are the frame ring's start records
+    /// read.
+    starts: bool,
     platform: Arc<dyn StreamPlatform>,
     /// The session's record that this stream is open. Dropping the stream without closing it
     /// queues the close.
@@ -539,6 +563,7 @@ impl FrameStream {
             working,
             job_ends: 0,
             job_driven,
+            starts: false,
             dma: !shared,
             writable,
             planes,
@@ -546,6 +571,12 @@ impl FrameStream {
             platform,
             hold: None,
         })
+    }
+
+    /// Reads the frame ring's start records: the session agreed the frame-starts part.
+    pub(crate) fn with_starts(mut self, agreed: bool) -> Self {
+        self.starts = agreed;
+        self
     }
 
     /// Ties the stream to the session's record of it, so that dropping it queues its close.
@@ -799,6 +830,51 @@ impl FrameStream {
             }
         }
         Ok(taken)
+    }
+
+    /// Whether this stream says when a frame begins: the host agreed the frame-starts part and the
+    /// stream's ring carries the records. A producer that never announces a start (any but a
+    /// receiver that knows its buffer at the frame's start) still gives none; see
+    /// [`next_start`](Self::next_start).
+    #[must_use]
+    pub fn starts_offered(&self) -> bool {
+        self.starts && self.consumer.has_starts()
+    }
+
+    /// The next frame start the producer announced, or `None` when none is waiting. No wait, no
+    /// allocation, and nothing to give back: a start holds no buffer.
+    ///
+    /// A [`StartState::Started`] start says the producer is writing the frame `sequence` into
+    /// `buffer` now, from `start_ns`; read what has landed with [`read`](Self::read) (the rows a
+    /// consumer works out from the start time and its line time), and the frame itself comes later
+    /// through [`try_next`](Self::try_next) with the same buffer and sequence. A start ends one of
+    /// three ways: that frame is published; a [`StartState::Abandoned`] start with the same buffer
+    /// and sequence comes; or, as a backstop, a frame or a start with a higher sequence comes, or
+    /// the stream reports a stall ([`Next::Stalled`]) or ends. Frames are published in rising
+    /// sequence, so none of those leaves the start pending. Until the frame is published the buffer
+    /// is the producer's: the bytes read from it are a frame being written.
+    pub fn next_start(&mut self) -> Option<FrameStart> {
+        if !self.starts {
+            return None;
+        }
+        loop {
+            let record = self.consumer.starts_mut()?.next_record()?;
+            let state = match record.state {
+                lemnos_wire::ring::starts::STARTED => StartState::Started,
+                lemnos_wire::ring::starts::ABANDONED => StartState::Abandoned,
+                // A state this build does not know: passed over.
+                _ => continue,
+            };
+            if record.buffer >= self.layout().buffers {
+                continue;
+            }
+            return Some(FrameStart {
+                buffer: record.buffer,
+                sequence: record.sequence,
+                start_ns: record.start_ns,
+                state,
+            });
+        }
     }
 
     /// How many frames this stream's reader was too late for, in total: frames overwritten in the

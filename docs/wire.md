@@ -163,8 +163,9 @@ hash.
   (StreamOpenHandles and StreamHandles, with their limits), packages (Packages, Package and
   PackagesDone, with the package modes), jobs (CallJob, JobStarted, JobProgress, JobDone and
   JobCancel), shared rings (the shared-memory descriptors of a stream, [Streams](#streams)) and
-  endpoints (EndpointsOpen and its answers, [Endpoints](#endpoints)) and consumer-hold
-  (StreamOpenHeld, [Streams](#streams)). A part has its own hash,
+  endpoints (EndpointsOpen and its answers, [Endpoints](#endpoints)), consumer-hold
+  (StreamOpenHeld, [Streams](#streams)) and frame-starts (the start records on the frame ring,
+  [Frame starts](#frame-starts)). A part has its own hash,
   `PART_HASHES`. Hello and Welcome carry them in their tail, `parts`, as one record for each part the
   sender knows, keyed by the part's name (below). They are compared once the core agrees. A peer whose
   tail is empty has none to compare.
@@ -187,6 +188,13 @@ therefore keeps its hash. The values this build computes are:
 `endpoints part hash: 0x0360342362a7f9d9`
 
 `consumer-hold part hash: 0xcde074f06510cd51`
+
+`frame-starts part hash: 0x2fa7a806ad3bef26`
+
+A part's feature bit is `1 << (number - 1)` for parts 1 to 6. Part 7, frame-starts, has bit
+`1 << 9` (512): 64, 128 and 256 were already feature bits that are not parts (`ENDPOINTS_END`,
+`BOARD_ID`, `CALL_OUTCOME`). The build refuses a part whose bit is not one bit, is another part's,
+or is one of those.
 
 The hashes do not include the Lemnos version string. Two builds with the same core interoperate
 whatever their Lemnos versions. What a client sees when the cores differ: the connection is refused
@@ -361,7 +369,7 @@ crosses the socket.
 
 | Descriptor | What it is |
 |---|---|
-| frame ring | a sealed memfd holding a `shm-ring` ring of one field. Map it read-only, with `Reader::attach_from_start` |
+| frame ring | a sealed memfd holding a `shm-ring` ring of two fields: field 0 the frames, field 1 the frame-starts records ([Frame starts](#frame-starts)). A host from before field 1 makes one field. Map it read-only, with `Reader::attach_from_start` |
 | pool page | a sealed page of `shm-ring-buffers`: the buffers' tickets and the reader cut-offs. Read-only |
 | job ring | a `shm-ring` ring the consumer writes, one field, a job per sample. Write end |
 | job acks | a 64-byte page the host writes: word 0 is how many jobs it has collected; words 1 to 5 are the producer's state ([`streams.md`](streams.md#producer-state)). A reader that knows only word 0 ignores the rest. Read-only |
@@ -372,6 +380,50 @@ crosses the socket.
 
 The frame ring, the pool and the holds are the [shm family's](ring.md) layout, word for word; the
 protocol does not restate it. Its end word says whether the stream closed (1), faulted (2) or ended because the device producing it failed (3). A value not listed is an end of unknown kind, not a running stream (an added value is not a layout change; [`streams.md`](streams.md#why-a-stream-ended)). Code 3 is declared outside the constants the core hash folds, so adding it moved no hash and a peer built before it still connects. The job-ack page also carries the producer's state (words 1 to 5, [`streams.md`](streams.md#producer-state)); its size is in no hash.
+
+### Frame starts
+
+Part 7, `frame-starts` (bit `FRAME_STARTS`, 512), says that the host may announce a frame at its
+start, before the frame is published, so that a consumer can read the rows already written while
+the rest are still arriving. The announcements are samples on **field 1** of the frame ring
+(`ring::starts::FIELD`). The frames stay on field 0. A reader of field 0 (`BufferReader`) passes
+the other field's samples over, and the ring's layout value stays the same (the field count is a
+number in the ring's header). A host from before the part makes a ring with one field, and a
+client from before it never reads field 1. The part has no frame. Its hash folds the record below
+(`ring::starts`), so a host whose record differs is refused by name and its records are not read.
+
+One record per sample, 24 bytes, little-endian. The sample's time is `start_ns`:
+
+| Bytes | Field |
+|---|---|
+| 0 to 3 | `buffer`: the stream buffer the frame is being written into (a buffer number, not a pool index) |
+| 4 to 7 | `state`: 1 started, 2 abandoned. A record with another state is skipped |
+| 8 to 15 | `sequence`: the sequence the frame will be published with |
+| 16 to 23 | `start_ns`: `CLOCK_MONOTONIC` nanoseconds of the frame's start, the timestamp the frame will carry |
+
+The rules a consumer can rely on:
+
+- **Started** comes before the frame entry with the same `buffer` and `sequence`. The host rings
+  the doorbell for it. Until that frame is published, the buffer belongs to the producer: reading
+  it (`FrameStream::read`) shows the frame as it is being written, and nothing holds it.
+- A start ends in exactly one of these ways:
+  - its frame is published with the same buffer and sequence. That frame can carry a failure
+    reason with 0 bytes: a frame the block flagged as bad;
+  - an **abandoned** record with the same buffer and sequence arrives: the frame will never be
+    published (cut short, lost, the consumer went away, or the producer stopped or restarted);
+  - as a backstop, a frame entry or a start with a higher sequence arrives, or the stream reports a
+    stall or ends. Frames are published in rising sequence, so a lower sequence still pending will
+    not be published.
+- Not every frame gets a start. A start the producer could not see in time (two starts between its
+  reads), a start with no buffer to write into, and every frame of a producer that doesn't announce
+  starts come only as frames. A consumer treats a frame that had no start as a plain frame.
+- Records the ring wrote over before they were read are counted and passed over
+  (`StartReader::missed`). The backstop above ends any start whose end record was lost that way.
+
+On Linux the `rp1-csi2` receiver announces starts. It takes the buffer from the kernel module's
+frame-start word (`LEMNOS_RP1_CSI2_IOC_FRAME_STARTS`, `start_buffer`; see
+[`streams.md`](streams.md#frames-in-progress)). A driver package cannot announce starts: the
+package interface has no call for it.
 
 ### Streams whose buffers are dma-bufs
 
@@ -882,20 +934,20 @@ Each vector is one complete frame.
 
 ### hello
 
-`Hello { core: 0x40b5b5290df32c80, lemnos: "1.0.0", version: 1, name: "tool", events: true, parts: the six part records }`
+`Hello { core: 0x40b5b5290df32c80, lemnos: "1.0.0", version: 1, name: "tool", events: true, parts: the seven part records }`
 
 <!-- vector: hello -->
 ```hex
-ab 00 00 00 01 00 80 2c f3 0d 29 b5 b5 40 31 2e 30 2e 30 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 01 00 04 00 00 00 74 6f 6f 6c 01 72 00 00 00 0e 73 74 72 65 61 6d 2d 68 61 6e 64 6c 65 73 ed a5 df c8 2e fb 32 5b 08 70 61 63 6b 61 67 65 73 68 f9 b4 04 c4 26 8f 81 04 6a 6f 62 73 f5 89 af 6f 86 35 30 35 0c 73 68 61 72 65 64 2d 72 69 6e 67 73 91 0a 33 e8 33 68 1c 98 09 65 6e 64 70 6f 69 6e 74 73 d9 f9 a7 62 23 34 60 03 0d 63 6f 6e 73 75 6d 65 72 2d 68 6f 6c 64 51 cd 10 65 f0 74 e0 cd
+c0 00 00 00 01 00 80 2c f3 0d 29 b5 b5 40 31 2e 30 2e 30 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 01 00 04 00 00 00 74 6f 6f 6c 01 87 00 00 00 0e 73 74 72 65 61 6d 2d 68 61 6e 64 6c 65 73 ed a5 df c8 2e fb 32 5b 08 70 61 63 6b 61 67 65 73 68 f9 b4 04 c4 26 8f 81 04 6a 6f 62 73 f5 89 af 6f 86 35 30 35 0c 73 68 61 72 65 64 2d 72 69 6e 67 73 91 0a 33 e8 33 68 1c 98 09 65 6e 64 70 6f 69 6e 74 73 d9 f9 a7 62 23 34 60 03 0d 63 6f 6e 73 75 6d 65 72 2d 68 6f 6c 64 51 cd 10 65 f0 74 e0 cd 0c 66 72 61 6d 65 2d 73 74 61 72 74 73 26 ef 3b ad 06 a8 a7 2f
 ```
 
 ### welcome
 
-`Welcome { core: 0x40b5b5290df32c80, lemnos: "1.0.0", version: 1, features: 0, host: "h", parts: the six part records }`
+`Welcome { core: 0x40b5b5290df32c80, lemnos: "1.0.0", version: 1, features: 0, host: "h", parts: the seven part records }`
 
 <!-- vector: welcome -->
 ```hex
-af 00 00 00 02 00 80 2c f3 0d 29 b5 b5 40 31 2e 30 2e 30 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 01 00 00 00 00 00 00 00 00 00 01 00 00 00 68 72 00 00 00 0e 73 74 72 65 61 6d 2d 68 61 6e 64 6c 65 73 ed a5 df c8 2e fb 32 5b 08 70 61 63 6b 61 67 65 73 68 f9 b4 04 c4 26 8f 81 04 6a 6f 62 73 f5 89 af 6f 86 35 30 35 0c 73 68 61 72 65 64 2d 72 69 6e 67 73 91 0a 33 e8 33 68 1c 98 09 65 6e 64 70 6f 69 6e 74 73 d9 f9 a7 62 23 34 60 03 0d 63 6f 6e 73 75 6d 65 72 2d 68 6f 6c 64 51 cd 10 65 f0 74 e0 cd
+c4 00 00 00 02 00 80 2c f3 0d 29 b5 b5 40 31 2e 30 2e 30 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 01 00 00 00 00 00 00 00 00 00 01 00 00 00 68 87 00 00 00 0e 73 74 72 65 61 6d 2d 68 61 6e 64 6c 65 73 ed a5 df c8 2e fb 32 5b 08 70 61 63 6b 61 67 65 73 68 f9 b4 04 c4 26 8f 81 04 6a 6f 62 73 f5 89 af 6f 86 35 30 35 0c 73 68 61 72 65 64 2d 72 69 6e 67 73 91 0a 33 e8 33 68 1c 98 09 65 6e 64 70 6f 69 6e 74 73 d9 f9 a7 62 23 34 60 03 0d 63 6f 6e 73 75 6d 65 72 2d 68 6f 6c 64 51 cd 10 65 f0 74 e0 cd 0c 66 72 61 6d 65 2d 73 74 61 72 74 73 26 ef 3b ad 06 a8 a7 2f
 ```
 
 ### list

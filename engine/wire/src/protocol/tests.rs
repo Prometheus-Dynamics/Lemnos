@@ -1281,12 +1281,19 @@ mod layout {
                 "jobs",
                 "shared-rings",
                 "endpoints",
-                "consumer-hold"
+                "consumer-hold",
+                "frame-starts"
             ]
         );
-        assert_eq!(PART_BITS, [1, 2, 4, 8, 16, 32]);
-        assert_eq!(feature::EVERY, 63);
-        assert_eq!(PARTS, 6);
+        // The frame-starts part's bit is 1 << 9: 64, 128 and 256 are feature bits that are not parts.
+        assert_eq!(PART_BITS, [1, 2, 4, 8, 16, 32, 512]);
+        assert_eq!(feature::EVERY, 63 | 512);
+        assert_eq!(PARTS, 7);
+        assert_eq!(
+            feature::EVERY & (crate::ENDPOINTS_END | crate::BOARD_ID | crate::CALL_OUTCOME),
+            0,
+            "no part takes a feature bit that is not a part's"
+        );
         // The shared-rings part folds the ticket's descriptor order and rights too, not only the rings'.
         assert_ne!(
             crate::ring::fold_shared_rings(0),
@@ -1357,6 +1364,13 @@ mod layout {
     #[test]
     fn the_endpoints_part_hash_is_the_recorded_one() {
         assert_recorded_part("endpoints", 0x0360_3423_62a7_f9d9);
+    }
+
+    /// The frame-starts part folds the start record's field, length and states
+    /// (`crate::ring::starts`): a change to the record moves it, and no other part.
+    #[test]
+    fn the_frame_starts_part_hash_is_the_recorded_one() {
+        assert_recorded_part("frame-starts", 0x2fa7_a806_ad3b_ef26);
     }
 
     /// The hash of the part called `name` is `expected`: the value `docs/wire.md` records.
