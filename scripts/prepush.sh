@@ -9,7 +9,14 @@
 #
 # Run from the tree to push. Prints the gate's lines, then one line per crate step, and ends
 # "prepush: passed" or "prepush: FAILED: <steps>" (exit 1).
+#
+# JOBS caps every parallel build it starts (the cheap part's BusyBox builds read it, and cargo gets it
+# as CARGO_BUILD_JOBS). Default: half the CPUs this process may run on, at least 1, so a caller that
+# forgets it does not take the whole machine.
 set -uo pipefail
+if [ -z "${JOBS:-}" ]; then JOBS=$(( $(nproc) / 2 )); [ "$JOBS" -ge 1 ] || JOBS=1; fi
+case "$JOBS" in ''|*[!0-9]*|0) echo "prepush: JOBS must be a positive number, not '$JOBS'"; exit 2;; esac
+export JOBS CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-$JOBS}"
 cd "$(dirname "${BASH_SOURCE[0]}")/.." || exit 2
 failed=()
 GATE_PART=cheap ./scripts/gate.sh || failed+=(gate-cheap)
