@@ -72,9 +72,15 @@
 //!
 //! The work is done in [`Lifecycle::tick`], which never waits: endpoint transfers are asked
 //! for with no timeout, so one that can't move yet is tried again by the next tick, and the
-//! function loses nothing meanwhile. While the gadget is up the driver looks for events every
-//! [`POLL_NS`], and every [`SERVE_NS`] while a consumer has the data stream open (at once
-//! when bytes moved and more wait). When enabling fails, or the function reports
+//! function loses nothing meanwhile. A function that wakes the driver
+//! ([`UsbFunction::wait_handle`](lemnos_hal::UsbFunction::wait_handle), the Linux backend's) is
+//! not polled: its descriptor is the driver's [`Lifecycle::wait_fd`], and an event, a data stage
+//! that ended or a transfer that completed ticks the driver at once. Its own ticks come only when
+//! something is due (a data stage reaching the control timeout) or at [`BACKSTOP_NS`], which
+//! catches a wake that was lost. A function without one is looked at every [`POLL_NS`]. Either
+//! way the data stream is served every [`SERVE_NS`] while a consumer has it open (at once when
+//! bytes moved and more wait), since nothing yet tells the driver that a consumer posted a job.
+//! When enabling fails, or the function reports
 //! that its controller let go, the driver disables the function and enables it again after a
 //! backoff that starts at `retry_first_ms` (1 s when not set), doubles, and stops at
 //! `retry_cap_ms` (8 s when not set). The backoff clears once the gadget has stayed up for the cap.
@@ -168,6 +174,11 @@ pub const RETRY_FIRST_OVER_CAP: &str =
     "must be at most retry_cap_ms (8000 when retry_cap_ms is not set)";
 /// How often the data stream is served while a consumer has it open.
 pub const SERVE_NS: u64 = NS_PER_MS;
+/// The longest an enabled function that wakes the driver
+/// ([`UsbFunction::wait_handle`](lemnos_hal::UsbFunction::wait_handle)) goes without a tick when
+/// nothing is due: the backstop, which catches a wake that was lost. Such a function is not
+/// polled at [`POLL_NS`]: its events, stages and transfers wake the driver.
+pub const BACKSTOP_NS: u64 = 1_000 * NS_PER_MS;
 /// The most events dealt with in one tick, so a host that floods requests can't hold the
 /// lane.
 const EVENTS_PER_TICK: usize = 16;
@@ -380,7 +391,12 @@ impl UsbGadget {
                 self.read_serial_note();
                 self.ifname = self.read_interface_name();
                 self.up_since_ns = now_ns;
-                self.next_ns = now_ns.saturating_add(POLL_NS);
+                // A function that wakes the driver rings for what it has from now on.
+                self.next_ns = if self.function.wait_handle().is_some() {
+                    self.due(now_ns)
+                } else {
+                    now_ns.saturating_add(POLL_NS)
+                };
                 self.next_ns
             }
             Err(_) if self.function.enable_pending() => {
@@ -541,10 +557,16 @@ impl UsbGadget {
         }
         // Reading on would stall a request that waits, so nothing is read until it is answered.
         let mut events = EVENTS_PER_TICK;
+        // Whether the last read found nothing left: a function that wakes the driver rings for
+        // the next event only once its reader has seen that.
+        let mut drained = false;
         while events > 0 && self.serve.request_deadline_ns.is_none() {
             events -= 1;
             match self.function.next_event() {
-                Ok(None) => break,
+                Ok(None) => {
+                    drained = true;
+                    break;
+                }
                 Ok(Some(UsbFunctionEvent::Configured)) => {
                     self.configured = true;
                     self.suspended = false;
@@ -607,12 +629,35 @@ impl UsbGadget {
                 .run(stream, &mut *self.function, now_ns)
                 .unwrap_or(false);
         }
+        // Events left unread with nobody's answer awaited: the next tick reads on at once.
+        let unread = !drained && self.serve.request_deadline_ns.is_none();
+        let wakes = self.function.wait_handle().is_some();
         self.next_ns = match (serving, again) {
             (true, true) => now_ns,
+            (_, false) if unread && wakes => now_ns,
+            // Nothing tells the driver a consumer has posted a job, so the stream is polled.
             (true, false) => now_ns.saturating_add(SERVE_NS),
+            (false, _) if wakes => self.due(now_ns),
             (false, _) => now_ns.saturating_add(POLL_NS),
         };
         self.next_ns
+    }
+
+    /// When a function that wakes the driver next needs a tick of its own: when a data stage
+    /// under way reaches the control timeout (to be logged), or else at the backstop.
+    fn due(&self, now_ns: u64) -> u64 {
+        let backstop = now_ns.saturating_add(BACKSTOP_NS);
+        let stage = self
+            .stage
+            .as_ref()
+            .filter(|stage| !stage.reported)
+            .map(|stage| {
+                stage
+                    .seen_ns
+                    .unwrap_or(now_ns)
+                    .saturating_add(self.control_timeout_ns)
+            });
+        stage.map_or(backstop, |at| at.min(backstop))
     }
 
     /// A data stage the function began and the host has not ended.
@@ -779,6 +824,12 @@ impl Lifecycle for UsbGadget {
     /// The NCM interface's name, once the gadget is bound and the kernel has named it (absent
     /// otherwise, and while the gadget is down), and whether a caller holds the bulk pair (always
     /// there).
+    /// The function's wake, when it has one: its events, data stages and transfers wake the
+    /// driver, which then polls neither events nor stages.
+    fn wait_fd(&self) -> Option<BufferHandle<'_>> {
+        self.function.wait_handle()
+    }
+
     fn describe(&self, out: &mut Description) {
         if self.ifname.is_some() {
             out.add(Item::value("ifname", IFNAME));
@@ -932,7 +983,10 @@ impl Lifecycle for UsbGadget {
     }
 
     fn tick(&mut self, now_ns: u64) -> Option<u64> {
-        if now_ns < self.next_ns {
+        // A tick before its time is a wake (or a method call): an enabled function that wakes
+        // the driver has something to look at, and nothing else does.
+        let woken = self.up && self.function.wait_handle().is_some();
+        if now_ns < self.next_ns && !woken {
             return Some(self.next_ns);
         }
         Some(if self.up {

@@ -114,9 +114,9 @@ use lemnos_hal::usb_descriptors::{
     self, CONFIGURATION_LEN, GadgetFunction, INTERFACE, UsbDescriptors, ms_os,
 };
 use lemnos_hal::{ErrorKind, UsbFunction};
-use lemnos_linux_sys::aio;
 use lemnos_linux_sys::confined::Dir;
 use lemnos_linux_sys::functionfs::{self, CompatEntry, Endpoint, Ep0, Event, ExtProp, Setup};
+use lemnos_linux_sys::{aio, eventfd, poll};
 
 use crate::Claim;
 
@@ -688,13 +688,17 @@ impl Paths {
                 None => Transfers::One(aio::Queue::new(TRANSFER_BYTES)?),
             });
         }
-        let stage = Ep0Stage::spawn()?;
+        let bell = Arc::new(Bell::default());
+        let stage = Ep0Stage::spawn(Arc::clone(&bell))?;
+        let watch = Ep0Watch::spawn(&ep0, Arc::clone(&bell))?;
         bind()?;
         Ok(FfsWire {
             ep0,
             endpoints,
             queues,
             stage,
+            bell,
+            watch,
         })
     }
 }
@@ -728,6 +732,12 @@ trait Wire {
     fn write(&mut self, endpoint: usize, data: &[u8], timeout: Duration) -> io::Result<usize>;
     /// Drops every transfer under way and everything read and not yet taken.
     fn forget(&mut self);
+    /// Rings `bell`, an eventfd, from now on whenever there may be something new: an event on
+    /// `ep0`, a stage that ended, a transfer that completed. Rung once at once, so whatever came
+    /// before is looked at. A wire that can't wake anyone ignores it, and its caller polls.
+    fn wake_into(&mut self, bell: std::os::fd::BorrowedFd<'_>) {
+        let _ = bell;
+    }
 }
 
 /// The most one transfer with the kernel carries, per endpoint: a multiple of every packet
@@ -749,6 +759,123 @@ struct FfsWire {
     queues: Vec<Transfers>,
     /// Endpoint 0's data stages, on their own thread.
     stage: Ep0Stage,
+    /// Where the wire's wakes go, once the function that has it says ([`Wire::wake_into`]).
+    bell: Arc<Bell>,
+    /// The thread that rings the bell for `ep0`'s events.
+    watch: Ep0Watch,
+}
+
+/// The eventfd a wire rings, shared with its threads: none until a function gives one.
+#[derive(Default)]
+struct Bell {
+    fd: Mutex<Option<std::os::fd::OwnedFd>>,
+}
+
+impl Bell {
+    fn ring(&self) {
+        if let Some(fd) = self
+            .fd
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+        {
+            eventfd::signal(fd.as_fd());
+        }
+    }
+
+    fn set(&self, fd: std::os::fd::OwnedFd) {
+        *self.fd.lock().unwrap_or_else(PoisonError::into_inner) = Some(fd);
+    }
+}
+
+/// Rings a wire's bell when `ep0` has an event to read, on a thread of its own: FunctionFS lets
+/// only `ep0` be polled. After each ring it waits until it is armed again, which
+/// [`FfsWire::next_event`] does when it finds nothing left to read and the watch has rung, so an
+/// event the function has not read yet (or a request it has not answered, which `ep0` also reads
+/// as ready) rings once, not over and over, and a reader that keeps finding nothing costs the
+/// watch nothing.
+///
+/// The watch polls its own open of `ep0`, made without `O_NONBLOCK`. `ffs_ep0_poll` takes the
+/// function's lock, and on a non-blocking file it gives up when another thread holds it (a read,
+/// a data stage) and says nothing is ready: an event that came just then would wait for the next.
+/// On this file it waits for the lock and says what is there. Where `ep0` can't be opened again,
+/// the watch polls a copy and such an event waits for the caller's backstop. The thread is joined
+/// when the wire goes, so nothing of the function stays open after it.
+struct Ep0Watch {
+    /// Written to arm the thread, and to end it with `stop`.
+    arm: std::os::fd::OwnedFd,
+    /// Whether the thread watches `ep0`: false from a ring until the next arming.
+    armed: Arc<std::sync::atomic::AtomicBool>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Ep0Watch {
+    fn spawn(ep0: &Ep0, bell: Arc<Bell>) -> io::Result<Self> {
+        let own = ep0.reopen_blocking().or_else(|_| ep0.try_clone())?;
+        let arm = eventfd::create()?;
+        let theirs = arm.try_clone()?;
+        let armed = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (is_armed, stopped) = (Arc::clone(&armed), Arc::clone(&stop));
+        let thread = std::thread::Builder::new()
+            .name("gadget-ep0-watch".into())
+            .spawn(move || watch_ep0(&own, &theirs, &is_armed, &stopped, &bell))?;
+        Ok(Self {
+            arm,
+            armed,
+            stop,
+            thread: Some(thread),
+        })
+    }
+
+    /// Arms the watch, if it has rung since it was last armed.
+    fn arm(&self) {
+        if !self.armed.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            eventfd::signal(self.arm.as_fd());
+        }
+    }
+}
+
+impl Drop for Ep0Watch {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+        eventfd::signal(self.arm.as_fd());
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn watch_ep0(
+    ep0: &Ep0,
+    arm: &std::os::fd::OwnedFd,
+    armed: &std::sync::atomic::AtomicBool,
+    stop: &std::sync::atomic::AtomicBool,
+    bell: &Bell,
+) {
+    use std::sync::atomic::Ordering;
+    while !stop.load(Ordering::Acquire) {
+        let watching = armed.load(Ordering::Acquire);
+        let mut fds = [
+            poll::PollFd::new(arm.as_fd(), libc::POLLIN),
+            poll::PollFd::new(ep0.as_fd(), libc::POLLIN),
+        ];
+        let count = if watching { 2 } else { 1 };
+        if poll::poll_many(&mut fds[..count], None).is_err() {
+            // Nothing to wait on any more: the caller's backstop deadline is what is left.
+            return;
+        }
+        if fds[0].revents() != 0 {
+            eventfd::drain(arm.as_fd());
+            continue;
+        }
+        if watching && fds[1].revents() != 0 {
+            // Disarmed before the ring, so an arming that follows the ring is never lost.
+            armed.store(false, Ordering::Release);
+            bell.ring();
+        }
+    }
 }
 
 /// The most a data stage carries: `wLength` is 16 bits.
@@ -766,6 +893,9 @@ const STAGE_BYTES: usize = u16::MAX as usize;
 struct Ep0Stage {
     shared: Arc<StageShared>,
 }
+
+/// What a stage's thread rings as each stage ends.
+type StageBell = Arc<Bell>;
 
 #[derive(Default)]
 struct StageShared {
@@ -799,13 +929,13 @@ impl StageShared {
 const STAGE_BUSY_BOUND: Duration = Duration::from_millis(500);
 
 impl Ep0Stage {
-    fn spawn() -> io::Result<Self> {
+    fn spawn(bell: StageBell) -> io::Result<Self> {
         let shared = Arc::new(StageShared::default());
         shared.lock().buf = vec![0; STAGE_BYTES];
         let worker = Arc::clone(&shared);
         std::thread::Builder::new()
             .name("gadget-ep0".into())
-            .spawn(move || serve_stages(&worker))?;
+            .spawn(move || serve_stages(&worker, &bell))?;
         Ok(Self { shared })
     }
 
@@ -862,7 +992,7 @@ impl Drop for Ep0Stage {
     }
 }
 
-fn serve_stages(shared: &StageShared) {
+fn serve_stages(shared: &StageShared, bell: &Bell) {
     let mut state = shared.lock();
     loop {
         let Some((ep0, send, len)) = state.job.take() else {
@@ -900,12 +1030,34 @@ fn serve_stages(shared: &StageShared) {
         state.running = false;
         state.done = Some(done);
         shared.changed.notify_all();
+        drop(state);
+        bell.ring();
+        state = shared.lock();
     }
 }
 
 impl Wire for FfsWire {
     fn next_event(&mut self) -> io::Result<Option<Event>> {
-        self.ep0.next_event()
+        let event = self.ep0.next_event();
+        // Nothing left: the watch looks again, and rings for the next.
+        if matches!(event, Ok(None)) {
+            self.watch.arm();
+        }
+        event
+    }
+
+    fn wake_into(&mut self, bell: std::os::fd::BorrowedFd<'_>) {
+        let Ok(own) = bell.try_clone_to_owned() else {
+            return;
+        };
+        for queue in &mut self.queues {
+            let _ = match queue {
+                Transfers::One(queue) => queue.ring_on_completion(bell),
+                Transfers::Ring(ring) => ring.ring_on_completion(bell),
+            };
+        }
+        self.bell.set(own);
+        self.bell.ring();
     }
 
     fn begin_send(&mut self, data: &[u8]) -> io::Result<()> {
@@ -1437,6 +1589,9 @@ pub struct FunctionFsGadget {
     /// The park this function made, if it parked its session.
     parked_here: Option<u64>,
     took_up: Option<TookUp>,
+    /// The function's wake ([`UsbFunction::wait_handle`]): a blocking eventfd every session it has
+    /// rings. `None` when none could be made, and the caller polls.
+    wake: Option<std::os::fd::OwnedFd>,
 }
 
 /// What a gadget's work reaches, on the caller's thread or the gadget's own: its paths, its helper
@@ -2239,13 +2394,19 @@ fn parked_from(kept: keep::Given) -> Result<(Parked, Vec<String>), (String, usiz
             ),
         });
     }
-    let stage = Ep0Stage::spawn().map_err(|e| (format!("its ep0 thread can't start ({e})"), n))?;
+    let bell = Arc::new(Bell::default());
+    let stage = Ep0Stage::spawn(Arc::clone(&bell))
+        .map_err(|e| (format!("its ep0 thread can't start ({e})"), n))?;
+    let watch = Ep0Watch::spawn(&ep0, Arc::clone(&bell))
+        .map_err(|e| (format!("its ep0 watch can't start ({e})"), n))?;
     let mut session = Session::new(
         FfsWire {
             ep0,
             endpoints,
             queues,
             stage,
+            bell,
+            watch,
         },
         recorded.endpoints,
     );
@@ -2290,6 +2451,14 @@ pub fn resolve_udc(udc_class: &Path, name: &str) -> Option<String> {
 }
 
 impl FunctionFsGadget {
+    /// Makes `session` this function's, ringing this function's wake from now on.
+    fn adopt(&mut self, mut session: Session<FfsWire>) {
+        if let Some(wake) = self.wake.as_ref() {
+            session.wire.wake_into(wake.as_fd());
+        }
+        self.session = Some(session);
+    }
+
     /// The gadget for the controller `udc`, a name as `/sys/class/udc` lists it. `configfs` is
     /// where configfs is mounted (`/sys/kernel/config`), `mounts` the directory that holds the
     /// FunctionFS mount point named after the controller (`/dev/usb-ffs`), and `udc_class`
@@ -2328,6 +2497,7 @@ impl FunctionFsGadget {
             parking: None,
             parked_here: None,
             took_up: None,
+            wake: eventfd::create_blocking().ok(),
         })
     }
 
@@ -2464,7 +2634,7 @@ impl FunctionFsGadget {
         let plan = *brought.plan;
         let mut session = Session::new(wire, plan.endpoints);
         session.lend = plan.lend;
-        self.session = Some(session);
+        self.adopt(session);
         descriptors.clone_into(&mut self.set);
         self.check_name(brought.template.as_deref());
         self.keep_session();
@@ -2538,6 +2708,12 @@ impl FunctionFsGadget {
 }
 
 impl UsbFunction for FunctionFsGadget {
+    fn wait_handle(&self) -> Option<BufferHandle<'_>> {
+        self.wake
+            .as_ref()
+            .map(|wake| BufferHandle::from(wake.as_fd()))
+    }
+
     type Error = ErrorKind;
 
     /// The bulk pair's files, as the session holds them: the daemon's own descriptors, which a
@@ -2613,7 +2789,7 @@ impl UsbFunction for FunctionFsGadget {
         {
             if parked.set == descriptors {
                 let released = parked.session.released;
-                self.session = Some(parked.session.taken_up());
+                self.adopt(parked.session.taken_up());
                 self.serial = parked.serial;
                 self.note = parked.note;
                 self.set = parked.set;

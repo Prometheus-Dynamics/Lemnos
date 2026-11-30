@@ -3221,3 +3221,72 @@ fn a_helper_that_does_not_answer_never_holds_the_caller_and_is_never_asked_again
     assert_eq!(tree.attribute("UDC"), "udc0\n");
     assert_eq!(setups.load(Ordering::SeqCst), 2);
 }
+
+/// Whether `bell` has been rung within `within`, clearing it.
+fn rung(bell: &std::os::fd::OwnedFd, within: Duration) -> bool {
+    let ready = poll::poll_one(bell.as_fd(), libc::POLLIN, Some(within)).unwrap_or(0);
+    eventfd::drain(bell.as_fd());
+    ready & libc::POLLIN != 0
+}
+
+/// The ep0 watch rings once for an `ep0` that has something to read and not again until it is
+/// armed (by a read that found nothing left), looks again when armed, costs nothing to arm when it
+/// has not rung, rings nothing for an `ep0` with nothing to read, and is gone, with its own open of
+/// `ep0`, when it is dropped. A pipe stands in for `ep0`'s readiness.
+#[test]
+fn the_ep0_watch_rings_once_per_arming_and_lets_go_when_dropped() {
+    let bell = Arc::new(Bell::default());
+    let theirs = eventfd::create().unwrap();
+    bell.set(theirs.try_clone().unwrap());
+    let (reader, mut writer) = std::io::pipe().unwrap();
+    let ep0 = Ep0::from(std::os::fd::OwnedFd::from(reader));
+    let watch = Ep0Watch::spawn(&ep0, Arc::clone(&bell)).unwrap();
+    drop(ep0);
+    let short = Duration::from_millis(50);
+    assert!(!rung(&theirs, short), "nothing to read, no ring");
+    watch.arm();
+    assert_eq!(
+        eventfd::drain(watch.arm.as_fd()),
+        0,
+        "armed already: arming is free"
+    );
+    writer.write_all(b"e").unwrap();
+    assert!(rung(&theirs, Duration::from_secs(5)), "an event rings");
+    assert!(
+        !rung(&theirs, short),
+        "still unread, but not armed: no second ring"
+    );
+    // Armed while it is still readable (the reader raced a new event): it looks again.
+    watch.arm();
+    assert!(
+        rung(&theirs, Duration::from_secs(5)),
+        "armed, it looks again"
+    );
+    drop(watch);
+    // The watch's open of the read end is closed: the pipe has no reader left.
+    let error = writer.write_all(b"x").unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+}
+
+/// A data stage that ends rings the wire's bell, so the caller learns how it ended without
+/// polling.
+#[test]
+fn a_stage_that_ends_rings_the_bell() {
+    let bell = Arc::new(Bell::default());
+    let theirs = eventfd::create().unwrap();
+    bell.set(theirs.try_clone().unwrap());
+    let stage = Ep0Stage::spawn(Arc::clone(&bell)).unwrap();
+    let (reader, writer) = std::io::pipe().unwrap();
+    let ep0 = Ep0::from(std::os::fd::OwnedFd::from(writer));
+    stage.begin(&ep0, Some(b"reply"), 5).unwrap();
+    assert!(
+        rung(&theirs, Duration::from_secs(5)),
+        "the stage's end rang"
+    );
+    let mut into = [0u8; 0];
+    assert_eq!(
+        stage.end(&mut into, Duration::ZERO).map(Result::ok),
+        Some(Some(5))
+    );
+    drop(reader);
+}

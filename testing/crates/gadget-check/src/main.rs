@@ -416,6 +416,9 @@ fn main() -> ExitCode {
         host_ok,
         "the host side saw the interfaces and got its bytes back",
     );
+    if let Some(pid) = daemon.pid() {
+        stage::measure_held(pid);
+    }
 
     // 5. The holder checks, on the same hold, through the daemon's events.
     holder::run(&mut daemon, &mut hub, hold, &mut check);

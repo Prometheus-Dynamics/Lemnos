@@ -329,6 +329,9 @@ impl<T: UsbFunction<Error = ErrorKind>> UsbFunction for Faulty<T> {
     fn enable_note(&self) -> Option<&'static str> {
         self.inner.enable_note()
     }
+    fn wait_handle(&self) -> Option<lemnos_hal::blocks::BufferHandle<'_>> {
+        self.inner.wait_handle()
+    }
     forward! {
         enable(descriptors: &[u8]) -> ();
         disable() -> ();

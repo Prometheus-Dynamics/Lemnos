@@ -109,6 +109,11 @@ pub fn run() -> bool {
         lemnos_usb_echo::serve(SOCKET, "gadget").map_err(|stop| stop.to_string())
     });
     let ran = watched(&mut check, &mut lemnosd);
+    if ran.is_some()
+        && let Some(pid) = lemnosd.pid()
+    {
+        measure(pid);
+    }
     lemnosd.kill();
     // The consumer ends with the daemon. It is not waited on past a bound: this process ends after
     // the check, and the consumer's end is not what is checked.
@@ -301,6 +306,244 @@ fn watched(check: &mut impl FnMut(bool, &str) -> bool, lemnosd: &mut Lemnosd) ->
         std::thread::sleep(Duration::from_millis(10));
     }
     Some(timeline)
+}
+
+/// The control requests and the echoes the measure times.
+const MEASURED: usize = 40;
+/// The windows the daemon's wakes are counted over.
+const WINDOW: Duration = Duration::from_secs(2);
+
+/// The gadget link's cost and latency, said for the record and never a pass or fail (QEMU's timing
+/// is the host's): the daemon's wakes per second (its threads' context switches) while the consumer
+/// holds the data stream and nothing moves, and while the host echoes on the bulk pair without a
+/// break; a vendor request's round trip; and a short bulk echo's round trip, out, through the
+/// consumer's data stream, and back. One line each, `stage: measure: <name> <numbers>`, so two
+/// runs compare by name.
+fn measure(pid: u32) {
+    let Some(path) = crate::host::find_device(Duration::from_secs(5)) else {
+        say!("     stage: measure: no device");
+        return;
+    };
+    let Ok(usb) = UsbfsFile::open(&path) else {
+        say!("     stage: measure: the device does not open");
+        return;
+    };
+    if usb.claim_interface(0).is_err() {
+        say!("     stage: measure: interface 0 is not claimed");
+        return;
+    }
+    let setup = ControlSetup {
+        request_type: IN_TO_INTERFACE,
+        request: PLAIN,
+        value: 0,
+        index: 0,
+    };
+    let mut got = [0u8; LENGTH as usize];
+    let pattern: Vec<u8> = (0..100u32).map(|i| (i * 7) as u8).collect();
+    let mut back = vec![0u8; 512];
+    let echo = |back: &mut [u8]| {
+        usb.bulk_out(EP_OUT, &pattern, 5000).ok() == Some(100)
+            && usb.bulk_in(EP_IN, back, 5000).ok() == Some(100)
+    };
+    // Settled first: the stage before this one is over, and nothing moves.
+    std::thread::sleep(Duration::from_millis(500));
+    let each = threads(pid);
+    let before = switches(pid);
+    std::thread::sleep(WINDOW);
+    let idle = switches(pid).saturating_sub(before);
+    say!(
+        "     stage: measure: idle-wakes-per-s {:.0} (the consumer holds the data stream, {WINDOW:?})",
+        idle as f64 / WINDOW.as_secs_f64()
+    );
+    say!(
+        "     stage: measure: idle-threads {}",
+        busiest(pid, &each, WINDOW)
+    );
+    let mut control = Vec::with_capacity(MEASURED);
+    for _ in 0..MEASURED {
+        let started = Instant::now();
+        if usb.control_in(setup, &mut got, 1000).ok() == Some(6) {
+            control.push(started.elapsed());
+        }
+    }
+    say!(
+        "     stage: measure: control-round-trip-us {}",
+        spread(&mut control)
+    );
+    let mut bulk = Vec::with_capacity(MEASURED);
+    for _ in 0..MEASURED {
+        let started = Instant::now();
+        if echo(&mut back) {
+            bulk.push(started.elapsed());
+        }
+    }
+    say!(
+        "     stage: measure: bulk-echo-round-trip-us {}",
+        spread(&mut bulk)
+    );
+    let each = threads(pid);
+    let before = switches(pid);
+    let started = Instant::now();
+    let mut echoes = 0u32;
+    while started.elapsed() < WINDOW {
+        echoes += u32::from(echo(&mut back));
+    }
+    let busy = switches(pid).saturating_sub(before);
+    say!(
+        "     stage: measure: busy-wakes-per-s {:.0} ({echoes} echoes in {:?})",
+        busy as f64 / started.elapsed().as_secs_f64(),
+        started.elapsed()
+    );
+    say!(
+        "     stage: measure: busy-threads {}",
+        busiest(pid, &each, started.elapsed())
+    );
+}
+
+/// As [`measure`], while a holder has the bulk pair and nobody is served the data stream: the
+/// daemon's wakes per second with nothing moving, and the round trip of a vendor request, which
+/// nobody answers, so the driver stalls it as it reads it.
+pub(crate) fn measure_held(pid: u32) {
+    let Some(path) = crate::host::find_device(Duration::from_secs(5)) else {
+        say!("     held: measure: no device");
+        return;
+    };
+    let Ok(usb) = UsbfsFile::open(&path) else {
+        say!("     held: measure: the device does not open");
+        return;
+    };
+    if usb.claim_interface(0).is_err() {
+        say!("     held: measure: interface 0 is not claimed");
+        return;
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    let each = threads(pid);
+    let before = switches(pid);
+    std::thread::sleep(WINDOW);
+    let idle = switches(pid).saturating_sub(before);
+    say!(
+        "     held: measure: idle-wakes-per-s {:.0} (a holder has the pair, {WINDOW:?})",
+        idle as f64 / WINDOW.as_secs_f64()
+    );
+    say!(
+        "     held: measure: idle-threads {}",
+        busiest(pid, &each, WINDOW)
+    );
+    // The daemon's files on ep0, and which are open non-blocking: the session's, and the ep0
+    // watch's own open without it.
+    let ep0: Vec<String> = fs::read_dir(format!("/proc/{pid}/fd"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|fd| fs::read_link(fd.path()).is_ok_and(|to| to.ends_with("ep0")))
+        .map(|fd| {
+            let flags = fs::read_to_string(format!(
+                "/proc/{pid}/fdinfo/{}",
+                fd.file_name().to_string_lossy()
+            ))
+            .ok()
+            .and_then(|info| {
+                info.lines()
+                    .find_map(|l| l.strip_prefix("flags:"))
+                    .and_then(|f| u32::from_str_radix(f.trim(), 8).ok())
+            })
+            .unwrap_or(0);
+            if flags & 0o4000 != 0 {
+                "nonblocking"
+            } else {
+                "blocking"
+            }
+            .to_string()
+        })
+        .collect();
+    say!("     held: measure: ep0-files {}", ep0.join(" "));
+    let setup = ControlSetup {
+        request_type: IN_TO_INTERFACE,
+        request: PLAIN,
+        value: 0,
+        index: 0,
+    };
+    let mut got = [0u8; LENGTH as usize];
+    let mut stalled = Vec::with_capacity(MEASURED);
+    for _ in 0..MEASURED {
+        let started = Instant::now();
+        if usb.control_in(setup, &mut got, 1000).is_err() {
+            stalled.push(started.elapsed());
+        }
+    }
+    say!(
+        "     held: measure: stall-round-trip-us {}",
+        spread(&mut stalled)
+    );
+}
+
+/// The context switches of every thread of `pid` so far, voluntary and not: a thread's wakes.
+fn switches(pid: u32) -> u64 {
+    threads(pid).iter().map(|(_, n)| n).sum()
+}
+
+/// Each thread of `pid`, by its id and name, with its context switches so far.
+fn threads(pid: u32) -> Vec<(String, u64)> {
+    let Ok(tasks) = fs::read_dir(format!("/proc/{pid}/task")) else {
+        return Vec::new();
+    };
+    tasks
+        .flatten()
+        .filter_map(|task| {
+            let status = fs::read_to_string(task.path().join("status")).ok()?;
+            let name = status
+                .lines()
+                .find_map(|l| l.strip_prefix("Name:"))?
+                .trim()
+                .to_string();
+            let count = status
+                .lines()
+                .filter(|l| {
+                    l.starts_with("voluntary_ctxt_switches:")
+                        || l.starts_with("nonvoluntary_ctxt_switches:")
+                })
+                .filter_map(|l| l.split_whitespace().nth(1)?.parse::<u64>().ok())
+                .sum::<u64>();
+            Some((
+                format!("{}:{name}", task.file_name().to_string_lossy()),
+                count,
+            ))
+        })
+        .collect()
+}
+
+/// The threads that woke most between `before` and now, most first: `name=<per s>` each.
+fn busiest(pid: u32, before: &[(String, u64)], over: Duration) -> String {
+    let mut woke: Vec<(String, u64)> = threads(pid)
+        .into_iter()
+        .map(|(id, n)| {
+            let was = before.iter().find(|(b, _)| *b == id).map_or(0, |(_, n)| *n);
+            (id, n.saturating_sub(was))
+        })
+        .filter(|(_, n)| *n > 0)
+        .collect();
+    woke.sort_by_key(|w| std::cmp::Reverse(w.1));
+    woke.iter()
+        .take(8)
+        .map(|(id, n)| format!("{id}={:.0}", *n as f64 / over.as_secs_f64()))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// `n=<count> median=<us> p90=<us> max=<us>` of the times, or `n=0`.
+fn spread(times: &mut [Duration]) -> String {
+    if times.is_empty() {
+        return "n=0".into();
+    }
+    times.sort();
+    let at = |q: usize| times[(times.len() - 1) * q / 100].as_micros();
+    format!(
+        "n={} median={} p90={} max={}",
+        times.len(),
+        at(50),
+        at(90),
+        at(100)
+    )
 }
 
 /// What the daemon logged and what the host did, each with when the check saw it, from the late

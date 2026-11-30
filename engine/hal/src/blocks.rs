@@ -913,6 +913,19 @@ pub trait UsbFunction {
     /// reads on has not answered. An error of kind `Unavailable` means the controller let go
     /// of the function, as the trait's docs say.
     fn next_event(&mut self) -> Result<Option<UsbFunctionEvent>, Self::Error>;
+    /// A descriptor that becomes readable when there may be something new for the caller: an
+    /// event for [`next_event`](Self::next_event), the end of a data stage begun by
+    /// [`control_in`](Self::control_in) or [`control_out`](Self::control_out), or a transfer of
+    /// [`read`](Self::read) or [`write`](Self::write) that completed. A caller that waits on it
+    /// in place of polling reads it (8 bytes, an eventfd's count) to clear each wake, then calls
+    /// on as it would after a poll; a wake may find nothing. It is the same descriptor for the
+    /// function's whole life, across `enable` and `disable`.
+    ///
+    /// A wake is never owed for what was there before the caller's last look: a caller looks
+    /// once after it starts waiting. `None` by default: the caller polls.
+    fn wait_handle(&self) -> Option<BufferHandle<'_>> {
+        None
+    }
     /// Answers the pending control request, which must be one whose data goes to the host
     /// ([`ControlSetup::is_in`]), with `data` as its data stage. At most the request's
     /// `length` bytes are sent, and fewer end the stage short. Returns how many were sent.
