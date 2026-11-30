@@ -20,7 +20,11 @@ cache="$target/merged-sets"
 mkdir -p "$cache"
 groups="${MERGED_SETS_GROUPS:-no_std desktop libraries}"
 want() { [[ " $groups " == *" $1 "* ]]; }
-manifests=$(find . -name Cargo.toml -not -path './target/*' -not -path './.git/*' | LC_ALL=C sort)
+# Build output and git's own tree are pruned, never walked: on CI the target directory is inside the
+# tree while other stages compile into it, and a walk there meets directories that vanish under it
+# (rustc's rmeta* scratch), which find reports as an error. The same set check-boundaries.sh prunes.
+manifests=$(find . \( -name target -o -name .git -o -name target-docker -o -name .cargo-docker \) -prune \
+  -o -name Cargo.toml -print | LC_ALL=C sort)
 key=$( { cargo -V; cat Cargo.lock rust-toolchain.toml scripts/merged-sets.sh scripts/check-merged-sets.sh \
   scripts/unit-graph-diff.py; echo "$groups"; for m in $manifests; do echo "$m"; cat "$m"; done; } | sha256sum | cut -c1-16)
 if [ -f "$cache/$key.ok" ]; then
