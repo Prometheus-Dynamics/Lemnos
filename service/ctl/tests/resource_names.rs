@@ -30,11 +30,21 @@ fn validate(text: &str) -> Result<(), String> {
 }
 
 fn board(soc: &str, bus: &str) -> String {
+    board_with(soc, "", bus)
+}
+
+/// A board with `hardware` (whole `[[hardware]]` tables) and one device on `bus`.
+fn board_with(soc: &str, hardware: &str, bus: &str) -> String {
     format!(
         "format = \"lemnos.board\"\nschema_version = 1\n[board]\nid = \"t\"\nsoc = \"{soc}\"\n\
          [security]\nrecord = \"/nonexistent/lemnos-resources-test/record\"\n\
+         {hardware}\
          [[devices]]\nid = \"imu\"\ndriver = \"bmi088\"\nbus = \"{bus}\"\n"
     )
+}
+
+fn i2c(name: &str, controller: &str) -> String {
+    format!("[[hardware]]\nname = \"{name}\"\ncontroller = \"{controller}\"\npins = \"m0\"\n")
 }
 
 #[test]
@@ -48,7 +58,38 @@ fn validate_resource_names_refuses_an_i2c_bus_the_soc_lacks_by_name() {
 
 #[test]
 fn validate_resource_names_accepts_a_bus_the_soc_has() {
-    validate(&board("rk3588", "i2c-0")).expect("i2c-0 is on the RK3588");
+    validate(&board_with("rk3588", &i2c("i2c-0", "i2c0"), "i2c-0"))
+        .expect("i2c-0 is on the RK3588");
+}
+
+#[test]
+fn validate_hardware_refuses_a_controller_the_soc_lacks_by_name() {
+    let reason = validate(&board_with("rk3588", &i2c("i2c-1", "i2c97"), "i2c-1")).unwrap_err();
+    assert!(
+        reason.starts_with("[[hardware]] controller \"i2c97\" is not in the rk3588 map; it has: "),
+        "{reason}"
+    );
+    assert!(reason.contains("i2c1"), "{reason}");
+}
+
+#[test]
+fn validate_hardware_refuses_a_device_bus_no_entry_declares() {
+    // The entry was renamed; the device still names the old bus, which the SoC does have.
+    let reason = validate(&board_with("rk3588", &i2c("i2c-97", "i2c1"), "i2c-1")).unwrap_err();
+    assert!(
+        reason.contains("i2c-1: no [[hardware]] entry is named \"i2c-1\""),
+        "{reason}"
+    );
+    assert!(reason.contains("i2c-97"), "{reason}");
+}
+
+#[test]
+fn validate_hardware_refuses_a_bus_the_board_never_declares() {
+    let reason = validate(&board("rk3588", "i2c-0")).unwrap_err();
+    assert!(
+        reason.contains("i2c-0: no [[hardware]] entry is named \"i2c-0\""),
+        "{reason}"
+    );
 }
 
 #[test]
