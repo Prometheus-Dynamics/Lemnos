@@ -169,6 +169,7 @@ fn post(stream: &MockStream, identity: u64, config_buffer: u32) {
         outputs: [NO_BUFFER; 4],
         input_lent: false,
         lent_buffer: 0,
+        lent_source: 0,
     };
     let mut buf = [0; 128];
     let mut w = Writer::new(&mut buf);

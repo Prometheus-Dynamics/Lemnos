@@ -1120,6 +1120,7 @@ impl CameraIsp for PispFe {
             statistics_layout: LAYOUT_STATISTICS,
             statistics_bytes: STATS_BYTES as u32,
             input_lend: false,
+            lent_sources: 0,
         })
     }
 

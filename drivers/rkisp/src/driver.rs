@@ -990,6 +990,7 @@ impl CameraIsp for Rkisp {
             statistics_layout: statistics.layout,
             statistics_bytes: statistics.bytes,
             input_lend: false,
+            lent_sources: 0,
         })
     }
 

@@ -84,7 +84,15 @@ pub struct IspInfo {
     /// lent jobs only when this is true; a driver from before the field reads it as false.
     #[added]
     pub input_lend: bool,
+    /// How many upstreams lend: every device linked to this one, in board order. A lent job names
+    /// one in [`IspJob::lent_source`], below this. At most [`MAX_LENT_SOURCES`]. A driver from
+    /// before the field reads it as 0: there, a lent input comes from the one upstream, source 0.
+    #[added]
+    pub lent_sources: u8,
 }
+
+/// The most upstreams one ISP's lent input is read from.
+pub const MAX_LENT_SOURCES: usize = 4;
 
 /// One configuration layout.
 #[derive(Encode, Decode, Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -146,6 +154,11 @@ pub struct IspJob {
     /// The lent input's buffer, when [`input_lent`](Self::input_lent) is set; otherwise unused.
     #[added]
     pub lent_buffer: u32,
+    /// The upstream the lent buffer is on, below [`IspInfo::lent_sources`]: 0 is the first device
+    /// in board order linked to this one. A job from before the field reads 0, today's one
+    /// upstream. A source at or past the last ends the job with `bad-config`, and nothing is lent.
+    #[added]
+    pub lent_source: u8,
 }
 
 /// Counted since the last `start`.
@@ -165,6 +178,9 @@ pub struct Counters {
     /// no lent job has run since `start`.
     #[added]
     pub last_lent_inode: u64,
+    /// [`lent`](Self::lent), by the source each job named: the share each upstream's frames take.
+    #[added]
+    pub lent_by_source: [u64; MAX_LENT_SOURCES],
 }
 
 #[contract("camera.isp", version = 1, kind = "camera")]

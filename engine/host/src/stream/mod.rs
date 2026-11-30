@@ -418,11 +418,19 @@ impl Streams {
         ProducerEndpoint::claim(core)
     }
 
-    /// The lend view of `device`'s stream `name`: its buffers, lent to a block that reads them. The
-    /// producer keeps the stream; nothing is claimed.
-    pub(crate) fn lend_view(&self, device: u32, name: &str) -> Result<endpoint::LendView, Status> {
-        let core = self.core(device, name).ok_or(Status::NOT_FOUND)?;
-        Ok(endpoint::LendView::new(core))
+    /// The lend view of stream `name` on each of `devices`, source 0 first: their buffers, lent to a
+    /// block that reads them. The producers keep the streams; nothing is claimed. `NOT_FOUND` when
+    /// any of them has no such stream.
+    pub(crate) fn lend_view(
+        &self,
+        devices: &[u32],
+        name: &str,
+    ) -> Result<endpoint::LendView, Status> {
+        let cores = devices
+            .iter()
+            .map(|&device| self.core(device, name).ok_or(Status::NOT_FOUND))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(endpoint::LendView::new(cores))
     }
 
     /// Takes the consumer's end, for `caller`, on memory no earlier consumer has seen: the

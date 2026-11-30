@@ -455,6 +455,42 @@ fn validate(path: &str, socs: Option<&str>, live: bool, out: &mut dyn Write) -> 
             ));
         }
     }
+    // A device that reads a lend reads it from every device linked to it, at most
+    // `MAX_LEND_SOURCES` of them: more is refused here, by name, and never cut to the first few.
+    // Its streams carry jobs for each upstream, so one with fewer than 2 job slots per upstream is
+    // named as a warning.
+    for target in board.devices.iter().filter(|d| d.lend.is_some()) {
+        let linked: Vec<&str> = board
+            .devices
+            .iter()
+            .filter(|d| d.link.as_deref() == Some(target.id.as_str()))
+            .map(|d| d.id.as_str())
+            .collect();
+        let max = usize::from(lemnos_host::MAX_LEND_SOURCES);
+        if linked.len() > max {
+            return Err(format!(
+                "{path}: device {:?} reads a lend from {} devices ({}); a lend reads at most {max}",
+                target.id,
+                linked.len(),
+                linked.join(", ")
+            ));
+        }
+        if linked.len() > 1 {
+            let want = 2 * u32::try_from(linked.len()).unwrap_or(u32::MAX);
+            for (name, stream) in target.streams.iter().filter(|(_, s)| s.job_slots < want) {
+                line(
+                    out,
+                    format_args!(
+                        "warning: device {:?} reads a lend from {} devices, and its stream {name:?} \
+                         has {} job slots: give it at least {want}, 2 for each",
+                        target.id,
+                        linked.len(),
+                        stream.job_slots
+                    ),
+                )?;
+            }
+        }
+    }
     for device in &board.devices {
         for name in device
             .bus

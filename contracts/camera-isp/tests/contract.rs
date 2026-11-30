@@ -135,12 +135,19 @@ fn job() -> IspJob {
         outputs: [2, NO_BUFFER, 3, 4],
         input_lent: false,
         lent_buffer: 0,
+        lent_source: 0,
     }
 }
 
 #[test]
 fn every_type_round_trips() {
     round_trip(job());
+    round_trip(IspJob {
+        input_lent: true,
+        lent_buffer: 3,
+        lent_source: 3,
+        ..job()
+    });
     round_trip(IspInfo {
         max_outputs: MAX_OUTPUTS as u8,
         max_width: 8192,
@@ -148,7 +155,8 @@ fn every_type_round_trips() {
         config_layouts: 2,
         statistics_layout: 9,
         statistics_bytes: 16_000,
-        input_lend: false,
+        input_lend: true,
+        lent_sources: 2,
     });
     round_trip(ConfigLayout {
         layout: 4,
@@ -176,6 +184,7 @@ fn every_type_round_trips() {
         errors: u64::MAX,
         lent: 0,
         last_lent_inode: 0,
+        lent_by_source: [0; 4],
     });
     round_trip(Counters {
         jobs: 3,
@@ -183,16 +192,42 @@ fn every_type_round_trips() {
         errors: 0,
         lent: 3,
         last_lent_inode: 0x1234_5678,
+        lent_by_source: [2, 1, 0, u64::MAX],
     });
 }
 
 #[test]
 fn a_job_is_a_fixed_small_record() {
-    // The base record, then the two added fields: `input_lent` (a bool) and `lent_buffer`.
+    // The base record, then the added fields: `input_lent` (a bool), `lent_buffer` and
+    // `lent_source` (a u8).
     assert_eq!(
         max_len(&IspJob::SHAPE),
-        Some(4 + 8 + 4 + 4 + 4 + 4 * MAX_OUTPUTS + 1 + 4)
+        Some(4 + 8 + 4 + 4 + 4 + 4 * MAX_OUTPUTS + 1 + 4 + 1)
     );
+}
+
+/// A job from a consumer before `lent_source` (its record ends at `lent_buffer`) decodes with
+/// source 0: today's one upstream.
+#[test]
+fn a_job_from_before_lent_source_reads_source_0() {
+    let new = IspJob {
+        input_lent: true,
+        lent_buffer: 5,
+        lent_source: 0,
+        ..job()
+    };
+    let mut buf = [0u8; 64];
+    let mut w = Writer::new(&mut buf);
+    new.encode(&mut w).unwrap();
+    let n = w.len();
+    // The old record: the same bytes without the last field, its block length one less.
+    let mut old = buf[..n - 1].to_vec();
+    let body = u32::from_le_bytes(old[..4].try_into().unwrap()) - 1;
+    old[..4].copy_from_slice(&body.to_le_bytes());
+    let mut with_source = new;
+    with_source.lent_source = 2;
+    assert_ne!(with_source, new);
+    assert_eq!(IspJob::decode(&mut Reader::new(&old)), Ok(new));
 }
 
 #[test]
@@ -431,6 +466,7 @@ fn a_reader_from_before_the_inode_field_decodes_counters_and_a_new_one_defaults_
         errors: 0,
         lent: 4,
         last_lent_inode: 0xABCD,
+        lent_by_source: [0; 4],
     };
     let mut buffer = [0; REPLY_INLINE];
     let mut writer = Writer::new(&mut buffer);

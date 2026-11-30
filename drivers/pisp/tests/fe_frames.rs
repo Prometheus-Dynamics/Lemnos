@@ -625,6 +625,7 @@ impl App {
             outputs: [NO_BUFFER, NO_BUFFER, output0, output1],
             input_lent: false,
             lent_buffer: 0,
+            lent_source: 0,
         };
         let mut buf = [0; 128];
         let mut w = Writer::new(&mut buf);

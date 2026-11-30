@@ -322,7 +322,26 @@ impl FeState {
     }
 
     /// Makes the frame for the oldest queued job, which the sensor started at `due`.
+    ///
+    /// A paused camera (`sim.camera/1` `pause`) sends the block nothing: the start is taken and its
+    /// frame begins on the sensor, but the job stays queued and no frame is made, and the first
+    /// frame left unmade is kept, as the receiver keeps it.
     fn start_frame(&mut self, due: u64) {
+        if self.pending.is_empty() {
+            return;
+        }
+        if let Some(camera) = self.camera() {
+            let mut faults = self.chain().faults_of(Some(&camera));
+            if faults.silent {
+                faults
+                    .first_unmade
+                    .get_or_insert(self.sequence + self.counters.dropped);
+                drop(faults);
+                self.begin_synth();
+                self.sequence += 1;
+                return;
+            }
+        }
         let Some(job) = self.pending.pop_front() else {
             return;
         };

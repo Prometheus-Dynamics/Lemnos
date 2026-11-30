@@ -274,7 +274,38 @@ pub trait LendSource {
 
     /// Gives `buffer` back, lent for `identity`. Refused (`InvalidInput`) for a buffer not lent.
     fn unlend(&mut self, buffer: u32, identity: u64) -> Result<(), Self::Error>;
+
+    /// How many upstreams lend: every device whose link names the block, in board order, source 0
+    /// first. At most [`MAX_LEND_SOURCES`]. A source with no stream yet still counts.
+    fn sources(&self) -> u8 {
+        1
+    }
+
+    /// As [`lend`](Self::lend), from upstream `source`. The default is the one upstream: source 0
+    /// is [`lend`](Self::lend), and any other is refused (`InvalidInput`).
+    fn lend_from(
+        &mut self,
+        source: u8,
+        buffer: u32,
+        identity: u64,
+    ) -> Result<Lend<'static>, Self::Error> {
+        if source != 0 {
+            return Err(crate::ErrorKind::InvalidInput.into());
+        }
+        self.lend(buffer, identity)
+    }
+
+    /// As [`unlend`](Self::unlend), to upstream `source`, as [`lend_from`](Self::lend_from) took it.
+    fn unlend_from(&mut self, source: u8, buffer: u32, identity: u64) -> Result<(), Self::Error> {
+        if source != 0 {
+            return Err(crate::ErrorKind::InvalidInput.into());
+        }
+        self.unlend(buffer, identity)
+    }
 }
+
+/// The most upstreams one block's lend reads: a board linking more devices to one block is refused.
+pub const MAX_LEND_SOURCES: u8 = 4;
 
 /// What names a buffer on a host that has file descriptors.
 #[cfg(all(feature = "std", unix))]

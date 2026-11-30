@@ -195,6 +195,7 @@ fn job(identity: u64, config: u32, input: u32, output: u32) -> ([u8; 128], usize
         outputs: [output, NO_BUFFER, NO_BUFFER, NO_BUFFER],
         input_lent: false,
         lent_buffer: 0,
+        lent_source: 0,
     };
     let mut buf = [0u8; 128];
     let mut w = Writer::new(&mut buf);

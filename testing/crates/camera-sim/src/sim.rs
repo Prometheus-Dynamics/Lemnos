@@ -159,8 +159,8 @@ impl SimBuilder {
     }
 
     /// With [`SimBuilder::pisp`] and more than one synthetic camera: every front end links the one
-    /// back end. A lend reads exactly one upstream, so the host refuses the back end's bind and says
-    /// why; this is how a test sees that refusal.
+    /// back end, which lends from each, `camN-fe` as source N (camera.isp/1 `lent_source`). More
+    /// than 4 is refused at the back end's bind, as on a board.
     #[must_use]
     pub fn shared_back_end(mut self) -> Self {
         self.shared_back_end = true;

@@ -477,6 +477,7 @@ fn job(identity: u64, config_buffer: u32, output0: u32) -> IspJob {
         outputs: [output0, NO_BUFFER, NO_BUFFER, NO_BUFFER],
         input_lent: false,
         lent_buffer: 0,
+        lent_source: 0,
     }
 }
 
@@ -751,6 +752,7 @@ fn a_job_carries_its_parameters_in_and_its_statistics_and_image_out() {
             errors: 0,
             lent: 0,
             last_lent_inode: 0,
+            lent_by_source: [0; 4],
         }
     );
     // Every kernel buffer went back.
@@ -1269,6 +1271,7 @@ fn a_job_naming_a_config_buffer_still_in_flight_is_dropped_and_the_earlier_job_r
             errors: 0,
             lent: 0,
             last_lent_inode: 0,
+            lent_by_source: [0; 4],
         }
     );
     let s = streams.statistics.take_frame().unwrap();
@@ -1353,6 +1356,7 @@ fn stop_releases_every_config_buffer_and_a_restart_runs_jobs_with_rewritten_cont
             errors: 0,
             lent: 0,
             last_lent_inode: 0,
+            lent_by_source: [0; 4],
         }
     );
 }
