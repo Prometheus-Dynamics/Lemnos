@@ -15,6 +15,13 @@ lemnosd [--version] [--sim] [--board PATH] [--socket PATH] [--check]
 `--version` prints `lemnosd <version> (<commit>)` and exits. The commit is the source the binary was built
 from ([the source revision](building.md#the-source-revision)); each start writes the same line first.
 
+Each line lemnosd writes to standard error starts with the time on `CLOCK_MONOTONIC`, in the form the
+journal shows it (`[    5.123456] lemnosd: ...`), so a console, a terminal or a log file times every line,
+the first ones included. A line that goes to the journal carries no stamp, since the journal times each line
+itself: standard error is the journal when systemd's `JOURNAL_STREAM` names its device and inode. lemnosd
+decides this once, at start. A reader that matches a line's text strips the stamp first
+(`lemnos_linux_sys::stderr::unstamped`).
+
 | Flag | Environment | Default | Meaning |
 |---|---|---|---|
 | `--board PATH` | `LEMNOSD_BOARD` | `/etc/lemnos/board.toml` | The [board file](boards.md) |

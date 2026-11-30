@@ -173,6 +173,9 @@ fn main() -> ExitCode {
         let _ = writeln!(std::io::stdout(), "{VERSION_LINE}");
         return ExitCode::SUCCESS;
     }
+    // Lines are stamped with CLOCK_MONOTONIC unless standard error is the journal, which times each
+    // line itself: decided once, here, before the first line and before any helper is forked.
+    lemnos_linux_sys::stderr::stamp_unless_journal();
     lemnos_linux_sys::stderr::line(VERSION_LINE);
     // The start trace (`LEMNOSD_START_TRACE=1`): the start's steps and each device's bind and first
     // tick, stamped, for the watchdog hand-over's gap to be measured in its pieces.

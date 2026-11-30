@@ -2829,9 +2829,10 @@ impl Drop for FunctionFsGadget {
     }
 }
 
-/// A line for the daemon's log about the gadget on controller `name`.
+/// A line for the daemon's log about the gadget on controller `name`, through the daemon's one
+/// stderr writer, so it carries the monotonic stamp when the daemon's lines do.
 fn say(name: &str, text: &str) {
-    let _ = writeln!(io::stderr(), "lemnosd: gadget {name}: {text}");
+    lemnos_linux_sys::stderr::line(&format!("lemnosd: gadget {name}: {text}"));
 }
 
 /// What a gadget waits on while the store closes the files it kept for the session before.

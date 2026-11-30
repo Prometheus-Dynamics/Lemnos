@@ -210,6 +210,7 @@ fn start_lemnosd(store: &Store, stop: Option<&str>) -> io::Result<Child> {
 /// this start.
 fn relay(line: &str, last: f64, binds_before: &mut u32) {
     say(&format!("lemnosd| {line}"));
+    let line = lemnos_linux_sys::stderr::unstamped(line);
     let Some(rest) = line.strip_prefix("lemnosd: start trace: ") else {
         return;
     };
@@ -246,6 +247,7 @@ fn relay(line: &str, last: f64, binds_before: &mut u32) {
 
 /// Whether a stderr line is the trace line that ends `point`'s stage (the line lemnosd stops after).
 fn ends_stage(line: &str, point: &str) -> bool {
+    let line = lemnos_linux_sys::stderr::unstamped(line);
     let Some(rest) = line.strip_prefix("lemnosd: start trace: ") else {
         return false;
     };
