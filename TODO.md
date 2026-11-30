@@ -31,9 +31,18 @@ one thing it needs is named), **parked** (in `PARKED.md`).
       say it is a fragment to assemble after the env example, or the tool writes the whole file.
 - [ ] `validate --root` (next): the validate step gains a root option.
 - [ ] `LOG-LEVEL` (next).
-- [ ] `SIM-PISP-INSTANCE` (in progress): PiSP blocks per instance, and two cameras sharing one back
-  end, which needs a lend from more than one upstream (the host resolves exactly one today).
-- [ ] `SIM-CAMERA-CONTRACT` (next, after `SIM-PISP-INSTANCE`).
+- [ ] `SIM-CAMERA-CONTRACT` (in progress): `sim.camera/1` puts the camera simulation's switches on
+  the socket. The switches are per camera. The law table goes in `docs/testing.md`.
+- [ ] `SHARED-BE` (next, after `SIM-CAMERA-CONTRACT`): two cameras' jobs through one PiSP back end.
+  The lend takes more than one source, and `IspJob` gains `lent_source` (added). validate refuses
+  more than 4 devices linking one back end. A sim test pauses cam1 and cam0 holds its full rate.
+- [ ] `JOB-BELL` (next, after `SHARED-BE`; part 2 of `GADGET-WAIT-NOT-POLL`): a new wire part with a
+  feature bit, and a new open frame. JobPoster rings the host doorbell. It is tested old consumer
+  with new host and new consumer with old host, and lands on its own.
+- [ ] `TRIAL-ATTEMPTS` (next, after `JOB-BELL`; from Gaia's F15): the slot record is a generated
+  `[[record]]` (layout v3), so these are the generator's: a trial-attempts counter, 0 to 3, and a
+  first flash that writes no trial pending (the image comes up confirmed). Check first whether the
+  generator does both already. If it does, name where and the test, and close the row.
 
 ## Flakes and their confirmation
 
