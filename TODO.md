@@ -1,6 +1,6 @@
 # What is still open
 
-This is what is not done on `next`, as of tip 214c0ca7 (2026-11-23). It is read from the tree, the
+This is what is not done on `next`, as of tip afdfc0af (2026-11-30). It is read from the tree, the
 lander logs and the board-run records. An entry leaves this file when its work is merged and shown.
 Items dropped on purpose are not listed here, except those under **Dropped** below, which say why. Items parked for later are in
 [`PARKED.md`](PARKED.md). The IDs in backticks are the planning IDs.
@@ -12,10 +12,7 @@ one thing it needs is named), **parked** (in `PARKED.md`).
 
 - [ ] `SYSTEM-STATS` (next): the scope is not written down; name it when it is picked up.
 - [ ] `NO-BLOCKING-CALLS` (a) (next): the scope is not written down; name it when it is picked up.
-- [ ] `BRIDGE-LINKS-PUMP` (next): the bridge's links thread (`service/orion/src/links.rs`) does not pump
-      its Orion session while it waits at start, so Orion warned the session was quiet 6001 ms past its
-      6000 ms idle time on `e199fcb9`. Pump while waiting, or open the session only when ready.
-- [ ] `GADGET-WAIT-NOT-POLL` (next): usb-gadget waits on the function's descriptor, not its 20 ms ep0
+- [ ] `GADGET-WAIT-NOT-POLL` (in progress): usb-gadget waits on the function's descriptor, not its 20 ms ep0
       poll and 1 ms idle data-stream poll. Then say what a camera stream costs in wakes per second.
 - [ ] `LANE-ONE-WAKE` (next): one lane-thread wake per call (`engine/host/src/lane.rs`). Land it apart
       from the other rows and report the per-call cost before and after. Also find the caller of the
@@ -32,16 +29,7 @@ one thing it needs is named), **parked** (in `PARKED.md`).
 - [ ] `SAMPLE-RETRY` (next): the scope is not written down; name it when it is picked up.
 - [ ] `BRIDGE-ENV-DOC` (next): `lemnos-ctl --bridge-env` writes only LINKS, FILES and STREAMS. The docs
       say it is a fragment to assemble after the env example, or the tool writes the whole file.
-- [ ] `PROXY-PASSES-FDS` (next): `service/orion/tests/support/proxy.rs` copies bytes and drops passed
-      fds, so topics never arrive through it. Make it pass fds, then add the integration test.
-- [ ] `PUSHES-NOT-STALE` (rest) (next, after `PROXY-PASSES-FDS`): `e15c1947` landed the not-ready read.
-      Still open: the bridge publishes its starting state for every device as soon as the topic is
-      declared, and the test that cuts the files session with a subscriber held open.
-- [ ] `PSTORE-READ` (next, low): `slots info` crash_log cannot read `/sys/fs/pstore` (EACCES).
 - [ ] `validate --root` (next): the validate step gains a root option.
-- [ ] `STAGE-END-LINE` (next): one flake in the gadget check stage stanza.
-- [ ] `BOOT-HISTORY` (next): the fell-back reason, the utc-unknown flag, and the JSON form of `boots()`.
-      No topic.
 - [ ] `LOG-LEVEL` (next).
 - [ ] `SIM-SYNTH-SENSOR` (next, after `LOG-LEVEL`).
 - [ ] `SIM-CAMERA-CONTRACT` (next, after `SIM-SYNTH-SENSOR`).
