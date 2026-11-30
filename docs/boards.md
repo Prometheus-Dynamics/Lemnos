@@ -523,6 +523,11 @@ kernel enforces. Without the module the same names go through the stock interfac
 its USB controllers. A name the map does not have is refused by name, with what the SoC has. A board
 that names one of these and a `soc` needs that map; the other forms are checked at bind.
 
+The board's `[[hardware]]` is checked against the same map: an entry whose `controller` the map
+does not have is refused by name. A device's `i2c-N`, `spidevB.C` or `udc:` name must be the `name`
+of a `[[hardware]]` entry, since the device tree wires only what `[[hardware]]` lists; a device
+left on a bus no entry declares (after a rename, say) is refused, with the names the board has.
+
 A block's own resources (`dma:`, `regs:`, `irq:`, `clocks:`, `resets:`) exist only with the module:
 there is no other source of them, and nothing stands in. Each is refused with `NOT_SUPPORTED`
 without the module and `NO_DEVICE` when the module has no block of that name bound. Register

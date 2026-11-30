@@ -410,10 +410,16 @@ fn validate(path: &str, socs: Option<&str>, live: bool, out: &mut dyn Write) -> 
     {
         return Err(format!("{path}: {refusal}"));
     }
-    if board.board.soc.is_some() && lemnos_devtree::resources::any_checkable(&board) {
+    // The board's `[[hardware]]` is checked against the same map: each entry's controller is one the
+    // SoC has, and each bus a device names (`i2c-N`, `spidevB.C`, `udc:`) is one an entry declares by
+    // its name, so a renamed or mistyped entry is refused here, not when the device tree is made.
+    if board.board.soc.is_some()
+        && (lemnos_devtree::resources::any_checkable(&board) || !board.hardware.is_empty())
+    {
         let map = load_map(&board, socs).map_err(|e| format!("{path}: {e}"))?;
         if let Some(refusal) = lemnos_devtree::resources::refusals(&board, &map)
             .into_iter()
+            .chain(lemnos_devtree::resources::hardware_refusals(&board, &map))
             .next()
         {
             return Err(format!("{path}: {refusal}"));
