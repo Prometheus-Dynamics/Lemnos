@@ -558,3 +558,37 @@ fn a_failed_synthetic_sensor_refuses_with_io_until_cleared_and_its_frames_go_on(
     assert_eq!(f.id, 1);
     consumer.release(f).unwrap();
 }
+
+/// With `vary_bytes`, frame `n` carries `height - (n mod 4)` lines: a reader that takes the
+/// buffer's size, not the frame's bytes, is caught. Without it, every frame is the whole buffer.
+#[test]
+fn with_vary_bytes_each_frames_bytes_follow_its_sequence() {
+    let size = W * H * 10 / 8;
+    let stride = W * 10 / 8;
+    for vary in [false, true] {
+        let mut builder = Sim::builder()
+            .pace(Pace::Lockstep)
+            .memory(Memory::Memfd)
+            .synth(SynthSensor::default());
+        if vary {
+            builder = builder.vary_bytes();
+        }
+        let sim = builder.start().unwrap();
+        let mut consumer = started(&sim, 0);
+        for n in 0..8u64 {
+            let f = next(&mut consumer);
+            assert_eq!(f.id, n);
+            let lines = if vary {
+                (n % lemnos_camera_sim::VARY_LINES) as usize
+            } else {
+                0
+            };
+            assert_eq!(
+                consumer.bytes(&f).len(),
+                size - lines * stride,
+                "vary {vary} frame {n}"
+            );
+            consumer.release(f).unwrap();
+        }
+    }
+}

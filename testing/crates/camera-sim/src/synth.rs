@@ -44,6 +44,7 @@
 //! change the picture; a flip changes the colour order the driver answers.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::Arc;
 
 use lemnos_contract_camera_receiver::{BayerOrder, CameraReceiver, FrameStarts, LinkConfig};
 use lemnos_contract_camera_sensor::{
@@ -51,7 +52,9 @@ use lemnos_contract_camera_sensor::{
     Controls, EmbeddedData, FrameValues, GainLaw, GainRange, HeldPost, HeldPosts, InForce, Landing,
     Mode, Rect, SensorInfo, fps_milli_of, landing_of, launch_frame, write_frame,
 };
-use lemnos_core::{Config, ConfigError, Dev, Health, Key, Kind, Lifecycle, Result, Status, driver};
+use lemnos_core::{
+    Config, ConfigError, Dev, Health, Key, Kind, Lifecycle, RefusalKind, Result, Status, driver,
+};
 
 use crate::chain::{Home, SensorFault};
 
@@ -186,6 +189,13 @@ impl SynthMode {
     }
 }
 
+/// A device setting's value, as [`SynthSensor::settings`] gives it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SettingValue {
+    Str(String),
+    List(Vec<String>),
+}
+
 /// What the frames show.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum SynthScene {
@@ -295,6 +305,129 @@ impl SynthSensor {
     pub fn scene(mut self, scene: SynthScene) -> Self {
         self.scene = scene;
         self
+    }
+
+    /// The sensor as a device's settings: `scene` (`pattern` or `flat:<light in thousandths>`),
+    /// `delays` (exposure, gain, frame length), `sensitivity` (red, green, blue in thousandths) and
+    /// `modes` (`<w>x<h>@<fps in thousandths>`, with `/<line time in ps>` when it is not 9.1 µs).
+    /// [`SynthSensor::from_settings`] reads them back.
+    #[must_use]
+    pub fn settings(&self) -> Vec<(&'static str, SettingValue)> {
+        let scene = match self.scene {
+            SynthScene::Pattern => "pattern".to_string(),
+            SynthScene::Flat(light) => format!("flat:{}", (light * 1000.0).round() as i64),
+        };
+        let list = |v: Vec<String>| SettingValue::List(v);
+        vec![
+            ("scene", SettingValue::Str(scene)),
+            (
+                "delays",
+                list(self.delays.iter().map(u8::to_string).collect()),
+            ),
+            (
+                "sensitivity",
+                list(
+                    self.sensitivity
+                        .iter()
+                        .map(|s| ((s * 1000.0).round() as i64).to_string())
+                        .collect(),
+                ),
+            ),
+            (
+                "modes",
+                list(
+                    self.modes
+                        .iter()
+                        .map(|m| {
+                            let base = format!("{}x{}@{}", m.width, m.height, m.max_fps_milli);
+                            if m.line_time_ps == LINE_TIME_PS {
+                                base
+                            } else {
+                                format!("{base}/{}", m.line_time_ps)
+                            }
+                        })
+                        .collect(),
+                ),
+            ),
+        ]
+    }
+
+    /// The sensor a device's settings describe ([`SynthSensor::settings`]): the default for each
+    /// one not given.
+    ///
+    /// # Errors
+    /// A setting that does not read as its form says, with the reason.
+    pub fn from_settings(cfg: &Config<'_>) -> std::result::Result<Self, String> {
+        let mut sensor = Self::default();
+        if let Some(scene) = cfg.str("scene") {
+            sensor.scene =
+                match scene.split_once(':') {
+                    None if scene == "pattern" => SynthScene::Pattern,
+                    Some(("flat", milli)) => SynthScene::Flat(
+                        f64::from(milli.parse::<u32>().map_err(|_| {
+                            format!("scene {scene:?}: the light is in thousandths")
+                        })?) / 1000.0,
+                    ),
+                    _ => {
+                        return Err(format!(
+                            "scene {scene:?}: pattern or flat:<light in thousandths>"
+                        ));
+                    }
+                };
+        }
+        let numbers = |key: &str| -> std::result::Result<Option<Vec<u32>>, String> {
+            let Some(list) = cfg.list(key) else {
+                return Ok(None);
+            };
+            list.iter()
+                .map(|v| {
+                    v.parse::<u32>()
+                        .map_err(|_| format!("{key}: {v:?} is not a number"))
+                })
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map(Some)
+        };
+        if let Some(delays) = numbers("delays")? {
+            let delays: [u32; 3] = delays
+                .try_into()
+                .map_err(|_| "delays: three of them (exposure, gain, frame length)".to_string())?;
+            let delays = delays.map(|d| u8::try_from(d).unwrap_or(u8::MAX));
+            sensor = sensor.delays(delays)?;
+        }
+        if let Some(rgb) = numbers("sensitivity")? {
+            let rgb: [u32; 3] = rgb
+                .try_into()
+                .map_err(|_| "sensitivity: three of them (red, green, blue)".to_string())?;
+            sensor = sensor.sensitivity(rgb.map(|v| f64::from(v) / 1000.0));
+        }
+        if let Some(list) = cfg.list("modes") {
+            let modes = list
+                .iter()
+                .map(|text| {
+                    let bad = || format!("modes: {text:?} is not <w>x<h>@<fps milli>[/<line ps>]");
+                    let (size, rest) = text.split_once('@').ok_or_else(bad)?;
+                    let (w, h) = size.split_once('x').ok_or_else(bad)?;
+                    let (fps, line) = match rest.split_once('/') {
+                        Some((fps, line)) => (fps, Some(line)),
+                        None => (rest, None),
+                    };
+                    let n = |v: &str| v.parse::<u32>().map_err(|_| bad());
+                    let mut mode = SynthMode::new(n(w)?, n(h)?, n(fps)?);
+                    if let Some(line) = line {
+                        mode.line_time_ps = n(line)?;
+                    }
+                    Ok(mode)
+                })
+                .collect::<std::result::Result<Vec<_>, String>>()?;
+            sensor = sensor.modes(modes)?;
+        }
+        Ok(sensor)
+    }
+
+    /// The sensitivity of red, green and blue.
+    #[must_use]
+    pub fn sensitivity_rgb(&self) -> [f64; 3] {
+        self.sensitivity
     }
 
     #[must_use]
@@ -412,6 +545,10 @@ pub struct SynthState {
     /// The camera's own next sensor start on its chain's clock (on demand): each camera keeps its
     /// own, so two cameras on one chain each run at their own period.
     schedule: Option<u64>,
+    /// Lock-step: the starts granted and not yet made, oldest first, and how many were granted
+    /// since the receiver last started (the next grant's frame is that count).
+    grants: VecDeque<u64>,
+    granted: u64,
 }
 
 impl SynthState {
@@ -428,7 +565,39 @@ impl SynthState {
             kept: BTreeMap::new(),
             test_pattern: 0,
             schedule: None,
+            grants: VecDeque::new(),
+            granted: 0,
         }
+    }
+
+    /// Grants one frame (lock-step): the camera's next start on its own schedule is queued for its
+    /// receiver. Returns the start and the frame the grant is for.
+    pub fn grant(&mut self, now: u64) -> (u64, u64) {
+        let at = self.take_start(now, self.period_ns());
+        self.grants.push_back(at);
+        self.granted += 1;
+        (at, self.granted - 1)
+    }
+
+    /// Whether a grant is queued and not yet made.
+    #[must_use]
+    pub fn grant_waiting(&self) -> bool {
+        !self.grants.is_empty()
+    }
+
+    /// The oldest granted start not yet made, taken off the queue.
+    pub fn take_grant(&mut self) -> Option<u64> {
+        self.grants.pop_front()
+    }
+
+    /// Puts a taken start back (no buffer was free for it).
+    pub fn untake_grant(&mut self, at: u64) {
+        self.grants.push_front(at);
+    }
+
+    /// The receiver starts: grants are counted from 0 again. Grants made before it are kept.
+    pub fn restart_grants(&mut self) {
+        self.granted = self.grants.len() as u64;
     }
 
     /// The camera's next start, `period` after `now` if it has none yet.
@@ -546,7 +715,13 @@ impl SynthState {
 
 // ---------------------------------------------------------------- the driver
 
-const KEYS: &[Key] = &[Key::required("camera", Kind::Str)];
+const KEYS: &[Key] = &[
+    Key::required("camera", Kind::Str),
+    Key::optional("scene", Kind::Str),
+    Key::optional("delays", Kind::List),
+    Key::optional("sensitivity", Kind::List),
+    Key::optional("modes", Kind::List),
+];
 
 /// Which way the receiver's count was read.
 #[derive(Clone, Copy)]
@@ -573,6 +748,8 @@ pub struct SynthDriver {
     receiver: Option<Dev<dyn CameraReceiver>>,
     home: Home,
     camera: String,
+    /// `<camera>-sensor`, as the call log names this driver.
+    part: Arc<str>,
     /// The selected mode's codes as the driver holds them, and the last request's clamp bits.
     current: Option<(u16, Codes, u8)>,
     streaming: bool,
@@ -594,17 +771,32 @@ impl Lifecycle for SynthDriver {
             .str("camera")
             .ok_or(Status::INVALID_ARGUMENT)?
             .to_string();
-        // A camera the instance does not have is a board that names the wrong one.
-        home.chain()
+        // A camera the chain does not have yet is made from the device's settings, so a board file
+        // alone describes one (the off-board daemon's way); an instance's builder made its own
+        // from the same settings already.
+        let chain = home.chain();
+        if chain
             .with_synth(&camera, |state| {
                 state.selected = None;
                 state.streaming = false;
             })
-            .ok_or(Status::NOT_FOUND)?;
+            .is_none()
+        {
+            let sensor = SynthSensor::from_settings(cfg).map_err(|why| {
+                cfg.refuse(
+                    Status::INVALID_ARGUMENT,
+                    RefusalKind::Failed,
+                    format_args!("{camera}: {why}"),
+                )
+            })?;
+            chain.add_synth(&camera, SynthState::new(sensor));
+        }
+        let part: Arc<str> = Arc::from(format!("{camera}-sensor"));
         Ok(Self {
             receiver: needs.receiver,
             home,
             camera,
+            part,
             current: None,
             streaming: false,
             flips: (false, false),
@@ -614,7 +806,7 @@ impl Lifecycle for SynthDriver {
         })
     }
     fn health(&self) -> Health {
-        let mut faults = self.home.chain().faults();
+        let mut faults = self.home.chain().faults_of(Some(&self.camera));
         match faults.sensor {
             Some(SensorFault::Failed(why)) => Health::Failed(why),
             Some(SensorFault::Gone(why)) => {
@@ -644,13 +836,17 @@ impl Drop for SynthDriver {
 }
 
 impl SynthDriver {
+    fn log_call(&self, method: &'static str) {
+        self.home.chain().log_call(&self.part, method);
+    }
+
     fn state<R>(&self, f: impl FnOnce(&mut SynthState) -> R) -> Option<R> {
         self.home.chain().with_synth(&self.camera, f)
     }
 
     /// `IO` while the sensor's fault says it fails.
     fn check_fault(&self) -> Result<()> {
-        match self.home.chain().faults().sensor {
+        match self.home.chain().faults_of(Some(&self.camera)).sensor {
             Some(SensorFault::Failed(_)) => Err(Status::IO),
             _ => Ok(()),
         }
@@ -807,6 +1003,7 @@ impl SynthDriver {
 
 impl CameraSensor for SynthDriver {
     fn info(&mut self) -> Result<SensorInfo> {
+        self.log_call("info");
         let modes = self
             .state(|s| s.sensor.modes.clone())
             .ok_or(Status::NO_DEVICE)?;
@@ -820,6 +1017,7 @@ impl CameraSensor for SynthDriver {
     }
 
     fn mode(&mut self, index: u16) -> Result<Mode> {
+        self.log_call("mode");
         self.state(|s| {
             s.sensor
                 .modes
@@ -831,6 +1029,7 @@ impl CameraSensor for SynthDriver {
     }
 
     fn select_mode(&mut self, index: u16) -> Result<()> {
+        self.log_call("select_mode");
         if self.streaming {
             return Err(Status::BUSY);
         }
@@ -844,10 +1043,12 @@ impl CameraSensor for SynthDriver {
     }
 
     fn selected(&mut self) -> Result<Option<u16>> {
+        self.log_call("selected");
         Ok(self.current.map(|(index, _, _)| index))
     }
 
     fn start(&mut self) -> Result<()> {
+        self.log_call("start");
         if self.current.is_none() {
             return Err(Status::FAILED_PRECONDITION);
         }
@@ -868,6 +1069,7 @@ impl CameraSensor for SynthDriver {
     }
 
     fn stop(&mut self) -> Result<()> {
+        self.log_call("stop");
         self.held.clear();
         self.streaming = false;
         self.state(|s| s.streaming = false);
@@ -875,6 +1077,7 @@ impl CameraSensor for SynthDriver {
     }
 
     fn set_controls(&mut self, controls: Controls) -> Result<()> {
+        self.log_call("set_controls");
         let (mode, _, index, codes) = self.selected_mode()?;
         self.check_fault()?;
         let (merged, clamped) = Self::merged(codes, &controls, &mode)?;
@@ -886,16 +1089,19 @@ impl CameraSensor for SynthDriver {
     }
 
     fn post_values(&mut self, values: FrameValues) -> Result<()> {
+        self.log_call("post_values");
         self.selected_mode()?;
         self.streaming_or_refused()?;
         self.post(values, false).map(|_| ())
     }
 
     fn applied(&mut self) -> Result<Option<FrameValues>> {
+        self.log_call("applied");
         Ok(self.applied)
     }
 
     fn set_flips(&mut self, horizontal: bool, vertical: bool) -> Result<BayerOrder> {
+        self.log_call("set_flips");
         self.check_fault()?;
         self.flips = (horizontal, vertical);
         Ok(match (horizontal, vertical) {
@@ -907,6 +1113,7 @@ impl CameraSensor for SynthDriver {
     }
 
     fn set_test_pattern(&mut self, code: u16) -> Result<()> {
+        self.log_call("set_test_pattern");
         if code > TEST_PATTERNS {
             return Err(Status::INVALID_ARGUMENT);
         }
@@ -916,11 +1123,13 @@ impl CameraSensor for SynthDriver {
     }
 
     fn identity(&mut self, _into: &mut [u8]) -> Result<usize> {
+        self.log_call("identity");
         // No kernel names a synthetic sensor.
         Err(Status::NOT_SUPPORTED)
     }
 
     fn post_values_at(&mut self, values: FrameValues) -> Result<Landing> {
+        self.log_call("post_values_at");
         self.selected_mode()?;
         self.streaming_or_refused()?;
         let outcome = self.post(values, true)?;
@@ -928,6 +1137,7 @@ impl CameraSensor for SynthDriver {
     }
 
     fn applied_landing(&mut self) -> Result<Option<AppliedLanding>> {
+        self.log_call("applied_landing");
         match self.last {
             None => Ok(None),
             Some((values, Outcome::Known(landing))) => Ok(Some(AppliedLanding { values, landing })),
@@ -937,6 +1147,7 @@ impl CameraSensor for SynthDriver {
     }
 
     fn in_force(&mut self) -> Result<InForce> {
+        self.log_call("in_force");
         Ok(match self.current {
             Some((_, codes, clamped)) => InForce {
                 exposure_lines: Some(codes.exposure >> EXPOSURE_FRACTION_BITS),
@@ -949,6 +1160,7 @@ impl CameraSensor for SynthDriver {
     }
 
     fn set_exposure(&mut self, lines: u32) -> Result<Landing> {
+        self.log_call("set_exposure");
         let lines = lines.min(u32::MAX >> EXPOSURE_FRACTION_BITS);
         self.post_values_at(Self::one(Controls {
             exposure: Some(lines << EXPOSURE_FRACTION_BITS),
@@ -957,6 +1169,7 @@ impl CameraSensor for SynthDriver {
     }
 
     fn set_analogue_gain(&mut self, code: u32) -> Result<Landing> {
+        self.log_call("set_analogue_gain");
         self.post_values_at(Self::one(Controls {
             analogue_gain: Some(code),
             ..Controls::default()
@@ -964,6 +1177,7 @@ impl CameraSensor for SynthDriver {
     }
 
     fn set_frame_length(&mut self, lines: u32) -> Result<Landing> {
+        self.log_call("set_frame_length");
         self.post_values_at(Self::one(Controls {
             frame_length: Some(lines),
             ..Controls::default()
@@ -971,6 +1185,7 @@ impl CameraSensor for SynthDriver {
     }
 
     fn post_values_for(&mut self, frame: u64, values: FrameValues) -> Result<Landing> {
+        self.log_call("post_values_for");
         let (mode, delays, _, codes) = self.selected_mode()?;
         self.check_fault()?;
         self.streaming_or_refused()?;

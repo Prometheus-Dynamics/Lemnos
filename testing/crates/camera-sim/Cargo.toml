@@ -24,6 +24,7 @@ lemnosd = { path = "../../../service/lemnosd" }
 toml = { workspace = true }
 lemnos-contract-camera-isp = { path = "../../../contracts/camera-isp" }
 lemnos-contract-camera-receiver = { path = "../../../contracts/camera-receiver" }
+lemnos-contract-sim-camera = { path = "../../../contracts/sim-camera" }
 lemnos-driver-ov9782 = { path = "../../../drivers/ov9782" }
 lemnos-driver-raw-bus = { path = "../../../drivers/raw-bus" }
 lemnos-driver-gpio-power-switch = { path = "../../../drivers/gpio-power-switch" }

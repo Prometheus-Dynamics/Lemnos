@@ -31,6 +31,7 @@
 //! receiver started, and frame `k` is stamped at `start + (k + 1) x period`, never 0.
 
 pub mod chain;
+pub mod control;
 pub mod pisp;
 pub mod profile;
 pub mod scene;
@@ -493,7 +494,14 @@ const RKEYS: &[Key] = &[
     Key::optional("embedded_bytes", Kind::Int),
     // The synthetic camera this receiver is fed by (see [`synth`]); absent, the register sensor.
     Key::optional("camera", Kind::Str),
+    // Each frame's bytes depend on its sequence: frame n carries its height less n mod 4 lines
+    // ([`VARY_LINES`]), so a reader that takes the buffer's size, not the frame's bytes, is caught.
+    Key::optional("vary_bytes", Kind::Bool),
 ];
+
+/// With `vary_bytes`, frame `n` carries `height - (n mod VARY_LINES)` lines: its bytes are that many
+/// times the stride, and less than the buffer for three frames in four.
+pub const VARY_LINES: u64 = 4;
 
 /// What a frame shows, when the receiver makes it.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -534,6 +542,13 @@ pub struct SimReceiver {
     scratch: Vec<u8>,
     /// The synthetic camera feeding this receiver, by the board's `camera` setting.
     camera: Option<String>,
+    /// `<camera>-receiver`, as the call log names this driver; a receiver of no synthetic camera
+    /// logs nothing.
+    part: Option<std::sync::Arc<str>>,
+    /// The block a synthetic camera's receiver shares with its front end (its `device`).
+    device: Option<String>,
+    /// Each frame's bytes vary by its sequence ([`VARY_LINES`]).
+    vary_bytes: bool,
     /// One row of a synthetic frame: its codes, and packed. Made once per layout.
     row: Vec<u16>,
     packed: Vec<u8>,
@@ -561,12 +576,17 @@ impl Lifecycle for SimReceiver {
             real_next: None,
             scratch: Vec::new(),
             camera: cfg.str("camera").map(str::to_string),
+            device: cfg.str("camera").and(cfg.str("device")).map(str::to_string),
+            vary_bytes: cfg.bool("vary_bytes").unwrap_or(false),
+            part: cfg
+                .str("camera")
+                .map(|camera| std::sync::Arc::from(format!("{camera}-receiver"))),
             row: Vec::new(),
             packed: Vec::new(),
         })
     }
     fn health(&self) -> Health {
-        let mut faults = self.home.chain().faults();
+        let mut faults = self.home.chain().faults_of(self.camera.as_deref());
         match faults.gone {
             Some(why) => {
                 faults.gone_reports += 1;
@@ -581,6 +601,17 @@ impl Lifecycle for SimReceiver {
 }
 
 impl SimReceiver {
+    /// The receiver's own block: a synthetic camera's device, else the chain's one block.
+    fn block(&self) -> Option<&str> {
+        self.device.as_deref()
+    }
+
+    fn log_call(&self, method: &'static str) {
+        if let Some(part) = &self.part {
+            self.home.chain().log_call(part, method);
+        }
+    }
+
     /// How this receiver makes its frames now: the process's own chain follows the sensor's steps
     /// when a test puts them on it, and otherwise its pace.
     fn pace(&self) -> Pace {
@@ -599,7 +630,7 @@ impl SimReceiver {
         let home = self.home.clone();
         let chain = home.chain();
         {
-            let mut faults = chain.faults();
+            let mut faults = chain.faults_of(self.camera.as_deref());
             if faults.consumer {
                 faults.consumer = false;
                 drop(faults);
@@ -631,6 +662,19 @@ impl SimReceiver {
                     };
                     self.start_frame(chain, at, false, shows);
                     chain.finish_step();
+                }
+            }
+            Pace::Lockstep if self.camera.is_some() => {
+                // A synthetic camera's grants are its own (`SynthState::grant`), made in order.
+                let camera = self.camera.clone().unwrap_or_default();
+                while let Some(at) = chain
+                    .with_synth(&camera, synth::SynthState::take_grant)
+                    .flatten()
+                {
+                    if !self.start_frame(chain, at, true, Shows::Synth) {
+                        chain.with_synth(&camera, |s| s.untake_grant(at));
+                        break;
+                    }
                 }
             }
             Pace::Lockstep => {
@@ -698,7 +742,7 @@ impl SimReceiver {
     /// (streaming only while its sensor has no fault), or the register sensor.
     fn feed(&self, chain: &Chain) -> (bool, u64, u64) {
         if let Some(camera) = &self.camera {
-            let failed = chain.faults().sensor.is_some();
+            let failed = chain.faults_of(Some(camera)).sensor.is_some();
             return chain
                 .with_synth(camera, |s| {
                     (s.streaming && !failed, s.started_at, s.period_ns())
@@ -778,7 +822,7 @@ impl SimReceiver {
             shows
         };
         {
-            let mut faults = chain.faults();
+            let mut faults = chain.faults_of(self.camera.as_deref());
             if faults.silent {
                 faults.first_unmade.get_or_insert(id);
                 drop(faults);
@@ -868,9 +912,16 @@ impl SimReceiver {
             Some(frames) => frames,
             None => return true,
         };
+        let bytes = match (self.vary_bytes, self.layout) {
+            (true, Some(layout)) => {
+                let short = u32::try_from(id % VARY_LINES).unwrap_or(0) * layout.stride;
+                size.saturating_sub(short).max(layout.stride)
+            }
+            _ => size,
+        };
         let frame = StreamFrame {
             buffer,
-            bytes: size,
+            bytes,
             sequence: id,
             identity: 0,
             timestamp_ns: at_ns.max(1),
@@ -974,6 +1025,7 @@ fn lock_frame(chain: &Chain, id: u64, at_ns: u64) -> Meta {
 
 impl CameraReceiver for SimReceiver {
     fn limits(&mut self) -> Result<Limits> {
+        self.log_call("limits");
         Ok(Limits {
             max_lanes: 2,
             max_link_rate_mbps: 1500,
@@ -982,6 +1034,7 @@ impl CameraReceiver for SimReceiver {
         })
     }
     fn configure(&mut self, link: LinkConfig, packing: Packing) -> Result<FrameLayout> {
+        self.log_call("configure");
         if self.running {
             return Err(Status::BUSY);
         }
@@ -1004,9 +1057,11 @@ impl CameraReceiver for SimReceiver {
         Ok(layout)
     }
     fn link(&mut self) -> Result<Option<LinkConfig>> {
+        self.log_call("link");
         Ok(self.configured)
     }
     fn frame_stream(&mut self, into: &mut [u8]) -> Result<usize> {
+        self.log_call("frame_stream");
         let name = b"frames";
         debug_assert!(name.len() <= MAX_STREAM_NAME);
         into.get_mut(..name.len())
@@ -1015,6 +1070,7 @@ impl CameraReceiver for SimReceiver {
         Ok(name.len())
     }
     fn start(&mut self) -> Result<()> {
+        self.log_call("start");
         self.configured.ok_or(Status::INVALID_ARGUMENT)?;
         if self.running {
             return Err(Status::BUSY);
@@ -1022,19 +1078,22 @@ impl CameraReceiver for SimReceiver {
         let chain = self.home.chain();
         {
             // A refused start: the next N starts fail with `IO`, and the host tries again.
-            let mut faults = chain.faults();
+            let mut faults = chain.faults_of(self.camera.as_deref());
             if faults.refusals > 0 {
                 faults.refusals -= 1;
                 return Err(Status::IO);
             }
         }
         // The module's rule (see `EXCLUSIVE`): no raw stream while the front end streams.
-        chain.take(RAW)?;
+        chain.take_on(self.block(), RAW)?;
         self.counters = Counters::default();
         self.emitted = 0;
         match &self.camera {
             Some(camera) => {
-                chain.with_synth(camera, synth::SynthState::reset_schedule);
+                chain.with_synth(camera, |s| {
+                    s.reset_schedule();
+                    s.restart_grants();
+                });
             }
             None => chain.clock.reset_schedule(),
         }
@@ -1044,28 +1103,35 @@ impl CameraReceiver for SimReceiver {
         Ok(())
     }
     fn stop(&mut self) -> Result<()> {
+        self.log_call("stop");
         self.halt();
-        self.home.chain().release(RAW);
+        self.home.chain().release_on(self.block(), RAW);
         Ok(())
     }
     fn counters(&mut self) -> Result<Counters> {
+        self.log_call("counters");
         Ok(self.counters)
     }
     fn feeds(&mut self, _into: &mut [u8]) -> Result<usize> {
+        self.log_call("feeds");
         Ok(0)
     }
     fn embedded_stream(&mut self, _into: &mut [u8]) -> Result<usize> {
+        self.log_call("embedded_stream");
         let _ = &self.embedded;
         Ok(0)
     }
     /// As `drivers/rp1-csi2/src/lib.rs:679`: the module knows the block, not which sensor feeds it.
     fn source(&mut self, _into: &mut [u8]) -> Result<usize> {
+        self.log_call("source");
         Err(Status::NOT_SUPPORTED)
     }
     fn layout(&mut self) -> Result<Option<FrameLayout>> {
+        self.log_call("layout");
         Ok(self.layout)
     }
     fn frame_starts(&mut self) -> Result<Option<FrameStarts>> {
+        self.log_call("frame_starts");
         // None only while nothing streams (the module's rule): a started receiver counts from 0.
         if !self.running {
             return Ok(None);
@@ -1076,9 +1142,11 @@ impl CameraReceiver for SimReceiver {
         }))
     }
     fn inputs(&mut self, _into: &mut [u8]) -> Result<usize> {
+        self.log_call("inputs");
         Err(Status::NOT_SUPPORTED)
     }
     fn input(&mut self) -> Result<u32> {
+        self.log_call("input");
         Err(Status::NOT_SUPPORTED)
     }
 }
@@ -1096,6 +1164,7 @@ pub fn drivers() -> Vec<DriverEntry> {
         entry::<lemnos_driver_pisp::PispFe>(),
         entry::<lemnos_driver_pisp::PispBe>(),
         entry::<synth::SynthDriver>(),
+        entry::<control::SimControl>(),
     ]
 }
 
@@ -1109,6 +1178,7 @@ pub fn instance_drivers() -> Vec<DriverEntry> {
         entry::<lemnos_driver_gpio_power_switch::GpioPowerSwitch>(),
         entry::<SimReceiver>(),
         entry::<synth::SynthDriver>(),
+        entry::<control::SimControl>(),
     ]
 }
 
@@ -1148,6 +1218,12 @@ impl SimBuffers {
         let heaps = lemnosd::DmaHeaps::at("/dev/dma_heap");
         let usable = lemnosd::BufferSource::allocate(&heaps, "system", 4096, 1).is_ok();
         usable.then_some(Self { heaps: Some(heaps) })
+    }
+
+    /// Whether the buffers are dma-bufs.
+    #[must_use]
+    pub const fn dma_buf(&self) -> bool {
+        self.heaps.is_some()
     }
 
     /// What the buffers are.

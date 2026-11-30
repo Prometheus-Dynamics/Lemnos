@@ -70,7 +70,8 @@ pub enum SensorFault {
     Gone(&'static str),
 }
 
-/// What the switches say, per chain.
+/// What the switches say, per camera: a synthetic camera's by its name, the register sensor's by
+/// none ([`Chain::faults_of`]). A switch on one camera never touches another's.
 #[derive(Default)]
 pub struct Faults {
     pub sensor: Option<SensorFault>,
@@ -78,6 +79,8 @@ pub struct Faults {
     pub refusals: u32,
     /// The receiver makes no frames and raises no fault. The first frame it did not make is kept.
     pub silent: bool,
+    /// The first frame the receiver left unmade since it last went silent. Going silent again
+    /// forgets it; nothing else does (not the receiver going on, stopping or starting).
     pub first_unmade: Option<u64>,
     /// The receiver reports [`lemnos_core::Health::Gone`] with this reason, for good.
     pub gone: Option<&'static str>,
@@ -212,10 +215,13 @@ pub struct Chain {
     steps_cv: Condvar,
     /// The module's exclusion of the raw stream and the front end (see [`crate::EXCLUSIVE`]).
     pub(crate) exclusive: AtomicU8,
+    /// The same exclusion on each synthetic camera's own block, by its device name.
+    blocks: Mutex<Vec<(String, u8)>>,
     pace: AtomicU8,
     /// Whether a test has injected the clock: a real-paced receiver then reads it, not the host's.
     injected: AtomicBool,
-    pub(crate) faults: Mutex<Faults>,
+    /// The switches of each camera, by its name; the register sensor's under `""`.
+    pub(crate) faults: Mutex<Vec<(String, Faults)>>,
     pub(crate) lock: Mutex<Lock>,
     pub(crate) scene: Mutex<Scene>,
     /// The synthetic cameras on this chain, by the name the board's `camera` setting gives them.
@@ -226,7 +232,16 @@ pub struct Chain {
     /// Which synthetic camera feeds the receiver of each device name (a front end is fed by the
     /// camera whose receiver has its device).
     pub(crate) fed_by: Mutex<Vec<(String, String)>>,
+    /// The `camera.sensor/1` and `camera.receiver/1` calls on synthetic cameras, oldest first, by
+    /// the camera's part (`cam0-sensor`) and the method. At most [`LOG_KEEP`]: past that the oldest
+    /// goes.
+    log: Mutex<VecDeque<(Arc<str>, &'static str)>>,
+    /// The instance's stream buffers are dma-bufs (else memfds).
+    pub dma_buf: AtomicBool,
 }
+
+/// How many calls the log keeps.
+pub const LOG_KEEP: usize = 4096;
 
 /// The process's own chain, which the root functions of the crate act on.
 pub static LEGACY: Chain = Chain::new();
@@ -244,17 +259,10 @@ impl Chain {
             }),
             steps_cv: Condvar::new(),
             exclusive: AtomicU8::new(crate::NOBODY),
+            blocks: Mutex::new(Vec::new()),
             pace: AtomicU8::new(Pace::Demand as u8),
             injected: AtomicBool::new(false),
-            faults: Mutex::new(Faults {
-                sensor: None,
-                refusals: 0,
-                silent: false,
-                first_unmade: None,
-                gone: None,
-                consumer: false,
-                gone_reports: 0,
-            }),
+            faults: Mutex::new(Vec::new()),
             lock: Mutex::new(Lock {
                 granted: 0,
                 exposure_us: crate::scene::REFERENCE_EXPOSURE_US,
@@ -266,6 +274,32 @@ impl Chain {
             synth: Mutex::new(Vec::new()),
             front_ends: Mutex::new(Vec::new()),
             fed_by: Mutex::new(Vec::new()),
+            log: Mutex::new(VecDeque::new()),
+            dma_buf: AtomicBool::new(false),
+        }
+    }
+
+    /// Logs a contract call on a synthetic camera's part.
+    pub fn log_call(&self, part: &Arc<str>, method: &'static str) {
+        let mut log = self.log.lock().unwrap_or_else(PoisonError::into_inner);
+        if log.capacity() == 0 {
+            log.reserve_exact(LOG_KEEP);
+        }
+        if log.len() == LOG_KEEP {
+            log.pop_front();
+        }
+        log.push_back((Arc::clone(part), method));
+    }
+
+    /// Takes the oldest calls off the log, as many as `keep` accepts: it is given each call in
+    /// order, and answers `false` for the first that does not fit, which stays on the log.
+    pub fn take_log(&self, mut keep: impl FnMut(&str, &'static str) -> bool) {
+        let mut log = self.log.lock().unwrap_or_else(PoisonError::into_inner);
+        while let Some((part, method)) = log.front() {
+            if !keep(part, method) {
+                break;
+            }
+            log.pop_front();
         }
     }
 
@@ -316,6 +350,16 @@ impl Chain {
             .iter_mut()
             .find(|(name, _)| name == camera)
             .map(|(_, state)| f(state))
+    }
+
+    /// The names of the synthetic cameras on this chain, in the order they were added.
+    pub fn cameras(&self) -> Vec<String> {
+        self.synth
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .map(|(name, _)| name.clone())
+            .collect()
     }
 
     /// Runs `f` on the chain's first synthetic camera, if it has one.
@@ -482,12 +526,57 @@ impl Chain {
                 .compare_exchange(who, crate::NOBODY, Ordering::SeqCst, Ordering::SeqCst);
     }
 
+    /// [`Chain::take`] on one camera's block, named by its `device` (`sim-csi1`): each synthetic
+    /// camera's receiver and front end share a block of their own, as each CSI-2 block on a board
+    /// is its own. `None` is the chain's one block.
+    pub fn take_on(&self, block: Option<&str>, who: u8) -> Result<()> {
+        let Some(block) = block else {
+            return self.take(who);
+        };
+        let mut blocks = self.blocks.lock().unwrap_or_else(PoisonError::into_inner);
+        match blocks.iter_mut().find(|(name, _)| name == block) {
+            Some((_, held)) if *held == crate::NOBODY => *held = who,
+            Some((_, held)) if *held == who && who == crate::FRONT_END => {}
+            Some(_) => return Err(Status::BUSY),
+            None => blocks.push((block.to_string(), who)),
+        }
+        Ok(())
+    }
+
+    /// [`Chain::release`] on one camera's block ([`Chain::take_on`]).
+    pub fn release_on(&self, block: Option<&str>, who: u8) {
+        let Some(block) = block else {
+            return self.release(who);
+        };
+        let mut blocks = self.blocks.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((_, held)) = blocks.iter_mut().find(|(name, _)| name == block)
+            && *held == who
+        {
+            *held = crate::NOBODY;
+        }
+    }
+
     fn steps(&self) -> MutexGuard<'_, Steps> {
         self.steps.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    pub fn faults(&self) -> MutexGuard<'_, Faults> {
-        self.faults.lock().unwrap_or_else(PoisonError::into_inner)
+    /// The register sensor's switches.
+    pub fn faults(&self) -> FaultsGuard<'_> {
+        self.faults_of(None)
+    }
+
+    /// The switches of the synthetic camera `camera`, or of the register sensor for `None`.
+    pub fn faults_of(&self, camera: Option<&str>) -> FaultsGuard<'_> {
+        let name = camera.unwrap_or("");
+        let mut list = self.faults.lock().unwrap_or_else(PoisonError::into_inner);
+        let at = match list.iter().position(|(n, _)| n == name) {
+            Some(at) => at,
+            None => {
+                list.push((name.to_string(), Faults::default()));
+                list.len() - 1
+            }
+        };
+        FaultsGuard { list, at }
     }
 
     pub fn lock(&self) -> MutexGuard<'_, Lock> {
@@ -496,6 +585,25 @@ impl Chain {
 
     pub fn scene(&self) -> MutexGuard<'_, Scene> {
         self.scene.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// One camera's switches, held under the chain's lock of them.
+pub struct FaultsGuard<'a> {
+    list: MutexGuard<'a, Vec<(String, Faults)>>,
+    at: usize,
+}
+
+impl std::ops::Deref for FaultsGuard<'_> {
+    type Target = Faults;
+    fn deref(&self) -> &Faults {
+        &self.list[self.at].1
+    }
+}
+
+impl std::ops::DerefMut for FaultsGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Faults {
+        &mut self.list[self.at].1
     }
 }
 

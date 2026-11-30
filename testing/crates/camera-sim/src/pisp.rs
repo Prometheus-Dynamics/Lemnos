@@ -220,7 +220,7 @@ impl FeState {
     fn feed(&self) -> (bool, u64, u64) {
         let chain = self.chain();
         if let Some(camera) = self.camera() {
-            let failed = chain.faults().sensor.is_some();
+            let failed = chain.faults_of(Some(&camera)).sensor.is_some();
             return chain
                 .with_synth(&camera, |s| {
                     (s.streaming && !failed, s.started_at, s.period_ns())
@@ -461,7 +461,10 @@ impl fe::Hardware for FeBlock {
 
     fn go(&mut self, start: &fe::Start) -> Result<()> {
         // The module's rule (`crate::EXCLUSIVE`): no front end while a raw stream runs.
-        self.with(|b| b.chain().take(crate::FRONT_END))?;
+        self.with(|b| {
+            let block = b.camera().map(|_| b.device.clone());
+            b.chain().take_on(block.as_deref(), crate::FRONT_END)
+        })?;
         self.with(|b| {
             let narrow = |v: u32| u16::try_from(v).map_err(|_| Status::INVALID_ARGUMENT);
             b.fixed = Some(Fixed {
@@ -489,7 +492,8 @@ impl fe::Hardware for FeBlock {
 
     fn stop(&mut self) {
         self.with(|b| {
-            b.chain().release(crate::FRONT_END);
+            let block = b.camera().map(|_| b.device.clone());
+            b.chain().release_on(block.as_deref(), crate::FRONT_END);
             b.started = false;
             b.pending.clear();
             b.regions.clear();

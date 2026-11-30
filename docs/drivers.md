@@ -288,6 +288,7 @@ One crate each under `contracts/`. The numbers are the method numbers on the wir
 | `system.security-precondition/1` | 1 precondition, 2 apply (the boot mark) | `system-slots`, `system-flash` |
 | `system.reboot/1` | 1 reboot, 2 reboot_to (added) | `system-reboot` |
 | `lemnos.files/1` | 1 index, 2 open, 3 size, 4 read, 5 close | `named-files` |
+| `sim.camera/1` | 1 info, 2 set_pace, 3 now, 4 advance_to, 5 grant, 6 latched, 7 pause, 8 stalled_from, 9 fail_starts, 10 receiver_gone, 11 sensor_fault, 12 fault_consumer, 13 frame_codes, 14 last_written, 15 writes, 16 take_log | `camera-sim-control` (the camera simulation only; see `docs/testing.md`) |
 
 A camera is not one contract. A consumer finds a `camera.sensor/1` device and follows the board
 file's `link` to its receiver and from there to its ISP. A USB camera is one device with

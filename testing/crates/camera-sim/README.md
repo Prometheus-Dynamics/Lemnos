@@ -57,7 +57,21 @@ Synthetic sensor (`SimBuilder::synth`; tests in `tests/synth.rs`):
 | pattern scene and unequal per-colour sensitivity | `the_pattern_is_a_ramp_across_with_bands_of_eight_rows_and_unequal_colours` |
 | two sensors on one board | `two_synthetic_cameras_on_one_board_are_their_own` |
 | shared memory and dma-buf; paced on the period | `a_real_paced_synthetic_camera_runs_on_its_period_in_dma_buf_or_memfd` |
+| with `vary_bytes`, frame n's bytes are `size - (n mod 4) * stride` | `with_vary_bytes_each_frames_bytes_follow_its_sequence` |
 | sensor `Failed` refuses with `IO` until cleared | `a_failed_synthetic_sensor_refuses_with_io_until_cleared_and_its_frames_go_on` |
+
+`sim.camera/1` over the socket (driver `camera-sim-control`; tests in `tests/control.rs`):
+
+| The consumer's assert or need | Lemnos test |
+|---|---|
+| info: cameras, pace, law 1 (LEMNOS-BLACK64), black 64; a camera past the last is `NOT_FOUND` | `info_names_the_cameras_the_pace_and_the_law_and_a_camera_past_the_last_is_not_found` |
+| pace set before a stream, `BUSY` while one runs | `the_pace_is_set_before_a_stream_and_refused_while_one_runs` |
+| grant n, wait until latched; grants per camera; a frame past the 16 kept is `NOT_FOUND`; a wait past the deadline refused | `grants_are_per_camera_and_latched_reads_the_codes_a_frame_began_with` |
+| a control set before the stream is in force on frame 0 | `a_value_set_before_the_stream_starts_is_in_force_on_frame_0` |
+| `Failed` is health on the host's tick, stream attached, frames go on after; the other camera untouched | `a_failed_sensor_is_health_through_the_tick_and_its_stream_stays_attached` |
+| STALLED_FROM kept through a resume, forgotten by the next pause; no frame at or past it read | `stalled_from_stays_until_the_next_pause_and_a_pause_is_one_cameras` |
+| the call log in arrival order, taken | `the_call_log_is_in_arrival_order_and_taking_it_empties_it` |
+| FAIL_STARTS and GONE_RECEIVER, per camera | `fail_starts_refuse_with_io_and_a_gone_receiver_reaches_the_host` |
 
 PiSP blocks per instance (`SimBuilder::pisp`; tests in `testing/crates/camera-proof/tests/chain_instances.rs`):
 
