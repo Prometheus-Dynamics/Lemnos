@@ -357,7 +357,10 @@ fn lines(log: &str, check: &mut impl FnMut(bool, &str) -> bool) -> bool {
         | u32::from(lemnos_usb_echo::LATE) << 16
         | u32::from(LENGTH);
     let waiting = format!("lemnosd: gadget: {}: {word}", note::STAGE_WAITING);
-    let count = log.lines().filter(|l| *l == waiting).count();
+    let count = log
+        .lines()
+        .filter(|l| lemnos_linux_sys::stderr::unstamped(l) == waiting)
+        .count();
     check(
         count == 1,
         &format!("the stage is logged once by its request, {word:#010x} ({count} lines)"),
@@ -376,10 +379,12 @@ fn lines(log: &str, check: &mut impl FnMut(bool, &str) -> bool) -> bool {
 
 /// The line that says how the stage ended: abandoned by the host's next request, or ended late.
 fn ended_line(log: &str) -> Option<&str> {
-    log.lines().find(|l| {
-        l.starts_with("lemnosd: gadget: ")
-            && (l.contains(note::STAGE_ABANDONED) || l.contains(note::STAGE_ENDED_LATE))
-    })
+    log.lines()
+        .map(lemnos_linux_sys::stderr::unstamped)
+        .find(|l| {
+            l.starts_with("lemnosd: gadget: ")
+                && (l.contains(note::STAGE_ABANDONED) || l.contains(note::STAGE_ENDED_LATE))
+        })
 }
 
 /// `ETIMEDOUT`, which usbfs gives a control transfer that ran out its timeout.
@@ -391,4 +396,39 @@ mod note {
     pub const STAGE_WAITING: &str = "a control request's data stage has waited the control timeout for the host to end it; it is left to the host, which ends it with a new request or a reset (request as bmRequestType << 24 | bRequest << 16 | wLength)";
     pub const STAGE_ABANDONED: &str = "the host abandoned a control request's data stage";
     pub const STAGE_ENDED_LATE: &str = "the control data stage reported waiting has ended";
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn waiting_line() -> String {
+        let word = u32::from(IN_TO_INTERFACE) << 24
+            | u32::from(lemnos_usb_echo::LATE) << 16
+            | u32::from(LENGTH);
+        format!("lemnosd: gadget: {}: {word}", note::STAGE_WAITING)
+    }
+
+    /// What `lines` said of the stage's log line count: whether its first check passed.
+    fn counted_once(log: &str) -> bool {
+        let mut first = None;
+        lines(log, &mut |ok, _what| {
+            first.get_or_insert(ok);
+            ok
+        });
+        first.unwrap()
+    }
+
+    /// The daemon stamps its lines when standard error is not the journal, as in the QEMU guest: the
+    /// stage's line is counted with its stamp stripped.
+    #[test]
+    fn a_stamped_stage_line_is_counted() {
+        let line = waiting_line();
+        assert!(counted_once(&format!("[   48.885861] {line}\n")));
+        assert!(counted_once(&format!("{line}\n")));
+        assert!(!counted_once(&format!(
+            "[   48.885861] {line}\n[   49.000001] {line}\n"
+        )));
+        assert!(!counted_once("[   48.885861] lemnosd: gadget: other\n"));
+    }
 }

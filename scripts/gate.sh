@@ -377,6 +377,10 @@ side_lane() {
   # pgrep fed to kill (scripts/check-signals.py). Its own cases (testing/signals) plant text fixtures and run the checker by path.
   cheap signals 180 scripts/check-signals.py
   cheap signals-tests 180 python3 -I testing/signals/test_check_signals.py
+  # No daemon-side code writes to stderr except through lemnos_linux_sys::stderr::line, the writer that stamps
+  # each line and keeps it whole (scripts/check-stderr-writers.py; --self-test plants its cases).
+  cheap stderr-writers 180 python3 -I scripts/check-stderr-writers.py
+  cheap stderr-writers-tests 180 python3 -I scripts/check-stderr-writers.py --self-test
   # Test reuse by key, its parts (the tests step uses them): the binary key by what loads (scripts/elf-alloc-key.py,
   # objcopy plants that must move it and must not), and which packages' tests read only what that key and their declared
   # inputs hold (scripts/test-reach.py: its cases and a planted repository, then the real tree, where a declared input
