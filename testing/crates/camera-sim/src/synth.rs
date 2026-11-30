@@ -409,6 +409,9 @@ pub struct SynthState {
     writes: u64,
     kept: BTreeMap<u64, Codes>,
     pub test_pattern: u16,
+    /// The camera's own next sensor start on its chain's clock (on demand): each camera keeps its
+    /// own, so two cameras on one chain each run at their own period.
+    schedule: Option<u64>,
 }
 
 impl SynthState {
@@ -424,7 +427,25 @@ impl SynthState {
             writes: 0,
             kept: BTreeMap::new(),
             test_pattern: 0,
+            schedule: None,
         }
+    }
+
+    /// The camera's next start, `period` after `now` if it has none yet.
+    pub fn peek_start(&mut self, now: u64, period: u64) -> u64 {
+        *self.schedule.get_or_insert(now + period)
+    }
+
+    /// Takes the camera's next start: its schedule moves on by `period`.
+    pub fn take_start(&mut self, now: u64, period: u64) -> u64 {
+        let at = self.peek_start(now, period);
+        self.schedule = Some(at + period);
+        at
+    }
+
+    /// Forgets the schedule: the next start is a period after the clock.
+    pub fn reset_schedule(&mut self) {
+        self.schedule = None;
     }
 
     /// The selected mode's data.
