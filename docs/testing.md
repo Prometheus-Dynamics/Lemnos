@@ -148,6 +148,42 @@ receiver gone for good (`Health::Gone`, which under `auto_off_after` ends its st
 fault (ended on the next tick). The table of which test pins which claim is in
 `testing/crates/camera-sim/README.md`.
 
+**The synthetic sensor** (`lemnos_camera_sim::synth`). `SimBuilder::synth(SynthSensor)` puts a
+synthetic camera on the instance in place of the register sensor and its power switch: a
+`synth-sensor` device (`cam0-sensor`, then `cam1-sensor`, ...) linked to its own receiver
+(`camN-receiver`), both named by the board's `camera` setting. Its modes, delays, colour response
+and scene are data the test sets. The defaults are four modes, delays of 2 / 1 / 2 frames (exposure,
+analogue gain, frame length; a delay of 0 is refused), sensitivities R 0.9, G 1.0, B 0.8, and the
+pattern scene. The four modes are 320 x 40 at 120 fps, 640 x 40 at 60 and 320 x 40 at 240 (line time
+9.1 µs), and 320 x 40 at 259.787 fps (1000 lines of 3.849307 µs).
+
+The driver serves `camera.sensor/1` with the board sensors' rules:
+- Exposure is in sixteenths of a line: at least 16, at most the frame length less 25 lines.
+- Analogue gain codes run 16 to 255, with 16 for 1x. There is no digital gain.
+- Frame length runs from the whole line count nearest the mode's top rate up to 52 000 lines.
+- Values outside these limits are clamped, with the `CLAMP_*` bits set.
+- Landings are read from the receiver's frame-start count, and `post_values_for` holds posts.
+
+A group written while frame `F` is being made shows on `F + delay`; `set_controls` shows on the next
+frame. The period is the frame length in force times the line time.
+
+Each frame is rendered from the codes in force on it, in every pace. The frame is raw10 RGGB, packed
+four samples in five bytes, and each row is written straight into its place in the buffer. The code at
+a pixel is
+
+```text
+clamp(round(64 + light × sensitivity(colour) × 0.5 × (exposure_us / 10000) × (gain_code / 16) × 959), 0, 1023)
+```
+
+At 10 ms and 1x, a light of 1.0 at a sensitivity of 1.0 sits halfway between black and full scale.
+
+- **Scenes.** `SynthScene::Flat(light)`, or `Pattern`: a ramp `(x + 0.5) / width` across, times 1.0
+  and 0.6 on alternating bands of eight rows.
+- **Read-back** (`Sim::synth_frame`, `synth_written`, `synth_writes`). The codes in force on each of
+  the last 16 frames, the last code written per lane (landed or not), and the write count.
+- **Faults.** `Sim::sensor_fault` makes the driver refuse with `IO` and stops its frames until the
+  fault is cleared. A gone fault is reported `Gone` once.
+
 ### A consumer's tests: `lemnos-standin`
 
 A program that uses Lemnos tests against a real service with `lemnos-standin`

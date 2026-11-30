@@ -44,6 +44,21 @@ are in `tests/instance.rs`.
 | replay: `frames[n % len]` loops | `replay_plays_its_frames_in_turn_and_loops` |
 | buffers: dma-heap or memfd, selectable; frames equal the reference row for row | `memfd_frames_equal_the_reference_row_for_row_and_dma_heap_is_used_or_refused` |
 
+Synthetic sensor (`SimBuilder::synth`; tests in `tests/synth.rs`):
+
+| The consumer's assert or need | Lemnos test |
+|---|---|
+| modes as data; the default table (320x40@120, 640x40@60, 320x40@240, 320x40@259.787) | `the_modes_are_data_and_the_default_table_is_the_consumers` |
+| a delay of 0 is refused | `a_delay_of_zero_and_a_mode_that_cannot_pack_are_refused` |
+| period is frame length x line time; a rate above the ceiling clamps, with `CLAMP_*` | `the_period_is_the_frame_length_times_the_line_time_and_a_rate_above_the_ceiling_clamps` |
+| a value written in frame w shows on w + delay; read-back by frame, last written, write count | `each_control_shows_on_the_frame_its_delay_gives_and_reads_back_by_frame` |
+| `post_values_for`: BUSY before the first frame and when full, INVALID_ARGUMENT once passed | `a_post_for_a_frame_is_held_and_lands_on_exactly_that_frame` |
+| pixels from the settings in force: brightness scales with exposure and gain, clips at full scale | `brightness_follows_exposure_and_gain_by_the_law_and_clips_at_full_scale` |
+| pattern scene and unequal per-colour sensitivity | `the_pattern_is_a_ramp_across_with_bands_of_eight_rows_and_unequal_colours` |
+| two sensors on one board | `two_synthetic_cameras_on_one_board_are_their_own` |
+| shared memory and dma-buf; paced on the period | `a_real_paced_synthetic_camera_runs_on_its_period_in_dma_buf_or_memfd` |
+| sensor `Failed` refuses with `IO` until cleared | `a_failed_synthetic_sensor_refuses_with_io_until_cleared_and_its_frames_go_on` |
+
 ## Not carried over
 
 - The PiSP blocks are not in an instance. The driver's simulated-block hook is installed once per

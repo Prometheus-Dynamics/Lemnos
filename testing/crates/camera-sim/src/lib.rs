@@ -34,6 +34,7 @@ pub mod pisp;
 pub mod profile;
 pub mod scene;
 pub mod sim;
+pub mod synth;
 pub mod time;
 
 use std::collections::{BTreeMap, HashSet};
@@ -489,6 +490,8 @@ impl Board {
 const RKEYS: &[Key] = &[
     Key::optional("device", Kind::Str),
     Key::optional("embedded_bytes", Kind::Int),
+    // The synthetic camera this receiver is fed by (see [`synth`]); absent, the register sensor.
+    Key::optional("camera", Kind::Str),
 ];
 
 /// What a frame shows, when the receiver makes it.
@@ -501,6 +504,8 @@ enum Shows {
     Paced,
     /// Lock-step: the instance's scene at the exposure and gain the frame was given.
     Scene,
+    /// A synthetic camera's frame: its scene at the codes in force on the frame ([`synth`]).
+    Synth,
 }
 
 #[driver("rp1-csi2", provides = [CameraReceiver])]
@@ -526,6 +531,11 @@ pub struct SimReceiver {
     real_next: Option<u64>,
     /// One frame's bytes, made once and reused by the paced and lock-step frames.
     scratch: Vec<u8>,
+    /// The synthetic camera feeding this receiver, by the board's `camera` setting.
+    camera: Option<String>,
+    /// One row of a synthetic frame: its codes, and packed. Made once per layout.
+    row: Vec<u16>,
+    packed: Vec<u8>,
 }
 
 impl Lifecycle for SimReceiver {
@@ -549,6 +559,9 @@ impl Lifecycle for SimReceiver {
             home: Home::lookup(cfg.board()),
             real_next: None,
             scratch: Vec::new(),
+            camera: cfg.str("camera").map(str::to_string),
+            row: Vec::new(),
+            packed: Vec::new(),
         })
     }
     fn health(&self) -> Health {
@@ -595,7 +608,7 @@ impl SimReceiver {
                 return again;
             }
         }
-        if !chain.with_world(|w| w.streaming) {
+        if !self.feed(chain).0 {
             // A sensor step with the receiver not streaming makes no frame, but it is still taken.
             while chain.take_step().is_some() {
                 chain.finish_step();
@@ -631,7 +644,7 @@ impl SimReceiver {
             }
             Pace::Demand => {
                 // Demand: the next start is made when a buffer is free for it, and waits for one otherwise.
-                let period = chain.period_ns();
+                let period = self.feed(chain).2;
                 let at = chain.clock.peek_start(period);
                 if self.start_frame(chain, at, true, Shows::Legacy) {
                     let _ = chain.clock.take_start(period);
@@ -648,7 +661,7 @@ impl SimReceiver {
     /// counted. Nothing waits and nothing is queued past the ring.
     fn tick_real(&mut self, home: &Home, now_ns: u64) {
         let chain = home.chain();
-        let (streaming, started) = chain.with_world(|w| (w.streaming, w.started_at));
+        let (streaming, started, period) = self.feed(chain);
         if !streaming {
             self.real_next = None;
             return;
@@ -658,13 +671,69 @@ impl SimReceiver {
         } else {
             now_ns
         };
-        let period = chain.period_ns();
         let mut next = self.real_next.unwrap_or(started + period);
         while next <= now {
             self.start_frame(chain, next, false, Shows::Paced);
             next += period;
         }
         self.real_next = Some(next);
+    }
+}
+
+impl SimReceiver {
+    /// What feeds this receiver, as (streaming, started at, period in ns): its synthetic camera
+    /// (streaming only while its sensor has no fault), or the register sensor.
+    fn feed(&self, chain: &Chain) -> (bool, u64, u64) {
+        if let Some(camera) = &self.camera {
+            let failed = chain.faults().sensor.is_some();
+            return chain
+                .with_synth(camera, |s| {
+                    (s.streaming && !failed, s.started_at, s.period_ns())
+                })
+                .unwrap_or((false, 0, 1));
+        }
+        let (streaming, started) = chain.with_world(|w| (w.streaming, w.started_at));
+        (streaming, started, chain.period_ns())
+    }
+
+    /// Frame `id` begins on the synthetic camera: the codes in force on it.
+    fn begin(&self, chain: &Chain, id: u64) -> Option<synth::Codes> {
+        let camera = self.camera.as_ref()?;
+        chain.with_synth(camera, |s| s.begin_frame(id))
+    }
+
+    /// Renders frame `codes` of the synthetic camera into `buffer`, a row at a time, straight into
+    /// the buffer: the codes of one row are packed and written at its place, nothing else is kept.
+    fn write_synth(&mut self, chain: &Chain, buffer: u32, codes: synth::Codes) {
+        let (Some(camera), Some(layout)) = (self.camera.as_ref(), self.layout) else {
+            return;
+        };
+        let width = layout.width as usize;
+        let line = width.div_ceil(4) * 5;
+        if self.row.len() != width.next_multiple_of(4) {
+            self.row.resize(width.next_multiple_of(4), synth::BLACK);
+        }
+        if self.packed.len() != line {
+            self.packed.resize(line, 0);
+        }
+        let (row, packed, frames) = (&mut self.row, &mut self.packed, &mut self.frames);
+        let mut failed = false;
+        chain.with_synth(camera, |s| {
+            let line_time = s.mode().map_or(0, |m| m.line_time_ps);
+            for y in 0..layout.height {
+                for (x, code) in row.iter_mut().enumerate().take(width) {
+                    *code = s.sensor.code(&codes, line_time, x as u32, y, layout.width);
+                }
+                synth::pack_row(row, packed);
+                if let Some(frames) = frames.as_mut() {
+                    let at = y as usize * layout.stride as usize;
+                    failed |= frames.write(buffer, at, packed).is_err();
+                }
+            }
+        });
+        if failed {
+            self.counters.errors += 1;
+        }
     }
 }
 
@@ -690,11 +759,17 @@ impl SimReceiver {
     /// A silent receiver takes every start and makes none, and keeps the first frame it did not make.
     fn start_frame(&mut self, chain: &Chain, at_ns: u64, wait: bool, shows: Shows) -> bool {
         let id = self.emitted;
+        let shows = if self.camera.is_some() {
+            Shows::Synth
+        } else {
+            shows
+        };
         {
             let mut faults = chain.faults();
             if faults.silent {
                 faults.first_unmade.get_or_insert(id);
                 drop(faults);
+                self.begin(chain, id);
                 self.emitted += 1;
                 self.latest_ns = at_ns;
                 return true;
@@ -704,12 +779,19 @@ impl SimReceiver {
             self.counters.errors += 1;
             return true;
         };
-        if shows != Shows::Paced {
+        // Paced frames are on the clock already; a synthetic frame moves it as its pace does.
+        let advance = match shows {
+            Shows::Paced => false,
+            Shows::Synth => matches!(chain.pace(), Pace::Lockstep | Pace::Demand),
+            Shows::Legacy | Shows::Scene => true,
+        };
+        if advance {
             chain.clock.advance_to(at_ns);
         }
         let buffer = match frames.next_buffer() {
             Ok(Some(buffer)) => buffer,
             Ok(None) if !wait => {
+                self.begin(chain, id);
                 self.counters.dropped += 1;
                 self.emitted += 1;
                 self.latest_ns = at_ns;
@@ -756,6 +838,17 @@ impl SimReceiver {
                 }
                 self.write_scratch(buffer);
                 Some(meta)
+            }
+            Shows::Synth => {
+                let codes = self.begin(chain, id).unwrap_or_default();
+                self.write_synth(chain, buffer, codes);
+                let line_time = self
+                    .camera
+                    .as_ref()
+                    .and_then(|c| chain.with_synth(c, |s| s.mode().map(|m| m.line_time_ps)))
+                    .flatten()
+                    .unwrap_or(0);
+                Some(synth_meta(chain, id, at_ns, codes, line_time))
             }
         };
         let frames = match self.frames.as_mut() {
@@ -813,6 +906,24 @@ impl SimReceiver {
         }
         None
     }
+}
+
+/// Logs synthetic frame `id` as a lock-step frame is logged: its exposure in µs and its gain in
+/// thousandths, from the codes in force on it.
+fn synth_meta(chain: &Chain, id: u64, at_ns: u64, codes: synth::Codes, line_time_ps: u32) -> Meta {
+    let exposure_ps = u64::from(codes.exposure) * u64::from(line_time_ps) / 16;
+    let meta = Meta {
+        exposure_us: u32::try_from((exposure_ps + 500_000) / 1_000_000).unwrap_or(u32::MAX),
+        analogue_gain_milli: codes.analogue_gain * 1000 / synth::GAIN_UNITY,
+        applied: [None, None],
+        sensor_timestamp_ns: at_ns,
+    };
+    let mut lock = chain.lock();
+    lock.meta.insert(id, meta);
+    while lock.meta.len() as u64 > chain::META_KEEP {
+        lock.meta.pop_first();
+    }
+    meta
 }
 
 /// Makes frame `id`'s exposure and gain (the controls that land on it take effect first), and logs
@@ -977,6 +1088,7 @@ pub fn instance_drivers() -> Vec<DriverEntry> {
         entry::<lemnos_driver_raw_bus::RawBus>(),
         entry::<lemnos_driver_gpio_power_switch::GpioPowerSwitch>(),
         entry::<SimReceiver>(),
+        entry::<synth::SynthDriver>(),
     ]
 }
 

@@ -20,6 +20,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use lemnos_core::{Result, Status};
 use lemnos_sim_clock::ClockWriter;
 
+use crate::synth::SynthState;
 use crate::{Model, World, new_world_in, period_ps_in, scene::Scene};
 
 /// The clock's start: ten seconds in, so a frame stamped a little earlier than its start is still
@@ -216,6 +217,9 @@ pub struct Chain {
     pub(crate) faults: Mutex<Faults>,
     pub(crate) lock: Mutex<Lock>,
     pub(crate) scene: Mutex<Scene>,
+    /// The synthetic cameras on this chain, by the name the board's `camera` setting gives them.
+    /// When it has any, the frame clock is theirs, not the register sensor's.
+    pub(crate) synth: Mutex<Vec<(String, SynthState)>>,
 }
 
 /// The process's own chain, which the root functions of the crate act on.
@@ -253,6 +257,7 @@ impl Chain {
                 meta: BTreeMap::new(),
             }),
             scene: Mutex::new(Scene::Pattern),
+            synth: Mutex::new(Vec::new()),
         }
     }
 
@@ -286,10 +291,37 @@ impl Chain {
         self.injected.store(on, Ordering::SeqCst);
     }
 
-    /// The frame period in ns from the registers (at least 1).
+    /// The frame period in ns (at least 1): the first synthetic camera's when the chain has one,
+    /// else the register sensor's.
     pub fn period_ns(&self) -> u64 {
+        if let Some(period) = self.first_synth(|s| s.period_ns()) {
+            return period;
+        }
         let ps = self.with_world(|w| period_ps_in(w));
         u64::try_from(ps / 1000).unwrap_or(u64::MAX).max(1)
+    }
+
+    /// Runs `f` on the synthetic camera named `camera`, `None` when the chain has none by that name.
+    pub fn with_synth<R>(&self, camera: &str, f: impl FnOnce(&mut SynthState) -> R) -> Option<R> {
+        let mut cameras = self.synth.lock().unwrap_or_else(PoisonError::into_inner);
+        cameras
+            .iter_mut()
+            .find(|(name, _)| name == camera)
+            .map(|(_, state)| f(state))
+    }
+
+    /// Runs `f` on the chain's first synthetic camera, if it has one.
+    pub fn first_synth<R>(&self, f: impl FnOnce(&mut SynthState) -> R) -> Option<R> {
+        let mut cameras = self.synth.lock().unwrap_or_else(PoisonError::into_inner);
+        cameras.first_mut().map(|(_, state)| f(state))
+    }
+
+    /// Adds a synthetic camera named `camera`.
+    pub fn add_synth(&self, camera: &str, state: SynthState) {
+        self.synth
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((camera.to_string(), state));
     }
 
     /// One sensor start on this chain: the clock moves to it, and it is returned.

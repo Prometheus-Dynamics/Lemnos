@@ -31,6 +31,7 @@ use lemnosd::{Config, Service};
 
 use crate::chain::{Chain, Control, Home, Meta, Pace, Registration, SensorFault};
 use crate::scene::{self, Scene};
+use crate::synth::{Codes, SynthSensor, SynthState};
 use crate::{Model, SimBuffers, chain_board, instance_drivers};
 
 const REFERENCE_BOARD: &str = include_str!("../../../boards/reference.toml");
@@ -79,6 +80,7 @@ pub struct SimBuilder {
     scene: Scene,
     model: Model,
     auto_off_after: Option<u32>,
+    synth: Vec<SynthSensor>,
 }
 
 impl Default for SimBuilder {
@@ -90,6 +92,7 @@ impl Default for SimBuilder {
             scene: Scene::Pattern,
             model: Model::B1,
             auto_off_after: None,
+            synth: Vec::new(),
         }
     }
 }
@@ -127,6 +130,16 @@ impl SimBuilder {
     #[must_use]
     pub fn model(mut self, model: Model) -> Self {
         self.model = model;
+        self
+    }
+
+    /// Adds a synthetic camera ([`crate::synth`]): the first is `cam0`, the next `cam1`, and so on,
+    /// each a `synth-sensor` (`camN-sensor`) linked to its own receiver (`camN-receiver`). With any,
+    /// the instance has no register sensor and no power switch, and its frames are the synthetic
+    /// cameras' scenes at the codes in force on each frame, in every pace.
+    #[must_use]
+    pub fn synth(mut self, sensor: SynthSensor) -> Self {
+        self.synth.push(sensor);
         self
     }
 
@@ -181,6 +194,9 @@ impl SimBuilder {
             }
         }
         board.hardware.retain(|h| h.controller != "pisp-be");
+        if !self.synth.is_empty() {
+            synth_devices(&mut board, &chain, self.synth)?;
+        }
 
         let registration: Registration = Home::register(&name, chain.clone());
         let lines = lemnos_sim::SimBoard::new();
@@ -338,12 +354,42 @@ impl Sim {
         self.chain.lock().meta.get(&frame).copied()
     }
 
+    /// The codes in force on frame `frame` of the synthetic camera `camera` (`cam0`, ...), if the
+    /// frame is among the last [`crate::synth::KEEP_FRAMES`] it made.
+    #[must_use]
+    pub fn synth_frame(&self, camera: &str, frame: u64) -> Option<Codes> {
+        self.chain.with_synth(camera, |s| s.frame(frame)).flatten()
+    }
+
+    /// The last code written to each of the camera's lanes (exposure, analogue gain, frame
+    /// length), whether it has landed or not.
+    #[must_use]
+    pub fn synth_written(&self, camera: &str) -> Option<[Option<u32>; 3]> {
+        self.chain.with_synth(camera, |s| s.last_written())
+    }
+
+    /// How many writes the camera's driver has made: a group, or an immediate write, is one.
+    #[must_use]
+    pub fn synth_writes(&self, camera: &str) -> Option<u64> {
+        self.chain.with_synth(camera, |s| s.writes())
+    }
+
     /// Opens the sensor and the receiver as a client of the socket, configures the receiver for the
     /// sensor's mode 0 and opens its `frames` stream. Nothing is started yet: [`Consumer::start`].
     ///
     /// # Errors
     /// A device is missing or refuses the set-up. The message names which.
     pub fn consumer(&self) -> Result<Consumer, String> {
+        self.consumer_of("cam0", 0)
+    }
+
+    /// As [`Sim::consumer`], for camera `camera` (`cam0`, `cam1`, ...) in mode `mode`.
+    ///
+    /// # Errors
+    /// A device is missing or refuses the set-up. The message names which.
+    pub fn consumer_of(&self, camera: &str, mode: u16) -> Result<Consumer, String> {
+        let sensor_name = format!("{camera}-sensor");
+        let receiver_name = format!("{camera}-receiver");
         let client = Client::connect(&self.socket, "camera-sim").map_err(|e| e.to_string())?;
         client.set_timeout(Duration::from_secs(30));
         let list = client.list().map_err(|e| e.to_string())?;
@@ -353,18 +399,18 @@ impl Sim {
                 .map(|d| d.index)
                 .ok_or(format!("no device {name}"))
         };
-        let receiver_index = index("cam0-receiver")?;
+        let receiver_index = index(&receiver_name)?;
         let mut sensor = client
-            .open::<dyn CameraSensor>("cam0-sensor")
-            .map_err(|e| format!("cam0-sensor: {e}"))?;
+            .open::<dyn CameraSensor>(&sensor_name)
+            .map_err(|e| format!("{sensor_name}: {e}"))?;
         let mut receiver = client
-            .open::<dyn CameraReceiver>("cam0-receiver")
-            .map_err(|e| format!("cam0-receiver: {e}"))?;
+            .open::<dyn CameraReceiver>(&receiver_name)
+            .map_err(|e| format!("{receiver_name}: {e}"))?;
         let _ = sensor.stop();
         sensor
-            .select_mode(0)
+            .select_mode(mode)
             .map_err(|s| format!("select_mode: {s:?}"))?;
-        let mode = sensor.mode(0).map_err(|s| format!("mode: {s:?}"))?;
+        let mode = sensor.mode(mode).map_err(|s| format!("mode: {s:?}"))?;
         receiver
             .configure(mode.link, Packing::Packed)
             .map_err(|s| format!("receiver configure: {s:?}"))?;
@@ -388,6 +434,52 @@ impl Drop for Sim {
         }
         let _ = std::fs::remove_dir_all(&self.dir);
     }
+}
+
+/// Puts the synthetic cameras on the instance's board in place of the register sensor and its
+/// power switch: for each, a `synth-sensor` linked to a copy of the reference receiver, both named
+/// by the camera, and its state on the chain.
+fn synth_devices(
+    board: &mut lemnos_host::board::BoardFile,
+    chain: &Chain,
+    sensors: Vec<SynthSensor>,
+) -> Result<(), String> {
+    let receiver = board
+        .devices
+        .iter()
+        .find(|d| d.id == "cam0-receiver")
+        .cloned()
+        .ok_or("the reference board has no cam0-receiver")?;
+    let sensor = board
+        .devices
+        .iter()
+        .find(|d| d.id == "cam0-sensor")
+        .cloned()
+        .ok_or("the reference board has no cam0-sensor")?;
+    board.devices.clear();
+    board.lines.clear();
+    board.hardware.retain(|h| h.controller == "csi0");
+    for (n, data) in sensors.into_iter().enumerate() {
+        let camera = format!("cam{n}");
+        let mut r = receiver.clone();
+        r.id = format!("{camera}-receiver");
+        r.config
+            .insert("camera".into(), toml::Value::String(camera.clone()));
+        let mut s = sensor.clone();
+        s.id = format!("{camera}-sensor");
+        s.driver = "synth-sensor".into();
+        s.bus = None;
+        s.uses.clear();
+        s.streams.clear();
+        s.link = Some(r.id.clone());
+        s.config = toml::Table::new();
+        s.config
+            .insert("camera".into(), toml::Value::String(camera.clone()));
+        board.devices.push(r);
+        board.devices.push(s);
+        chain.add_synth(&camera, SynthState::new(data));
+    }
+    Ok(())
 }
 
 /// One event of a lock-step consumer.
@@ -530,6 +622,12 @@ impl Consumer {
             Some(receiver) => receiver.counters(),
             None => Err(Status::NOT_SUPPORTED),
         }
+    }
+
+    /// The sensor, for the contract's calls a test makes itself (`set_exposure`, `post_values_for`
+    /// and the rest). `None` once it has been given up.
+    pub fn sensor(&mut self) -> Option<&mut Bound<dyn CameraSensor, RemoteCaller>> {
+        self.sensor.as_mut()
     }
 
     /// The client, for the socket's other calls.
