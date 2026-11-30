@@ -1353,6 +1353,10 @@ pub struct MockUsbFunction {
     /// Outside the state, so a borrow of it can outlive the lock.
     #[cfg(all(feature = "std", unix))]
     endpoint_files: Option<super::std::sync::Arc<[super::std::os::fd::OwnedFd; 2]>>,
+    /// What [`UsbFunction::wait_handle`] gives. The mock never writes it: a test rings it, or
+    /// leaves it unrung to play a lost wake.
+    #[cfg(all(feature = "std", unix))]
+    wait_file: Option<super::std::sync::Arc<super::std::os::fd::OwnedFd>>,
     /// The park this handle made, if it parked the session (see [`UsbFunction::park`]).
     parked_here: Option<u32>,
 }
@@ -1374,6 +1378,14 @@ impl MockUsbFunction {
             endpoint_files: Some(super::std::sync::Arc::new([out, input])),
             ..Self::default()
         }
+    }
+
+    /// The same function, giving `file` as its [`UsbFunction::wait_handle`].
+    #[cfg(all(feature = "std", unix))]
+    #[must_use]
+    pub fn with_wait_file(mut self, file: super::std::os::fd::OwnedFd) -> Self {
+        self.wait_file = Some(super::std::sync::Arc::new(file));
+        self
     }
 
     /// The network interface name the function reports once it is enabled, as the kernel gives
@@ -1610,6 +1622,14 @@ impl UsbFunction for MockUsbFunction {
             s.enables += 1;
             Ok(())
         })
+    }
+
+    #[cfg(all(feature = "std", unix))]
+    fn wait_handle(&self) -> Option<crate::blocks::BufferHandle<'_>> {
+        use super::std::os::fd::AsFd;
+        self.wait_file
+            .as_deref()
+            .map(|file| crate::blocks::BufferHandle::from(file.as_fd()))
     }
 
     #[cfg(all(feature = "std", unix))]

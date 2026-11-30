@@ -16,7 +16,7 @@ use lemnos_core::{
     UsbFunctionHandle,
 };
 use lemnos_driver_usb_gadget::{
-    BACKOFF_FIRST_NS, NOT_THERE, PENDING_POLL_NS, POLL_NS, UsbGadget, settings,
+    BACKOFF_FIRST_NS, BACKSTOP_NS, NOT_THERE, PENDING_POLL_NS, POLL_NS, UsbGadget, settings,
 };
 use lemnos_linux::{FunctionFsGadget, Mounts, Owner, Roots, prepare_gadget};
 
@@ -200,7 +200,7 @@ fn the_driver_builds_the_gadget_in_configfs_and_takes_it_down_when_it_goes() {
     assert_eq!(tree.attribute("UDC"), "\n", "the setup left it unbound");
 
     let (at, next) = settle(&mut driver, 0);
-    assert_eq!(next, Some(at + POLL_NS));
+    assert_eq!(next, Some(at + BACKSTOP_NS));
     assert_eq!(driver.health(), Health::Ok);
     let expected = [
         ("idVendor", "0x1209\n"),
@@ -243,7 +243,7 @@ fn the_driver_builds_the_gadget_in_configfs_and_takes_it_down_when_it_goes() {
     kernel
         .write_all(&[0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0])
         .unwrap();
-    assert_eq!(driver.tick(at + POLL_NS), Some(at + 2 * POLL_NS));
+    assert_eq!(driver.tick(at + POLL_NS), Some(at + POLL_NS + BACKSTOP_NS));
     assert!(driver.configured());
     assert_eq!(driver.health(), Health::Ok);
 
@@ -273,7 +273,7 @@ fn a_board_without_the_mount_is_retried_and_comes_up_once_it_is_there() {
     assert_eq!(next, Some(at + 2 * BACKOFF_FIRST_NS));
     tree.mount_functionfs();
     let (at, next) = settle(&mut driver, at + 2 * BACKOFF_FIRST_NS);
-    assert_eq!(next, Some(at + POLL_NS));
+    assert_eq!(next, Some(at + BACKSTOP_NS));
     assert_eq!(driver.health(), Health::Ok);
     assert_eq!(tree.attribute("UDC"), "fe980000.usb\n");
 }

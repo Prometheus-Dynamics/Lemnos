@@ -226,6 +226,42 @@ and the held copies fail from then on. With the 8 s cap on retries, the link is 
 hand-over. The gadget check runs the daemon under `lemnos-unit-check exec`, and its hub moves into the
 daemon's namespace (`ns PID`) for the mounts it makes and removes.
 
+**The gadget is not polled.** The Linux backend gives each USB function one blocking eventfd, its
+`UsbFunction::wait_handle`, and the usb-gadget driver makes it its `wait_fd`, so the host ticks the
+driver when it is rung. Three things ring it. Every transfer on an endpoint is submitted with it as its
+completion eventfd (`IOCB_FLAG_RESFD`, `lemnos_linux_sys::aio`). The data-stage thread rings it as a
+stage ends. A watch thread (`gadget-ep0-watch`) polls `ep0`, the one FunctionFS file that can be
+polled, and rings it when an event is there to read. It rings once and then waits until the driver's
+read finds nothing left, so an event the driver has not read yet, or a request it has not answered
+(which `ep0` also reads as ready), rings once and not over and over. The watch polls an open of `ep0` of
+its own made without `O_NONBLOCK` (by `/proc/self/fd`): `ffs_ep0_poll` takes the function's lock and, on
+a non-blocking file, says nothing is ready when another thread holds it, so an event that came during
+the driver's own read would wait. On the blocking file the poll waits for the lock. The driver ticks on
+its own only when something is due (a data stage reaching the control timeout) or at
+`BACKSTOP_NS` (1 s), which catches a wake that was lost. While a consumer has the data stream open it is
+still served every millisecond, because nothing tells the host that a consumer has posted a job.
+
+The QEMU gadget check prints, as `measure:` lines, the daemon's wakes per second (all its threads'
+context switches) and round trips, with the consumer serving and with a holder on the bulk pair. Three
+runs of each, before and after (medians, ranges in brackets):
+
+| Measure | Before | After |
+|---|---|---|
+| Holder has the pair: wakes per second, idle | 218 (206 to 236) | 11 (11 to 12) |
+| Holder has the pair: an unanswered request's round trip (it is stalled as read) | 20.4 ms (20.3 to 20.4) | 1.7 ms (1.1 to 2.5) |
+| Consumer serving: wakes per second, idle | 2552 (2139 to 2906) | 2660 (2454 to 2812) |
+| Consumer serving: a vendor request's round trip | 9.95 ms (5.8 to 15.1) | 8.06 ms (5.9 to 10.5) |
+| Consumer serving: a 100-byte bulk echo's round trip | 9.2 ms (6.0 to 9.5) | 4.6 ms (4.5 to 8.5) |
+
+QEMU's timing is the host's, so these say what changed, not what a board does. With the consumer
+serving, the daemon wakes about two more times per echo than before (a transfer's completion wakes the
+host's wait thread and then the lane), and echoes go faster. The tests are the driver's
+`a_function_that_wakes_the_driver_is_read_on_each_wake_and_otherwise_ticks_at_the_backstop`,
+`a_lost_wake_is_caught_by_the_backstop` and
+`events_left_unread_by_a_tick_are_read_at_once_when_the_function_wakes_the_driver`, the backend's
+`the_ep0_watch_rings_once_per_arming_and_lets_go_when_dropped` and `a_stage_that_ends_rings_the_bell`,
+and linux-sys's `a_completed_transfer_rings_the_eventfd_it_was_given`.
+
 **A rebind the host can see.** A gadget the host may still hold configured is never bound again
 without the host seeing the device go. Every enable unbinds and then binds, and on a tree that was
 still bound that is a clear and a set of `UDC` a few milliseconds apart: a host may not register it,

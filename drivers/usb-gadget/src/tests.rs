@@ -1690,3 +1690,116 @@ fn a_rebind_takes_the_link_up_with_the_same_descriptors_and_drops_it_with_others
         drop(next);
     }
 }
+
+/// A rig whose function gives a wait descriptor (one end of a socket pair), which the mock
+/// never rings: a test plays the wakes, or leaves them out.
+#[cfg(unix)]
+fn waking_rig() -> Rig {
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+    let (wait, _ringer) = UnixStream::pair().unwrap();
+    let host = MockUsbFunction::new().with_wait_file(OwnedFd::from(wait));
+    let driver = bind(&host, &settings()).map_err(|_| ()).expect("bind");
+    Rig {
+        driver,
+        host,
+        now: 0,
+    }
+}
+
+/// A function that wakes the driver is not polled: its wait descriptor is the driver's, the
+/// driver asks for a tick only at the backstop, and a tick that comes early (a wake) reads what
+/// the function has at once.
+#[cfg(unix)]
+#[test]
+fn a_function_that_wakes_the_driver_is_read_on_each_wake_and_otherwise_ticks_at_the_backstop() {
+    let mut rig = waking_rig();
+    assert!(
+        Driver::wait_fd(&rig.driver).is_some(),
+        "the function's wait is the driver's"
+    );
+    assert_eq!(rig.step(), BACKSTOP_NS, "enabled: no poll");
+    assert_eq!(rig.host.enables(), 1);
+    for _ in 0..10 {
+        assert_eq!(rig.step(), BACKSTOP_NS);
+    }
+    // A wake: the host thread ticks the driver before its time.
+    rig.host.event(UsbFunctionEvent::Configured);
+    let woken = rig.now - BACKSTOP_NS / 2;
+    let next = Driver::tick(&mut rig.driver, woken).unwrap();
+    assert!(
+        rig.driver.configured(),
+        "read on the wake, not at the backstop"
+    );
+    assert_eq!(next, woken + BACKSTOP_NS);
+    // A wake that finds nothing costs one look and moves nothing.
+    let next = Driver::tick(&mut rig.driver, woken + 1).unwrap();
+    assert_eq!(next, woken + 1 + BACKSTOP_NS);
+    assert_eq!(rig.host.enables(), 1);
+    assert_eq!(rig.health(), Health::Ok);
+}
+
+/// A wake that never comes is caught by the backstop: what the function has is read at the next
+/// backstop tick, and nothing hangs.
+#[cfg(unix)]
+#[test]
+fn a_lost_wake_is_caught_by_the_backstop() {
+    let mut rig = waking_rig();
+    rig.step();
+    rig.host.event(UsbFunctionEvent::Configured);
+    // No wake: the driver sleeps to its backstop, then reads.
+    assert!(!rig.driver.configured());
+    assert_eq!(rig.step(), BACKSTOP_NS);
+    assert!(rig.driver.configured(), "read at the backstop");
+    let setup = ControlSetup {
+        request_type: 0xc0,
+        request: 1,
+        value: 0,
+        index: 0,
+    };
+    rig.host.request(setup, 8, &[]);
+    assert_eq!(rig.step(), BACKSTOP_NS);
+    assert_eq!(rig.host.answers(), [(setup, ControlAnswer::Stalled)]);
+}
+
+/// More events than one tick reads: a function that wakes the driver rings only for what comes
+/// after its reader saw nothing left, so the driver reads on at once rather than at the backstop.
+#[cfg(unix)]
+#[test]
+fn events_left_unread_by_a_tick_are_read_at_once_when_the_function_wakes_the_driver() {
+    let mut rig = waking_rig();
+    rig.step();
+    let setup = ControlSetup {
+        request_type: 0xc0,
+        request: 1,
+        value: 0,
+        index: 0,
+    };
+    for _ in 0..EVENTS_PER_TICK + 3 {
+        rig.host.request(setup, 8, &[]);
+    }
+    let at = rig.now;
+    assert_eq!(
+        Driver::tick(&mut rig.driver, at),
+        Some(at),
+        "more to read: at once"
+    );
+    assert_eq!(rig.host.answers().len(), EVENTS_PER_TICK);
+    assert_eq!(Driver::tick(&mut rig.driver, at), Some(at + BACKSTOP_NS));
+    assert_eq!(rig.host.answers().len(), EVENTS_PER_TICK + 3);
+}
+
+/// Without a wait descriptor nothing changes: the function is polled, and an early tick does
+/// nothing.
+#[test]
+fn a_function_without_a_wait_is_polled_as_before() {
+    let mut rig = Rig::new();
+    assert!(Driver::wait_fd(&rig.driver).is_none());
+    assert_eq!(rig.step(), POLL_NS);
+    rig.host.event(UsbFunctionEvent::Configured);
+    let due = rig.now;
+    assert_eq!(Driver::tick(&mut rig.driver, due - 1), Some(due));
+    assert!(!rig.driver.configured(), "an early tick reads nothing");
+    assert_eq!(rig.step(), POLL_NS);
+    assert!(rig.driver.configured());
+}

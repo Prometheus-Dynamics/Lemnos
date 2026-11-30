@@ -392,6 +392,21 @@ impl Ep0 {
         })
     }
 
+    /// `ep0` opened again, through `/proc/self/fd`, as a file of its own without `O_NONBLOCK`: one
+    /// whose poll waits for the function's lock where a non-blocking file's poll gives up and says
+    /// nothing is ready (`ffs_ep0_poll`). For a thread that only polls it. The function stays on its
+    /// controller until this is closed too.
+    ///
+    /// # Errors
+    ///
+    /// If `/proc` is not there, or the open fails.
+    pub fn reopen_blocking(&self) -> io::Result<Self> {
+        use std::os::fd::AsRawFd;
+        Ok(Self {
+            file: File::open(format!("/proc/self/fd/{}", self.file.as_raw_fd()))?,
+        })
+    }
+
     /// Gives the function its descriptors (a [`descriptors_blob`]) and then its strings (a
     /// [`strings_blob`]), each in the one write the kernel requires. The endpoint files exist
     /// once both are in.
