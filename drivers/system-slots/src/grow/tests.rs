@@ -137,3 +137,40 @@ fn a_state_that_does_not_decode_is_a_failed_tick_not_a_grow() {
     let mut task = data.task();
     assert!(matches!(task.tick_real(0), Tick::Failed { .. }));
 }
+
+#[test]
+fn every_state_before_the_grow_finishes_has_its_own_words_for_a_refused_install() {
+    let data = Data::new("ungrown-words");
+    let cases = [
+        (None, "the grow has not run yet"),
+        (
+            Some("attempt started boot-1 1 999999999999999 15634268160\n"),
+            "the grow is running",
+        ),
+        (
+            Some("not-needed off in the board file\n"),
+            "the grow is off in the board file",
+        ),
+        (
+            Some("refused grow-too-large grow-too-large: the target is past 256 GiB\n"),
+            "grow-too-large: the target is past 256 GiB",
+        ),
+        (
+            Some("unconfirmed 177209344 177209344 the kernel's view still shows the old size\n"),
+            "the grow is not confirmed yet: the kernel's view still shows the old size",
+        ),
+        (
+            Some("failed the partition resize was refused: EBUSY\n"),
+            "the partition resize was refused: EBUSY",
+        ),
+    ];
+    for (text, want) in cases {
+        let _ = fs::remove_file(data.0.join("board/slots").join(STATE_FILE));
+        if let Some(text) = text {
+            data.write(text);
+        }
+        let mut task = data.task();
+        let _ = task.tick_real(0);
+        assert_eq!(task.ungrown_reason(), want, "{text:?}");
+    }
+}

@@ -1905,6 +1905,52 @@ fn a_refused_install_names_the_ungrown_partition_while_the_grow_is_failing() {
     assert!(!error.contains("remove a slot first"), "{error}");
 }
 
+/// A data partition sized for a large first slot (169 MiB, with 9,195,520 B left over the slot) on a
+/// 14,910 MiB disk, with a 2048 MiB reserve: before the grow, a second slot of the same size is
+/// refused by the reserve, and the words name the grow, whatever its state, never "remove a slot
+/// first" (the partition holds only its first slot). Once grown (14,827 MiB), the same slot fits.
+#[test]
+fn a_large_first_slot_leaves_no_room_until_the_grow_and_the_refusal_names_the_grow() {
+    const SLOT: u64 = 163_409_920;
+    const UNGROWN_FREE: u64 = 9_195_520;
+    const GROWN_FREE: u64 = (14_827 << 20) - 168_005_632;
+    let mut board = Board::new("os-1");
+    board.slots.reserve = 2048 << 20;
+    board.slots.offline_free = Some(UNGROWN_FREE);
+    let data = board.layout().data.clone();
+    board.slots.grow = Some(crate::grow::Task::new(
+        Err("the boot disk is not known".into()),
+        data,
+    ));
+    assert_eq!(board.slots.accept(SLOT), Err(crate::install::NO_SPACE));
+    let error = board.state().error;
+    assert!(
+        error.contains("the data partition has 8 MiB free and has not grown (the grow has not run yet; partition 2 is of unknown size)"),
+        "{error}"
+    );
+    assert!(
+        error.contains("installs need the slot plus the board's reserve of 2048 MiB"),
+        "{error}"
+    );
+    assert!(!error.contains("remove a slot first"), "{error}");
+    // Grown: the task is gone and the partition's free space is the disk's.
+    board.slots.grow = None;
+    board.slots.offline_free = Some(GROWN_FREE);
+    assert_eq!(board.slots.accept(SLOT), Ok(()));
+    // The reserve still holds on the grown disk: a slot that would eat into it is refused, and with
+    // no grow pending the words say to remove a slot.
+    assert_eq!(
+        board.slots.accept(GROWN_FREE - (2048 << 20) + 1),
+        Err(crate::install::NO_SPACE)
+    );
+    assert!(
+        board.state().error.contains("remove a slot first"),
+        "{}",
+        board.state().error
+    );
+    assert_eq!(board.slots.accept(GROWN_FREE - (2048 << 20)), Ok(()));
+}
+
 #[test]
 fn accept_says_whether_a_bundle_fits_with_the_reserve() {
     let mut board = Board::new("os-1");

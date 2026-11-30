@@ -928,6 +928,35 @@ pub fn decode_state(text: &str) -> Option<State> {
     }
 }
 
+/// What a boot does with the state an earlier boot left, before it runs a pass ([`before_pass`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Before {
+    /// Run the pass.
+    Run,
+    /// Run nothing, and leave this state: an attempt of another boot did not return.
+    Refuse(State),
+    /// Run nothing and write nothing: the attempt is already refused as stalled, and stays so until
+    /// `lemnos-ctl grow-retry` removes the refusal.
+    Keep,
+}
+
+/// The boot's rule for the state it finds (`previous`, `None` when there is none or it does not
+/// decode), as boot `boot_id`: an attempt that another boot started is refused by name
+/// ([`STALLED`]) and not tried again on its own, a stalled refusal is kept, and anything else runs.
+/// An attempt this same boot started (a restart within the boot) runs again.
+pub fn before_pass(previous: Option<&State>, boot_id: &str) -> Before {
+    match previous {
+        Some(State::Running {
+            boot_id: earlier, ..
+        }) if earlier != boot_id => Before::Refuse(State::Refused {
+            state: STALLED.into(),
+            reason: format!("refused: the last grow did not return (boot {earlier})"),
+        }),
+        Some(State::Refused { state, .. }) if state == STALLED => Before::Keep,
+        _ => Before::Run,
+    }
+}
+
 /// Runs the boot's grow to its end and returns the state it leaves, or `None` when the call stalled.
 ///
 /// The attempt is reported first (a [`State::Running`] carrying `boot_id`), before the pass's first

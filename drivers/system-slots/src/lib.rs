@@ -1160,17 +1160,14 @@ impl SystemSlots {
         let free = self.free().map_err(|_| Status::IO)?;
         if free < size.saturating_add(self.reserve) {
             let mut state = self.state();
-            state.error = match self
-                .grow
-                .as_ref()
-                .filter(|grow| !grow.retry.last.is_empty())
-            {
-                // The grow has failed on record: the partition has not grown, so the room is the
-                // partition's own, and the install needs the slot plus the board's reserve.
+            state.error = match self.grow.as_ref() {
+                // The grow is not finished (pending, running, refused, off, unconfirmed or failing):
+                // the room is the partition's first size, which holds the first slot and no second,
+                // so removing a slot is no way out. The words name the grow's state instead.
                 Some(grow) => format!(
                     "the data partition has {} MiB free and has not grown ({}; partition 2 is {}); installs need the slot plus the board's reserve of {} MiB",
                     free >> 20,
-                    grow.retry.last,
+                    grow.ungrown_reason(),
                     grow.partition_mib()
                         .map_or_else(|| "of unknown size".to_string(), |mib| format!("{mib} MiB")),
                     self.reserve >> 20
