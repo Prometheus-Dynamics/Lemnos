@@ -125,6 +125,34 @@ impl Task {
         self.progress
     }
 
+    /// Why the data partition is not grown yet, in words, as the last read of the boot's state found
+    /// it. A task exists only until the grow is finished, so there is always a reason: the refusal,
+    /// the board's opt-out, the grow in flight, a resize not confirmed yet, the last failure, or no
+    /// state written yet. The order is `info`'s (`grow_state`).
+    pub fn ungrown_reason(&self) -> String {
+        if let Some(refusal) = &self.refused {
+            return refusal.reason.clone();
+        }
+        if let Some(done) = &self.done {
+            return format!("the grow is {done}");
+        }
+        if let Some(progress) = self.progress {
+            let state = if progress.overrun {
+                "past its bound"
+            } else {
+                "running"
+            };
+            return format!("the grow is {state}");
+        }
+        if let Some(unconfirmed) = &self.unconfirmed {
+            return format!("the grow is not confirmed yet: {}", unconfirmed.reason);
+        }
+        if !self.retry.last.is_empty() {
+            return self.retry.last.clone();
+        }
+        "the grow has not run yet".to_string()
+    }
+
     /// Partition 2's length in MiB as the kernel has it now, `None` when the boot disk is not known
     /// or the size cannot be read. Read for a failure's words only.
     pub fn partition_mib(&self) -> Option<u64> {

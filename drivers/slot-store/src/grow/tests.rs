@@ -480,6 +480,59 @@ fn a_last_data_partition_grows_its_table_the_kernel_and_the_filesystem_and_nothi
     );
 }
 
+/// A data partition built for a large first slot: 169 MiB (346,112 sectors, two ext4 block groups)
+/// on a 14,910 MiB disk (30,535,680 sectors). The grow takes it to the disk's last whole MiB,
+/// 30,365,696 sectors (14,827 MiB), under [`MAX_BYTES`], with the same three writes and no table byte
+/// outside the entry's count, and a second pass writes nothing.
+#[test]
+fn a_169_mib_data_partition_on_a_14910_mib_disk_grows_to_the_disks_last_mib() {
+    const DISK_14910: u64 = 30_535_680;
+    const P2_169: u32 = 346_112;
+    const GROWN: u64 = 30_365_696;
+    assert_eq!(
+        u64::from(P2_START) + GROWN,
+        DISK_14910,
+        "the grown end is the disk's end"
+    );
+    const { assert!(GROWN * SECT < MAX_BYTES) };
+    let scratch = dir("p2-169");
+    let img = make_custom(
+        &scratch.join("disk.img"),
+        DISK_14910,
+        P2_169,
+        0x83,
+        false,
+        LABEL,
+        true,
+        true,
+    );
+    let before_mbr = sector0_of(&img);
+    let mut fake = Fake::boot(&img);
+    assert_eq!(fake.kernel_sectors, u64::from(P2_169));
+    assert_eq!(fs_blocks(&img), u64::from(P2_169) * SECT / BLOCK);
+    grow(&mut fake).unwrap();
+    assert_eq!(
+        fake.mutations, 3,
+        "the table, the kernel and the filesystem, once each"
+    );
+    let after_mbr = sector0_of(&img);
+    assert_eq!(
+        u64::from(mbr::entries(&after_mbr).unwrap()[ENTRY].sectors),
+        GROWN
+    );
+    assert_eq!(fake.kernel_sectors, GROWN);
+    assert_eq!(fs_blocks(&img), GROWN * SECT / BLOCK);
+    // Only the entry's count may move. Both lengths end in a zero byte (0x54800, 0x1CF5800), so 474
+    // is written with the byte it held.
+    assert_eq!(
+        mbr::changed_bytes(&before_mbr, &after_mbr),
+        vec![475, 476, 477]
+    );
+    let mut again = Fake::boot(&img);
+    grow(&mut again).unwrap();
+    assert_eq!(again.mutations, 0, "already grown: nothing is written");
+}
+
 #[test]
 fn a_grown_disk_is_left_alone_by_the_next_pass() {
     let scratch3 = dir("again");
@@ -1499,4 +1552,47 @@ fn a_call_that_never_returns_stalls_the_boot_at_the_hard_bound_and_leaves_its_ma
         matches!(reports.first(), Some(State::Running { boot_id, .. }) if boot_id == "boot-a"),
         "the attempt marker is written before the first write: {reports:?}"
     );
+}
+
+#[test]
+fn a_boot_refuses_another_boots_unreturned_attempt_keeps_a_stalled_refusal_and_runs_otherwise() {
+    let running = |boot: &str| State::Running {
+        boot_id: boot.into(),
+        started_ms: 1,
+        bound_ms: 2,
+        target_bytes: 3,
+    };
+    assert_eq!(
+        before_pass(Some(&running("boot-a")), "boot-b"),
+        Before::Refuse(State::Refused {
+            state: STALLED.into(),
+            reason: "refused: the last grow did not return (boot boot-a)".into(),
+        })
+    );
+    assert_eq!(before_pass(Some(&running("boot-b")), "boot-b"), Before::Run);
+    let stalled = State::Refused {
+        state: STALLED.into(),
+        reason: "refused".into(),
+    };
+    assert_eq!(before_pass(Some(&stalled), "boot-b"), Before::Keep);
+    for other in [
+        None,
+        Some(State::Grown),
+        Some(State::Failed {
+            reason: "EBUSY".into(),
+        }),
+        Some(State::Refused {
+            state: "grow-too-large".into(),
+            reason: "too large".into(),
+        }),
+        Some(State::NotNeeded {
+            reason: String::new(),
+        }),
+    ] {
+        assert_eq!(
+            before_pass(other.as_ref(), "boot-b"),
+            Before::Run,
+            "{other:?}"
+        );
+    }
 }

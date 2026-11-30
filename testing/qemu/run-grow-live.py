@@ -3,17 +3,25 @@
 disk and hw-watchdog on a QEMU i6300esb, in an x86 guest, with a 2 TiB resize.
 
   run-grow-live.py <mode> --kernel BZIMAGE --harness LEMNOS_GROW_HOST --init GROW_INIT --work DIR [--size B] [--kill-at S]
+                   [--p2-bytes B] [--fs contract|tree] [--inodes N] [--fill B]
 
 Modes:
   wd3        watchdog timeout 3 s (fed at half): the guest must not be reset; the max feed and call gaps are reported
   wd15       watchdog timeout 15 s (the shipped value): the same
   kill-early a QMP system_reset 0.5 s after the resize starts (the harness's `resize started` line), then a second boot
   kill-late  a QMP system_reset 6.0 s after the resize starts (about 70 % through the 2 TiB resize), then a second boot
-             (--kill-at sets the delay for the kill modes)
+             (--kill-at sets the delay for the kill modes). The grow runs in the boot (slot-init's pass, which the
+             harness runs before the host): a reset inside the pass leaves its attempt, and the second boot refuses
+             the grow by name (grow-stalled) without touching the disk. The case then passes on a clean replayed
+             e2fsck, the slot file intact, and a block count from the first size to the full partition; a reset
+             after the pass ended passes as a full run.
   refuse     a 2 TiB disk, wd15: the grow is refused by name (grow-too-large) and the table stays as it was
 
 The disk is a sparse raw file (2 TiB unless --size) with the MBR or GPT layout and the builder's data filesystem
-(mke2fs -t ext4 -b 4096 -I 256 -m 0 -i 16384 -O meta_bg -J size=4 -L lemnos-data). The guest's init (the crate testing/crates/grow-live-init, --init) mounts /data, runs the harness,
+(mke2fs -t ext4 -b 4096 -I 256 -m 0 -i 16384 -O meta_bg,^resize_inode -J size=4 -L lemnos-data), 38 MiB unless --p2-bytes.
+--fs tree makes it as an image builder does when it is given no inode ratio and no features instead: mke2fs's own
+feature defaults (resize_inode, no meta_bg) and the tree's inode count (-N, --inodes), so a grown filesystem keeps
+that count per group. --fill puts one file of that many bytes in the tree, standing for an installed slot. The guest's init (the crate testing/crates/grow-live-init, --init) mounts /data, runs the harness,
 unmounts and powers off. After the run the data partition's extents are copied sparsely out of the image and
 e2fsck -fn (as the disk is) and e2fsck -fy (after the journal replay, which must change nothing) check the copy.
 Nothing is run as root, and no loop device is used.
@@ -29,31 +37,34 @@ def run(cmd, **kw):
     return subprocess.run(cmd, check=False, capture_output=True, text=True, **kw)
 
 
-def make_disk(path, size_bytes, tree, table_kind="mbr"):
+def make_disk(path, size_bytes, tree, table_kind="mbr", p2_bytes=77824 * 512, shape="contract", inodes=116):
     if os.path.exists(path):
         os.remove(path)
     with open(path, "wb") as f:
         f.truncate(size_bytes)
+    p2_sectors = p2_bytes // 512
     if table_kind == "gpt":
         table = (f"label: gpt\nstart={P1_START}, size={P1_SECTORS}, type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B, name=boot\n"
-                 f"start={START_SECTOR}, size=77824, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name=lemnos-data\n")
+                 f"start={START_SECTOR}, size={p2_sectors}, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name=lemnos-data\n")
     else:
         table = (f"label: dos\nstart={P1_START}, size={P1_SECTORS}, type=c\n"
-                 f"start={START_SECTOR}, size=77824, type=83\n")
+                 f"start={START_SECTOR}, size={p2_sectors}, type=83\n")
     r = subprocess.run(["sfdisk", "--no-reread", "-q", path], input=table, text=True,
                        capture_output=True)
     if r.returncode:
         raise SystemExit(f"sfdisk: {r.stderr}")
     u = str(uuid.uuid4())
     # The image builder's contract (docs/slots.md): 4 KiB blocks, one inode per 16 KiB, meta_bg.
-    r = run(["mke2fs", "-q", "-F", "-t", "ext4", "-b", "4096", "-I", "256", "-m", "0", "-i", "16384", "-O", "meta_bg,^resize_inode",
+    # --fs tree: an image builder given no inode ratio and no features: mke2fs's defaults and -N.
+    inode_args = ["-i", "16384", "-O", "meta_bg,^resize_inode"] if shape == "contract" else ["-N", str(inodes)]
+    r = run(["mke2fs", "-q", "-F", "-t", "ext4", "-b", "4096", "-I", "256", "-m", "0", *inode_args,
              "-U", u, "-E", f"hash_seed={u},root_owner=0:0,offset={START_SECTOR * 512}",
-             "-J", "size=4", "-L", "lemnos-data", "-d", tree, path, "9728"])
+             "-J", "size=4", "-L", "lemnos-data", "-d", tree, path, str(p2_bytes // 4096)])
     if r.returncode:
         raise SystemExit(f"mke2fs: {r.stderr}")
 
 
-def make_tree(root):
+def make_tree(root, fill=0):
     if os.path.isdir(root):
         shutil.rmtree(root)
     os.makedirs(os.path.join(root, "etc"))
@@ -61,6 +72,15 @@ def make_tree(root):
     for i in range(6):
         with open(os.path.join(root, "data", f"f{i}"), "w") as f:
             f.write(f"slot {i}\n")
+    if fill:
+        # One file standing for an installed slot: written whole (no holes), so its blocks are allocated.
+        block = bytes(range(256)) * 4096
+        with open(os.path.join(root, "data", "slot.img"), "wb") as f:
+            left = fill
+            while left:
+                n = min(left, len(block))
+                f.write(block[:n])
+                left -= n
     with open(os.path.join(root, "etc", "hosts"), "w") as f:
         f.write("localhost\n")
 
@@ -159,6 +179,11 @@ def main():
     ap.add_argument("--work", required=True)
     ap.add_argument("--size", default="2T", help="the disk size: 2T or a number of bytes")
     ap.add_argument("--table", choices=["mbr", "gpt"], default="mbr", help="the partition table")
+    ap.add_argument("--p2-bytes", type=int, default=77824 * 512, help="partition 2's first size, bytes (default 38 MiB)")
+    ap.add_argument("--fs", choices=["contract", "tree"], default="contract",
+                    help="contract: -i 16384 -O meta_bg,^resize_inode; tree: mke2fs's defaults and -N --inodes")
+    ap.add_argument("--inodes", type=int, default=116, help="--fs tree: the inode count (-N)")
+    ap.add_argument("--fill", type=int, default=0, help="bytes of one file in the tree, standing for a slot")
     ap.add_argument("--max-run", type=int, default=240, help="the harness's run limit, s")
     ap.add_argument("--kill-at", type=float, default=None,
                     help="kill modes: the reset's delay after the resize starts, s (default 0.5 early, 6.0 late)")
@@ -168,8 +193,10 @@ def main():
     os.makedirs(args.work, exist_ok=True)
     image = os.path.join(args.work, "disk.img")
     tree = os.path.join(args.work, "tree")
-    make_tree(tree)
-    make_disk(image, size, tree, args.table)
+    if args.p2_bytes % (1 << 20):
+        raise SystemExit("--p2-bytes must be whole MiB")
+    make_tree(tree, args.fill)
+    make_disk(image, size, tree, args.table, args.p2_bytes, args.fs, args.inodes)
     initramfs = make_initramfs(args.work, args.harness, args.init)
     wd = 3 if args.mode == "wd3" else 15
     # The partition the disk is expected to end with: the whole disk's end, or (refuse) the table's own
@@ -232,11 +259,12 @@ def main():
         "watchdog_reset_seen": watchdog, "probes": probes, "finals": finals,
         "resize_started": [l for l in lines if "resize started" in l],
         "grow_states": [l for l in lines if "grow_state=" in l],
+        "boot_grow": [l for l in lines if "boot grow:" in l],
     }
     # The disk, after the guest powered off: the data partition's copy, checked on the host.
     part_len = size - START_SECTOR * 512
     if args.mode == "refuse":
-        part_len = 77824 * 512  # the table's partition 2 (38 MiB), unchanged by a refused grow
+        part_len = args.p2_bytes  # the table's partition 2, unchanged by a refused grow
         expect_bytes = part_len
     elif args.table == "gpt":
         expect_bytes = gpt_target_bytes(size)
@@ -257,20 +285,49 @@ def main():
     dump = run(["dumpe2fs", "-h", copy])
     blocks = next((l.split(":", 1)[1].strip() for l in dump.stdout.splitlines() if l.startswith("Block count")), None)
     inodes = next((l.split(":", 1)[1].strip() for l in dump.stdout.splitlines() if l.startswith("Inode count")), None)
+    features = next((l.split(":", 1)[1].strip() for l in dump.stdout.splitlines() if l.startswith("Filesystem features")), None)
+    summary["features"] = features
+    # The filled file must read back whole after the grow: its blocks were not moved or lost.
+    if args.fill:
+        dumped = os.path.join(args.work, "slot.img.out")
+        run(["debugfs", "-R", f"dump /data/slot.img {dumped}", copy])
+        good = os.path.exists(dumped) and os.path.getsize(dumped) == args.fill
+        if good:
+            block = bytes(range(256)) * 4096
+            with open(dumped, "rb") as f:
+                at = 0
+                while good and at < args.fill:
+                    chunk = f.read(len(block))
+                    good = chunk == block[:len(chunk)]
+                    at += len(chunk)
+        summary["fill_intact"] = good
+        if os.path.exists(dumped):
+            os.remove(dumped)
     baseline = run(["debugfs", "-R", "ls /board/slots", copy]).stdout
     baseline_present = "grow" in baseline.split()
     summary.update({
         "e2fsck_fn_exit": fsck.returncode, "e2fsck_fy_exit": replay.returncode,
         "e2fsck_fy_tail": replay.stdout.strip().splitlines()[-3:],
+        "p2_first_bytes": args.p2_bytes, "fs_shape": args.fs, "fill_bytes": args.fill,
         "block_count": blocks, "inode_count": inodes,
         "partition_bytes": part_len, "fs_bytes": int(blocks) * 4096 if blocks else None,
         "baseline_file_present": baseline_present,
     })
+    os.remove(copy)
+    stalled = any("grow_state=grow-stalled" in l for l in lines)
+    summary["stalled"] = stalled
+    if stalled:
+        # Refused by name after a reset inside the pass: whatever the cut left must be a clean filesystem
+        # between the first size and the full partition, and the slot must read back.
+        ok = (replay.returncode == 0 and summary.get("fill_intact", True) and args.mode.startswith("kill")
+              and args.p2_bytes <= int(blocks or 0) * 4096 <= expect_bytes)
+    else:
+        ok = (replay.returncode == 0 and int(blocks or 0) * 4096 == expect_bytes and not baseline_present
+              and summary.get("fill_intact", True))
+    summary["pass"] = ok
     with open(os.path.join(args.work, "summary.json"), "w") as f:
         json.dump(summary, f, indent=2)
     print(json.dumps(summary, indent=2))
-    os.remove(copy)
-    ok = replay.returncode == 0 and int(blocks or 0) * 4096 == expect_bytes and not baseline_present
     return 0 if ok else 1
 
 

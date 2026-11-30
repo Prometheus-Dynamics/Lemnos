@@ -2079,7 +2079,24 @@ is written first as `attempt started <boot id> <started ms> <bound ms> <target>`
 watchdog only up to the hard bound (the overrun bound plus 15 s), then stops feeding, so the watchdog resets
 the board. The next boot finds that attempt from an earlier boot id and records `refused grow-stalled: the
 last grow did not return (boot <id>)`: it does not try again on its own. `lemnos-ctl grow-retry <data
-mount>` (run as root) removes that one refusal, so the next boot tries once more.
+mount>` (run as root) removes that one refusal, so the next boot tries once more. The rule is
+`grow::before_pass`, which slot-init and the QEMU check both call. Every state is written as the baseline
+record is (`store::replace`: synced, renamed, the directory synced), so the attempt's marker is on the media
+before the pass's first write. Written without the syncs, it was lost by every reset inside the pass in the
+QEMU check: the next boot ran a fresh pass instead of refusing. With them, every reset in the pass was
+refused as `grow-stalled` on the next boot. A power cut inside the first boot's pass therefore leaves the
+partition at its first size until `lemnos-ctl grow-retry`.
+
+**An install before the grow.** The data partition's first size holds the first slot and no second, so
+until the grow is finished a live install is refused by the reserve. The refusal names the grow's state, not
+the slots: `the data partition has N MiB free and has not grown (<why>; partition 2 is M MiB); installs need
+the slot plus the board's reserve of R MiB`. `<why>` is the refusal's words, `the grow is off in the board
+file`, `the grow is running` (or `past its bound`), `the grow is not confirmed yet: <words>`, the last
+failure, or `the grow has not run yet` (`grow::Task::ungrown_reason`). Once the grow is finished, a refusal
+says `no room for this slot: ... remove a slot first`. Tests: `system-slots` `tests.rs`
+`a_large_first_slot_leaves_no_room_until_the_grow_and_the_refusal_names_the_grow` (a 169 MiB partition
+with 9,195,520 B free and a 2048 MiB reserve, then 14,827 MiB grown) and `grow/tests.rs`
+`every_state_before_the_grow_finishes_has_its_own_words_for_a_refused_install`.
 
 The steps, in order. Each reads the state it finds, so the pass is the same whether it runs once, is cut, or
 runs again:
@@ -2229,7 +2246,14 @@ The board check is not written yet (no file in `testing/board-runs/`), and the t
 one inode per 16 KiB (`-i 16384`), `meta_bg` with `resize_inode` off (`-O meta_bg,^resize_inode`: the two cannot both be on), 256-byte inodes (`-I 256`), no reserved blocks
 (`-m 0`), a 4 MiB journal (`-J size=4`) and the label `lemnos-data`. The first boot grows it online through
 meta_bg: groups are added to a meta_bg filesystem without the reserved GDT blocks that cap the non-meta_bg
-shape. The QEMU check builds exactly this shape.
+shape. The QEMU check builds this shape by default (`--fs contract`).
+
+An image built without these options also grows. With mke2fs's own feature defaults (`resize_inode`, no
+`meta_bg`) and only the tree's inodes (`-N`), as a builder makes it when it passes no inode ratio and no
+features, the QEMU check (`--fs tree`) grows a 169 MiB partition holding 116 inodes to the disk's end. The
+inode count per group is fixed at mkfs, though: that filesystem has 64 per group, so the grown 14,827 MiB
+has 7,424 inodes in all, against 627,328 with `-i 16384`. The data partition then runs out of inodes long
+before blocks. The contract's options are what give a grown partition room for files.
 
 **GPT disks.** The grow reads the table as GPT when sector 1 starts `EFI PART`, and the MBR path is unchanged
 otherwise. The data partition must be entry 2 and the last used entry. The usable area ends 34 sectors before
@@ -2287,6 +2311,35 @@ it retried and the grow still finished, so that run's health reads `Failed("retr
 output for every case is kept with the run (`e2fsck-fn.txt`, `e2fsck-fy.txt`). The GPT grown end is the last
 whole MiB before the disk's usable end, so its block count is one MiB shorter than the MBR's (67087360 against
 67087616 at 256 GiB).
+
+**The check runs the boot's pass.** The tables above were measured while the daemon still ran the grow.
+Since the pass moved into slot-init, the harness (`testing/crates/grow-host`) runs that boot pass first,
+through the same `grow::before_pass` and `grow::run_boot`, and writes `board/slots/grow-state` as slot-init
+does. Then it starts the host, whose slots driver reports the state. Before this, the harness never ran the
+pass, so every case ended `pending` with nothing grown. A reset case now passes when the next boot refuses
+the grow as `grow-stalled`, the replayed e2fsck is clean, the slot file reads back whole, and the block count
+lies between the first size and the full partition. A reset after the pass ended passes as a full run.
+
+**Measured in QEMU at a large first slot (NVMe-backed, not on a board), kernel 7.3.5.** MBR, a 14,910 MiB
+disk (15,634,268,160 B), partition 2 first 169 MiB (177,209,344 B), one 160,000,000 B file standing for the
+installed slot (`--fill`), wd15. `tree` is `--fs tree --inodes 116`; `contract` is `--fs contract`.
+
+| Case | Shape | Result | e2fsck -fn / -fy | Blocks | Inodes | Slot file |
+|---|---|---|---|---|---|---|
+| full | tree | `grown` at 0.235 s | 0 / 0 | 3795712 | 7424 | whole |
+| full | contract | `grown` at 0.320 s | 0 / 0 | 3795712 | 627328 | whole |
+| reset at 0.125 s | tree | second boot `grow-stalled`, nothing written | 0 / 0 | 43264 | 128 | whole |
+| reset at 0.16 s | tree | second boot `grow-stalled`, nothing written | 0 / 0 | 43264 | 128 | whole |
+| reset at 0.049 s | contract | second boot `grow-stalled`, nothing written | 0 / 0 | 43264 | 10816 | whole |
+| reset at 0.17 s | contract | second boot `grow-stalled`, nothing written | 0 / 0 | 3795712 | 627328 | whole |
+| full, stock shape | contract, 38 MiB, no fill | `grown` at 0.423 s on a 64 GiB disk | 0 / 0 | 16755968 | 1245184 | none |
+
+The reset rows' block count is what the cut left: 43264 when it came before the filesystem's resize, the
+full count when it came after. Before the state writes were synced, five reset runs (0.03 to 0.24 s, both
+shapes) all lost the attempt's marker, and each second boot ran a fresh pass. One of those passes, the tree
+shape cut at 0.157 s, then needed `e2fsck -fy` to correct the superblock's free block and free inode totals,
+which still held the first size's values. The group descriptors, bitmaps and directories checked clean. That
+was the only such run, and it has not been reproduced. Each row is one sample on a shared host.
 
 **Finding for the kernel (parked, not fixed here).** A reset in the middle of an online resize at 2 TiB, on the
 pinned kernel 7.3.3, leaves a journal that replays into an inconsistent filesystem: after replay `e2fsck -fy`
