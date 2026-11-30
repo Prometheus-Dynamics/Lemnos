@@ -1075,6 +1075,7 @@ dependencies = [
  "lemnos-sim-clock",
  "lemnos-test-options",
  "lemnosd",
+ "toml",
 ]
 
 [[package]]

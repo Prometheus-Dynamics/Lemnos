@@ -21,6 +21,7 @@ lemnos-linux-stream = { path = "../../../backends/linux-stream" }
 lemnos-contract-camera-sensor = { path = "../../../contracts/camera-sensor" }
 lemnos-test-options = { path = "../test-options" }
 lemnosd = { path = "../../../service/lemnosd" }
+toml = { workspace = true }
 lemnos-contract-camera-isp = { path = "../../../contracts/camera-isp" }
 lemnos-contract-camera-receiver = { path = "../../../contracts/camera-receiver" }
 lemnos-driver-ov9782 = { path = "../../../drivers/ov9782" }
