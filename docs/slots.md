@@ -2255,6 +2255,16 @@ inode count per group is fixed at mkfs, though: that filesystem has 64 per group
 has 7,424 inodes in all, against 627,328 with `-i 16384`. The data partition then runs out of inodes long
 before blocks. The contract's options are what give a grown partition room for files.
 
+The ratio is per full group, not over the image as made. The grow adds whole groups, and each new group
+gets the inodes per group the superblock already has (`s_inodes_per_group`), so it is that count, over a
+full group's bytes, that the grown partition keeps. A builder that fits the data partition to its
+contents and passes `-i 16384` can still end below it: mke2fs sizes the inodes per group from the small
+filesystem it is making, whose last group is partial, and a grown partition built that way has been
+reported at one inode per about 56 KiB. What the contract asks is inodes per group equal to blocks per
+group times the block size over 16384: 8,192 for groups of 32,768 blocks of 4 KiB. The boot warning below
+fires only far under that (four times), so an image a few times under it grows and runs without a word;
+the builder's check is where this one is caught.
+
 The boot names such an image. Each pass (`grow::run_boot`, on the disk it opened) reads partition 2's
 superblock and computes its
 bytes per inode (blocks per group times the block size, over the inodes per group). Above four times the
