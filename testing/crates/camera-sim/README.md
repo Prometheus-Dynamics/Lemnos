@@ -59,10 +59,18 @@ Synthetic sensor (`SimBuilder::synth`; tests in `tests/synth.rs`):
 | shared memory and dma-buf; paced on the period | `a_real_paced_synthetic_camera_runs_on_its_period_in_dma_buf_or_memfd` |
 | sensor `Failed` refuses with `IO` until cleared | `a_failed_synthetic_sensor_refuses_with_io_until_cleared_and_its_frames_go_on` |
 
+PiSP blocks per instance (`SimBuilder::pisp`; tests in `testing/crates/camera-proof/tests/chain_instances.rs`):
+
+| The consumer's assert or need | Lemnos test |
+|---|---|
+| two chains with PiSP blocks in one process, sharing nothing | `two_instances_with_their_own_pisp_blocks_each_pass_the_chain_proof_at_once` |
+| two cameras on one board, each through its own front end, each at its own rate | `two_synthetic_cameras_on_one_board_each_run_through_their_own_front_end_at_once` |
+| a back end two front ends link is refused at bind, naming the cause | `a_back_end_two_front_ends_link_is_refused_at_bind_with_the_cause` |
+
 ## Not carried over
 
-- The PiSP blocks are not in an instance. The driver's simulated-block hook is installed once per
-  process, so a PiSP chain runs on the process's own chain only.
+- A back end shared by two cameras: a lend reads exactly one upstream, so a back end two front ends
+  link is refused at bind (`SimBuilder::shared_back_end` shows the refusal). Tracked as its own row.
 - The consumer's memory helper is not moved: the buffers are `Memory::DmaHeap` or `Memory::Memfd`.
 - The frame lease a consumer holds is the client's `HeldFrame`.
 - The job-ISP double stays with the consumer.

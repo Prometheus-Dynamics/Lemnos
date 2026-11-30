@@ -8,8 +8,9 @@
 //! its daemon's drivers find it by the board's name (the only thing a driver's `start` is given that
 //! names its daemon; see [`Home::lookup`]).
 //!
-//! The PiSP blocks are not in here: the driver's simulated-block hook is installed once per process
-//! (`lemnos-driver-pisp`), so the front ends stay the process's ([`crate::pisp`]).
+//! The PiSP blocks are found the same way: the driver's simulated-block hook is installed once per
+//! process (`lemnos-driver-pisp`), and it puts each block on the chain of the board its driver was
+//! bound on, by the board's name the driver's settings carry ([`crate::pisp`]).
 
 use std::collections::{BTreeMap, VecDeque};
 use std::io;
@@ -220,6 +221,11 @@ pub struct Chain {
     /// The synthetic cameras on this chain, by the name the board's `camera` setting gives them.
     /// When it has any, the frame clock is theirs, not the register sensor's.
     pub(crate) synth: Mutex<Vec<(String, SynthState)>>,
+    /// The PiSP front ends on this chain ([`crate::pisp`]), so a sensor step can reach them.
+    pub(crate) front_ends: Mutex<Vec<crate::pisp::FeBlock>>,
+    /// Which synthetic camera feeds the receiver of each device name (a front end is fed by the
+    /// camera whose receiver has its device).
+    pub(crate) fed_by: Mutex<Vec<(String, String)>>,
 }
 
 /// The process's own chain, which the root functions of the crate act on.
@@ -258,6 +264,8 @@ impl Chain {
             }),
             scene: Mutex::new(Scene::Pattern),
             synth: Mutex::new(Vec::new()),
+            front_ends: Mutex::new(Vec::new()),
+            fed_by: Mutex::new(Vec::new()),
         }
     }
 
@@ -314,6 +322,24 @@ impl Chain {
     pub fn first_synth<R>(&self, f: impl FnOnce(&mut SynthState) -> R) -> Option<R> {
         let mut cameras = self.synth.lock().unwrap_or_else(PoisonError::into_inner);
         cameras.first_mut().map(|(_, state)| f(state))
+    }
+
+    /// The synthetic camera feeding the receiver `device`, if one does.
+    pub fn camera_of(&self, device: &str) -> Option<String> {
+        self.fed_by
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .find(|(d, _)| d == device)
+            .map(|(_, camera)| camera.clone())
+    }
+
+    /// Records that `camera` feeds the receiver `device`.
+    pub fn feed(&self, device: &str, camera: &str) {
+        self.fed_by
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((device.to_string(), camera.to_string()));
     }
 
     /// Adds a synthetic camera named `camera`.
@@ -481,8 +507,9 @@ impl Default for Chain {
 
 /// Which chain a driver's block belongs to: the process's own one, or an instance found by the
 /// board's name it was started with.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub enum Home {
+    #[default]
     Legacy,
     Own(Arc<Chain>),
 }

@@ -398,7 +398,8 @@ impl Lifecycle for PispFe {
 
     fn start(needs: PispFeNeeds, cfg: &Config<'_>) -> Result<Self> {
         let device = cfg.str("device").ok_or(Status::INVALID_ARGUMENT)?;
-        let settings = Settings::new(device, cfg.str("heap").unwrap_or("linux,cma"))?;
+        let settings =
+            Settings::new(device, cfg.str("heap").unwrap_or("linux,cma"))?.on_board(cfg.board());
         let int = |key, default: Option<u32>| match (cfg.int(key), default) {
             (Some(v), _) => u32::try_from(v).map_err(|_| Status::INVALID_ARGUMENT),
             (None, Some(v)) => Ok(v),

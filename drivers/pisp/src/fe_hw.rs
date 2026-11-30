@@ -130,6 +130,9 @@ pub trait Hardware: Send {
 pub struct Settings {
     device: String,
     heap: String,
+    /// The board file's `[board] id` the driver was bound on: a simulated board's hook finds its
+    /// board's blocks by it. Empty where nothing says.
+    board: String,
 }
 
 impl Settings {
@@ -142,7 +145,21 @@ impl Settings {
         Ok(Self {
             device: device.to_owned(),
             heap: heap.to_owned(),
+            board: String::new(),
         })
+    }
+
+    /// The same settings, bound on the board `board` (its `[board] id`).
+    #[must_use]
+    pub fn on_board(mut self, board: &str) -> Self {
+        self.board = board.to_owned();
+        self
+    }
+
+    /// The board the driver was bound on, as its board file's `[board] id` names it.
+    #[must_use]
+    pub fn board(&self) -> &str {
+        &self.board
     }
 }
 

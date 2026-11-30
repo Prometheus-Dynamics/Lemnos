@@ -385,7 +385,8 @@ impl Lifecycle for PispBe {
 
     fn start(needs: PispBeNeeds, cfg: &Config<'_>) -> Result<Self> {
         let device = cfg.str("device").ok_or(Status::INVALID_ARGUMENT)?;
-        let settings = Settings::new(device, cfg.str("heap").unwrap_or("linux,cma"))?;
+        let settings =
+            Settings::new(device, cfg.str("heap").unwrap_or("linux,cma"))?.on_board(cfg.board());
         let int = |key, default| match cfg.int(key) {
             Some(v) => u32::try_from(v).map_err(|_| Status::INVALID_ARGUMENT),
             None => Ok(default),

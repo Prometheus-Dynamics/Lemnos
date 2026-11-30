@@ -3578,6 +3578,14 @@ impl Binding<'_> {
         status
     }
 
+    /// A lend the board's links cannot give: the board is wrong, and this bind says how.
+    fn lend_refused(&self, why: core::fmt::Arguments<'_>) {
+        let mut refused = self.refused.lock().unwrap_or_else(|e| e.into_inner());
+        if refused.is_none() {
+            *refused = Some((RefusalKind::Failed, why.to_string()));
+        }
+    }
+
     /// A device this one needs that is not running: absent for now, and this bind says so.
     fn not_running(&self, status: Status, id: &str) -> Status {
         if status == Status::NO_DEVICE {
@@ -3848,14 +3856,29 @@ impl Provider for Binding<'_> {
             .slots
             .read()
             .unwrap_or_else(PoisonError::into_inner);
-        let mut linked = slots
+        let linked: Vec<(u32, &str)> = slots
             .iter()
             .filter(|slot| slot.spec.link.as_deref() == Some(me))
-            .map(|slot| slot.index);
-        let upstream = linked.next().ok_or(Status::NOT_FOUND)?;
-        if linked.next().is_some() {
-            return Err(Status::NOT_FOUND);
-        }
+            .map(|slot| (slot.index, slot.spec.id.as_str()))
+            .collect();
+        let upstream = match linked.as_slice() {
+            [(index, _)] => *index,
+            [] => {
+                self.lend_refused(format_args!(
+                    "lend {stream:?}: no device links to {me}, so there is no stream to lend"
+                ));
+                return Err(Status::NOT_FOUND);
+            }
+            many => {
+                let names: Vec<&str> = many.iter().map(|(_, id)| *id).collect();
+                self.lend_refused(format_args!(
+                    "lend {stream:?}: {} devices link to {me} ({}); a lend reads exactly one upstream",
+                    many.len(),
+                    names.join(", ")
+                ));
+                return Err(Status::NOT_FOUND);
+            }
+        };
         drop(slots);
         let view = self.inner.streams.lend_view(upstream, stream)?;
         Ok(lemnos_core::Held::boxed(Box::new(view)))

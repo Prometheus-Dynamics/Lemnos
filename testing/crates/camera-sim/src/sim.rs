@@ -1,9 +1,8 @@
 //! An instance of the simulated camera chain, in process: [`Sim`], made by [`SimBuilder`].
 //!
 //! [`Sim::builder`] starts `lemnosd`'s `Service` on a unix socket in a temporary directory, over a
-//! simulated board that carries the reference board's sensor, power switch and receiver (no PiSP
-//! blocks: the driver installs its simulated block once per process, so the front ends stay with
-//! the process's own chain). The instance's state is its own: its sensor bus, clock, sensor-start
+//! simulated board that carries the reference board's sensor, power switch and receiver, and with
+//! [`SimBuilder::pisp`] its front end and back end, on blocks of the instance's own. The instance's state is its own: its sensor bus, clock, sensor-start
 //! queue, receiver switches and lock-step frame log. Two instances in one process share none of
 //! it, and their daemons' drivers find their own chain by the board's name, which the builder makes
 //! unique.
@@ -81,6 +80,8 @@ pub struct SimBuilder {
     model: Model,
     auto_off_after: Option<u32>,
     synth: Vec<SynthSensor>,
+    pisp: bool,
+    shared_back_end: bool,
 }
 
 impl Default for SimBuilder {
@@ -93,6 +94,8 @@ impl Default for SimBuilder {
             model: Model::B1,
             auto_off_after: None,
             synth: Vec::new(),
+            pisp: false,
+            shared_back_end: false,
         }
     }
 }
@@ -143,6 +146,25 @@ impl SimBuilder {
         self
     }
 
+    /// Puts the PiSP blocks in the instance: each camera's receiver links its own front end
+    /// (`camN-fe`), and `cam0-fe` links the back end (`cam0-isp`), which lends its `output0`, as on
+    /// the reference board. The other cameras' front ends link nothing. The blocks are the
+    /// instance's own ([`crate::pisp`]): two instances share none.
+    #[must_use]
+    pub fn pisp(mut self) -> Self {
+        self.pisp = true;
+        self
+    }
+
+    /// With [`SimBuilder::pisp`] and more than one synthetic camera: every front end links the one
+    /// back end. A lend reads exactly one upstream, so the host refuses the back end's bind and says
+    /// why; this is how a test sees that refusal.
+    #[must_use]
+    pub fn shared_back_end(mut self) -> Self {
+        self.shared_back_end = true;
+        self
+    }
+
     /// The receiver's `auto_off_after`: the failed attempts in a row before the host turns it off.
     #[must_use]
     pub fn auto_off_after(mut self, attempts: u32) -> Self {
@@ -179,23 +201,32 @@ impl SimBuilder {
 
         let mut board = chain_board(REFERENCE_BOARD)?;
         board.board.id = name.clone();
-        // The instance's board: the sensor, the power switch and the receiver. The receiver's link
-        // is left out (its front end is not in an instance), and the back end's hardware with it.
+        if self.pisp && !crate::pisp::install() {
+            return Err("another simulated PiSP block was installed in this process".to_string());
+        }
+        // The instance's board: the sensor, the power switch and the receiver, and with `pisp` the
+        // front end and back end. Without them the receiver's link is left out, and the back end's
+        // hardware with it.
+        let pisp = self.pisp;
         board.devices.retain(|d| {
             matches!(
                 d.id.as_str(),
                 "cam0-power" | "cam0-sensor" | "cam0-receiver"
-            )
+            ) || (pisp && matches!(d.id.as_str(), "cam0-fe" | "cam0-isp"))
         });
         for device in &mut board.devices {
             if device.id == "cam0-receiver" {
-                device.link = None;
+                if !pisp {
+                    device.link = None;
+                }
                 device.auto_off_after = self.auto_off_after;
             }
         }
-        board.hardware.retain(|h| h.controller != "pisp-be");
+        if !pisp {
+            board.hardware.retain(|h| h.controller != "pisp-be");
+        }
         if !self.synth.is_empty() {
-            synth_devices(&mut board, &chain, self.synth)?;
+            synth_devices(&mut board, &chain, self.synth, pisp, self.shared_back_end)?;
         }
 
         let registration: Registration = Home::register(&name, chain.clone());
@@ -207,7 +238,11 @@ impl SimBuilder {
                 socket: socket.clone(),
                 name,
                 board,
-                drivers: instance_drivers(),
+                drivers: if pisp {
+                    crate::drivers()
+                } else {
+                    instance_drivers()
+                },
                 backend: Box::new(backend),
                 options: lemnos_test_options::options(),
             },
@@ -256,6 +291,15 @@ impl Sim {
     #[must_use]
     pub fn now_ns(&self) -> u64 {
         self.chain.clock.now()
+    }
+
+    /// Writes the instance's clock to a file at `path` from now on, for a program that reads the
+    /// sim clock (the chain proof's `--clock-file`).
+    ///
+    /// # Errors
+    /// The file cannot be made.
+    pub fn install_clock_file(&self, path: &Path) -> std::io::Result<()> {
+        self.chain.clock.install_file(path)
     }
 
     /// Moves the injected clock to `ns` (a time not later than now changes nothing). A paced
@@ -432,6 +476,12 @@ impl Drop for Sim {
         if let Some(service) = self.service.take() {
             service.stop();
         }
+        // The front ends hold the chain; they go with the instance.
+        self.chain
+            .front_ends
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
         let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
@@ -443,6 +493,8 @@ fn synth_devices(
     board: &mut lemnos_host::board::BoardFile,
     chain: &Chain,
     sensors: Vec<SynthSensor>,
+    pisp: bool,
+    shared_back_end: bool,
 ) -> Result<(), String> {
     let receiver = board
         .devices
@@ -456,15 +508,38 @@ fn synth_devices(
         .find(|d| d.id == "cam0-sensor")
         .cloned()
         .ok_or("the reference board has no cam0-sensor")?;
+    let front_end = board.devices.iter().find(|d| d.id == "cam0-fe").cloned();
+    let back_end = board.devices.iter().find(|d| d.id == "cam0-isp").cloned();
     board.devices.clear();
     board.lines.clear();
-    board.hardware.retain(|h| h.controller == "csi0");
+    board
+        .hardware
+        .retain(|h| h.controller == "csi0" || (pisp && h.controller == "pisp-be"));
+    if let (true, Some(back_end)) = (pisp, back_end) {
+        board.devices.push(back_end);
+    }
     for (n, data) in sensors.into_iter().enumerate() {
         let camera = format!("cam{n}");
+        // Each camera's receiver and front end name their own block.
+        let device = format!("sim-csi{n}");
+        let device_value = toml::Value::String(device.clone());
         let mut r = receiver.clone();
         r.id = format!("{camera}-receiver");
         r.config
             .insert("camera".into(), toml::Value::String(camera.clone()));
+        r.config.insert("device".into(), device_value.clone());
+        r.link = None;
+        if let (true, Some(front_end)) = (pisp, front_end.as_ref()) {
+            let mut fe = front_end.clone();
+            fe.id = format!("{camera}-fe");
+            fe.config.insert("device".into(), device_value);
+            if n > 0 && !shared_back_end {
+                fe.link = None;
+            }
+            r.link = Some(fe.id.clone());
+            board.devices.push(fe);
+        }
+        chain.feed(&device, &camera);
         let mut s = sensor.clone();
         s.id = format!("{camera}-sensor");
         s.driver = "synth-sensor".into();

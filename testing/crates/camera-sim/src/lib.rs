@@ -15,7 +15,8 @@
 //! * [`Sim`] is an instance: its own service on its own socket, its own sensor, clock, receiver
 //!   and switches, in a test process with any number of others. Its state is its own; nothing is
 //!   shared between two instances, and the process keeps none of it. It has the receiver and the
-//!   sensor only (no PiSP blocks, which the driver installs once per process). Its frames are paced
+//!   sensor, and the PiSP blocks when it is built with them (its own, found by its board's name).
+//!   Its frames are paced
 //!   on the sensor's frame period against the host's clock ([`Pace::Real`]), or granted one at a time
 //!   ([`Pace::Lockstep`], with controls for a named frame), and its faults are switches on the
 //!   instance ([`Sim::sensor_fault`], [`Sim::refuse_receiver_starts`], and the rest).
@@ -645,8 +646,20 @@ impl SimReceiver {
             Pace::Demand => {
                 // Demand: the next start is made when a buffer is free for it, and waits for one otherwise.
                 let period = self.feed(chain).2;
-                let at = chain.clock.peek_start(period);
-                if self.start_frame(chain, at, true, Shows::Legacy) {
+                let now = chain.clock.now();
+                let camera = self.camera.clone();
+                let own = |take: bool| {
+                    let camera = camera.as_ref()?;
+                    chain.with_synth(camera, |s| {
+                        if take {
+                            s.take_start(now, period)
+                        } else {
+                            s.peek_start(now, period)
+                        }
+                    })
+                };
+                let at = own(false).unwrap_or_else(|| chain.clock.peek_start(period));
+                if self.start_frame(chain, at, true, Shows::Legacy) && own(true).is_none() {
                     let _ = chain.clock.take_start(period);
                 }
             }
@@ -1019,7 +1032,12 @@ impl CameraReceiver for SimReceiver {
         chain.take(RAW)?;
         self.counters = Counters::default();
         self.emitted = 0;
-        chain.clock.reset_schedule();
+        match &self.camera {
+            Some(camera) => {
+                chain.with_synth(camera, synth::SynthState::reset_schedule);
+            }
+            None => chain.clock.reset_schedule(),
+        }
         self.running = true;
         self.real_next = None;
         chain.receivers(true);
@@ -1077,10 +1095,12 @@ pub fn drivers() -> Vec<DriverEntry> {
         entry::<SimReceiver>(),
         entry::<lemnos_driver_pisp::PispFe>(),
         entry::<lemnos_driver_pisp::PispBe>(),
+        entry::<synth::SynthDriver>(),
     ]
 }
 
-/// The drivers an instance runs: the sensor, power switch, raw bus and receiver (no PiSP blocks).
+/// The drivers an instance without PiSP blocks runs: the sensor, power switch, raw bus, receiver
+/// and synthetic sensor.
 #[must_use]
 pub fn instance_drivers() -> Vec<DriverEntry> {
     vec![

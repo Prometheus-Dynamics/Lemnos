@@ -123,7 +123,12 @@ drivers over simulated buses, a receiver stand-in, and the PiSP blocks. It has t
   Its state is its own: two instances in one test process share no clock, sensor bus, sensor-start
   queue, switches or frame log. A driver finds its instance by the board's name, which the builder
   makes unique; that name lookup is the only process-wide thing, and it holds no instance state.
-  The PiSP blocks are not in an instance (the driver installs its simulated block once per process).
+  With `SimBuilder::pisp()` the instance has the front end and back end too, on blocks of its own:
+  the driver's simulated-block hook is installed once per process and puts each block on the chain of
+  the board its driver was bound on, by the board's name. Each synthetic camera gets its own front end
+  (`camN-fe`), with its own sensor schedule, and `cam0-fe` links the back end (`cam0-isp`). A back end
+  that more than one front end links is refused at bind with that cause (a lend reads exactly one
+  upstream), as on a board.
 - **The process's own chain** (the crate's root functions and `offboard-daemon`): one per process,
   with the PiSP blocks. The chain proof uses it.
 
