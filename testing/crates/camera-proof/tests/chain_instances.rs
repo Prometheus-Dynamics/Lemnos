@@ -192,20 +192,20 @@ fn two_synthetic_cameras_on_one_board_each_run_through_their_own_front_end_at_on
     assert!(sim.synth_frame("cam0", 0).is_some() || sim.synth_writes("cam0") > Some(0));
 }
 
-/// A back end that two front ends link is refused at bind, and the refusal names the cause: a lend
-/// reads exactly one upstream. Nothing on the camera side stands in for that reason.
+/// A back end that more front ends link than a lend reads (4) is refused at bind, and the refusal
+/// names the cause and every device: no front end is silently left out.
 #[test]
-fn a_back_end_two_front_ends_link_is_refused_at_bind_with_the_cause() {
+fn a_back_end_five_front_ends_link_is_refused_at_bind_with_the_cause() {
     use lemnos_camera_sim::synth::SynthSensor;
-    let sim = Sim::builder()
+    let mut builder = Sim::builder()
         .pace(Pace::Demand)
         .memory(Memory::Memfd)
         .pisp()
-        .shared_back_end()
-        .synth(SynthSensor::default())
-        .synth(SynthSensor::default())
-        .start()
-        .unwrap();
+        .shared_back_end();
+    for _ in 0..5 {
+        builder = builder.synth(SynthSensor::default());
+    }
+    let sim = builder.start().unwrap();
     let client = lemnos_client::Client::connect(sim.socket(), "shared-be").unwrap();
     let until = Instant::now() + Duration::from_secs(10);
     let reason = loop {
@@ -219,7 +219,7 @@ fn a_back_end_two_front_ends_link_is_refused_at_bind_with_the_cause() {
     };
     assert!(
         reason.contains(
-            "lend \"output0\": 2 devices link to cam0-isp (cam0-fe, cam1-fe); a lend reads exactly one upstream"
+            "lend \"output0\": 5 devices link to cam0-isp (cam0-fe, cam1-fe, cam2-fe, cam3-fe, cam4-fe); a lend reads at most 4"
         ),
         "{reason}"
     );

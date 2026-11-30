@@ -197,6 +197,7 @@ fn lent_job(identity: u64, config: u32, lent: u32, output: u32) -> ([u8; 128], u
         outputs: [output, NO_BUFFER, NO_BUFFER, NO_BUFFER],
         input_lent: true,
         lent_buffer: lent,
+        lent_source: 0,
     };
     let mut buf = [0u8; 128];
     let mut w = Writer::new(&mut buf);

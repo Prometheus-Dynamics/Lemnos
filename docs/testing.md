@@ -126,9 +126,11 @@ drivers over simulated buses, a receiver stand-in, and the PiSP blocks. It has t
   With `SimBuilder::pisp()` the instance has the front end and back end too, on blocks of its own:
   the driver's simulated-block hook is installed once per process and puts each block on the chain of
   the board its driver was bound on, by the board's name. Each synthetic camera gets its own front end
-  (`camN-fe`), with its own sensor schedule, and `cam0-fe` links the back end (`cam0-isp`). A back end
-  that more than one front end links is refused at bind with that cause (a lend reads exactly one
-  upstream), as on a board.
+  (`camN-fe`), with its own sensor schedule, and `cam0-fe` links the back end (`cam0-isp`). With
+  `SimBuilder::shared_back_end()` every camera's front end links it, and the back end lends from each
+  (source N is `camN-fe`); more than 4 is refused at bind with that cause, as on a board. A paused
+  camera (`sim.camera/1` `pause`) sends its front end nothing: a queued job stays queued and makes no
+  frame.
 - **The process's own chain** (the crate's root functions and `offboard-daemon`): one per process,
   with the PiSP blocks. The chain proof uses it.
 
@@ -228,7 +230,7 @@ switches and its own lock-step grants.
 | 5 | `grant` | Lock-step: grants the camera's next frame, and answers its sequence |
 | 6 | `latched` | Waits up to 1000 ms (more is `INVALID_ARGUMENT`: the host's call deadline is 2 s) until a frame has begun, then answers its codes. `TIMED_OUT`: not begun yet, ask again. `NOT_FOUND`: past the last 16 kept, never answerable |
 | 7 | `pause` | No frames and no fault. Pausing forgets the last `stalled_from`; resuming keeps it |
-| 8 | `stalled_from` | The first frame left unmade since the last pause: the sequence it would have made next. `Free`: the camera's next start on its schedule, within a frame period of the pause. `Real`: the first frame due after the pause. `Lockstep`: the first grant taken while paused, `None` with no grant. It is kept through a resume, stop or start |
+| 8 | `stalled_from` | The first frame left unmade since the last pause: the sequence it would have made next. `Free`: the first start taken while paused, which needs a buffer free for it (behind a front end, a queued front-end job), so `None` until a frame is asked for. `Real`: the first frame due after the pause. `Lockstep`: the first grant taken while paused, `None` with no grant. It is kept through a resume, stop or start |
 | 9 | `fail_starts` | The receiver's next n starts are `IO` |
 | 10 | `receiver_gone` | The receiver reports `Gone` from now on |
 | 11 | `sensor_fault` | `None`, `Failed` (health on the tick, `IO`, no frames, stream attached), `Gone` (once, then rebound) |

@@ -277,6 +277,7 @@ board: no production path on the board is known to take the controller's device 
 | [`D7.md`](../testing/board-runs/D7.md) | `pisp-fe`: statistics and output, queue pressure, 200 stop cycles, bad configurations |
 | [`D6.md`](../testing/board-runs/D6.md) | `pisp-be`: a 1000-job round trip against the stock driver, equal output, refusal, the wedge test |
 | [`D15.md`](../testing/board-runs/D15.md) | `pisp-be` output into the stream's own dma-bufs |
+| [`SHARED-BE.md`](../testing/board-runs/SHARED-BE.md) | Not run on the board. Two cameras' jobs through one `pisp-be`, each lent from its own front end (`lent_source`): both at full rate, one camera stopped leaves the other at full rate, a source past the last refused `bad-config` |
 | [`D16.md`](../testing/board-runs/D16.md) | Receiver and front-end frames reaching a client of the daemon |
 | [`D17.md`](../testing/board-runs/D17.md) | `pisp-be` taking its configuration and input from a client |
 | [`D18.md`](../testing/board-runs/D18.md) | `pisp-fe` taking its configuration from a client and returning statistics |

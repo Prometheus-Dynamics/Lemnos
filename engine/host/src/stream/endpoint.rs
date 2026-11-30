@@ -1504,17 +1504,28 @@ impl BufferWriter {
     }
 }
 
-/// A stream's buffers lent to a block, from the stream's own core and without claiming the stream: the
-/// producer keeps it. Lends and unlends run under the core's lock, so a buffer is never lent while
-/// the stream reuses it.
+/// Streams' buffers lent to a block, from each stream's own core and without claiming it: the
+/// producers keep them. One stream per upstream, source 0 first in board order. Lends and unlends
+/// run under that stream's core lock, so a buffer is never lent while its stream reuses it.
 #[derive(Clone)]
 pub struct LendView {
-    core: Arc<Mutex<StreamCore>>,
+    sources: Vec<Arc<Mutex<StreamCore>>>,
 }
 
 impl LendView {
-    pub(crate) const fn new(core: Arc<Mutex<StreamCore>>) -> Self {
-        Self { core }
+    /// At least one source and at most [`lemnos_hal::MAX_LEND_SOURCES`]: the host checks both
+    /// before it makes one.
+    pub(crate) fn new(sources: Vec<Arc<Mutex<StreamCore>>>) -> Self {
+        debug_assert!(
+            !sources.is_empty() && sources.len() <= usize::from(lemnos_hal::MAX_LEND_SOURCES)
+        );
+        Self { sources }
+    }
+
+    fn source(&self, source: u8) -> Result<&Arc<Mutex<StreamCore>>, ErrorKind> {
+        self.sources
+            .get(usize::from(source))
+            .ok_or(ErrorKind::InvalidInput)
     }
 }
 
@@ -1522,11 +1533,28 @@ impl lemnos_hal::LendSource for LendView {
     type Error = ErrorKind;
 
     fn lend(&mut self, buffer: u32, identity: u64) -> Result<lemnos_hal::Lend<'static>, ErrorKind> {
-        lock(&self.core).lend(buffer, identity)
+        self.lend_from(0, buffer, identity)
     }
 
     fn unlend(&mut self, buffer: u32, identity: u64) -> Result<(), ErrorKind> {
-        lock(&self.core).unlend(buffer, identity)
+        self.unlend_from(0, buffer, identity)
+    }
+
+    fn sources(&self) -> u8 {
+        u8::try_from(self.sources.len()).unwrap_or(u8::MAX)
+    }
+
+    fn lend_from(
+        &mut self,
+        source: u8,
+        buffer: u32,
+        identity: u64,
+    ) -> Result<lemnos_hal::Lend<'static>, ErrorKind> {
+        lock(self.source(source)?).lend(buffer, identity)
+    }
+
+    fn unlend_from(&mut self, source: u8, buffer: u32, identity: u64) -> Result<(), ErrorKind> {
+        lock(self.source(source)?).unlend(buffer, identity)
     }
 }
 

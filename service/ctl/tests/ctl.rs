@@ -627,3 +627,50 @@ fn validate_accepts_links_between_devices_the_board_has() {
     ))
     .unwrap();
 }
+
+/// A board whose `n` front ends link one back end that reads a lend, the back end's config stream
+/// with `job_slots` slots.
+fn shared_back_end(n: usize, job_slots: u32) -> String {
+    let mut text = format!(
+        "{HEAD}[[devices]]\nid = \"be\"\ndriver = \"x\"\nlend = \"output0\"\n\
+         [devices.streams.config]\nbuffers = 4\nbuffer_bytes = 64\njob_slots = {job_slots}\n"
+    );
+    for i in 0..n {
+        text.push_str(&format!(
+            "[[devices]]\nid = \"fe{i}\"\ndriver = \"x\"\nlink = \"be\"\n"
+        ));
+    }
+    text
+}
+
+/// More devices link a lend's reader than a lend reads (4): refused, naming the file, the reader and
+/// every device, never cut to the first four.
+#[test]
+fn validate_refuses_more_than_four_devices_linking_one_lend() {
+    let error = validate(&shared_back_end(5, 16)).unwrap_err();
+    assert!(error.contains("board.toml"), "{error}");
+    assert!(
+        error.contains(
+            "device \"be\" reads a lend from 5 devices (fe0, fe1, fe2, fe3, fe4); a lend reads at most 4"
+        ),
+        "{error}"
+    );
+    validate(&shared_back_end(4, 16)).unwrap();
+}
+
+/// A lend's reader with n upstreams and fewer than 2n job slots on a stream is named as a warning:
+/// the board is still valid.
+#[test]
+fn validate_warns_when_a_shared_lend_reader_has_too_few_job_slots() {
+    let text = validate(&shared_back_end(2, 3)).unwrap();
+    assert!(
+        text.contains(
+            "warning: device \"be\" reads a lend from 2 devices, and its stream \"config\" has 3 job slots: give it at least 4, 2 for each"
+        ),
+        "{text}"
+    );
+    let text = validate(&shared_back_end(2, 4)).unwrap();
+    assert!(!text.contains("job slots"), "{text}");
+    let text = validate(&shared_back_end(1, 1)).unwrap();
+    assert!(!text.contains("job slots"), "one upstream: {text}");
+}

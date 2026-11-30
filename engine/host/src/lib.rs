@@ -17,3 +17,5 @@ pub use host::{
     Stall, check_settings, entry, set_start_trace, set_warning_sink, settings_refusals,
     with_device_config,
 };
+/// The most upstreams one device's lend reads; a board linking more to one is refused.
+pub use lemnos_hal::MAX_LEND_SOURCES;

@@ -279,6 +279,7 @@ fn job(identity: u64, config_buffer: u32) -> IspJob {
         outputs: [NO_BUFFER; 4],
         input_lent: false,
         lent_buffer: 0,
+        lent_source: 0,
     }
 }
 

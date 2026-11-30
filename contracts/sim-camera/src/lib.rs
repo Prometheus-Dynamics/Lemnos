@@ -241,8 +241,9 @@ pub trait SimCamera {
     ///
     /// A paused receiver still takes the starts its pace gives it, and makes none of them. The
     /// first one it takes is the frame named: the sequence it would have made next.
-    /// - `Free`: the camera's next start on its schedule, so `Some` within a frame period of the
-    ///   pause.
+    /// - `Free`: the first start taken while paused. A start is taken only with a buffer free for
+    ///   it (behind a front end, a queued front-end job), so it stays `None` until a frame is asked
+    ///   for.
     /// - `Real`: the first frame due on the period after the pause.
     /// - `Lockstep`: the first grant taken while paused. With no grant, it stays `None`.
     #[method(8)]

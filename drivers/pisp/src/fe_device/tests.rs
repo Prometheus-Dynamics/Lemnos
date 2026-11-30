@@ -231,6 +231,7 @@ impl Hardware for Hw {
             errors: 1,
             lent: 0,
             last_lent_inode: 0,
+            lent_by_source: [0; 4],
         })
     }
 
@@ -377,6 +378,7 @@ fn job(identity: u64, config: u32, output0: u32, output1: u32) -> IspJob {
         outputs: [NO_BUFFER, NO_BUFFER, output0, output1],
         input_lent: false,
         lent_buffer: 0,
+        lent_source: 0,
     }
 }
 

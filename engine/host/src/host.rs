@@ -3846,9 +3846,10 @@ impl Provider for Binding<'_> {
     }
 
     fn lend(&mut self, _need: &str) -> Result<lemnos_core::LendHandle> {
-        // The upstream is the one device whose `link` names this one, and the stream is the one this
-        // device's board entry names in `lend`: a block reads exactly that stream. Neither is taken from
-        // the consumer. No `lend` named, no upstream, or more than one: no lend.
+        // The upstreams are every device whose `link` names this one, in board order (source 0
+        // first), and the stream is the one this device's board entry names in `lend`: a block reads
+        // exactly those streams. Neither is taken from the consumer. No `lend` named, no upstream,
+        // or more than a lend reads: no lend.
         let stream = self.slot.spec.lend.as_deref().ok_or(Status::NOT_FOUND)?;
         let me = self.slot.spec.id.as_str();
         let slots = self
@@ -3861,26 +3862,25 @@ impl Provider for Binding<'_> {
             .filter(|slot| slot.spec.link.as_deref() == Some(me))
             .map(|slot| (slot.index, slot.spec.id.as_str()))
             .collect();
-        let upstream = match linked.as_slice() {
-            [(index, _)] => *index,
-            [] => {
-                self.lend_refused(format_args!(
-                    "lend {stream:?}: no device links to {me}, so there is no stream to lend"
-                ));
-                return Err(Status::NOT_FOUND);
-            }
-            many => {
-                let names: Vec<&str> = many.iter().map(|(_, id)| *id).collect();
-                self.lend_refused(format_args!(
-                    "lend {stream:?}: {} devices link to {me} ({}); a lend reads exactly one upstream",
-                    many.len(),
-                    names.join(", ")
-                ));
-                return Err(Status::NOT_FOUND);
-            }
-        };
+        if linked.is_empty() {
+            self.lend_refused(format_args!(
+                "lend {stream:?}: no device links to {me}, so there is no stream to lend"
+            ));
+            return Err(Status::NOT_FOUND);
+        }
+        if linked.len() > usize::from(lemnos_hal::MAX_LEND_SOURCES) {
+            let names: Vec<&str> = linked.iter().map(|(_, id)| *id).collect();
+            self.lend_refused(format_args!(
+                "lend {stream:?}: {} devices link to {me} ({}); a lend reads at most {}",
+                linked.len(),
+                names.join(", "),
+                lemnos_hal::MAX_LEND_SOURCES
+            ));
+            return Err(Status::NOT_FOUND);
+        }
+        let upstreams: Vec<u32> = linked.iter().map(|(index, _)| *index).collect();
         drop(slots);
-        let view = self.inner.streams.lend_view(upstream, stream)?;
+        let view = self.inner.streams.lend_view(&upstreams, stream)?;
         Ok(lemnos_core::Held::boxed(Box::new(view)))
     }
 

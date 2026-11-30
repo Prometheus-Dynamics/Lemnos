@@ -1033,6 +1033,7 @@ dependencies = [
  "lemnos-contract-camera-receiver",
  "lemnos-contract-camera-sensor",
  "lemnos-contract-isp-pisp",
+ "lemnos-contract-sim-camera",
  "lemnos-core",
  "lemnos-driver-ov9782",
  "lemnos-driver-pisp",

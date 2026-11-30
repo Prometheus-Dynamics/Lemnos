@@ -459,6 +459,7 @@ impl Hardware for LinuxHardware {
             errors: info.errors,
             lent: 0,
             last_lent_inode: 0,
+            lent_by_source: [0; lemnos_contract_camera_isp::MAX_LENT_SOURCES],
         })
     }
 

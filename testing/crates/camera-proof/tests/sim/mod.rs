@@ -1048,6 +1048,7 @@ impl CameraIsp for SimIsp {
             statistics_layout: 0,
             statistics_bytes: 0,
             input_lend: false,
+            lent_sources: 0,
         })
     }
 
