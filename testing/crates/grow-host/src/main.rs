@@ -202,7 +202,8 @@ fn boot_grow(disk: &Path, data: &Path, started: Instant) -> bool {
             grow::encode_state(state).trim_end()
         );
     };
-    grow::run_boot(&boot_id, &open, &wait, &now_ms, &report).is_some()
+    let note = |words: &str| println!("grow-host: boot grow note: {words}");
+    grow::run_boot(&boot_id, &open, &wait, &now_ms, &report, &note).is_some()
 }
 
 fn main() -> ExitCode {

@@ -506,7 +506,9 @@ impl Boot<'_> {
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
         };
-        match grow::run_boot(&boot_id, open, &wait, &now_ms, &report) {
+        match grow::run_boot(&boot_id, open, &wait, &now_ms, &report, &|words| {
+            self.log(words)
+        }) {
             Some(state) => self.log(&format!(
                 "the data partition's grow: {}",
                 grow::encode_state(&state).trim_end()
