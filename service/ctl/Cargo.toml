@@ -84,6 +84,7 @@ lemnos-contract-raw-bus = { path = "../../contracts/raw-bus" }
 lemnos-contract-security = { path = "../../contracts/security" }
 lemnos-contract-security-precondition = { path = "../../contracts/security-precondition" }
 lemnos-contract-self-test = { path = "../../contracts/self-test" }
+lemnos-contract-sim-camera = { path = "../../contracts/sim-camera" }
 lemnos-contract-system-flash = { path = "../../contracts/system-flash" }
 lemnos-contract-system-identity = { path = "../../contracts/system-identity" }
 lemnos-contract-system-reboot = { path = "../../contracts/system-reboot" }

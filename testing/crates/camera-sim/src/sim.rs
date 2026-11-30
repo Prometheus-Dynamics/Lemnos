@@ -30,7 +30,7 @@ use lemnosd::{Config, Service};
 
 use crate::chain::{Chain, Control, Home, Meta, Pace, Registration, SensorFault};
 use crate::scene::{self, Scene};
-use crate::synth::{Codes, SynthSensor, SynthState};
+use crate::synth::{Codes, SettingValue, SynthSensor, SynthState};
 use crate::{Model, SimBuffers, chain_board, instance_drivers};
 
 const REFERENCE_BOARD: &str = include_str!("../../../boards/reference.toml");
@@ -82,6 +82,7 @@ pub struct SimBuilder {
     synth: Vec<SynthSensor>,
     pisp: bool,
     shared_back_end: bool,
+    vary_bytes: bool,
 }
 
 impl Default for SimBuilder {
@@ -96,6 +97,7 @@ impl Default for SimBuilder {
             synth: Vec::new(),
             pisp: false,
             shared_back_end: false,
+            vary_bytes: false,
         }
     }
 }
@@ -165,6 +167,14 @@ impl SimBuilder {
         self
     }
 
+    /// Each receiver's frame `n` carries `height - (n mod 4)` lines, so its bytes differ from the
+    /// buffer's size three frames in four (the receiver's `vary_bytes` setting, [`crate::VARY_LINES`]).
+    #[must_use]
+    pub fn vary_bytes(mut self) -> Self {
+        self.vary_bytes = true;
+        self
+    }
+
     /// The receiver's `auto_off_after`: the failed attempts in a row before the host turns it off.
     #[must_use]
     pub fn auto_off_after(mut self, attempts: u32) -> Self {
@@ -220,6 +230,11 @@ impl SimBuilder {
                     device.link = None;
                 }
                 device.auto_off_after = self.auto_off_after;
+                if self.vary_bytes {
+                    device
+                        .config
+                        .insert("vary_bytes".into(), toml::Value::Boolean(true));
+                }
             }
         }
         if !pisp {
@@ -228,6 +243,14 @@ impl SimBuilder {
         if !self.synth.is_empty() {
             synth_devices(&mut board, &chain, self.synth, pisp, self.shared_back_end)?;
         }
+        // The test's control of the instance over its socket (`sim.camera/1`).
+        board.devices.push(
+            toml::from_str("id = \"sim-control\"\ndriver = \"camera-sim-control\"\n")
+                .map_err(|e| format!("the sim-control device: {e}"))?,
+        );
+        chain
+            .dma_buf
+            .store(self.memory == Memory::DmaHeap, Ordering::SeqCst);
 
         let registration: Registration = Home::register(&name, chain.clone());
         let lines = lemnos_sim::SimBoard::new();
@@ -314,47 +337,59 @@ impl Sim {
         self.chain.with_world(|w| w.streaming)
     }
 
+    /// The switches these methods act on: the first synthetic camera's when the instance has one
+    /// (each camera has its own, see [`crate::chain::Chain::faults_of`]), else the register sensor's.
+    fn switches(&self) -> crate::chain::FaultsGuard<'_> {
+        let camera = self.chain.cameras().into_iter().next();
+        self.chain.faults_of(camera.as_deref())
+    }
+
     /// Sets the sensor fault. [`SensorFault::Failed`] stays until cleared; [`SensorFault::Gone`]
     /// is spent by the next transaction to the sensor.
     pub fn sensor_fault(&self, fault: SensorFault) {
-        self.chain.faults().sensor = Some(fault);
+        self.switches().sensor = Some(fault);
     }
 
     /// Clears a sensor fault that has not been spent.
     pub fn clear_sensor_fault(&self) {
-        self.chain.faults().sensor = None;
+        self.switches().sensor = None;
     }
 
     /// The receiver's next `n` starts are refused with `IO`.
     pub fn refuse_receiver_starts(&self, n: u32) {
-        self.chain.faults().refusals = n;
+        self.switches().refusals = n;
     }
 
-    /// The receiver makes no frames while this is on, and raises no fault.
+    /// The receiver makes no frames while this is on, and raises no fault. Turning it on forgets
+    /// the first frame left unmade by an earlier silence; turning it off keeps it.
     pub fn receiver_silent(&self, on: bool) {
-        self.chain.faults().silent = on;
+        let mut faults = self.switches();
+        if on && !faults.silent {
+            faults.first_unmade = None;
+        }
+        faults.silent = on;
     }
 
     /// The first frame the receiver did not make while silent, if it has been silent.
     #[must_use]
     pub fn first_unmade(&self) -> Option<u64> {
-        self.chain.faults().first_unmade
+        self.switches().first_unmade
     }
 
     /// The receiver is gone for good: it reports [`lemnos_core::Health::Gone`] with `reason`.
     pub fn receiver_gone(&self, reason: &'static str) {
-        self.chain.faults().gone = Some(reason);
+        self.switches().gone = Some(reason);
     }
 
     /// How many times the receiver has reported itself gone to the host.
     #[must_use]
     pub fn gone_reports(&self) -> u64 {
-        self.chain.faults().gone_reports
+        self.switches().gone_reports
     }
 
     /// The receiver's next tick ends its consumer (`fault_consumer`).
     pub fn fault_consumer(&self) {
-        self.chain.faults().consumer = true;
+        self.switches().consumer = true;
     }
 
     /// Grants one frame: the receiver makes the next frame when a buffer is free. Lock-step only.
@@ -461,8 +496,10 @@ impl Sim {
         let frames = client
             .open_stream(receiver_index, "frames", Arc::new(LinuxStreams))
             .map_err(|e| format!("frames stream: {e}"))?;
+        let synth = self.chain.with_synth(camera, |_| ()).is_some();
         Ok(Consumer {
             chain: self.chain.clone(),
+            camera: synth.then(|| camera.to_string()),
             client,
             sensor: Some(sensor),
             receiver: Some(receiver),
@@ -550,6 +587,34 @@ fn synth_devices(
         s.config = toml::Table::new();
         s.config
             .insert("camera".into(), toml::Value::String(camera.clone()));
+        // The camera's settings, as a board file for the off-board daemon gives them, and the
+        // camera made from them, as that daemon's driver makes it: both ways read the same.
+        let settings = data.settings();
+        let (mut texts, mut lists) = (Vec::new(), Vec::new());
+        for (key, value) in &settings {
+            let value = match value {
+                SettingValue::Str(text) => {
+                    texts.push((*key, text.as_str()));
+                    toml::Value::String(text.clone())
+                }
+                SettingValue::List(list) => {
+                    lists.push((*key, list.iter().map(String::as_str).collect::<Vec<_>>()));
+                    toml::Value::Array(list.iter().cloned().map(toml::Value::String).collect())
+                }
+            };
+            s.config.insert((*key).into(), value);
+        }
+        let entries: Vec<_> = texts
+            .iter()
+            .map(|(key, text)| (*key, lemnos_core::ConfigValue::Str(text)))
+            .collect();
+        let lists: Vec<_> = lists
+            .iter()
+            .map(|(key, list)| (*key, list.as_slice()))
+            .collect();
+        let data =
+            SynthSensor::from_settings(&lemnos_core::Config::new(&entries).with_lists(&lists))
+                .map_err(|why| format!("{camera}: {why}"))?;
         board.devices.push(r);
         board.devices.push(s);
         chain.add_synth(&camera, SynthState::new(data));
@@ -583,6 +648,8 @@ pub struct SimFrame {
 /// A client's view of the instance: the sensor, the receiver and the receiver's frames.
 pub struct Consumer {
     chain: Arc<Chain>,
+    /// The synthetic camera read, whose own grants a lock-step `next` makes.
+    camera: Option<String>,
     client: Client,
     sensor: Option<Bound<dyn CameraSensor, RemoteCaller>>,
     receiver: Option<Bound<dyn CameraReceiver, RemoteCaller>>,
@@ -613,7 +680,14 @@ impl Consumer {
         if self.chain.pace() != Pace::Lockstep {
             return Err("next needs the lock-step pace".to_string());
         }
-        if !self.chain.grant_waiting() {
+        if let Some(camera) = &self.camera {
+            let now = self.chain.clock.now();
+            self.chain.with_synth(camera, |s| {
+                if !s.grant_waiting() {
+                    s.grant(now);
+                }
+            });
+        } else if !self.chain.grant_waiting() {
             self.chain.grant();
         }
         self.recv(timeout)

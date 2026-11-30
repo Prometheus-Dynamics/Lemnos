@@ -186,8 +186,60 @@ At 10 ms and 1x, a light of 1.0 at a sensitivity of 1.0 sits halfway between bla
   and 0.6 on alternating bands of eight rows.
 - **Read-back** (`Sim::synth_frame`, `synth_written`, `synth_writes`). The codes in force on each of
   the last 16 frames, the last code written per lane (landed or not), and the write count.
-- **Faults.** `Sim::sensor_fault` makes the driver refuse with `IO` and stops its frames until the
-  fault is cleared. A gone fault is reported `Gone` once.
+- **Faults.** `Sim::sensor_fault` makes the driver report `Failed` health on its tick, refuse calls
+  with `IO`, and stop its frames, until the fault is cleared. Its stream stays attached. A gone
+  fault is reported `Gone` once. The switches are per camera, and the `Sim` methods act on the first
+  camera.
+- **Settings.** A synthetic camera is also its `synth-sensor` device's settings, so a board file
+  alone describes one (the off-board daemon's way). The settings are `camera`, `scene` (`pattern`
+  or `flat:<light in thousandths>`), `delays`, `sensitivity` (thousandths) and `modes`
+  (`<w>x<h>@<fps in thousandths>`, with `/<line time in ps>` when it is not 9.1 µs). The builder
+  writes these settings into the board and makes the camera by reading them back. So both ways read
+  the same.
+- **Varying lengths.** The receiver setting `vary_bytes` (`SimBuilder::vary_bytes`) makes frame `n`
+  carry `height - (n mod 4)` lines, so its bytes differ from the buffer's size three frames in
+  four. A reader that takes the buffer's size, not the frame's bytes, is caught.
+
+**The rendering laws.** A consumer that checks brightness reads the law's number from
+`sim.camera/1` `info` and uses that number's formula. A new law takes the next number. A
+number's formula never changes.
+
+| Law | Name | Code at a pixel | Black | Span |
+|---|---|---|---|---|
+| 1 | LEMNOS-BLACK64 | `clamp(round(64 + light × sensitivity × 0.5 × (exposure_us / 10000) × (gain_code / 16) × 959), 0, 1023)` | 64 | 959 |
+
+Worked example: 10 ms at 1x (gain code 16), a light of 1.0 at sensitivity 1.0. LEMNOS-BLACK64
+reads 64 + 479.5 = 543.5. A law with no black offset and a span of 1023 (the consumer's own
+`light × sens × 0.5 × (exp / 10000) × gain × 1023`) reads 511.5. The difference is the black level
+and the narrower span above it. An ISP fed these frames is set to a black level of 64.
+
+**`sim.camera/1`: the switches over the socket** (`contracts/sim-camera`, driver
+`camera-sim-control`). Every instance has a `sim-control` device, so a test in another process
+drives the switches the way it reaches any device. Only the simulation's builds have the driver.
+Camera `n` is `camN`, and a camera the instance lacks is `NOT_FOUND`. Each camera has its own
+switches and its own lock-step grants.
+
+| # | Method | What it does |
+|---|---|---|
+| 1 | `info` | Cameras, pace, clock, memory, the law's number, black, the first camera's sensitivity |
+| 2 | `set_pace` | `Lockstep`, `Free` (on demand), `Real`. `BUSY` while a receiver runs |
+| 3 | `now` | The instance's clock |
+| 4 | `advance_to` | Moves an injected clock. `FAILED_PRECONDITION` on the host's clock |
+| 5 | `grant` | Lock-step: grants the camera's next frame, and answers its sequence |
+| 6 | `latched` | Waits up to 1000 ms (more is `INVALID_ARGUMENT`: the host's call deadline is 2 s) until a frame has begun, then answers its codes. `TIMED_OUT`: not begun yet, ask again. `NOT_FOUND`: past the last 16 kept, never answerable |
+| 7 | `pause` | No frames and no fault. Pausing forgets the last `stalled_from`; resuming keeps it |
+| 8 | `stalled_from` | The first frame left unmade since the last pause: the sequence it would have made next. `Free`: the camera's next start on its schedule, within a frame period of the pause. `Real`: the first frame due after the pause. `Lockstep`: the first grant taken while paused, `None` with no grant. It is kept through a resume, stop or start |
+| 9 | `fail_starts` | The receiver's next n starts are `IO` |
+| 10 | `receiver_gone` | The receiver reports `Gone` from now on |
+| 11 | `sensor_fault` | `None`, `Failed` (health on the tick, `IO`, no frames, stream attached), `Gone` (once, then rebound) |
+| 12 | `fault_consumer` | The receiver's next tick ends its consumer |
+| 13 | `frame_codes` | The codes in force on one of the last 16 frames |
+| 14 | `last_written` | The last code written per lane |
+| 15 | `writes` | The sensor driver's write count |
+| 16 | `take_log` | The `camera.sensor/1` and `camera.receiver/1` calls in arrival order, as `(camN-sensor` or `camN-receiver, method)` records. The records answered are taken off the log |
+
+A value set before the stream starts is in force on frame 0, whatever its delay. The tests are in
+`testing/crates/camera-sim/tests/control.rs`.
 
 ### A consumer's tests: `lemnos-standin`
 

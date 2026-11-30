@@ -127,6 +127,9 @@ fn main() -> ExitCode {
         return complain("a simulated block was installed already");
     }
     let buffers = SimBuffers::probe();
+    lemnos_camera_sim::chain::LEGACY
+        .dma_buf
+        .store(buffers.dma_buf(), std::sync::atomic::Ordering::SeqCst);
     say(format_args!(
         "offboard-daemon: stream buffers are {}",
         buffers.kind()
