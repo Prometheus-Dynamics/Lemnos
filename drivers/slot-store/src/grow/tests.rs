@@ -1454,6 +1454,7 @@ fn a_boot_grow_reports_running_then_grown_and_the_disk_is_grown() {
         &|d| std::thread::sleep(d.min(Duration::from_millis(2))),
         &|| 0,
         &|s| reports.borrow_mut().push(s.clone()),
+        &|_| {},
     );
     assert_eq!(state, Some(State::Grown));
     let reports = reports.into_inner();
@@ -1485,6 +1486,7 @@ fn a_read_only_data_partition_is_the_refused_boot_state_and_nothing_is_written()
         &|d| std::thread::sleep(d.min(Duration::from_millis(2))),
         &|| 0,
         &|_| {},
+        &|_| {},
     );
     let Some(State::Refused { state, reason }) = state else {
         panic!("a read-only data partition is refused, not retried");
@@ -1496,7 +1498,14 @@ fn a_read_only_data_partition_is_the_refused_boot_state_and_nothing_is_written()
 
 #[test]
 fn a_disk_that_cannot_be_opened_is_a_failed_boot_state_and_the_boot_goes_on() {
-    let state = run_boot("b1", &|| Err("no node".into()), &|_| {}, &|| 0, &|_| {});
+    let state = run_boot(
+        "b1",
+        &|| Err("no node".into()),
+        &|_| {},
+        &|| 0,
+        &|_| {},
+        &|_| {},
+    );
     assert_eq!(
         state,
         Some(State::Failed {
@@ -1529,6 +1538,7 @@ fn a_call_that_never_returns_stalls_the_boot_at_the_hard_bound_and_leaves_its_ma
         },
         &|| clock_ms.load(Ordering::SeqCst),
         &|s| reports.borrow_mut().push(s.clone()),
+        &|_| {},
     );
     gate.release();
     // The held call goes on once released: its last write is waited for before the scratch goes.
@@ -1595,4 +1605,37 @@ fn a_boot_refuses_another_boots_unreturned_attempt_keeps_a_stalled_refusal_and_r
             "{other:?}"
         );
     }
+}
+
+/// Sets an image's partition-2 superblock inode shape: blocks and inodes per group.
+fn set_inode_shape(path: &Path, blocks_per_group: u32, inodes_per_group: u32) {
+    let at = u64::from(P2_START) * SECT + 1024;
+    poke(path, at + 0x20, &blocks_per_group.to_le_bytes());
+    poke(path, at + 0x28, &inodes_per_group.to_le_bytes());
+}
+
+#[test]
+fn a_data_filesystem_far_below_the_contracts_inodes_is_named_and_one_within_it_is_not() {
+    let scratch = dir("inodes");
+    let img = make(&scratch.join("disk.img"));
+    // make() writes 4 KiB blocks (log 2). 32768 blocks per group of 128 MiB:
+    // the contract's 8192 inodes per group is one per 16384 bytes.
+    for (inodes, warned) in [(8192, false), (2048, false), (2047, true), (64, true)] {
+        set_inode_shape(&img, 32768, inodes);
+        let words = inode_warning(&Fake::boot(&img));
+        assert_eq!(words.is_some(), warned, "{inodes} per group: {words:?}");
+    }
+    set_inode_shape(&img, 32768, 64);
+    let words = inode_warning(&Fake::boot(&img)).unwrap();
+    assert!(
+        words.starts_with("the data partition's filesystem has one inode per 2097152 bytes (64 inodes per group of 32768 blocks of 4096 bytes); the image-builder contract is one per 16384"),
+        "{words}"
+    );
+    assert!(words.contains("runs out of inodes 128x sooner"), "{words}");
+    // Unreadable shapes say nothing: a zero field, or no ext4 magic.
+    set_inode_shape(&img, 32768, 0);
+    assert_eq!(inode_warning(&Fake::boot(&img)), None);
+    set_inode_shape(&img, 32768, 64);
+    poke(&img, u64::from(P2_START) * SECT + 1024 + 0x38, &[0, 0]);
+    assert_eq!(inode_warning(&Fake::boot(&img)), None);
 }

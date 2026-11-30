@@ -248,6 +248,58 @@ fn superblock(disk: &dyn Disk, start: u64) -> Result<(Super, String), String> {
     Ok((Super { block_size, blocks }, label))
 }
 
+/// The image-builder contract's bytes per inode (`mke2fs -i 16384`, docs/slots.md "The image-builder
+/// contract"). The inodes per group are fixed when the filesystem is made, so a grown partition keeps
+/// the ratio its image was made with.
+pub const CONTRACT_BYTES_PER_INODE: u64 = 16384;
+/// A data filesystem with more than this many times the contract's bytes per inode is named in the
+/// boot's log ([`inode_warning`]).
+pub const INODE_WARN_FACTOR: u64 = 4;
+const BLOCKS_PER_GROUP: usize = 0x20;
+const INODES_PER_GROUP: usize = 0x28;
+
+/// The data filesystem's inode shape from its superblock: bytes per inode, inodes per group, blocks
+/// per group and the block size. `None` when it is not ext4 or a field is zero or out of range.
+pub fn inode_shape(sb: &[u8; SUPER_BYTES]) -> Option<(u64, u64, u64, u64)> {
+    if u16::from_le_bytes([sb[MAGIC_AT], sb[MAGIC_AT + 1]]) != MAGIC {
+        return None;
+    }
+    let le32 = |at: usize| {
+        u64::from(u32::from_le_bytes([
+            sb[at],
+            sb[at + 1],
+            sb[at + 2],
+            sb[at + 3],
+        ]))
+    };
+    let block_size = 1024u64.checked_shl(u32::try_from(le32(LOG_BLOCK)).ok()?)?;
+    let (blocks, inodes) = (le32(BLOCKS_PER_GROUP), le32(INODES_PER_GROUP));
+    if blocks == 0 || inodes == 0 || block_size > 1 << 16 {
+        return None;
+    }
+    Some((blocks * block_size / inodes, inodes, blocks, block_size))
+}
+
+/// The boot's words when the data filesystem has far fewer inodes per byte than the image-builder
+/// contract (more than [`INODE_WARN_FACTOR`] times [`CONTRACT_BYTES_PER_INODE`] bytes per inode): a
+/// grown partition of that image runs out of inodes long before it runs out of space. A warning for
+/// the log, never a refusal: the grow and the boot go on. `None` when the shape is within the bound
+/// or the superblock can't be read.
+pub fn inode_warning(disk: &dyn Disk) -> Option<String> {
+    let start = disk.part_start().ok()?;
+    let mut sb = [0u8; SUPER_BYTES];
+    disk.read_at(start * SECTOR as u64 + SUPER_AT, &mut sb)
+        .ok()?;
+    let (per_inode, inodes, blocks, block_size) = inode_shape(&sb)?;
+    if per_inode <= CONTRACT_BYTES_PER_INODE * INODE_WARN_FACTOR {
+        return None;
+    }
+    Some(format!(
+        "the data partition's filesystem has one inode per {per_inode} bytes ({inodes} inodes per group of {blocks} blocks of {block_size} bytes); the image-builder contract is one per {CONTRACT_BYTES_PER_INODE} (mke2fs -i {CONTRACT_BYTES_PER_INODE}), and the count per group is fixed when the image is made, so the grown partition runs out of inodes {}x sooner than the contract's: rebuild the image with the contract's options",
+        per_inode / CONTRACT_BYTES_PER_INODE
+    ))
+}
+
 fn sector0(disk: &dyn Disk) -> Result<[u8; SECTOR], String> {
     let mut sector = [0u8; SECTOR];
     disk.read_at(0, &mut sector)
@@ -967,19 +1019,25 @@ pub fn before_pass(previous: Option<&State>, boot_id: &str) -> Before {
 /// bound plus [`STALL_MARGIN`]) with the call still out, `None` is returned and nothing more is fed:
 /// the caller stops feeding the watchdog and the board resets. The call is not cut short.
 ///
-/// `open` opens the disk for the boot; a disk that can't be opened is a failed try.
+/// `open` opens the disk for the boot; a disk that can't be opened is a failed try. `note` gets a
+/// line for the boot's log that changes nothing: the data filesystem's inode shape when it is far below
+/// the image-builder contract ([`inode_warning`]), read from the disk the pass opened.
 pub fn run_boot(
     boot_id: &str,
     open: &dyn Fn() -> Result<Box<dyn Disk + Send>, String>,
     wait: &dyn Fn(Duration),
     now_ms: &dyn Fn() -> u64,
     report: &dyn Fn(&State),
+    note: &dyn Fn(&str),
 ) -> Option<State> {
     let started_ms = now_ms();
     let mut disk = match open() {
         Ok(disk) => disk,
         Err(reason) => return Some(finish_failed(report, reason)),
     };
+    if let Some(words) = inode_warning(disk.as_ref()) {
+        note(&words);
+    }
     let disk_bytes = disk
         .disk_sectors()
         .unwrap_or(0)

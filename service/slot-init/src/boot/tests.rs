@@ -3510,6 +3510,85 @@ mod grow_state {
         }
     }
 
+    /// A read-only data partition (the pass refuses at once) whose superblock has `inodes` per group of
+    /// 32768 4 KiB blocks.
+    struct Shaped {
+        inodes: u32,
+    }
+
+    impl Disk for Shaped {
+        fn disk_sectors(&self) -> io::Result<u64> {
+            Ok(1 << 20)
+        }
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+            buf.fill(0);
+            if offset == 1024 && buf.len() >= 0x3A {
+                buf[0x18..0x1C].copy_from_slice(&2u32.to_le_bytes());
+                buf[0x20..0x24].copy_from_slice(&32768u32.to_le_bytes());
+                buf[0x28..0x2C].copy_from_slice(&self.inodes.to_le_bytes());
+                buf[0x38..0x3A].copy_from_slice(&0xEF53u16.to_le_bytes());
+            }
+            Ok(())
+        }
+        fn write_at(&mut self, _: u64, _: &[u8]) -> io::Result<()> {
+            Ok(())
+        }
+        fn sync(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+        fn part_start(&self) -> io::Result<u64> {
+            Ok(0)
+        }
+        fn part_sectors(&self) -> io::Result<u64> {
+            Ok(0)
+        }
+        fn resize_partition(&mut self, _: u64, _: u64) -> io::Result<()> {
+            Ok(())
+        }
+        fn resize_fs(&mut self, _: u64) -> io::Result<()> {
+            Ok(())
+        }
+        fn fs_bytes(&self) -> io::Result<u64> {
+            Ok(0)
+        }
+        fn data_read_only(&self) -> io::Result<bool> {
+            Ok(true)
+        }
+        fn read_record(&self) -> io::Result<Option<Vec<u8>>> {
+            Ok(None)
+        }
+        fn write_record(&mut self, _: &[u8]) -> io::Result<()> {
+            Ok(())
+        }
+        fn clear_record(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn an_image_far_below_the_contracts_inodes_is_named_in_the_boot_log_and_the_boot_goes_on() {
+        for (inodes, warned) in [(64u32, true), (8192, false)] {
+            let board = Board::new();
+            let ops = fake(&board);
+            let boot = boot_as(&board, &ops, "boot-a");
+            boot.grow_data_with(&args(false), &|| {
+                Ok(Box::new(Shaped { inodes }) as Box<dyn Disk + Send>)
+            });
+            let logs = ops.logs.borrow();
+            let named = logs
+                .iter()
+                .any(|l| l.contains("has one inode per 2097152 bytes (64 inodes per group"));
+            assert_eq!(named, warned, "{inodes}: {logs:?}");
+            // A warning, not a refusal: the pass still ran and wrote its attempt.
+            assert!(
+                state_text(&board).starts_with("attempt started boot-a ")
+                    || state_text(&board).starts_with("refused data-read-only"),
+                "{}",
+                state_text(&board)
+            );
+        }
+    }
+
     #[test]
     fn a_board_file_that_opts_the_grow_out_records_it_and_opens_no_disk() {
         let board = Board::new();

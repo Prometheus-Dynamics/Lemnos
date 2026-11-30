@@ -2255,6 +2255,20 @@ inode count per group is fixed at mkfs, though: that filesystem has 64 per group
 has 7,424 inodes in all, against 627,328 with `-i 16384`. The data partition then runs out of inodes long
 before blocks. The contract's options are what give a grown partition room for files.
 
+The boot names such an image. Each pass (`grow::run_boot`, on the disk it opened) reads partition 2's
+superblock and computes its
+bytes per inode (blocks per group times the block size, over the inodes per group). Above four times the
+contract's 16384, it logs one line: `the data partition's filesystem has one inode per N bytes (I inodes per
+group of G blocks of B bytes); the image-builder contract is one per 16384 (mke2fs -i 16384), and the count
+per group is fixed when the image is made, so the grown partition runs out of inodes Kx sooner than the
+contract's: rebuild the image with the contract's options`. It is a warning, not a refusal: the grow and the
+boot go on. An unreadable superblock says nothing here, because the pass names it. The line reaches
+slot-init's log through `run_boot`'s `note`. The code is `grow::inode_warning`, and the QEMU check prints it
+as `grow-host: boot grow note:` (named for `--fs tree`, not for `--fs contract`, at 169 MiB). The tests are
+slot-store `grow/tests.rs`
+`a_data_filesystem_far_below_the_contracts_inodes_is_named_and_one_within_it_is_not` and slot-init
+`an_image_far_below_the_contracts_inodes_is_named_in_the_boot_log_and_the_boot_goes_on`.
+
 **GPT disks.** The grow reads the table as GPT when sector 1 starts `EFI PART`, and the MBR path is unchanged
 otherwise. The data partition must be entry 2 and the last used entry. The usable area ends 34 sectors before
 the disk's end, and the grown end is the last whole MiB of it. The writes are, in order, each synced before
