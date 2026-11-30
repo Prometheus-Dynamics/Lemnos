@@ -679,6 +679,11 @@ impl PispFe {
     /// Takes every buffer the config, statistics and output 1 streams have free.
     fn take_returns(&mut self) -> Result<()> {
         self.configs.take(&mut self.config)?;
+        // Output 0's buffers too: a consumer gives one back and names it in its next job, and that
+        // job may be read in the same pump, after the look before the jobs.
+        if let Some(frames) = self.output0.as_mut() {
+            self.relay.take(&mut **frames, &mut *self.hw)?;
+        }
         if let Some(stream) = self.statistics.as_mut() {
             self.stats.take(stream)?;
         }
