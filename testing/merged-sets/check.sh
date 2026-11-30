@@ -10,6 +10,9 @@
 #   manifest     shm-fdpass asks libc for extra_traits         exit 1, names shm-ring (its libc drifts)
 #   list         lemnos-wire moved into the merged list        exit 1, names lemnos-wire
 #   cargo-fails  a crate no manifest has, in the merged list   exit 1, the cargo call's own error
+#   target-walk  ./target holds a directory find cannot read,  exit 0, every merged crate matches
+#                as rustc's vanishing rmeta* scratch is to a
+#                walk on CI, and a Cargo.toml that is no crate
 #
 # The manifest case changes only features, which the lock file does not hold, so cargo --locked still
 # resolves and the drift is what fails. The result is kept under CARGO_TARGET_DIR (merged-sets-tests),
@@ -50,13 +53,25 @@ verdict() {
   fi
 }
 
-for c in holds manifest list cargo-fails; do copy_for "$c"; done
+for c in holds manifest list cargo-fails target-walk; do copy_for "$c"; done
+# target-walk: what a walk into the build output meets on CI, made to happen every time. A directory
+# find cannot read fails a walk as a vanished one does; a Cargo.toml under target would join the
+# manifests if the walk went there. As root the directory could be read, so the case would prove
+# nothing: it fails instead of passing.
+if [ "$(id -u)" = 0 ]; then
+  echo "NOT CAUGHT  target-walk (root reads every directory: the plant cannot fail a walk)"
+  fails=$((fails + 1))
+fi
+mkdir -p "$work/target-walk/target/debug/deps/rmetaPLANT" "$work/target-walk/target/package/planted"
+printf '[package]\nname = "planted"\n' >"$work/target-walk/target/package/planted/Cargo.toml"
+chmod 000 "$work/target-walk/target/debug/deps/rmetaPLANT"
+trap 'chmod 700 "$work/target-walk/target/debug/deps/rmetaPLANT" 2>/dev/null; rm -rf -- "$work"' EXIT
 sed -i 's/^libc.workspace = true$/libc = { workspace = true, features = ["extra_traits"] }/' "$work/manifest/shm/fdpass/Cargo.toml"
 sed -i 's/^libraries_alone=(lemnos-driver-rk-mpp lemnos-driver-rkjpege lemnos-identity lemnos-wire shm-sample-time)$/libraries_alone=(lemnos-driver-rk-mpp lemnos-driver-rkjpege lemnos-identity shm-sample-time)/; s/^  shm-ring shm-ring-latest /  lemnos-wire shm-ring shm-ring-latest /' "$work/list/scripts/merged-sets.sh"
 sed -i 's/^  shm-ring shm-ring-latest /  shm-no-such-crate shm-ring shm-ring-latest /' "$work/cargo-fails/scripts/merged-sets.sh"
 pids=()
 { run holds holds; run cached holds; } & pids+=($!)
-for c in manifest list cargo-fails; do run "$c" "$c" & pids+=($!); done
+for c in manifest list cargo-fails target-walk; do run "$c" "$c" & pids+=($!); done
 wait "${pids[@]}"
 
 verdict holds 0 "every merged crate has its alone features"
@@ -64,7 +79,8 @@ verdict cached 0 "unchanged since the last pass"
 verdict manifest 1 "merged-sets: shm-ring (libraries, clippy): libc"
 verdict list 1 "merged-sets: lemnos-wire (libraries, clippy): lemnos-wire@"
 verdict cargo-fails 1 "package ID specification \`shm-no-such-crate\` did not match any packages"
+verdict target-walk 0 "every merged crate has its alone features"
 
 if [ "$fails" != 0 ]; then echo "merged-sets cases: $fails NOT CAUGHT" >&2; exit 1; fi
 touch "$target/merged-sets-tests/$key.ok"
-echo "    merged-sets cases: all 5 caught"
+echo "    merged-sets cases: all 6 caught"
