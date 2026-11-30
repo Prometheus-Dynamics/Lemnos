@@ -31,9 +31,9 @@ one thing it needs is named), **parked** (in `PARKED.md`).
       say it is a fragment to assemble after the env example, or the tool writes the whole file.
 - [ ] `validate --root` (next): the validate step gains a root option.
 - [ ] `LOG-LEVEL` (next).
-- [ ] `SIM-SYNTH-SENSOR` (next, after `LOG-LEVEL`).
-- [ ] `SIM-CAMERA-CONTRACT` (next, after `SIM-SYNTH-SENSOR`).
-- [ ] `SIM-PISP-INSTANCE` (next, after `SIM-CAMERA-CONTRACT`).
+- [ ] `SIM-PISP-INSTANCE` (in progress): PiSP blocks per instance, and two cameras sharing one back
+  end, which needs a lend from more than one upstream (the host resolves exactly one today).
+- [ ] `SIM-CAMERA-CONTRACT` (next, after `SIM-PISP-INSTANCE`).
 
 ## Flakes and their confirmation
 
@@ -47,6 +47,11 @@ one thing it needs is named), **parked** (in `PARKED.md`).
 - [ ] `FLAKE-CETE` (blocked: a recurrence, so the recording can capture per-tick wall time and wchan).
 
 ## Drivers and checks
+
+- [ ] `RK3576-BOARD-IDENTITY` (next, batched): `lemnos-ctl validate --no-live --socs socs
+  testing/boards/rk3576.toml` refuses the board: its `gadget` device runs `function ncm derive`, which
+  needs the `identity` setting naming the system-identity device. Found while landing `8df30737`; it
+  failed before that change too.
 
 - [ ] `GATE-BOUNDS-WARM` (blocked: about 20 warm green trains past `3878b291`; the count is not recorded
       after 2026-11-19). Then recompute every bound from warm greens only.
