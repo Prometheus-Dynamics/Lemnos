@@ -47,7 +47,7 @@ one thing it needs is named), **parked** (in `PARKED.md`).
 - [ ] `FE-RETURN-RACE` shipped images (open until an image built at or after `7b68d512` replaces
   them): images built before the fix carry the front-end race (a job naming an output 0 buffer given
   back within one pump is dropped). pv1494 carries it: Lemnos `dd0bc420` on the board, `1a89c101` in
-  the app. Styx `48186131` never reaches it: its PiSP consumer posts back-end jobs only. The coordinator
+  the app. The consumer at `48186131` never reaches it: its PiSP consumer posts back-end jobs only. The coordinator
   ruled no rebuild. The fix reaches the image at its next rebuild.
 
 ## Flakes and their confirmation
