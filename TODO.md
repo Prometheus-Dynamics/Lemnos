@@ -180,6 +180,11 @@ one thing it needs is named), **parked** (in `PARKED.md`).
       `files.root.restore = /data/.restore/incoming rw` in orion.conf, and the dir as
       `root:orion 2770`. `restore_stage` ignores the root's `.orion/` dir, where unfinished pushes
       wait.
+    - The upload is two pushes to `roots/restore/`: the tar, then last `restore.json` (tar name,
+      sha256, size, source board serial). `restore_stage` takes no hash of its own. It refuses
+      ("no manifest: the upload is not finished") until `restore.json` is there, and refuses a tar
+      whose size or sha256 differs from it. After staging it clears `incoming/`, tar and manifest,
+      so a partial or stale upload can never be staged.
     - `restore_stage` is one blocking call with a 10 s per GiB bound, at least 60 s. On expiry it
       refuses, saying so, and keeps nothing staged. No progress reports unless a board run measures
       over 30 s.
