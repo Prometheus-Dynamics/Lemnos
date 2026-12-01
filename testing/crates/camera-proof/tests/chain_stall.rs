@@ -22,10 +22,15 @@ const MAX_AGE_NS: u64 = 1_000_000_000;
 /// Queues the next job: its identity counts up, its output buffer is the identity's slot. The job
 /// is in the block when this returns, so the sensor's next start can take it: the driver passes
 /// a posted job to the block on its tick, and the count of queued jobs is what says it has.
+///
+/// The count is read before the post: it is how many jobs are in the block now, not a total, and
+/// a ringing consumer's post has the driver tick at once, so the job can be in the block before a
+/// count read after the post (which would then wait for one more than ever comes). Nothing takes a
+/// job out in between: only `sensor_step` does, on this thread.
 fn post(chain: &mut Chain, identity: &mut u64) {
     *identity += 1;
-    post_front(&mut chain.front.cfg, *identity, (*identity % 4) as u32).unwrap();
     let want = lemnos_camera_sim::pisp::jobs_queued() + 1;
+    post_front(&mut chain.front.cfg, *identity, (*identity % 4) as u32).unwrap();
     let until = std::time::Instant::now() + Duration::from_secs(30);
     while lemnos_camera_sim::pisp::jobs_queued() < want {
         assert!(
