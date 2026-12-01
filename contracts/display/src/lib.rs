@@ -7,6 +7,14 @@
 //! bytes into that window with one or more [`Display::write_pixels`] calls.
 
 #![no_std]
+#![forbid(unsafe_code)]
+
+pub mod timing;
+
+pub use timing::{
+    DisplayBusKind, DisplayTimingError, DisplayTimingMetrics, DisplayTimingProfile,
+    PanelBusValidator,
+};
 
 use lemnos_core::{Decode, Encode, Reader, Shape, Writer, contract};
 
