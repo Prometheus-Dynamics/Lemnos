@@ -75,7 +75,7 @@ cannot be made yet is retried by its driver, not refused. The parent keeps `CAP_
 holds no `CAP_SETGID` or `CAP_SETUID` once started, see `docs/daemon.md`); each runs under its own seccomp
 allowlist (`docs/daemon.md`, "Privileged helper"). Do not
 add an `ExecStartPre=+` for it: that would be a second privileged path.
-The gadget's three unit settings are in an optional drop-in, `packaging/systemd/lemnosd.service.d/gadget.conf`,
+The gadget's four unit settings are in an optional drop-in, `packaging/systemd/lemnosd.service.d/gadget.conf`,
 not in the base unit. Install it as `/etc/systemd/system/lemnosd.service.d/gadget.conf` on a board whose
 board file has a `usb-gadget` device, and only then (its `when` in `files.txt` is `gadget`). The board file is the
 source: a `[[devices]]` table with `driver = "usb-gadget"` (see [docs/boards.md](../docs/boards.md)). `lemnos-ctl tree`
@@ -84,7 +84,9 @@ does not write this drop-in, and does not say whether a board has a gadget. Its 
 the daemon keeps none of it; the parent's `CAP_SETPCAP` is in the base unit's
 set already), `mount umount2` in `SystemCallFilter` (not in `@system-service`; the helper and its parent
 inherit the filter, and narrow it with their own seccomp allowlists), and `ReadWritePaths=-/sys/kernel/config/usb_gadget`, which keeps the tree writable
-under `ProtectKernelTunables`. The `CapabilityBoundingSet` and `SystemCallFilter` values did not change in
+under `ProtectKernelTunables`, and `AF_INET6` in `RestrictAddressFamilies`, for the stall watch's probe (one
+datagram to `ff02::1` port 9 out of the gadget's network interface every 5 s while configured; without it the
+watch falls back to the weaker sign, packets received with none sent). The `CapabilityBoundingSet` and `SystemCallFilter` values did not change in
 V1g: the helper and its parent use what the base unit and the drop-in already give, and nothing else: an
 image installs no new file. A board with no BusyBox `S50lemnosd` change needs none either: the script starts
 `lemnosd` as root with `--user`, and the parent and helper are its children. The QEMU check (`testing/crates/gadget-check`)

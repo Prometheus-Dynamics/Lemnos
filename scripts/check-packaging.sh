@@ -29,6 +29,7 @@ fragments=(
 additions=(
   "lemnosd-gadget.service;CapabilityBoundingSet=~CAP_SYS_ADMIN;3;the root phase's FunctionFS mount: mount(2) of functionfs needs CAP_SYS_ADMIN. The daemon drops it with the rest after the root phase"
   "lemnosd-gadget.service;SystemCallFilter=~@mount;2;the root phase's FunctionFS mount and its unmount. Without CAP_SYS_ADMIN they fail with EPERM"
+  "lemnosd-gadget.service;RestrictAddressFamilies=~AF_(INET|INET6);3;the gadget's stall watch probe: one IPv6 datagram to ff02::1 port 9 out of the gadget's network interface every 5 s while configured. It listens on nothing"
   "lemnosd-health-tcp.service;RestrictAddressFamilies=~AF_(INET|INET6);3;a tcp: health source is a TCP connect the daemon makes to a port on the board. It listens on nothing"
 )
 
@@ -147,11 +148,17 @@ if true; then
     for entry in "${fragments[@]}"; do
       if [[ "${entry#*|}" == "$name" ]]; then home="${entry%%|*}"; fi
     done
-    # The additions that belong to another unit must not be in this one.
+    # The additions that belong to another unit must not be in this one, unless this one lists the
+    # same item as its own too (two drop-ins can need one family).
     while IFS=';' read -r item found; do
+      own=0
       for entry in "${additions[@]}"; do
         rest="${entry#*;}"
-        if [[ "${rest%%;*}" == "$item" && "${entry%%;*}" != "$name" ]]; then
+        if [[ "${rest%%;*}" == "$item" && "${entry%%;*}" == "$name" ]]; then own=1; fi
+      done
+      for entry in "${additions[@]}"; do
+        rest="${entry#*;}"
+        if [[ "$own" == 0 && "${rest%%;*}" == "$item" && "${entry%%;*}" != "$name" ]]; then
           echo "packaging: $item is an addition of ${entry%%;*}, so it belongs in that unit's fragment, not in $name"
           bad=1
         fi

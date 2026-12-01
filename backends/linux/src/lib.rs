@@ -13,6 +13,7 @@
 pub mod claim;
 mod clock;
 mod gadget;
+mod gadget_watch;
 mod gpio;
 pub mod hotplug;
 mod i2c;
