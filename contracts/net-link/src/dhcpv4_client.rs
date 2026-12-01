@@ -33,6 +33,38 @@ const DHCPV4_FRAME_LEN: usize = ETH_IPV4_UDP_HEADER_LEN + DHCPV4_MIN_REPLY_LEN;
 /// BOOTP broadcast flag (`0x8000`) requesting broadcast server replies on L2.
 const BOOTP_FLAG_BROADCAST: u16 = 0x8000;
 
+/// Divides `n` by non-zero `d` using only 32-bit division and constant shifts so 32-bit targets
+/// emit no 64-bit division helpers (`__udivdi3`, `__umoddi3`).
+#[inline(always)]
+const fn div_u64_by_u16(n: u64, d: u16) -> u64 {
+    let d32 = d as u32;
+    let hi = (n >> 32) as u32;
+    let lo = n as u32;
+
+    let w3 = hi >> 16;
+    let w2 = hi & 0xFFFF;
+    let w1 = lo >> 16;
+    let w0 = lo & 0xFFFF;
+
+    let q3 = w3 / d32;
+    let r3 = w3 % d32;
+
+    let n2 = (r3 << 16) | w2;
+    let q2 = n2 / d32;
+    let r2 = n2 % d32;
+
+    let n1 = (r2 << 16) | w1;
+    let q1 = n1 / d32;
+    let r1 = n1 % d32;
+
+    let n0 = (r1 << 16) | w0;
+    let q0 = n0 / d32;
+
+    let q_hi = (q3 << 16) | q2;
+    let q_lo = (q1 << 16) | q0;
+    ((q_hi as u64) << 32) | (q_lo as u64)
+}
+
 /// Active IPv4 lease committed by a DHCPv4 server (`DHCPACK`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Dhcpv4Lease {
@@ -72,6 +104,44 @@ impl Dhcpv4Lease {
             prefix_len: self.prefix_len(),
             gateway: self.router,
             dns: self.dns,
+        }
+    }
+
+    /// Returns whole seconds remaining until [`Self::expires_ms`] at `now_ms`, clamped to
+    /// [`Self::lease_secs`].
+    pub const fn remaining_secs(self, now_ms: u64) -> u32 {
+        let rem_ms = self.expires_ms.saturating_sub(now_ms);
+        let secs = div_u64_by_u16(rem_ms, 1_000);
+        let max_secs = self.lease_secs as u64;
+        if secs > max_secs {
+            self.lease_secs
+        } else {
+            secs as u32
+        }
+    }
+}
+
+/// Saturating lifecycle counters recorded by [`Dhcpv4ClientStateMachine`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct Dhcpv4ClientStats {
+    /// Total leases committed from `DHCPACK` replies (initial acquire, renewal, or rebind).
+    pub leases_obtained: u32,
+    /// Total renewal `DHCPREQUEST` frames transmitted in [`Dhcpv4ClientState::Renewing`].
+    pub renew_attempts: u32,
+    /// Total rebind `DHCPREQUEST` frames transmitted in [`Dhcpv4ClientState::Rebinding`].
+    pub rebind_attempts: u32,
+    /// Total transitions into [`Dhcpv4ClientState::ExpiredFallback`].
+    pub fallback_count: u32,
+}
+
+impl Dhcpv4ClientStats {
+    /// Returns zeroed DHCPv4 client counters usable in `const` and `static` contexts.
+    pub const fn zero() -> Self {
+        Self {
+            leases_obtained: 0,
+            renew_attempts: 0,
+            rebind_attempts: 0,
+            fallback_count: 0,
         }
     }
 }
@@ -163,6 +233,7 @@ pub struct Dhcpv4ClientStateMachine {
     state: Dhcpv4ClientState,
     next_action_ms: u64,
     ip_id: u16,
+    stats: Dhcpv4ClientStats,
 }
 
 impl Dhcpv4ClientStateMachine {
@@ -175,7 +246,18 @@ impl Dhcpv4ClientStateMachine {
             state: Dhcpv4ClientState::Init,
             next_action_ms: start_ms,
             ip_id: 1,
+            stats: Dhcpv4ClientStats::zero(),
         }
+    }
+
+    /// Returns a snapshot of cumulative DHCPv4 client lifecycle counters.
+    pub const fn stats(&self) -> Dhcpv4ClientStats {
+        self.stats
+    }
+
+    /// Resets all DHCPv4 client lifecycle counters to zero.
+    pub fn reset_stats(&mut self) {
+        self.stats = Dhcpv4ClientStats::zero();
     }
 
     /// Returns the local hardware MAC address.
@@ -253,6 +335,7 @@ impl Dhcpv4ClientStateMachine {
                 if attempts >= DHCPV4_CLIENT_MAX_DISCOVER_ATTEMPTS {
                     self.state = Dhcpv4ClientState::ExpiredFallback;
                     self.next_action_ms = u64::MAX;
+                    self.stats.fallback_count = self.stats.fallback_count.saturating_add(1);
                     return None;
                 }
                 let next_attempts = attempts.saturating_add(1);
@@ -288,11 +371,13 @@ impl Dhcpv4ClientStateMachine {
                 if now_ms >= lease.expires_ms {
                     self.state = Dhcpv4ClientState::ExpiredFallback;
                     self.next_action_ms = u64::MAX;
+                    self.stats.fallback_count = self.stats.fallback_count.saturating_add(1);
                     None
                 } else if now_ms >= lease.t2_rebind_ms {
                     self.xid = next_xid(self.xid);
                     let written = self.emit_lease_request(lease, IPV4_BROADCAST, eth_reply_buf)?;
                     self.state = Dhcpv4ClientState::Rebinding { lease, attempts: 1 };
+                    self.stats.rebind_attempts = self.stats.rebind_attempts.saturating_add(1);
                     self.next_action_ms = now_ms
                         .saturating_add(retry_delay_ms(1))
                         .min(lease.expires_ms);
@@ -301,6 +386,7 @@ impl Dhcpv4ClientStateMachine {
                     self.xid = next_xid(self.xid);
                     let written = self.emit_lease_request(lease, lease.server_ip, eth_reply_buf)?;
                     self.state = Dhcpv4ClientState::Renewing { lease, attempts: 1 };
+                    self.stats.renew_attempts = self.stats.renew_attempts.saturating_add(1);
                     self.next_action_ms = now_ms
                         .saturating_add(retry_delay_ms(1))
                         .min(lease.t2_rebind_ms);
@@ -313,11 +399,13 @@ impl Dhcpv4ClientStateMachine {
                 if now_ms >= lease.expires_ms {
                     self.state = Dhcpv4ClientState::ExpiredFallback;
                     self.next_action_ms = u64::MAX;
+                    self.stats.fallback_count = self.stats.fallback_count.saturating_add(1);
                     None
                 } else if now_ms >= lease.t2_rebind_ms {
                     self.xid = next_xid(self.xid);
                     let written = self.emit_lease_request(lease, IPV4_BROADCAST, eth_reply_buf)?;
                     self.state = Dhcpv4ClientState::Rebinding { lease, attempts: 1 };
+                    self.stats.rebind_attempts = self.stats.rebind_attempts.saturating_add(1);
                     self.next_action_ms = now_ms
                         .saturating_add(retry_delay_ms(1))
                         .min(lease.expires_ms);
@@ -329,6 +417,7 @@ impl Dhcpv4ClientStateMachine {
                         lease,
                         attempts: next_attempts,
                     };
+                    self.stats.renew_attempts = self.stats.renew_attempts.saturating_add(1);
                     self.next_action_ms = now_ms
                         .saturating_add(retry_delay_ms(next_attempts))
                         .min(lease.t2_rebind_ms);
@@ -341,6 +430,7 @@ impl Dhcpv4ClientStateMachine {
                 if now_ms >= lease.expires_ms {
                     self.state = Dhcpv4ClientState::ExpiredFallback;
                     self.next_action_ms = u64::MAX;
+                    self.stats.fallback_count = self.stats.fallback_count.saturating_add(1);
                     None
                 } else if now_ms >= self.next_action_ms {
                     let next_attempts = attempts.saturating_add(1);
@@ -349,6 +439,7 @@ impl Dhcpv4ClientStateMachine {
                         lease,
                         attempts: next_attempts,
                     };
+                    self.stats.rebind_attempts = self.stats.rebind_attempts.saturating_add(1);
                     self.next_action_ms = now_ms
                         .saturating_add(retry_delay_ms(next_attempts))
                         .min(lease.expires_ms);
@@ -580,6 +671,7 @@ impl Dhcpv4ClientStateMachine {
                 };
                 self.state = Dhcpv4ClientState::Bound(lease);
                 self.next_action_ms = lease.t1_renew_ms;
+                self.stats.leases_obtained = self.stats.leases_obtained.saturating_add(1);
                 Ok(self.state)
             }
             (
@@ -1534,5 +1626,136 @@ mod tests {
             client.handle_dhcp_offer_or_ack(200, &bad),
             Err(Status::NOT_SUPPORTED)
         );
+    }
+
+    #[test]
+    fn lease_remaining_secs_uses_chunked_division_and_clamps() {
+        const BASE_MS: u64 = 5_000_000_000; // > 2^32 ms
+        const LEASE: Dhcpv4Lease = Dhcpv4Lease {
+            assigned_ip: Ipv4Addr::new(10, 20, 30, 40),
+            server_ip: Ipv4Addr::new(10, 20, 30, 1),
+            subnet_mask: Ipv4Addr::new(255, 255, 255, 0),
+            router: Some(Ipv4Addr::new(10, 20, 30, 1)),
+            dns: Some(Ipv4Addr::new(10, 20, 30, 2)),
+            lease_secs: 3_600,
+            obtained_ms: BASE_MS,
+            t1_renew_ms: BASE_MS + 1_800_000,
+            t2_rebind_ms: BASE_MS + 3_150_000,
+            expires_ms: BASE_MS + 3_600_000,
+        };
+        const AT_START: u32 = LEASE.remaining_secs(BASE_MS);
+        const BEFORE_OBTAINED: u32 = LEASE.remaining_secs(0);
+        const MID_LEASE: u32 = LEASE.remaining_secs(BASE_MS + 1_234_999);
+        const AT_EXPIRY: u32 = LEASE.remaining_secs(BASE_MS + 3_600_000);
+        const PAST_EXPIRY: u32 = LEASE.remaining_secs(BASE_MS + 9_999_999);
+
+        assert_eq!(AT_START, 3_600);
+        assert_eq!(BEFORE_OBTAINED, 3_600);
+        assert_eq!(MID_LEASE, 2_365);
+        assert_eq!(AT_EXPIRY, 0);
+        assert_eq!(PAST_EXPIRY, 0);
+    }
+
+    #[test]
+    fn stats_track_acquire_renew_rebind_fallback_restart_and_reset() {
+        let mac = MacAddr::new([0x02, 0x33, 0x44, 0x55, 0x66, 0x77]);
+        let server_ip = Ipv4Addr::new(192, 168, 70, 1);
+        let offered_ip = Ipv4Addr::new(192, 168, 70, 50);
+        let mask = Ipv4Addr::new(255, 255, 255, 0);
+        let cfg = Dhcpv4OfferConfig::new(server_ip, offered_ip, mask, Some(server_ip), 20);
+
+        let mut client = Dhcpv4ClientStateMachine::new(mac, 1_000);
+        assert_eq!(client.stats(), Dhcpv4ClientStats::zero());
+        assert_eq!(client.stats(), Dhcpv4ClientStats::default());
+
+        let mut frame = [0u8; 512];
+        let mut reply = [0u8; DHCPV4_MIN_REPLY_LEN];
+
+        // 1. Exhaust discovery -> fallback_count = 1.
+        let mut now_ms = 1_000;
+        for _ in 0..DHCPV4_CLIENT_MAX_DISCOVER_ATTEMPTS {
+            assert_eq!(client.poll_tx(now_ms, &mut frame), Some(DHCPV4_FRAME_LEN));
+            now_ms = client.next_action_ms();
+        }
+        assert_eq!(client.poll_tx(now_ms, &mut frame), None);
+        assert!(client.is_fallback());
+        assert_eq!(client.stats().fallback_count, 1);
+        assert_eq!(client.stats().leases_obtained, 0);
+        // Polling again while already in ExpiredFallback does not double-count.
+        assert_eq!(client.poll_tx(now_ms + 5_000, &mut frame), None);
+        assert_eq!(client.stats().fallback_count, 1);
+
+        // 2. Restart preserves stats and acquires an initial lease (leases_obtained = 1).
+        now_ms += 10_000;
+        client.restart(now_ms);
+        assert_eq!(client.stats().fallback_count, 1);
+
+        let disc_len = client.poll_tx(now_ms, &mut frame).unwrap();
+        let disc = parse_eth_ipv4_udp(&frame[..disc_len]).unwrap();
+        let offer = handle_dhcpv4_request(&cfg, disc.payload, &mut reply).unwrap();
+        client
+            .handle_dhcp_offer_or_ack(now_ms + 10, &reply[..offer.reply_len])
+            .unwrap();
+
+        let req_len = client.poll_tx(now_ms + 10, &mut frame).unwrap();
+        let req = parse_eth_ipv4_udp(&frame[..req_len]).unwrap();
+        let ack = handle_dhcpv4_request(&cfg, req.payload, &mut reply).unwrap();
+        client
+            .handle_dhcp_offer_or_ack(now_ms + 20, &reply[..ack.reply_len])
+            .unwrap();
+        assert_eq!(client.stats().leases_obtained, 1);
+        assert_eq!(client.stats().renew_attempts, 0);
+        assert_eq!(client.stats().rebind_attempts, 0);
+
+        // 3. T1 renewal transmits two renewal requests, then ACK commits lease #2.
+        let lease1 = client.active_lease().unwrap();
+        assert_eq!(
+            client.poll_tx(lease1.t1_renew_ms, &mut frame),
+            Some(DHCPV4_FRAME_LEN)
+        );
+        assert_eq!(client.stats().renew_attempts, 1);
+
+        let renew2_ms = client.next_action_ms();
+        let renew_len = client.poll_tx(renew2_ms, &mut frame).unwrap();
+        assert_eq!(client.stats().renew_attempts, 2);
+
+        let renew_parsed = parse_eth_ipv4_udp(&frame[..renew_len]).unwrap();
+        let renew_ack = handle_dhcpv4_request(&cfg, renew_parsed.payload, &mut reply).unwrap();
+        client
+            .handle_dhcp_offer_or_ack(renew2_ms + 10, &reply[..renew_ack.reply_len])
+            .unwrap();
+        assert_eq!(client.stats().leases_obtained, 2);
+
+        // 4. Advance through T1 -> T2 rebind retries, then ACK commits lease #3.
+        let lease2 = client.active_lease().unwrap();
+        assert_eq!(
+            client.poll_tx(lease2.t1_renew_ms, &mut frame),
+            Some(DHCPV4_FRAME_LEN)
+        );
+        assert_eq!(client.stats().renew_attempts, 3);
+
+        let rebind1_len = client.poll_tx(lease2.t2_rebind_ms, &mut frame).unwrap();
+        assert_eq!(client.stats().rebind_attempts, 1);
+        let rebind2_ms = client.next_action_ms();
+        let rebind2_len = client.poll_tx(rebind2_ms, &mut frame).unwrap();
+        assert_eq!(rebind1_len, DHCPV4_FRAME_LEN);
+        assert_eq!(client.stats().rebind_attempts, 2);
+
+        let rebind_parsed = parse_eth_ipv4_udp(&frame[..rebind2_len]).unwrap();
+        let rebind_ack = handle_dhcpv4_request(&cfg, rebind_parsed.payload, &mut reply).unwrap();
+        client
+            .handle_dhcp_offer_or_ack(rebind2_ms + 10, &reply[..rebind_ack.reply_len])
+            .unwrap();
+        assert_eq!(client.stats().leases_obtained, 3);
+
+        // 5. Lease expiry directly from Bound -> fallback_count = 2.
+        let lease3 = client.active_lease().unwrap();
+        assert_eq!(client.poll_tx(lease3.expires_ms, &mut frame), None);
+        assert!(client.is_fallback());
+        assert_eq!(client.stats().fallback_count, 2);
+
+        // 6. reset_stats clears all counters.
+        client.reset_stats();
+        assert_eq!(client.stats(), Dhcpv4ClientStats::zero());
     }
 }

@@ -40,8 +40,8 @@ use crate::responder::ResponderAction;
 use crate::sntp_client::SntpClockSample;
 use crate::udp_beacon::{BeaconRxStats, BeaconTxStats, UdpBroadcastBeacon, UdpBroadcastBeaconRx};
 use crate::udp_diag::{
-    LanArpSummarySnapshot, LanBeaconSummarySnapshot, LanIgmpSummarySnapshot,
-    LanLldpSummarySnapshot, LanMdnsSummarySnapshot, LanSecuSummarySnapshot,
+    LanArpSummarySnapshot, LanBeaconSummarySnapshot, LanDhcpSummarySnapshot,
+    LanIgmpSummarySnapshot, LanLldpSummarySnapshot, LanMdnsSummarySnapshot, LanSecuSummarySnapshot,
     LanStackCountersSnapshot, LanTimeSyncSummarySnapshot, UdpDiagContext, UdpDiagResponder,
     UdpDiagRxEvent, UdpDiagStats,
 };
@@ -745,6 +745,7 @@ impl<'a, const MAX_PEERS: usize, const MAX_ARP: usize> LanServiceStack<'a, MAX_P
             let igmp_sum = self.igmp_summary_snapshot(now_ms);
             let secu_sum = self.secu_summary_snapshot(now_ms);
             let beac_sum = self.beacon_summary_snapshot(now_ms);
+            let dhcp_sum = self.dhcp_summary_snapshot(now_ms);
             let local_mac = self.auto_ip.mac();
             let mut ctx = UdpDiagContext::new(&health)
                 .with_counters(&counters)
@@ -754,7 +755,8 @@ impl<'a, const MAX_PEERS: usize, const MAX_ARP: usize> LanServiceStack<'a, MAX_P
                 .with_arp(&arp_sum)
                 .with_igmp(&igmp_sum)
                 .with_secu(&secu_sum)
-                .with_beacon(&beac_sum);
+                .with_beacon(&beac_sum)
+                .with_dhcp(&dhcp_sum);
             if let Some(f) = fleet.as_ref() {
                 ctx = ctx.with_fleet(f);
             }
@@ -778,7 +780,8 @@ impl<'a, const MAX_PEERS: usize, const MAX_ARP: usize> LanServiceStack<'a, MAX_P
                         | UdpDiagRxEvent::ArpsReply(len)
                         | UdpDiagRxEvent::IgmpReply(len)
                         | UdpDiagRxEvent::SecuReply(len)
-                        | UdpDiagRxEvent::BeacReply(len),
+                        | UdpDiagRxEvent::BeacReply(len)
+                        | UdpDiagRxEvent::DhcpReply(len),
                     ) => {
                         return LanStackAction::SendFrame(len);
                     }
@@ -1353,6 +1356,12 @@ impl<'a, const MAX_PEERS: usize, const MAX_ARP: usize> LanServiceStack<'a, MAX_P
             self.beacon_rx.as_ref(),
             now_ms as u32,
         )
+    }
+
+    /// Captures a deterministic [`LanDhcpSummarySnapshot`] from the embedded [`AutoIpManager`]
+    /// and DHCPv4 client at `now_ms`.
+    pub fn dhcp_summary_snapshot(&self, now_ms: u64) -> LanDhcpSummarySnapshot {
+        LanDhcpSummarySnapshot::from_auto_ip(&self.auto_ip, now_ms)
     }
 
     /// Captures [`Self::health_snapshot`] at `now_ms`, encodes the 64-byte `"NLH1"` health beacon
@@ -7001,5 +7010,149 @@ mod tests {
         assert_eq!(after_clear.tx_frames_sent, 0);
         assert_eq!(after_clear.rx_frames_accepted, 0);
         assert_eq!(after_clear.rx_last_src_ip, Ipv4Addr::UNSPECIFIED);
+    }
+
+    #[test]
+    fn lan_service_stack_udp_diag_dhcp_and_acl_gate() {
+        use crate::dhcpv4_client::DHCPV4_CLIENT_MAX_DISCOVER_ATTEMPTS;
+        use crate::frame::{UdpFrameParams, build_eth_ipv4_udp};
+        use crate::udp_diag::{
+            DEFAULT_UDP_DIAG_PORT, DhcpClientStateCode, LAN_DHCP_SUMMARY_MAGIC,
+            LAN_DHCP_SUMMARY_WIRE_LEN, LanIpModeCode, UDP_DIAG_CMD_DHCP,
+            UDP_DIAG_DHCP_REPLY_FRAME_LEN, decode_lan_dhcp_summary,
+        };
+
+        let svc = MdnsServiceConfig::new("node-diag-dhcp", "_http._tcp", 80, Ipv4Addr::UNSPECIFIED)
+            .with_ttl(60);
+        let mut stack: LanServiceStack<'_, 4, 8> =
+            LanServiceStack::new(DEV_MAC, svc).with_udp_diag(UdpDiagResponder::with_default_port());
+
+        // 1. LinkDown snapshot before carrier comes up.
+        let down_snap = stack.dhcp_summary_snapshot(500);
+        assert!(!down_snap.link_up);
+        assert_eq!(down_snap.ip_mode, LanIpModeCode::LinkDown);
+        assert_eq!(down_snap.dhcp_state, DhcpClientStateCode::Init);
+        assert_eq!(down_snap.now_ms, 500);
+        assert_eq!(down_snap.active_ip, None);
+        assert_eq!(down_snap.lease_secs, 0);
+
+        let dns_ip = Ipv4Addr::new(192, 168, 50, 2);
+        let server_cfg = server_offer_cfg(3_600).with_dns(dns_ip);
+        let mut tx_buf = [0u8; 512];
+        let mut rx_buf = [0u8; 512];
+
+        // 2. Link up starts DHCP discovery.
+        let disc_len = stack.on_link_change(true, 1_000, &mut tx_buf).unwrap();
+        let disc_snap = stack.dhcp_summary_snapshot(1_005);
+        assert!(disc_snap.link_up);
+        assert_eq!(disc_snap.ip_mode, LanIpModeCode::DhcpDiscovering);
+        assert_eq!(disc_snap.dhcp_state, DhcpClientStateCode::Selecting);
+        assert_eq!(disc_snap.active_ip, None);
+
+        // 3. Bind DHCP lease and install fail-closed ACL.
+        complete_dhcp_handshake(&mut stack, &server_cfg, 1_020, &tx_buf[..disc_len]);
+        let mut acl = NetAclFilter::lan_only();
+        acl.allow_udp_port(DEFAULT_UDP_DIAG_PORT).unwrap();
+        stack.set_acl(Some(acl));
+
+        // External DHCP probe is denied by ACL.
+        let ext_params = UdpFrameParams::new(
+            PEER_MAC,
+            DEV_MAC,
+            Ipv4Addr::new(198, 51, 100, 88),
+            OFFERED_IP,
+            49_960,
+            DEFAULT_UDP_DIAG_PORT,
+        );
+        let ext_len = build_eth_ipv4_udp(&ext_params, &UDP_DIAG_CMD_DHCP, &mut rx_buf).unwrap();
+        assert_eq!(
+            stack.handle_ethernet_frame(&rx_buf[..ext_len], 11_020, 0, &mut tx_buf),
+            LanStackAction::None
+        );
+        assert_eq!(stack.acl_stats().total_denied(), 1);
+        assert_eq!(stack.udp_diag_stats().dhcp_replies_sent, 0);
+
+        // LAN DHCP probe succeeds and returns live lease details + remaining_secs.
+        let lan_params = UdpFrameParams::new(
+            PEER_MAC,
+            DEV_MAC,
+            PEER_IP,
+            OFFERED_IP,
+            49_961,
+            DEFAULT_UDP_DIAG_PORT,
+        );
+        let lan_len = build_eth_ipv4_udp(&lan_params, &UDP_DIAG_CMD_DHCP, &mut rx_buf).unwrap();
+        assert_eq!(
+            stack.handle_ethernet_frame(&rx_buf[..lan_len], 11_020, 0, &mut tx_buf),
+            LanStackAction::SendFrame(UDP_DIAG_DHCP_REPLY_FRAME_LEN)
+        );
+        let parsed = parse_eth_ipv4_udp(&tx_buf[..UDP_DIAG_DHCP_REPLY_FRAME_LEN]).unwrap();
+        assert_eq!(parsed.payload.len(), LAN_DHCP_SUMMARY_WIRE_LEN);
+        assert_eq!(&parsed.payload[..4], &LAN_DHCP_SUMMARY_MAGIC);
+        let decoded = decode_lan_dhcp_summary(parsed.payload).unwrap();
+        assert_eq!(decoded, stack.dhcp_summary_snapshot(11_020));
+        assert!(decoded.link_up);
+        assert_eq!(decoded.ip_mode, LanIpModeCode::DhcpBound);
+        assert_eq!(decoded.dhcp_state, DhcpClientStateCode::Bound);
+        assert_eq!(decoded.now_ms, 11_020);
+        assert_eq!(decoded.active_ip, Some(OFFERED_IP));
+        assert_eq!(decoded.subnet_mask, SUBNET_MASK);
+        assert_eq!(decoded.gateway, Some(SERVER_IP));
+        assert_eq!(decoded.dns, Some(dns_ip));
+        assert_eq!(decoded.server_ip, SERVER_IP);
+        assert_eq!(decoded.lease_secs, 3_600);
+        assert_eq!(decoded.lease_remaining_secs, 3_590);
+        assert_eq!(decoded.leases_obtained, 1);
+        assert_eq!(decoded.renew_attempts, 0);
+        assert_eq!(decoded.rebind_attempts, 0);
+        assert_eq!(decoded.fallback_count, 0);
+        assert_eq!(stack.udp_diag_stats().dhcp_replies_sent, 1);
+        assert_eq!(stack.udp_diag_stats().total_replies_sent(), 1);
+
+        // 4. Separate stack falling back to LinkLocalActive reports fallback_count = 1 and /16.
+        let mut ll_stack: LanServiceStack<'_, 4, 8> =
+            LanServiceStack::new(DEV_MAC, svc).with_udp_diag(UdpDiagResponder::with_default_port());
+        let mut now_ms = 2_000u64;
+        ll_stack.set_link_up(true, now_ms);
+        for _ in 0..DHCPV4_CLIENT_MAX_DISCOVER_ATTEMPTS {
+            let _ = ll_stack.poll_tx(now_ms, &mut tx_buf);
+            now_ms = ll_stack.next_action_ms();
+        }
+        // Exhaust DHCP -> LinkLocalProbing -> claim LinkLocalActive.
+        while !matches!(ll_stack.mode(), AutoIpMode::LinkLocalActive(_)) {
+            let _ = ll_stack.poll_tx(now_ms, &mut tx_buf);
+            now_ms = ll_stack.next_action_ms();
+        }
+        let ll_ip = ll_stack.active_ip().unwrap();
+        let ll_params = UdpFrameParams::new(
+            PEER_MAC,
+            DEV_MAC,
+            Ipv4Addr::new(169, 254, 1, 2),
+            ll_ip,
+            49_962,
+            DEFAULT_UDP_DIAG_PORT,
+        );
+        let ll_req_len = build_eth_ipv4_udp(&ll_params, &UDP_DIAG_CMD_DHCP, &mut rx_buf).unwrap();
+        assert_eq!(
+            ll_stack.handle_ethernet_frame(&rx_buf[..ll_req_len], now_ms, 0, &mut tx_buf),
+            LanStackAction::SendFrame(UDP_DIAG_DHCP_REPLY_FRAME_LEN)
+        );
+        let ll_decoded = decode_lan_dhcp_summary(
+            parse_eth_ipv4_udp(&tx_buf[..UDP_DIAG_DHCP_REPLY_FRAME_LEN])
+                .unwrap()
+                .payload,
+        )
+        .unwrap();
+        assert!(ll_decoded.link_up);
+        assert_eq!(ll_decoded.ip_mode, LanIpModeCode::LinkLocalActive);
+        assert_eq!(ll_decoded.dhcp_state, DhcpClientStateCode::ExpiredFallback);
+        assert_eq!(ll_decoded.active_ip, Some(ll_ip));
+        assert_eq!(ll_decoded.subnet_mask, Ipv4Addr::new(255, 255, 0, 0));
+        assert_eq!(ll_decoded.gateway, None);
+        assert_eq!(ll_decoded.dns, None);
+        assert_eq!(ll_decoded.server_ip, Ipv4Addr::UNSPECIFIED);
+        assert_eq!(ll_decoded.lease_secs, 0);
+        assert_eq!(ll_decoded.lease_remaining_secs, 0);
+        assert_eq!(ll_decoded.fallback_count, 1);
     }
 }

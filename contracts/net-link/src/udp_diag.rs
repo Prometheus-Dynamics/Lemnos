@@ -1,5 +1,6 @@
 //! Zero-allocation `#![no_std]` UDP diagnostic responder for `"PING"`, `"HLTH"`, `"PEER"`,
-//! `"STAT"`, `"LLDP"`, `"TIME"`, `"MDNS"`, `"ARPS"`, `"IGMP"`, `"SECU"`, and `"BEAC"` probes.
+//! `"STAT"`, `"LLDP"`, `"TIME"`, `"MDNS"`, `"ARPS"`, `"IGMP"`, `"SECU"`, `"BEAC"`, and `"DHCP"`
+//! probes.
 //!
 //! [`UdpDiagResponder`] inspects incoming Ethernet II + IPv4 + UDP frames addressed to a
 //! configured diagnostic port (default [`DEFAULT_UDP_DIAG_PORT`], `5811`) and writes unicast
@@ -26,6 +27,8 @@
 //!   optional WoL / ACD / ACL security summary (or fallback derived from [`LanHealthSnapshot`]).
 //! - `"BEAC"` (`4` bytes) -> 64-byte `"NLB1"` [`LanBeaconSummarySnapshot`] encoded from an
 //!   optional fleet-beacon TX/RX summary (or fallback derived from [`LanHealthSnapshot`]).
+//! - `"DHCP"` (`4` bytes) -> 64-byte `"NLD1"` [`LanDhcpSummarySnapshot`] encoded from an
+//!   optional DHCPv4 / Auto-IP lease summary (or fallback derived from [`LanHealthSnapshot`]).
 //!
 //! Uses no heap allocation, `core::fmt`, floating-point math, 64-bit division, variable 64-bit
 //! shifts, or `unsafe` code.
@@ -33,6 +36,8 @@
 use crate::acd::{AcdMonitor, AcdState};
 use crate::acl::NetAclFilter;
 use crate::arp_cache::ArpNeighborCache;
+use crate::auto_ip::{AutoIpManager, AutoIpMode};
+use crate::dhcpv4_client::Dhcpv4ClientState;
 use crate::frame::{
     ETH_IPV4_UDP_HEADER_LEN, UdpFrameParams, build_eth_ipv4_udp, parse_eth_ipv4_udp,
 };
@@ -96,6 +101,10 @@ pub const UDP_DIAG_CMD_SECU: [u8; 4] = *b"SECU";
 
 /// Four-byte ASCII command payload requesting a 64-byte `"NLB1"` fleet-beacon TX/RX summary reply.
 pub const UDP_DIAG_CMD_BEAC: [u8; 4] = *b"BEAC";
+
+/// Four-byte ASCII command payload requesting a 64-byte `"NLD1"` DHCPv4 / Auto-IP lease summary
+/// reply.
+pub const UDP_DIAG_CMD_DHCP: [u8; 4] = *b"DHCP";
 
 /// Four-byte magic prefix for compact binary LAN fleet-peer summary payloads (`"NLP1"`).
 pub const LAN_FLEET_PEERS_MAGIC: [u8; 4] = *b"NLP1";
@@ -303,6 +312,37 @@ const LAN_BEACON_SUMMARY_VALID_FLAGS: u8 = LAN_BEACON_SUMMARY_FLAG_TX_ENABLED
     | LAN_BEACON_SUMMARY_FLAG_RX_ENABLED
     | LAN_BEACON_SUMMARY_FLAG_HAS_LAST_PEER;
 
+/// Four-byte magic prefix for compact binary DHCPv4 / Auto-IP lease summary payloads (`"NLD1"`).
+pub const LAN_DHCP_SUMMARY_MAGIC: [u8; 4] = *b"NLD1";
+
+/// Wire format version for `"NLD1"` DHCPv4 / Auto-IP lease summary payloads (`1`).
+pub const LAN_DHCP_SUMMARY_VERSION: u8 = 1;
+
+/// Fixed wire length in bytes of an `"NLD1"` DHCPv4 / Auto-IP lease summary payload (`64`).
+pub const LAN_DHCP_SUMMARY_WIRE_LEN: usize = 64;
+
+/// Flag bit indicating that the link carrier is up.
+pub const LAN_DHCP_SUMMARY_FLAG_LINK_UP: u8 = 1 << 0;
+
+/// Flag bit indicating that `active_ip` carries a valid non-zero IPv4 address.
+pub const LAN_DHCP_SUMMARY_FLAG_HAS_ACTIVE_IP: u8 = 1 << 1;
+
+/// Flag bit indicating that `gateway` carries a valid non-zero IPv4 address.
+pub const LAN_DHCP_SUMMARY_FLAG_HAS_GATEWAY: u8 = 1 << 2;
+
+/// Flag bit indicating that `dns` carries a valid non-zero IPv4 address.
+pub const LAN_DHCP_SUMMARY_FLAG_HAS_DNS: u8 = 1 << 3;
+
+/// Flag bit indicating that an active DHCPv4 lease (`lease_secs > 0`) is populated.
+pub const LAN_DHCP_SUMMARY_FLAG_HAS_LEASE: u8 = 1 << 4;
+
+/// Bitmask of all defined `"NLD1"` flag bits (bits `0..=4`; bits `5..=7` must be zero).
+const LAN_DHCP_SUMMARY_VALID_FLAGS: u8 = LAN_DHCP_SUMMARY_FLAG_LINK_UP
+    | LAN_DHCP_SUMMARY_FLAG_HAS_ACTIVE_IP
+    | LAN_DHCP_SUMMARY_FLAG_HAS_GATEWAY
+    | LAN_DHCP_SUMMARY_FLAG_HAS_DNS
+    | LAN_DHCP_SUMMARY_FLAG_HAS_LEASE;
+
 /// Fixed wire length in bytes of an Ethernet II + IPv4 + UDP `"PONG"` reply frame (`46`).
 pub const UDP_DIAG_PING_REPLY_FRAME_LEN: usize = ETH_IPV4_UDP_HEADER_LEN + 4;
 
@@ -351,6 +391,11 @@ pub const UDP_DIAG_SECU_REPLY_FRAME_LEN: usize =
 /// reply frame (`106`).
 pub const UDP_DIAG_BEAC_REPLY_FRAME_LEN: usize =
     ETH_IPV4_UDP_HEADER_LEN + LAN_BEACON_SUMMARY_WIRE_LEN;
+
+/// Fixed wire length in bytes of an Ethernet II + IPv4 + UDP `"NLD1"` DHCPv4 / Auto-IP lease
+/// summary reply frame (`106`).
+pub const UDP_DIAG_DHCP_REPLY_FRAME_LEN: usize =
+    ETH_IPV4_UDP_HEADER_LEN + LAN_DHCP_SUMMARY_WIRE_LEN;
 
 /// Mask covering the IPv4 More Fragments (MF) bit and 13-bit fragment offset field.
 const IPV4_FRAG_MASK: u16 = 0x3FFF;
@@ -2812,12 +2857,506 @@ const fn fallback_beacon_from_health(
     snap
 }
 
+/// Wire-encoded IPv4 address provisioning mode carried in `"NLD1"` DHCP summaries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[repr(u8)]
+pub enum LanIpModeCode {
+    /// Link carrier is down.
+    #[default]
+    LinkDown = 0,
+    /// Static IPv4 address is configured.
+    Static = 1,
+    /// Link is up and discovering a DHCPv4 lease.
+    DhcpDiscovering = 2,
+    /// Active DHCPv4 lease is committed.
+    DhcpBound = 3,
+    /// Probing for an RFC 3927 link-local IPv4 address.
+    LinkLocalProbing = 4,
+    /// Active RFC 3927 link-local IPv4 address is claimed.
+    LinkLocalActive = 5,
+}
+
+impl LanIpModeCode {
+    /// Decodes a wire byte into [`LanIpModeCode`], returning `None` for unknown codes.
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::LinkDown),
+            1 => Some(Self::Static),
+            2 => Some(Self::DhcpDiscovering),
+            3 => Some(Self::DhcpBound),
+            4 => Some(Self::LinkLocalProbing),
+            5 => Some(Self::LinkLocalActive),
+            _ => None,
+        }
+    }
+
+    /// Encodes this mode into its canonical `"NLD1"` wire byte.
+    pub const fn to_u8(self) -> u8 {
+        self as u8
+    }
+
+    /// Maps an [`AutoIpMode`] into its wire-encoded [`LanIpModeCode`].
+    pub const fn from_auto_ip_mode(mode: AutoIpMode) -> Self {
+        match mode {
+            AutoIpMode::LinkDown => Self::LinkDown,
+            AutoIpMode::DhcpDiscovering => Self::DhcpDiscovering,
+            AutoIpMode::DhcpBound(_) => Self::DhcpBound,
+            AutoIpMode::LinkLocalProbing => Self::LinkLocalProbing,
+            AutoIpMode::LinkLocalActive(_) => Self::LinkLocalActive,
+        }
+    }
+}
+
+/// Wire-encoded RFC 2131 DHCPv4 client phase carried in `"NLD1"` DHCP summaries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[repr(u8)]
+pub enum DhcpClientStateCode {
+    /// Initial state before discovery starts.
+    #[default]
+    Init = 0,
+    /// Waiting for a `DHCPOFFER`.
+    Selecting = 1,
+    /// Waiting for a `DHCPACK` after selecting an offer.
+    Requesting = 2,
+    /// Lease is committed and active before T1 renewal.
+    Bound = 3,
+    /// Lease is active past T1; sending renewal `DHCPREQUEST` frames.
+    Renewing = 4,
+    /// Lease is active past T2; broadcasting rebind `DHCPREQUEST` frames.
+    Rebinding = 5,
+    /// Discovery timed out or lease expired.
+    ExpiredFallback = 6,
+}
+
+impl DhcpClientStateCode {
+    /// Decodes a wire byte into [`DhcpClientStateCode`], returning `None` for unknown codes.
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Init),
+            1 => Some(Self::Selecting),
+            2 => Some(Self::Requesting),
+            3 => Some(Self::Bound),
+            4 => Some(Self::Renewing),
+            5 => Some(Self::Rebinding),
+            6 => Some(Self::ExpiredFallback),
+            _ => None,
+        }
+    }
+
+    /// Encodes this state into its canonical `"NLD1"` wire byte.
+    pub const fn to_u8(self) -> u8 {
+        self as u8
+    }
+
+    /// Maps a [`Dhcpv4ClientState`] into its wire-encoded [`DhcpClientStateCode`].
+    pub const fn from_client_state(state: Dhcpv4ClientState) -> Self {
+        match state {
+            Dhcpv4ClientState::Init => Self::Init,
+            Dhcpv4ClientState::Selecting { .. } => Self::Selecting,
+            Dhcpv4ClientState::Requesting { .. } => Self::Requesting,
+            Dhcpv4ClientState::Bound(_) => Self::Bound,
+            Dhcpv4ClientState::Renewing { .. } => Self::Renewing,
+            Dhcpv4ClientState::Rebinding { .. } => Self::Rebinding,
+            Dhcpv4ClientState::ExpiredFallback => Self::ExpiredFallback,
+        }
+    }
+}
+
+/// Point-in-time `Copy` summary of DHCPv4 client and Auto-IP addressing state, serialized into
+/// the fixed 64-byte `"NLD1"` wire payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct LanDhcpSummarySnapshot {
+    /// `true` when the link carrier is up.
+    pub link_up: bool,
+    /// Active IPv4 provisioning mode.
+    pub ip_mode: LanIpModeCode,
+    /// Current RFC 2131 DHCPv4 client state.
+    pub dhcp_state: DhcpClientStateCode,
+    /// Sender-side monotonic timestamp in milliseconds when this summary was captured.
+    pub now_ms: u32,
+    /// Active unicast IPv4 address when assigned.
+    pub active_ip: Option<Ipv4Addr>,
+    /// Active IPv4 subnet mask (`0.0.0.0` when no address is active).
+    pub subnet_mask: Ipv4Addr,
+    /// Optional active default gateway IPv4 address.
+    pub gateway: Option<Ipv4Addr>,
+    /// Optional active DNS resolver IPv4 address.
+    pub dns: Option<Ipv4Addr>,
+    /// Leasing DHCPv4 server IPv4 address (`0.0.0.0` when no lease is active).
+    pub server_ip: Ipv4Addr,
+    /// Committed DHCPv4 lease duration in seconds (`0` when no lease is active).
+    pub lease_secs: u32,
+    /// Whole seconds remaining on the active DHCPv4 lease (`0` when no lease is active).
+    pub lease_remaining_secs: u32,
+    /// Cumulative DHCPv4 leases committed from `DHCPACK` replies.
+    pub leases_obtained: u32,
+    /// Cumulative renewal `DHCPREQUEST` transmissions in `Renewing`.
+    pub renew_attempts: u32,
+    /// Cumulative rebind `DHCPREQUEST` transmissions in `Rebinding`.
+    pub rebind_attempts: u32,
+    /// Cumulative transitions into `ExpiredFallback`.
+    pub fallback_count: u32,
+}
+
+impl Default for LanDhcpSummarySnapshot {
+    fn default() -> Self {
+        Self::zero()
+    }
+}
+
+impl LanDhcpSummarySnapshot {
+    /// Returns a zeroed link-down DHCP summary usable in `const` and `static` contexts.
+    pub const fn zero() -> Self {
+        Self {
+            link_up: false,
+            ip_mode: LanIpModeCode::LinkDown,
+            dhcp_state: DhcpClientStateCode::Init,
+            now_ms: 0,
+            active_ip: None,
+            subnet_mask: Ipv4Addr::UNSPECIFIED,
+            gateway: None,
+            dns: None,
+            server_ip: Ipv4Addr::UNSPECIFIED,
+            lease_secs: 0,
+            lease_remaining_secs: 0,
+            leases_obtained: 0,
+            renew_attempts: 0,
+            rebind_attempts: 0,
+            fallback_count: 0,
+        }
+    }
+
+    /// Packs the presence and link-state bits into the `"NLD1"` wire flag byte.
+    pub const fn flags(&self) -> u8 {
+        let mut flags = 0u8;
+        if self.link_up {
+            flags |= LAN_DHCP_SUMMARY_FLAG_LINK_UP;
+        }
+        if self.active_ip.is_some() {
+            flags |= LAN_DHCP_SUMMARY_FLAG_HAS_ACTIVE_IP;
+        }
+        if self.gateway.is_some() {
+            flags |= LAN_DHCP_SUMMARY_FLAG_HAS_GATEWAY;
+        }
+        if self.dns.is_some() {
+            flags |= LAN_DHCP_SUMMARY_FLAG_HAS_DNS;
+        }
+        if self.lease_secs > 0 {
+            flags |= LAN_DHCP_SUMMARY_FLAG_HAS_LEASE;
+        }
+        flags
+    }
+
+    /// Captures a deterministic DHCPv4 / Auto-IP summary from `auto_ip` at `now_ms` without
+    /// allocating.
+    pub fn from_auto_ip(auto_ip: &AutoIpManager<'_>, now_ms: u64) -> Self {
+        let stats = auto_ip.dhcp_client().stats();
+        let mode = auto_ip.mode();
+        let (active_ip, subnet_mask, gateway, dns, server_ip, lease_secs, lease_remaining_secs) =
+            match mode {
+                AutoIpMode::DhcpBound(lease) => (
+                    Some(lease.assigned_ip),
+                    lease.subnet_mask,
+                    lease.router.filter(|ip| !ip.is_unspecified()),
+                    lease.dns.filter(|ip| !ip.is_unspecified()),
+                    lease.server_ip,
+                    lease.lease_secs,
+                    lease.remaining_secs(now_ms),
+                ),
+                AutoIpMode::LinkLocalActive(ip) => (
+                    Some(ip),
+                    Ipv4Addr::new(255, 255, 0, 0),
+                    None,
+                    None,
+                    Ipv4Addr::UNSPECIFIED,
+                    0,
+                    0,
+                ),
+                AutoIpMode::LinkDown
+                | AutoIpMode::DhcpDiscovering
+                | AutoIpMode::LinkLocalProbing => (
+                    None,
+                    Ipv4Addr::UNSPECIFIED,
+                    None,
+                    None,
+                    Ipv4Addr::UNSPECIFIED,
+                    0,
+                    0,
+                ),
+            };
+
+        Self {
+            link_up: auto_ip.is_link_up(),
+            ip_mode: LanIpModeCode::from_auto_ip_mode(mode),
+            dhcp_state: DhcpClientStateCode::from_client_state(auto_ip.dhcp_client().state()),
+            now_ms: now_ms as u32,
+            active_ip,
+            subnet_mask,
+            gateway,
+            dns,
+            server_ip,
+            lease_secs,
+            lease_remaining_secs,
+            leases_obtained: stats.leases_obtained,
+            renew_attempts: stats.renew_attempts,
+            rebind_attempts: stats.rebind_attempts,
+            fallback_count: stats.fallback_count,
+        }
+    }
+}
+
+const fn validate_dhcp_summary(summary: &LanDhcpSummarySnapshot) -> Result<()> {
+    if let Some(ip) = summary.active_ip
+        && ip.is_unspecified()
+    {
+        return Err(Status::INVALID_ARGUMENT);
+    }
+    if let Some(gw) = summary.gateway
+        && gw.is_unspecified()
+    {
+        return Err(Status::INVALID_ARGUMENT);
+    }
+    if let Some(dns) = summary.dns
+        && dns.is_unspecified()
+    {
+        return Err(Status::INVALID_ARGUMENT);
+    }
+    if !summary.link_up
+        && (!matches!(summary.ip_mode, LanIpModeCode::LinkDown)
+            || summary.active_ip.is_some()
+            || summary.lease_secs != 0
+            || summary.lease_remaining_secs != 0)
+    {
+        return Err(Status::INVALID_ARGUMENT);
+    }
+    if summary.active_ip.is_none()
+        && (!summary.subnet_mask.is_unspecified()
+            || summary.gateway.is_some()
+            || summary.dns.is_some()
+            || !summary.server_ip.is_unspecified()
+            || summary.lease_secs != 0
+            || summary.lease_remaining_secs != 0)
+    {
+        return Err(Status::INVALID_ARGUMENT);
+    }
+    if summary.lease_secs == 0
+        && (summary.lease_remaining_secs != 0 || !summary.server_ip.is_unspecified())
+    {
+        return Err(Status::INVALID_ARGUMENT);
+    }
+    if summary.lease_remaining_secs > summary.lease_secs {
+        return Err(Status::INVALID_ARGUMENT);
+    }
+    if summary.lease_secs > 0
+        && (!matches!(summary.ip_mode, LanIpModeCode::DhcpBound) || summary.active_ip.is_none())
+    {
+        return Err(Status::INVALID_ARGUMENT);
+    }
+    if !summary.subnet_mask.is_unspecified() {
+        let raw = summary.subnet_mask.to_u32();
+        let inv = !raw;
+        if (inv & inv.wrapping_add(1)) != 0 {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+    }
+    Ok(())
+}
+
+/// Encodes `summary` into a fixed 64-byte little-endian `"NLD1"` DHCPv4 / Auto-IP lease summary
+/// payload with a trailing Castagnoli CRC-32C checksum over `out[0..60]`.
+///
+/// Returns `Err(Status::BUFFER_TOO_SMALL)` when `out.len() < LAN_DHCP_SUMMARY_WIRE_LEN`,
+/// `Err(Status::INVALID_ARGUMENT)` when `summary` fails coherence validation, or
+/// `Ok(LAN_DHCP_SUMMARY_WIRE_LEN)` on success.
+pub fn encode_lan_dhcp_summary(summary: &LanDhcpSummarySnapshot, out: &mut [u8]) -> Result<usize> {
+    if out.len() < LAN_DHCP_SUMMARY_WIRE_LEN {
+        return Err(Status::BUFFER_TOO_SMALL);
+    }
+    validate_dhcp_summary(summary)?;
+
+    let active_ip = match summary.active_ip {
+        Some(ip) => ip.octets(),
+        None => [0u8; 4],
+    };
+    let gateway = match summary.gateway {
+        Some(ip) => ip.octets(),
+        None => [0u8; 4],
+    };
+    let dns = match summary.dns {
+        Some(ip) => ip.octets(),
+        None => [0u8; 4],
+    };
+
+    out[0..4].copy_from_slice(&LAN_DHCP_SUMMARY_MAGIC);
+    out[4] = LAN_DHCP_SUMMARY_VERSION;
+    out[5] = summary.flags();
+    out[6] = summary.ip_mode.to_u8();
+    out[7] = summary.dhcp_state.to_u8();
+    out[8..12].copy_from_slice(&summary.now_ms.to_le_bytes());
+    out[12..16].copy_from_slice(&active_ip);
+    out[16..20].copy_from_slice(&summary.subnet_mask.octets());
+    out[20..24].copy_from_slice(&gateway);
+    out[24..28].copy_from_slice(&dns);
+    out[28..32].copy_from_slice(&summary.server_ip.octets());
+    out[32..36].copy_from_slice(&summary.lease_secs.to_le_bytes());
+    out[36..40].copy_from_slice(&summary.lease_remaining_secs.to_le_bytes());
+    out[40..44].copy_from_slice(&summary.leases_obtained.to_le_bytes());
+    out[44..48].copy_from_slice(&summary.renew_attempts.to_le_bytes());
+    out[48..52].copy_from_slice(&summary.rebind_attempts.to_le_bytes());
+    out[52..56].copy_from_slice(&summary.fallback_count.to_le_bytes());
+    out[56..60].copy_from_slice(&[0u8; 4]);
+
+    let checksum = crc32c(&out[..60]);
+    out[60..64].copy_from_slice(&checksum.to_le_bytes());
+    Ok(LAN_DHCP_SUMMARY_WIRE_LEN)
+}
+
+/// Decodes and validates an untrusted 64-byte `"NLD1"` DHCPv4 / Auto-IP lease summary payload
+/// fail-closed.
+///
+/// Returns `Err(Status::BUFFER_TOO_SMALL)` when `buf.len() < LAN_DHCP_SUMMARY_WIRE_LEN`.
+/// Rejects trailing bytes, unknown magic or version, unknown flag bits, invalid `ip_mode` or
+/// `dhcp_state`, non-zero reserved bytes `[56..60]`, incoherent flags/addresses/subnet mask/lease
+/// fields, or Castagnoli CRC-32C mismatches with `Err(Status::INVALID_ARGUMENT)`.
+pub fn decode_lan_dhcp_summary(buf: &[u8]) -> Result<LanDhcpSummarySnapshot> {
+    if buf.len() < LAN_DHCP_SUMMARY_WIRE_LEN {
+        return Err(Status::BUFFER_TOO_SMALL);
+    }
+    if buf.len() != LAN_DHCP_SUMMARY_WIRE_LEN {
+        return Err(Status::INVALID_ARGUMENT);
+    }
+    if buf[0..4] != LAN_DHCP_SUMMARY_MAGIC || buf[4] != LAN_DHCP_SUMMARY_VERSION {
+        return Err(Status::INVALID_ARGUMENT);
+    }
+
+    let flags = buf[5];
+    if (flags & !LAN_DHCP_SUMMARY_VALID_FLAGS) != 0 {
+        return Err(Status::INVALID_ARGUMENT);
+    }
+    let Some(ip_mode) = LanIpModeCode::from_u8(buf[6]) else {
+        return Err(Status::INVALID_ARGUMENT);
+    };
+    let Some(dhcp_state) = DhcpClientStateCode::from_u8(buf[7]) else {
+        return Err(Status::INVALID_ARGUMENT);
+    };
+    if buf[56..60] != [0u8; 4] {
+        return Err(Status::INVALID_ARGUMENT);
+    }
+
+    let expected_crc = u32::from_le_bytes([buf[60], buf[61], buf[62], buf[63]]);
+    if crc32c(&buf[..60]) != expected_crc {
+        return Err(Status::INVALID_ARGUMENT);
+    }
+
+    let raw_active_ip = Ipv4Addr::new(buf[12], buf[13], buf[14], buf[15]);
+    let active_ip = if (flags & LAN_DHCP_SUMMARY_FLAG_HAS_ACTIVE_IP) != 0 {
+        if raw_active_ip.is_unspecified() {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+        Some(raw_active_ip)
+    } else {
+        if !raw_active_ip.is_unspecified() {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+        None
+    };
+
+    let raw_gateway = Ipv4Addr::new(buf[20], buf[21], buf[22], buf[23]);
+    let gateway = if (flags & LAN_DHCP_SUMMARY_FLAG_HAS_GATEWAY) != 0 {
+        if raw_gateway.is_unspecified() {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+        Some(raw_gateway)
+    } else {
+        if !raw_gateway.is_unspecified() {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+        None
+    };
+
+    let raw_dns = Ipv4Addr::new(buf[24], buf[25], buf[26], buf[27]);
+    let dns = if (flags & LAN_DHCP_SUMMARY_FLAG_HAS_DNS) != 0 {
+        if raw_dns.is_unspecified() {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+        Some(raw_dns)
+    } else {
+        if !raw_dns.is_unspecified() {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+        None
+    };
+
+    let lease_secs = u32::from_le_bytes([buf[32], buf[33], buf[34], buf[35]]);
+    let has_lease = (flags & LAN_DHCP_SUMMARY_FLAG_HAS_LEASE) != 0;
+    if has_lease != (lease_secs > 0) {
+        return Err(Status::INVALID_ARGUMENT);
+    }
+
+    let summary = LanDhcpSummarySnapshot {
+        link_up: (flags & LAN_DHCP_SUMMARY_FLAG_LINK_UP) != 0,
+        ip_mode,
+        dhcp_state,
+        now_ms: u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]),
+        active_ip,
+        subnet_mask: Ipv4Addr::new(buf[16], buf[17], buf[18], buf[19]),
+        gateway,
+        dns,
+        server_ip: Ipv4Addr::new(buf[28], buf[29], buf[30], buf[31]),
+        lease_secs,
+        lease_remaining_secs: u32::from_le_bytes([buf[36], buf[37], buf[38], buf[39]]),
+        leases_obtained: u32::from_le_bytes([buf[40], buf[41], buf[42], buf[43]]),
+        renew_attempts: u32::from_le_bytes([buf[44], buf[45], buf[46], buf[47]]),
+        rebind_attempts: u32::from_le_bytes([buf[48], buf[49], buf[50], buf[51]]),
+        fallback_count: u32::from_le_bytes([buf[52], buf[53], buf[54], buf[55]]),
+    };
+
+    validate_dhcp_summary(&summary)?;
+    Ok(summary)
+}
+
+const fn fallback_dhcp_from_health(
+    health: &LanHealthSnapshot,
+    now_ms: u32,
+) -> LanDhcpSummarySnapshot {
+    let mut snap = LanDhcpSummarySnapshot::zero();
+    snap.now_ms = now_ms;
+    if !health.link_up {
+        return snap;
+    }
+    snap.link_up = true;
+    snap.ip_mode = LanIpModeCode::from_auto_ip_mode(health.auto_ip_mode);
+    snap.dhcp_state = match health.auto_ip_mode {
+        AutoIpMode::LinkDown => DhcpClientStateCode::Init,
+        AutoIpMode::DhcpDiscovering => DhcpClientStateCode::Selecting,
+        AutoIpMode::DhcpBound(_) => DhcpClientStateCode::Bound,
+        AutoIpMode::LinkLocalProbing | AutoIpMode::LinkLocalActive(_) => {
+            DhcpClientStateCode::ExpiredFallback
+        }
+    };
+    let active_ip = match health.active_ip {
+        Some(ip) if !ip.is_unspecified() => Some(ip),
+        _ => None,
+    };
+    snap.active_ip = active_ip;
+    snap.subnet_mask = if active_ip.is_some() {
+        if matches!(snap.ip_mode, LanIpModeCode::LinkLocalActive) {
+            Ipv4Addr::new(255, 255, 0, 0)
+        } else {
+            Ipv4Addr::new(255, 255, 255, 0)
+        }
+    } else {
+        Ipv4Addr::UNSPECIFIED
+    };
+    snap
+}
+
 /// Borrowed diagnostic context passed to
 /// [`UdpDiagResponder::handle_ethernet_frame_with_diag_context`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UdpDiagContext<'a> {
     /// Required node health snapshot used for `"HLTH"` replies and `"STAT"`/`"TIME"`/`"MDNS"`/
-    /// `"ARPS"`/`"IGMP"`/`"SECU"`/`"BEAC"` fallbacks.
+    /// `"ARPS"`/`"IGMP"`/`"SECU"`/`"BEAC"`/`"DHCP"` fallbacks.
     pub health: &'a LanHealthSnapshot,
     /// Optional fleet peer summary used for `"PEER"` replies.
     pub fleet: Option<&'a LanHealthFleetSummary>,
@@ -2837,6 +3376,8 @@ pub struct UdpDiagContext<'a> {
     pub secu: Option<&'a LanSecuSummarySnapshot>,
     /// Optional fleet-beacon TX/RX summary used for `"BEAC"` replies.
     pub beacon: Option<&'a LanBeaconSummarySnapshot>,
+    /// Optional DHCPv4 / Auto-IP lease summary used for `"DHCP"` replies.
+    pub dhcp: Option<&'a LanDhcpSummarySnapshot>,
 }
 
 impl<'a> UdpDiagContext<'a> {
@@ -2853,6 +3394,7 @@ impl<'a> UdpDiagContext<'a> {
             igmp: None,
             secu: None,
             beacon: None,
+            dhcp: None,
         }
     }
 
@@ -2909,6 +3451,12 @@ impl<'a> UdpDiagContext<'a> {
         self.beacon = Some(beacon);
         self
     }
+
+    /// Attaches a DHCPv4 / Auto-IP lease summary for `"DHCP"` replies.
+    pub const fn with_dhcp(mut self, dhcp: &'a LanDhcpSummarySnapshot) -> Self {
+        self.dhcp = Some(dhcp);
+        self
+    }
 }
 
 /// Saturating counters recorded by [`UdpDiagResponder`].
@@ -2942,6 +3490,9 @@ pub struct UdpDiagStats {
     /// Total `"NLB1"` fleet-beacon TX/RX summary reply frames emitted in response to `"BEAC"`
     /// probes.
     pub beac_replies_sent: u32,
+    /// Total `"NLD1"` DHCPv4 / Auto-IP lease summary reply frames emitted in response to `"DHCP"`
+    /// probes.
+    pub dhcp_replies_sent: u32,
     /// Total 4-byte requests carrying an unrecognized diagnostic command.
     pub unknown_commands: u32,
     /// Total requests rejected due to invalid headers, addresses, ports, or payload lengths.
@@ -2965,16 +3516,14 @@ impl UdpDiagStats {
             igmp_replies_sent: 0,
             secu_replies_sent: 0,
             beac_replies_sent: 0,
+            dhcp_replies_sent: 0,
             unknown_commands: 0,
             malformed_requests: 0,
             buffer_too_small: 0,
         }
     }
 
-    /// Returns the saturating sum of [`Self::ping_replies_sent`], [`Self::health_replies_sent`],
-    /// [`Self::peer_replies_sent`], [`Self::stat_replies_sent`], [`Self::lldp_replies_sent`],
-    /// [`Self::time_replies_sent`], [`Self::mdns_replies_sent`], [`Self::arps_replies_sent`],
-    /// [`Self::igmp_replies_sent`], [`Self::secu_replies_sent`], and [`Self::beac_replies_sent`].
+    /// Returns the saturating sum of all reply counters.
     pub const fn total_replies_sent(&self) -> u32 {
         self.ping_replies_sent
             .saturating_add(self.health_replies_sent)
@@ -2987,6 +3536,7 @@ impl UdpDiagStats {
             .saturating_add(self.igmp_replies_sent)
             .saturating_add(self.secu_replies_sent)
             .saturating_add(self.beac_replies_sent)
+            .saturating_add(self.dhcp_replies_sent)
     }
 }
 
@@ -3029,6 +3579,9 @@ pub enum UdpDiagRxEvent {
     /// Encoded a unicast `"NLB1"` fleet-beacon TX/RX summary reply frame of `len` bytes into
     /// `out[..len]`.
     BeacReply(usize),
+    /// Encoded a unicast `"NLD1"` DHCPv4 / Auto-IP lease summary reply frame of `len` bytes into
+    /// `out[..len]`.
+    DhcpReply(usize),
     /// Received a valid 4-byte request carrying an unknown command.
     UnknownCommand,
     /// Received a request on this responder's port with invalid IPv4/UDP fields or payload length.
@@ -3036,7 +3589,8 @@ pub enum UdpDiagRxEvent {
 }
 
 /// Zero-allocation `#![no_std]` UDP diagnostic responder answering `"PING"`, `"HLTH"`, `"PEER"`,
-/// `"STAT"`, `"LLDP"`, `"TIME"`, `"MDNS"`, `"ARPS"`, `"IGMP"`, `"SECU"`, and `"BEAC"` requests.
+/// `"STAT"`, `"LLDP"`, `"TIME"`, `"MDNS"`, `"ARPS"`, `"IGMP"`, `"SECU"`, `"BEAC"`, and `"DHCP"`
+/// requests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UdpDiagResponder {
     port: u16,
@@ -3151,6 +3705,7 @@ impl UdpDiagResponder {
             igmp: None,
             secu: None,
             beacon: None,
+            dhcp: None,
         };
         self.handle_ethernet_frame_with_diag_context(frame, local_mac, local_ip, now_ms, &ctx, out)
     }
@@ -3182,6 +3737,7 @@ impl UdpDiagResponder {
             igmp: None,
             secu: None,
             beacon: None,
+            dhcp: None,
         };
         self.handle_ethernet_frame_with_diag_context(frame, local_mac, local_ip, now_ms, &ctx, out)
     }
@@ -3191,7 +3747,8 @@ impl UdpDiagResponder {
     /// reply into `out`.
     ///
     /// Delegates to [`Self::handle_ethernet_frame_with_diag_context`] with `time_sync = None`,
-    /// `mdns = None`, `arp = None`, `igmp = None`, `secu = None`, and `beacon = None`.
+    /// `mdns = None`, `arp = None`, `igmp = None`, `secu = None`, `beacon = None`, and
+    /// `dhcp = None`.
     #[allow(clippy::too_many_arguments)]
     pub fn handle_ethernet_frame_full(
         &mut self,
@@ -3216,6 +3773,7 @@ impl UdpDiagResponder {
             igmp: None,
             secu: None,
             beacon: None,
+            dhcp: None,
         };
         self.handle_ethernet_frame_with_diag_context(frame, local_mac, local_ip, now_ms, &ctx, out)
     }
@@ -3247,9 +3805,11 @@ impl UdpDiagResponder {
     ///   reply was written to `out[..len]`.
     /// - `Ok(UdpDiagRxEvent::BeacReply(len))` when an `"NLB1"` fleet-beacon TX/RX summary reply
     ///   was written to `out[..len]`.
+    /// - `Ok(UdpDiagRxEvent::DhcpReply(len))` when an `"NLD1"` DHCPv4 / Auto-IP lease summary
+    ///   reply was written to `out[..len]`.
     /// - `Ok(UdpDiagRxEvent::UnknownCommand)` for valid 4-byte payloads other than `"PING"`,
     ///   `"HLTH"`, `"PEER"`, `"STAT"`, `"LLDP"`, `"TIME"`, `"MDNS"`, `"ARPS"`, `"IGMP"`,
-    ///   `"SECU"`, or `"BEAC"`.
+    ///   `"SECU"`, `"BEAC"`, or `"DHCP"`.
     /// - `Ok(UdpDiagRxEvent::Malformed)` for fragmented packets, invalid source ports/IPs, or
     ///   non-4-byte payloads.
     /// - `Err(Status::BUFFER_TOO_SMALL)` when a valid reply does not fit in `out`.
@@ -3610,6 +4170,34 @@ impl UdpDiagResponder {
                     self.ip_id = self.ip_id.wrapping_add(1);
                     self.stats.beac_replies_sent = self.stats.beac_replies_sent.saturating_add(1);
                     Ok(UdpDiagRxEvent::BeacReply(len))
+                }
+                Err(Status::BUFFER_TOO_SMALL) => {
+                    self.stats.buffer_too_small = self.stats.buffer_too_small.saturating_add(1);
+                    Err(Status::BUFFER_TOO_SMALL)
+                }
+                Err(err) => Err(err),
+            }
+        } else if parsed.payload == UDP_DIAG_CMD_DHCP {
+            let summary = match ctx.dhcp {
+                Some(s) => *s,
+                None => fallback_dhcp_from_health(health, now_ms),
+            };
+            let mut buf = [0u8; LAN_DHCP_SUMMARY_WIRE_LEN];
+            let payload_len = encode_lan_dhcp_summary(&summary, &mut buf)?;
+            let mut params = UdpFrameParams::new(
+                local_mac,
+                parsed.eth.src_mac,
+                local_ip,
+                parsed.ipv4.src_ip,
+                self.port,
+                parsed.udp.src_port,
+            );
+            params.identification = self.ip_id;
+            match build_eth_ipv4_udp(&params, &buf[..payload_len], out) {
+                Ok(len) => {
+                    self.ip_id = self.ip_id.wrapping_add(1);
+                    self.stats.dhcp_replies_sent = self.stats.dhcp_replies_sent.saturating_add(1);
+                    Ok(UdpDiagRxEvent::DhcpReply(len))
                 }
                 Err(Status::BUFFER_TOO_SMALL) => {
                     self.stats.buffer_too_small = self.stats.buffer_too_small.saturating_add(1);
@@ -9212,5 +9800,757 @@ mod tests {
         assert_eq!(resp.stats().secu_replies_sent, 1);
         assert_eq!(resp.stats().beac_replies_sent, 4);
         assert_eq!(resp.stats().total_replies_sent(), 14);
+    }
+
+    #[test]
+    fn dhcp_enum_codes_and_nld1_roundtrip_across_modes() {
+        assert_eq!(UDP_DIAG_CMD_DHCP, *b"DHCP");
+        assert_eq!(LAN_DHCP_SUMMARY_MAGIC, *b"NLD1");
+        assert_eq!(LAN_DHCP_SUMMARY_VERSION, 1);
+        assert_eq!(LAN_DHCP_SUMMARY_WIRE_LEN, 64);
+        assert_eq!(UDP_DIAG_DHCP_REPLY_FRAME_LEN, 106);
+
+        for (code, expected) in [
+            (0u8, LanIpModeCode::LinkDown),
+            (1, LanIpModeCode::Static),
+            (2, LanIpModeCode::DhcpDiscovering),
+            (3, LanIpModeCode::DhcpBound),
+            (4, LanIpModeCode::LinkLocalProbing),
+            (5, LanIpModeCode::LinkLocalActive),
+        ] {
+            assert_eq!(LanIpModeCode::from_u8(code), Some(expected));
+            assert_eq!(expected.to_u8(), code);
+        }
+        assert_eq!(LanIpModeCode::from_u8(6), None);
+        assert_eq!(LanIpModeCode::from_u8(255), None);
+
+        for (code, expected) in [
+            (0u8, DhcpClientStateCode::Init),
+            (1, DhcpClientStateCode::Selecting),
+            (2, DhcpClientStateCode::Requesting),
+            (3, DhcpClientStateCode::Bound),
+            (4, DhcpClientStateCode::Renewing),
+            (5, DhcpClientStateCode::Rebinding),
+            (6, DhcpClientStateCode::ExpiredFallback),
+        ] {
+            assert_eq!(DhcpClientStateCode::from_u8(code), Some(expected));
+            assert_eq!(expected.to_u8(), code);
+        }
+        assert_eq!(DhcpClientStateCode::from_u8(7), None);
+        assert_eq!(DhcpClientStateCode::from_u8(255), None);
+
+        let sample_lease = Dhcpv4Lease {
+            assigned_ip: Ipv4Addr::new(192, 168, 50, 42),
+            server_ip: Ipv4Addr::new(192, 168, 50, 1),
+            subnet_mask: Ipv4Addr::new(255, 255, 255, 0),
+            router: Some(Ipv4Addr::new(192, 168, 50, 1)),
+            dns: Some(Ipv4Addr::new(1, 1, 1, 1)),
+            lease_secs: 3_600,
+            obtained_ms: 1_000,
+            t1_renew_ms: 1_801_000,
+            t2_rebind_ms: 3_151_000,
+            expires_ms: 3_601_000,
+        };
+        assert_eq!(
+            LanIpModeCode::from_auto_ip_mode(AutoIpMode::LinkDown),
+            LanIpModeCode::LinkDown
+        );
+        assert_eq!(
+            LanIpModeCode::from_auto_ip_mode(AutoIpMode::DhcpDiscovering),
+            LanIpModeCode::DhcpDiscovering
+        );
+        assert_eq!(
+            LanIpModeCode::from_auto_ip_mode(AutoIpMode::DhcpBound(sample_lease)),
+            LanIpModeCode::DhcpBound
+        );
+        assert_eq!(
+            LanIpModeCode::from_auto_ip_mode(AutoIpMode::LinkLocalProbing),
+            LanIpModeCode::LinkLocalProbing
+        );
+        assert_eq!(
+            LanIpModeCode::from_auto_ip_mode(AutoIpMode::LinkLocalActive(Ipv4Addr::new(
+                169, 254, 12, 34
+            ))),
+            LanIpModeCode::LinkLocalActive
+        );
+
+        assert_eq!(
+            DhcpClientStateCode::from_client_state(Dhcpv4ClientState::Init),
+            DhcpClientStateCode::Init
+        );
+        assert_eq!(
+            DhcpClientStateCode::from_client_state(Dhcpv4ClientState::Selecting { attempts: 1 }),
+            DhcpClientStateCode::Selecting
+        );
+        assert_eq!(
+            DhcpClientStateCode::from_client_state(Dhcpv4ClientState::Requesting {
+                offered_ip: LOCAL_IP,
+                server_ip: Ipv4Addr::new(192, 168, 50, 1),
+                attempts: 1,
+            }),
+            DhcpClientStateCode::Requesting
+        );
+        assert_eq!(
+            DhcpClientStateCode::from_client_state(Dhcpv4ClientState::Bound(sample_lease)),
+            DhcpClientStateCode::Bound
+        );
+        assert_eq!(
+            DhcpClientStateCode::from_client_state(Dhcpv4ClientState::Renewing {
+                lease: sample_lease,
+                attempts: 1,
+            }),
+            DhcpClientStateCode::Renewing
+        );
+        assert_eq!(
+            DhcpClientStateCode::from_client_state(Dhcpv4ClientState::Rebinding {
+                lease: sample_lease,
+                attempts: 1,
+            }),
+            DhcpClientStateCode::Rebinding
+        );
+        assert_eq!(
+            DhcpClientStateCode::from_client_state(Dhcpv4ClientState::ExpiredFallback),
+            DhcpClientStateCode::ExpiredFallback
+        );
+
+        // 1. LinkDown (zero/default)
+        let mut buf = [0xAAu8; LAN_DHCP_SUMMARY_WIRE_LEN];
+        let down = LanDhcpSummarySnapshot::zero();
+        assert_eq!(down, LanDhcpSummarySnapshot::default());
+        assert_eq!(down.flags(), 0);
+        assert_eq!(
+            encode_lan_dhcp_summary(&down, &mut buf),
+            Ok(LAN_DHCP_SUMMARY_WIRE_LEN)
+        );
+        assert_eq!(&buf[0..4], &LAN_DHCP_SUMMARY_MAGIC);
+        assert_eq!(buf[4], LAN_DHCP_SUMMARY_VERSION);
+        assert_eq!(buf[5], 0);
+        assert_eq!(&buf[56..60], &[0u8; 4]);
+        assert_eq!(decode_lan_dhcp_summary(&buf), Ok(down));
+
+        // 2. Static
+        let static_snap = LanDhcpSummarySnapshot {
+            link_up: true,
+            ip_mode: LanIpModeCode::Static,
+            dhcp_state: DhcpClientStateCode::Init,
+            now_ms: 10_500,
+            active_ip: Some(Ipv4Addr::new(10, 42, 7, 1)),
+            subnet_mask: Ipv4Addr::new(255, 255, 255, 252),
+            gateway: Some(Ipv4Addr::new(10, 42, 7, 2)),
+            dns: Some(Ipv4Addr::new(8, 8, 8, 8)),
+            server_ip: Ipv4Addr::UNSPECIFIED,
+            lease_secs: 0,
+            lease_remaining_secs: 0,
+            leases_obtained: 0,
+            renew_attempts: 0,
+            rebind_attempts: 0,
+            fallback_count: 0,
+        };
+        assert_eq!(
+            static_snap.flags(),
+            LAN_DHCP_SUMMARY_FLAG_LINK_UP
+                | LAN_DHCP_SUMMARY_FLAG_HAS_ACTIVE_IP
+                | LAN_DHCP_SUMMARY_FLAG_HAS_GATEWAY
+                | LAN_DHCP_SUMMARY_FLAG_HAS_DNS
+        );
+        assert_eq!(
+            encode_lan_dhcp_summary(&static_snap, &mut buf),
+            Ok(LAN_DHCP_SUMMARY_WIRE_LEN)
+        );
+        assert_eq!(decode_lan_dhcp_summary(&buf), Ok(static_snap));
+
+        // 3. DhcpBound with lease, gateway, DNS, server_ip, and counters
+        let bound_snap = LanDhcpSummarySnapshot {
+            link_up: true,
+            ip_mode: LanIpModeCode::DhcpBound,
+            dhcp_state: DhcpClientStateCode::Renewing,
+            now_ms: 1_850_000,
+            active_ip: Some(Ipv4Addr::new(192, 168, 50, 42)),
+            subnet_mask: Ipv4Addr::new(255, 255, 255, 0),
+            gateway: Some(Ipv4Addr::new(192, 168, 50, 1)),
+            dns: Some(Ipv4Addr::new(192, 168, 50, 2)),
+            server_ip: Ipv4Addr::new(192, 168, 50, 1),
+            lease_secs: 3_600,
+            lease_remaining_secs: 1_751,
+            leases_obtained: 4,
+            renew_attempts: 7,
+            rebind_attempts: 2,
+            fallback_count: 1,
+        };
+        assert_eq!(
+            bound_snap.flags(),
+            LAN_DHCP_SUMMARY_FLAG_LINK_UP
+                | LAN_DHCP_SUMMARY_FLAG_HAS_ACTIVE_IP
+                | LAN_DHCP_SUMMARY_FLAG_HAS_GATEWAY
+                | LAN_DHCP_SUMMARY_FLAG_HAS_DNS
+                | LAN_DHCP_SUMMARY_FLAG_HAS_LEASE
+        );
+        assert_eq!(
+            encode_lan_dhcp_summary(&bound_snap, &mut buf),
+            Ok(LAN_DHCP_SUMMARY_WIRE_LEN)
+        );
+        assert_eq!(decode_lan_dhcp_summary(&buf), Ok(bound_snap));
+
+        // 4. LinkLocalActive
+        let ll_snap = LanDhcpSummarySnapshot {
+            link_up: true,
+            ip_mode: LanIpModeCode::LinkLocalActive,
+            dhcp_state: DhcpClientStateCode::ExpiredFallback,
+            now_ms: 42_000,
+            active_ip: Some(Ipv4Addr::new(169, 254, 12, 34)),
+            subnet_mask: Ipv4Addr::new(255, 255, 0, 0),
+            gateway: None,
+            dns: None,
+            server_ip: Ipv4Addr::UNSPECIFIED,
+            lease_secs: 0,
+            lease_remaining_secs: 0,
+            leases_obtained: 0,
+            renew_attempts: 0,
+            rebind_attempts: 0,
+            fallback_count: 2,
+        };
+        assert_eq!(
+            ll_snap.flags(),
+            LAN_DHCP_SUMMARY_FLAG_LINK_UP | LAN_DHCP_SUMMARY_FLAG_HAS_ACTIVE_IP
+        );
+        assert_eq!(
+            encode_lan_dhcp_summary(&ll_snap, &mut buf),
+            Ok(LAN_DHCP_SUMMARY_WIRE_LEN)
+        );
+        assert_eq!(decode_lan_dhcp_summary(&buf), Ok(ll_snap));
+    }
+
+    #[test]
+    fn nld1_fail_closed_validation_on_encode_and_decode() {
+        let valid_bound = LanDhcpSummarySnapshot {
+            link_up: true,
+            ip_mode: LanIpModeCode::DhcpBound,
+            dhcp_state: DhcpClientStateCode::Bound,
+            now_ms: 5_000,
+            active_ip: Some(Ipv4Addr::new(192, 168, 50, 42)),
+            subnet_mask: Ipv4Addr::new(255, 255, 255, 0),
+            gateway: Some(Ipv4Addr::new(192, 168, 50, 1)),
+            dns: Some(Ipv4Addr::new(1, 1, 1, 1)),
+            server_ip: Ipv4Addr::new(192, 168, 50, 1),
+            lease_secs: 3_600,
+            lease_remaining_secs: 3_596,
+            leases_obtained: 1,
+            renew_attempts: 0,
+            rebind_attempts: 0,
+            fallback_count: 0,
+        };
+
+        // Short buffers -> BUFFER_TOO_SMALL.
+        let mut short_out = [0u8; LAN_DHCP_SUMMARY_WIRE_LEN - 1];
+        assert_eq!(
+            encode_lan_dhcp_summary(&valid_bound, &mut short_out),
+            Err(Status::BUFFER_TOO_SMALL)
+        );
+        assert_eq!(
+            decode_lan_dhcp_summary(&short_out),
+            Err(Status::BUFFER_TOO_SMALL)
+        );
+
+        let mut base = [0u8; LAN_DHCP_SUMMARY_WIRE_LEN];
+        assert_eq!(
+            encode_lan_dhcp_summary(&valid_bound, &mut base),
+            Ok(LAN_DHCP_SUMMARY_WIRE_LEN)
+        );
+
+        // Trailing bytes -> INVALID_ARGUMENT.
+        let mut trailing = [0u8; LAN_DHCP_SUMMARY_WIRE_LEN + 1];
+        trailing[..LAN_DHCP_SUMMARY_WIRE_LEN].copy_from_slice(&base);
+        assert_eq!(
+            decode_lan_dhcp_summary(&trailing),
+            Err(Status::INVALID_ARGUMENT)
+        );
+
+        // Encode-side coherence rejections.
+        let mut bad_out = [0u8; LAN_DHCP_SUMMARY_WIRE_LEN];
+        let invalid_snapshots = [
+            // Unspecified active_ip / gateway / dns inside Some(_)
+            LanDhcpSummarySnapshot {
+                active_ip: Some(Ipv4Addr::UNSPECIFIED),
+                ..valid_bound
+            },
+            LanDhcpSummarySnapshot {
+                gateway: Some(Ipv4Addr::UNSPECIFIED),
+                ..valid_bound
+            },
+            LanDhcpSummarySnapshot {
+                dns: Some(Ipv4Addr::UNSPECIFIED),
+                ..valid_bound
+            },
+            // !link_up with non-LinkDown mode or active IP
+            LanDhcpSummarySnapshot {
+                link_up: false,
+                ip_mode: LanIpModeCode::DhcpDiscovering,
+                ..LanDhcpSummarySnapshot::zero()
+            },
+            LanDhcpSummarySnapshot {
+                link_up: false,
+                ip_mode: LanIpModeCode::LinkDown,
+                active_ip: Some(LOCAL_IP),
+                ..LanDhcpSummarySnapshot::zero()
+            },
+            // active_ip == None with subnet_mask, gateway, dns, server_ip, or lease_secs
+            LanDhcpSummarySnapshot {
+                link_up: true,
+                ip_mode: LanIpModeCode::DhcpDiscovering,
+                subnet_mask: Ipv4Addr::new(255, 255, 255, 0),
+                ..LanDhcpSummarySnapshot::zero()
+            },
+            LanDhcpSummarySnapshot {
+                link_up: true,
+                ip_mode: LanIpModeCode::DhcpDiscovering,
+                gateway: Some(Ipv4Addr::new(192, 168, 50, 1)),
+                ..LanDhcpSummarySnapshot::zero()
+            },
+            LanDhcpSummarySnapshot {
+                link_up: true,
+                ip_mode: LanIpModeCode::DhcpDiscovering,
+                dns: Some(Ipv4Addr::new(1, 1, 1, 1)),
+                ..LanDhcpSummarySnapshot::zero()
+            },
+            LanDhcpSummarySnapshot {
+                link_up: true,
+                ip_mode: LanIpModeCode::DhcpDiscovering,
+                server_ip: Ipv4Addr::new(192, 168, 50, 1),
+                ..LanDhcpSummarySnapshot::zero()
+            },
+            LanDhcpSummarySnapshot {
+                link_up: true,
+                ip_mode: LanIpModeCode::DhcpBound,
+                lease_secs: 60,
+                ..LanDhcpSummarySnapshot::zero()
+            },
+            // lease_secs == 0 with non-zero remaining or non-zero server_ip
+            LanDhcpSummarySnapshot {
+                lease_secs: 0,
+                lease_remaining_secs: 1,
+                server_ip: Ipv4Addr::UNSPECIFIED,
+                ..valid_bound
+            },
+            LanDhcpSummarySnapshot {
+                lease_secs: 0,
+                lease_remaining_secs: 0,
+                server_ip: Ipv4Addr::new(192, 168, 50, 1),
+                ..valid_bound
+            },
+            // lease_remaining_secs > lease_secs
+            LanDhcpSummarySnapshot {
+                lease_secs: 600,
+                lease_remaining_secs: 601,
+                ..valid_bound
+            },
+            // HAS_LEASE with non-DhcpBound mode
+            LanDhcpSummarySnapshot {
+                ip_mode: LanIpModeCode::Static,
+                ..valid_bound
+            },
+            LanDhcpSummarySnapshot {
+                ip_mode: LanIpModeCode::LinkLocalActive,
+                ..valid_bound
+            },
+            // Non-contiguous CIDR subnet mask
+            LanDhcpSummarySnapshot {
+                subnet_mask: Ipv4Addr::new(255, 0, 255, 0),
+                ..valid_bound
+            },
+            LanDhcpSummarySnapshot {
+                subnet_mask: Ipv4Addr::new(0, 255, 255, 255),
+                ..valid_bound
+            },
+        ];
+        for bad in invalid_snapshots {
+            assert_eq!(
+                encode_lan_dhcp_summary(&bad, &mut bad_out),
+                Err(Status::INVALID_ARGUMENT)
+            );
+        }
+
+        // Helper to resign CRC-32C after tampering header/body bytes.
+        let resign = |mut frame: [u8; LAN_DHCP_SUMMARY_WIRE_LEN]| {
+            let crc = crc32c(&frame[..60]);
+            frame[60..64].copy_from_slice(&crc.to_le_bytes());
+            frame
+        };
+
+        // Bad magic, bad version, unknown flags, bad ip_mode, bad dhcp_state, non-zero reserved,
+        // bad CRC.
+        let mut bad_magic = base;
+        bad_magic[0] = b'X';
+        assert_eq!(
+            decode_lan_dhcp_summary(&resign(bad_magic)),
+            Err(Status::INVALID_ARGUMENT)
+        );
+
+        let mut bad_ver = base;
+        bad_ver[4] = 2;
+        assert_eq!(
+            decode_lan_dhcp_summary(&resign(bad_ver)),
+            Err(Status::INVALID_ARGUMENT)
+        );
+
+        let mut bad_flags = base;
+        bad_flags[5] |= 1 << 5;
+        assert_eq!(
+            decode_lan_dhcp_summary(&resign(bad_flags)),
+            Err(Status::INVALID_ARGUMENT)
+        );
+
+        let mut bad_mode = base;
+        bad_mode[6] = 6;
+        assert_eq!(
+            decode_lan_dhcp_summary(&resign(bad_mode)),
+            Err(Status::INVALID_ARGUMENT)
+        );
+
+        let mut bad_state = base;
+        bad_state[7] = 7;
+        assert_eq!(
+            decode_lan_dhcp_summary(&resign(bad_state)),
+            Err(Status::INVALID_ARGUMENT)
+        );
+
+        let mut bad_reserved = base;
+        bad_reserved[59] = 1;
+        assert_eq!(
+            decode_lan_dhcp_summary(&resign(bad_reserved)),
+            Err(Status::INVALID_ARGUMENT)
+        );
+
+        let mut bad_crc = base;
+        bad_crc[60] ^= 0x01;
+        assert_eq!(
+            decode_lan_dhcp_summary(&bad_crc),
+            Err(Status::INVALID_ARGUMENT)
+        );
+
+        // Wire flag-vs-field coherence mismatches (resigned with valid CRC).
+        let mut flag_clear_nonzero_ip = base;
+        flag_clear_nonzero_ip[5] &= !LAN_DHCP_SUMMARY_FLAG_HAS_ACTIVE_IP;
+        assert_eq!(
+            decode_lan_dhcp_summary(&resign(flag_clear_nonzero_ip)),
+            Err(Status::INVALID_ARGUMENT)
+        );
+
+        let mut flag_set_zero_gw = base;
+        flag_set_zero_gw[20..24].copy_from_slice(&[0; 4]);
+        assert_eq!(
+            decode_lan_dhcp_summary(&resign(flag_set_zero_gw)),
+            Err(Status::INVALID_ARGUMENT)
+        );
+
+        let mut flag_clear_nonzero_dns = base;
+        flag_clear_nonzero_dns[5] &= !LAN_DHCP_SUMMARY_FLAG_HAS_DNS;
+        assert_eq!(
+            decode_lan_dhcp_summary(&resign(flag_clear_nonzero_dns)),
+            Err(Status::INVALID_ARGUMENT)
+        );
+
+        let mut flag_clear_nonzero_lease = base;
+        flag_clear_nonzero_lease[5] &= !LAN_DHCP_SUMMARY_FLAG_HAS_LEASE;
+        assert_eq!(
+            decode_lan_dhcp_summary(&resign(flag_clear_nonzero_lease)),
+            Err(Status::INVALID_ARGUMENT)
+        );
+
+        let mut flag_set_zero_lease = base;
+        flag_set_zero_lease[32..36].copy_from_slice(&0u32.to_le_bytes());
+        assert_eq!(
+            decode_lan_dhcp_summary(&resign(flag_set_zero_lease)),
+            Err(Status::INVALID_ARGUMENT)
+        );
+
+        let mut bad_cidr_wire = base;
+        bad_cidr_wire[16..20].copy_from_slice(&[255, 0, 255, 0]);
+        assert_eq!(
+            decode_lan_dhcp_summary(&resign(bad_cidr_wire)),
+            Err(Status::INVALID_ARGUMENT)
+        );
+    }
+
+    #[test]
+    fn dhcp_command_unicast_broadcast_fallback_and_all_twelve_commands() {
+        let mut resp = UdpDiagResponder::with_default_port();
+        let snap = sample_health();
+        let explicit_dhcp = LanDhcpSummarySnapshot {
+            link_up: true,
+            ip_mode: LanIpModeCode::DhcpBound,
+            dhcp_state: DhcpClientStateCode::Bound,
+            now_ms: 50_000,
+            active_ip: Some(LOCAL_IP),
+            subnet_mask: Ipv4Addr::new(255, 255, 255, 0),
+            gateway: Some(Ipv4Addr::new(192, 168, 50, 1)),
+            dns: Some(Ipv4Addr::new(192, 168, 50, 2)),
+            server_ip: Ipv4Addr::new(192, 168, 50, 1),
+            lease_secs: 3_600,
+            lease_remaining_secs: 3_551,
+            leases_obtained: 2,
+            renew_attempts: 1,
+            rebind_attempts: 0,
+            fallback_count: 0,
+        };
+
+        let mut req = [0u8; 128];
+        let mut out = [0u8; 256];
+
+        // 1. Unicast DHCP with explicit context.
+        let unicast_len = build_req(
+            PEER_MAC,
+            LOCAL_MAC,
+            PEER_IP,
+            LOCAL_IP,
+            49_100,
+            DEFAULT_UDP_DIAG_PORT,
+            &UDP_DIAG_CMD_DHCP,
+            &mut req,
+        );
+        let ctx_explicit = UdpDiagContext::new(&snap).with_dhcp(&explicit_dhcp);
+        let ev = resp
+            .handle_ethernet_frame_with_diag_context(
+                &req[..unicast_len],
+                LOCAL_MAC,
+                LOCAL_IP,
+                50_000,
+                &ctx_explicit,
+                &mut out,
+            )
+            .unwrap();
+        assert_eq!(ev, UdpDiagRxEvent::DhcpReply(UDP_DIAG_DHCP_REPLY_FRAME_LEN));
+        let parsed = parse_eth_ipv4_udp(&out[..UDP_DIAG_DHCP_REPLY_FRAME_LEN]).unwrap();
+        assert_eq!(parsed.eth.dst_mac, PEER_MAC);
+        assert_eq!(parsed.ipv4.dst_ip, PEER_IP);
+        assert_eq!(parsed.udp.dst_port, 49_100);
+        assert_eq!(decode_lan_dhcp_summary(parsed.payload), Ok(explicit_dhcp));
+
+        // 2. Broadcast DHCP with fallback (ctx.dhcp == None) for DhcpBound health snapshot.
+        let bcast_len = build_req(
+            PEER_MAC,
+            MacAddr::BROADCAST,
+            PEER_IP,
+            Ipv4Addr::BROADCAST,
+            49_101,
+            DEFAULT_UDP_DIAG_PORT,
+            &UDP_DIAG_CMD_DHCP,
+            &mut req,
+        );
+        let ctx_fallback = UdpDiagContext::new(&snap);
+        let ev = resp
+            .handle_ethernet_frame_with_diag_context(
+                &req[..bcast_len],
+                LOCAL_MAC,
+                LOCAL_IP,
+                55_555,
+                &ctx_fallback,
+                &mut out,
+            )
+            .unwrap();
+        assert_eq!(ev, UdpDiagRxEvent::DhcpReply(UDP_DIAG_DHCP_REPLY_FRAME_LEN));
+        let parsed_fb = parse_eth_ipv4_udp(&out[..UDP_DIAG_DHCP_REPLY_FRAME_LEN]).unwrap();
+        let decoded_fb = decode_lan_dhcp_summary(parsed_fb.payload).unwrap();
+        assert!(decoded_fb.link_up);
+        assert_eq!(decoded_fb.ip_mode, LanIpModeCode::DhcpBound);
+        assert_eq!(decoded_fb.dhcp_state, DhcpClientStateCode::Bound);
+        assert_eq!(decoded_fb.now_ms, 55_555);
+        assert_eq!(decoded_fb.active_ip, Some(LOCAL_IP));
+        assert_eq!(decoded_fb.subnet_mask, Ipv4Addr::new(255, 255, 255, 0));
+        assert_eq!(decoded_fb.gateway, None);
+        assert_eq!(decoded_fb.dns, None);
+        assert_eq!(decoded_fb.server_ip, Ipv4Addr::UNSPECIFIED);
+        assert_eq!(decoded_fb.lease_secs, 0);
+        assert_eq!(decoded_fb.lease_remaining_secs, 0);
+
+        // 3. Fallback for LinkLocalActive health snapshot -> 255.255.0.0 subnet mask.
+        let ll_ip = Ipv4Addr::new(169, 254, 44, 55);
+        let mut ll_health = snap;
+        ll_health.active_ip = Some(ll_ip);
+        ll_health.auto_ip_mode = AutoIpMode::LinkLocalActive(ll_ip);
+        let ev_ll = resp
+            .handle_ethernet_frame(
+                &req[..unicast_len],
+                LOCAL_MAC,
+                LOCAL_IP,
+                &ll_health,
+                &mut out,
+            )
+            .unwrap();
+        assert_eq!(
+            ev_ll,
+            UdpDiagRxEvent::DhcpReply(UDP_DIAG_DHCP_REPLY_FRAME_LEN)
+        );
+        let decoded_ll = decode_lan_dhcp_summary(
+            parse_eth_ipv4_udp(&out[..UDP_DIAG_DHCP_REPLY_FRAME_LEN])
+                .unwrap()
+                .payload,
+        )
+        .unwrap();
+        assert!(decoded_ll.link_up);
+        assert_eq!(decoded_ll.ip_mode, LanIpModeCode::LinkLocalActive);
+        assert_eq!(decoded_ll.dhcp_state, DhcpClientStateCode::ExpiredFallback);
+        assert_eq!(decoded_ll.active_ip, Some(ll_ip));
+        assert_eq!(decoded_ll.subnet_mask, Ipv4Addr::new(255, 255, 0, 0));
+        assert_eq!(decoded_ll.lease_secs, 0);
+
+        // 4. Fallback for LinkDown health snapshot -> all zeroed except now_ms.
+        let down_health = LanHealthSnapshot::zero();
+        let ev_down = resp
+            .handle_ethernet_frame(
+                &req[..unicast_len],
+                LOCAL_MAC,
+                LOCAL_IP,
+                &down_health,
+                &mut out,
+            )
+            .unwrap();
+        assert_eq!(
+            ev_down,
+            UdpDiagRxEvent::DhcpReply(UDP_DIAG_DHCP_REPLY_FRAME_LEN)
+        );
+        let decoded_down = decode_lan_dhcp_summary(
+            parse_eth_ipv4_udp(&out[..UDP_DIAG_DHCP_REPLY_FRAME_LEN])
+                .unwrap()
+                .payload,
+        )
+        .unwrap();
+        assert_eq!(decoded_down, LanDhcpSummarySnapshot::zero());
+
+        // 5. BUFFER_TOO_SMALL increments buffer_too_small without advancing dhcp_replies_sent.
+        let mut small = [0u8; UDP_DIAG_DHCP_REPLY_FRAME_LEN - 1];
+        assert_eq!(
+            resp.handle_ethernet_frame_with_diag_context(
+                &req[..unicast_len],
+                LOCAL_MAC,
+                LOCAL_IP,
+                60_000,
+                &ctx_explicit,
+                &mut small,
+            ),
+            Err(Status::BUFFER_TOO_SMALL)
+        );
+        assert_eq!(resp.stats().dhcp_replies_sent, 4);
+        assert_eq!(resp.stats().buffer_too_small, 1);
+
+        // 6. All 12 commands through UdpDiagContext builders verify stats and ip_id.
+        let fleet = LanHealthFleetSummary::zero();
+        let counters = LanStackCountersSnapshot::zero();
+        let lldp = LanLldpSummarySnapshot::zero();
+        let time_sync = LanTimeSyncSummarySnapshot::zero();
+        let mdns = LanMdnsSummarySnapshot::zero();
+        let arp = LanArpSummarySnapshot::zero();
+        let igmp = LanIgmpSummarySnapshot::zero();
+        let secu = LanSecuSummarySnapshot::zero();
+        let beacon = LanBeaconSummarySnapshot::zero();
+        let ctx_all = UdpDiagContext::new(&snap)
+            .with_fleet(&fleet)
+            .with_counters(&counters)
+            .with_lldp(&lldp)
+            .with_time_sync(&time_sync)
+            .with_mdns(&mdns)
+            .with_arp(&arp)
+            .with_igmp(&igmp)
+            .with_secu(&secu)
+            .with_beacon(&beacon)
+            .with_dhcp(&explicit_dhcp);
+        for (port_off, cmd, expected_ev) in [
+            (
+                80u16,
+                UDP_DIAG_CMD_PING,
+                UdpDiagRxEvent::PingReply(UDP_DIAG_PING_REPLY_FRAME_LEN),
+            ),
+            (
+                81u16,
+                UDP_DIAG_CMD_HEALTH,
+                UdpDiagRxEvent::HealthReply(UDP_DIAG_HEALTH_REPLY_FRAME_LEN),
+            ),
+            (
+                82u16,
+                UDP_DIAG_CMD_PEER,
+                UdpDiagRxEvent::PeerReply(UDP_DIAG_PEER_REPLY_FRAME_LEN),
+            ),
+            (
+                83u16,
+                UDP_DIAG_CMD_STAT,
+                UdpDiagRxEvent::StatReply(UDP_DIAG_STAT_REPLY_FRAME_LEN),
+            ),
+            (
+                84u16,
+                UDP_DIAG_CMD_LLDP,
+                UdpDiagRxEvent::LldpReply(UDP_DIAG_LLDP_REPLY_FRAME_LEN),
+            ),
+            (
+                85u16,
+                UDP_DIAG_CMD_TIME,
+                UdpDiagRxEvent::TimeReply(UDP_DIAG_TIME_REPLY_FRAME_LEN),
+            ),
+            (
+                86u16,
+                UDP_DIAG_CMD_MDNS,
+                UdpDiagRxEvent::MdnsReply(UDP_DIAG_MDNS_REPLY_FRAME_LEN),
+            ),
+            (
+                87u16,
+                UDP_DIAG_CMD_ARPS,
+                UdpDiagRxEvent::ArpsReply(UDP_DIAG_ARPS_REPLY_FRAME_LEN),
+            ),
+            (
+                88u16,
+                UDP_DIAG_CMD_IGMP,
+                UdpDiagRxEvent::IgmpReply(UDP_DIAG_IGMP_REPLY_FRAME_LEN),
+            ),
+            (
+                89u16,
+                UDP_DIAG_CMD_SECU,
+                UdpDiagRxEvent::SecuReply(UDP_DIAG_SECU_REPLY_FRAME_LEN),
+            ),
+            (
+                90u16,
+                UDP_DIAG_CMD_BEAC,
+                UdpDiagRxEvent::BeacReply(UDP_DIAG_BEAC_REPLY_FRAME_LEN),
+            ),
+            (
+                91u16,
+                UDP_DIAG_CMD_DHCP,
+                UdpDiagRxEvent::DhcpReply(UDP_DIAG_DHCP_REPLY_FRAME_LEN),
+            ),
+        ] {
+            let len = build_req(
+                PEER_MAC,
+                LOCAL_MAC,
+                PEER_IP,
+                LOCAL_IP,
+                49_500 + port_off,
+                DEFAULT_UDP_DIAG_PORT,
+                &cmd,
+                &mut req,
+            );
+            assert_eq!(
+                resp.handle_ethernet_frame_with_diag_context(
+                    &req[..len],
+                    LOCAL_MAC,
+                    LOCAL_IP,
+                    62_000,
+                    &ctx_all,
+                    &mut out,
+                ),
+                Ok(expected_ev)
+            );
+        }
+        let parsed_last = parse_eth_ipv4_udp(&out[..UDP_DIAG_DHCP_REPLY_FRAME_LEN]).unwrap();
+        assert_eq!(parsed_last.ipv4.identification, 15);
+        assert_eq!(resp.stats().ping_replies_sent, 1);
+        assert_eq!(resp.stats().health_replies_sent, 1);
+        assert_eq!(resp.stats().peer_replies_sent, 1);
+        assert_eq!(resp.stats().stat_replies_sent, 1);
+        assert_eq!(resp.stats().lldp_replies_sent, 1);
+        assert_eq!(resp.stats().time_replies_sent, 1);
+        assert_eq!(resp.stats().mdns_replies_sent, 1);
+        assert_eq!(resp.stats().arps_replies_sent, 1);
+        assert_eq!(resp.stats().igmp_replies_sent, 1);
+        assert_eq!(resp.stats().secu_replies_sent, 1);
+        assert_eq!(resp.stats().beac_replies_sent, 1);
+        assert_eq!(resp.stats().dhcp_replies_sent, 5);
+        assert_eq!(resp.stats().total_replies_sent(), 16);
     }
 }
