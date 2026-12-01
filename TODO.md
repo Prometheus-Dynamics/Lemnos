@@ -59,11 +59,29 @@ one thing it needs is named), **parked** (in `PARKED.md`).
   erasing, writing (the breathing rate rises with %), verifying, done, and the error looks (link
   lost, write failed, verify mismatch, image refused). Never off, no hard blinks. Size and the call
   shape go to the coordinator first.
+- [ ] `SIM-STARTS` (after `FLASH-INDICATOR`; first of the four sim rows, then `SIM-BUFFERS`,
+  `SIM-IDENTITY`, `SIM-UNLINKED`, each its own small landing; a consumer's move off its own sim
+  waits on all four): `lemnos-camera-sim`'s receiver stand-in never calls
+  `StreamEndpoint::publish_start`. A real receiver raises a frame start (rp1-csi2's FRAME_SYNC) and
+  then the frame or its failure. Add a `SimBuilder` switch, per camera, that publishes a start at each
+  frame's start and the frame one interval later, and an abandon switch (`n`: sequences `n-1`,
+  `2n-1`, ... fail after their start). Consumer test: `crates/core/lemnos/tests/starts.rs` at its
+  `d90b1e47`.
+- [ ] `SIM-BUFFERS` (after `SIM-STARTS`): the receiver's frame stream buffer count per instance
+  (`SimBuilder::receiver_buffers(n)` or per camera), as a board's stream `buffers` setting is.
+  Consumer tests use 12 to check hold limits (`crates/core/lemnos/tests/hold.rs`).
+- [ ] `SIM-IDENTITY` (after `SIM-BUFFERS`): the synth sensor's `identity` (the name the kernel gives
+  it) and the receiver's `source` (the sensor wired to it; empty: nothing wired), both optional and
+  `NOT_SUPPORTED` when not set, as rp1-csi2 answers `source`. Consumer test:
+  `crates/camera/native/tests/discovery.rs` (match, mismatch, empty source, identity not supported).
+- [ ] `SIM-UNLINKED` (after `SIM-IDENTITY`): a camera's sensor left unlinked (it gives no chain),
+  and an extra unlinked receiver listed before the linked one, so a tool that takes the first
+  receiver is caught. Consumer tests: `discovery.rs` and the native tests.
 - [ ] `GADGET-ENDPOINT-BUDGET` (after `FAKE-CSI2-NO-ADDR`): the composition's endpoints are counted
   against the controller's when the board file is read, and an over-budget composition is refused by
   name. The earlier image instead fell back to a composition without its second ACM; here the board
   file stays the authority.
-- [ ] `FAKE-CSI2-NO-ADDR` (after `FLASH-INDICATOR`; ahead of `GADGET-ENDPOINT-BUDGET`): the QEMU fake receiver
+- [ ] `FAKE-CSI2-NO-ADDR` (after `SIM-UNLINKED`; ahead of `GADGET-ENDPOINT-BUDGET`): the QEMU fake receiver
   (`testing/qemu/test_block/block_csi2.rs`) raises a frame start whatever ADDR0 holds. The board raises
   none while ADDR0 is 0, and its frame counter does not move (`testing/board-runs/D5.md`, "Nothing armed,
   nothing seen"). So the fake shows a dropped start (the driver counts `dropped` and `frames`, and the
@@ -92,8 +110,12 @@ one thing it needs is named), **parked** (in `PARKED.md`).
   RK (rkisp) in `lemnos-camera-sim`, built like `SimBuilder::pisp()`. A consumer's camera tests move
   onto `lemnos-camera-sim`; its own `job_isp` (memory-fed ISP sims for those two) has no Lemnos
   counterpart yet and stays on the consumer's side until this lands, then is deleted there.
-  Simulated silicon is Lemnos's. Before designing: get from the consumer the `job_isp` behaviour its
-  tests rely on (inputs, outputs, timing, faults), and match that, failing where the real blocks fail.
+  Simulated silicon is Lemnos's. The consumer's sim and tests, at its `d90b1e47`:
+  `crates/camera/sim/src/job_isp.rs` (`SimJobIsp`; its `memory.rs` helper stays there),
+  `crates/isp/k230/tests/isp_sim.rs`, `crates/isp/rkisp/tests/job_sim.rs` (four call sites, all in
+  those two). `job_isp` was written before either block's memory-fed path ran on a board: where it is
+  looser than the hardware, match the hardware; the consumer's tests follow. On landing, name the
+  tests that must change.
 - [ ] `TRIAL-ATTEMPTS` (next, after `JOB-BELL`; from Gaia's F15): the slot record is a generated
   `[[record]]` (layout v3), so these are the generator's: a trial-attempts counter, 0 to 3, and a
   first flash that writes no trial pending (the image comes up confirmed). Check first whether the
