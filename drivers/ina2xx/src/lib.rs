@@ -409,7 +409,7 @@ impl Ina2xx {
         let Some((past, reading, limit)) = self.watch.past else {
             return Figures::NONE;
         };
-        let milli = |nano: i64| nano / 1_000_000;
+        let milli = chip::div_i64_by_1_000_000;
         match past {
             Past::BusBelow | Past::BusAbove => Figures::NONE
                 .with("bus_mv", milli(reading))

@@ -122,24 +122,33 @@ impl Throttled {
     /// `0x0 none`.
     #[must_use]
     pub fn describe(self) -> String {
+        use std::fmt::Write as _;
+
         const NAMES: [(u32, &str); 4] = [
             (Throttled::UNDER_VOLTAGE, "under-voltage"),
             (Throttled::FREQUENCY_CAPPED, "frequency-capped"),
             (Throttled::THROTTLED, "throttled"),
             (Throttled::SOFT_TEMPERATURE_LIMIT, "soft-temperature-limit"),
         ];
-        let mut out = format!("0x{:x}", self.0);
+        // Largest output (all 8 flags set) is under 192 bytes; one allocation covers every case.
+        let mut out = String::with_capacity(if self.0 == 0 { 16 } else { 192 });
+        let _ = write!(out, "0x{:x}", self.0);
         if self.0 == 0 {
             out.push_str(" none");
+            return out;
         }
         for (bit, name) in NAMES {
             if self.0 & bit != 0 {
-                out.push_str(&format!(" {name}-now"));
+                out.push(' ');
+                out.push_str(name);
+                out.push_str("-now");
             }
         }
         for (bit, name) in NAMES {
             if self.0 & (bit << Self::STICKY_SHIFT) != 0 {
-                out.push_str(&format!(" {name}-occurred"));
+                out.push(' ');
+                out.push_str(name);
+                out.push_str("-occurred");
             }
         }
         out

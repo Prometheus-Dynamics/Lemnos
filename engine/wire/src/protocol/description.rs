@@ -231,12 +231,14 @@ impl DeviceDescription {
 /// from before it reads it unchanged.
 #[must_use]
 pub fn stream_layout_text(streams: &[(&str, u32, u32)]) -> String {
+    use core::fmt::Write as _;
+
     let mut out = String::new();
     for (name, buffers, bytes) in streams {
         if !out.is_empty() {
             out.push(' ');
         }
-        out.push_str(&format!("{name} {buffers} {bytes}"));
+        let _ = write!(out, "{name} {buffers} {bytes}");
     }
     out
 }
@@ -263,12 +265,14 @@ pub fn parse_stream_layouts(text: &str) -> Vec<StreamLayout> {
 /// decimal. Stream names are board identifiers, so they hold no space.
 #[must_use]
 pub fn stream_standby_text(streams: &[(&str, u64, u64)]) -> String {
+    use core::fmt::Write as _;
+
     let mut out = String::new();
     for (name, standby, held) in streams {
         if !out.is_empty() {
             out.push(' ');
         }
-        out.push_str(&format!("{name} {standby} {held}"));
+        let _ = write!(out, "{name} {standby} {held}");
     }
     out
 }
@@ -304,8 +308,16 @@ impl RunningJob {
     /// Whole percent done, or `None` while the total is not known. Never over 100.
     #[must_use]
     pub fn percent(&self) -> Option<u64> {
-        (self.total > 0)
-            .then(|| (u128::from(self.done.min(self.total)) * 100 / u128::from(self.total)) as u64)
+        if self.total == 0 {
+            return None;
+        }
+        let clamped = self.done.min(self.total);
+        // Fast path avoids 128-bit division (`__udivti3`) for every normal progress counter.
+        if let Some(scaled) = clamped.checked_mul(100) {
+            Some(scaled / self.total)
+        } else {
+            Some((u128::from(clamped) * 100 / u128::from(self.total)) as u64)
+        }
     }
 }
 
@@ -325,12 +337,14 @@ impl RunningJob {
 /// At most [`MAX_RUNNING_JOBS`] are written. Allocates only when there is a job.
 #[must_use]
 pub fn running_jobs_text(jobs: &[RunningJob]) -> String {
+    use core::fmt::Write as _;
+
     let mut text = String::new();
     for job in jobs.iter().take(MAX_RUNNING_JOBS) {
         if !text.is_empty() {
             text.push(' ');
         }
-        text.push_str(&format!("{:x}:{}/{}", job.id, job.done, job.total));
+        let _ = write!(text, "{:x}:{}/{}", job.id, job.done, job.total);
     }
     text
 }

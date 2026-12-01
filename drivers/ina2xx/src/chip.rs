@@ -219,7 +219,7 @@ impl ReadingFixed {
 
 /// Exact `n / 1_000_000` using only 32-bit unsigned divisions (`1_000_000 = 64 * 15_625`),
 /// avoiding 64-bit `__udivdi3` runtime helpers on 32-bit MCUs.
-const fn div_u64_by_1_000_000(n: u64) -> u64 {
+pub(crate) const fn div_u64_by_1_000_000(n: u64) -> u64 {
     const D: u32 = 15_625;
     let m = n >> 6;
     if m <= u32::MAX as u64 {
@@ -236,6 +236,13 @@ const fn div_u64_by_1_000_000(n: u64) -> u64 {
     let t2 = (r2 << 16) | lo;
     let q_lo = t2 / D;
     ((q_hi as u64) << 32) | ((q_mid as u64) << 16) | (q_lo as u64)
+}
+
+/// Exact truncating `n / 1_000_000` for signed `i64` using only 32-bit unsigned divisions,
+/// avoiding `__divdi3` on 32-bit ARM and RISC-V targets.
+pub(crate) const fn div_i64_by_1_000_000(n: i64) -> i64 {
+    let q = div_u64_by_1_000_000(n.unsigned_abs()) as i64;
+    if n < 0 { -q } else { q }
 }
 
 /// Signed half-away-from-zero division by an even positive 32-bit divisor, with zero overflow.
@@ -1022,5 +1029,20 @@ fn chunked_div_and_rounding_match_native() {
             ((num as i64 - 500) / 1_000) as i32
         };
         assert_eq!(round_div_i32(num, 1_000), expected, "num={num}");
+    }
+    for n in [
+        0i64,
+        1,
+        -1,
+        999_999,
+        -999_999,
+        1_000_000,
+        -1_000_000,
+        4_340_000_000,
+        -8_191_750_000,
+        i64::MAX,
+        i64::MIN,
+    ] {
+        assert_eq!(div_i64_by_1_000_000(n), n / 1_000_000, "signed n={n}");
     }
 }

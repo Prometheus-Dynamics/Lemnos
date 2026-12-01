@@ -348,9 +348,18 @@ impl Watch {
 /// here in picoseconds. It scales with the frame length in force: a long frame is a long
 /// silence that is not one.
 const fn silence_bound_ns(period_ps: u128) -> u64 {
-    let frames = SILENCE_FRAMES as u128 * period_ps / 1000;
-    if frames > SILENCE_MIN_NS as u128 {
-        frames as u64
+    let frames = if period_ps <= (u64::MAX / SILENCE_FRAMES) as u128 {
+        ((period_ps as u64) * SILENCE_FRAMES) / 1000
+    } else {
+        let wide = SILENCE_FRAMES as u128 * period_ps / 1000;
+        if wide > u64::MAX as u128 {
+            u64::MAX
+        } else {
+            wide as u64
+        }
+    };
+    if frames > SILENCE_MIN_NS {
+        frames
     } else {
         SILENCE_MIN_NS
     }
@@ -1018,13 +1027,16 @@ impl Ov9782 {
         let Ok((entry, current)) = self.mode_entry() else {
             return HELD_POLL_MIN_NS;
         };
-        let period_ns = entry
+        let period_ps = entry
             .describe(self.continuous_clock)
-            .period_ps(current.frame_length)
-            / 1000;
-        u64::try_from(period_ns / 4)
-            .unwrap_or(u64::MAX)
-            .max(HELD_POLL_MIN_NS)
+            .period_ps(current.frame_length);
+        // Fast path avoids 128-bit division (`__udivti3`) for every normal frame period.
+        let quarter_ns = if period_ps <= u64::MAX as u128 {
+            (period_ps as u64) / 4000
+        } else {
+            u64::try_from(period_ps / 4000).unwrap_or(u64::MAX)
+        };
+        quarter_ns.max(HELD_POLL_MIN_NS)
     }
 
     /// Writes `values` under group hold, checked against the limits first. A bus error while

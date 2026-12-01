@@ -333,20 +333,18 @@ fn parse_hex(hex: &str) -> Result<Rgb, Refused> {
             _ => Err(Refused("a colour is not hex")),
         }
     };
-    match bytes.len() {
-        3 => {
-            let r = nibble(bytes[0])?;
-            let g = nibble(bytes[1])?;
-            let b = nibble(bytes[2])?;
+    match *bytes {
+        [r, g, b] => {
+            let r = nibble(r)?;
+            let g = nibble(g)?;
+            let b = nibble(b)?;
             Ok(Rgb([r * 17, g * 17, b * 17]))
         }
-        6 => {
-            let mut out = [0u8; 3];
-            for (i, pair) in bytes.chunks(2).enumerate() {
-                out[i] = nibble(pair[0])? << 4 | nibble(pair[1])?;
-            }
-            Ok(Rgb(out))
-        }
+        [r0, r1, g0, g1, b0, b1] => Ok(Rgb([
+            nibble(r0)? << 4 | nibble(r1)?,
+            nibble(g0)? << 4 | nibble(g1)?,
+            nibble(b0)? << 4 | nibble(b1)?,
+        ])),
         _ => Err(Refused("a colour is #rgb or #rrggbb")),
     }
 }
@@ -698,7 +696,7 @@ pub fn draw(
     assert_eq!(frame.len(), count * 4, "the frame is sized for the strip");
     let state = FrameState::new(pattern, count, progress, elapsed_ms, phase);
     for (i, led) in frame.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-        led.copy_from_slice(&state.colour_at(i));
+        *led = state.colour_at(i);
     }
 }
 
@@ -725,7 +723,7 @@ pub fn draw_rgb(
     let state = FrameState::new(pattern, count, progress, elapsed_ms, phase);
     for (i, led) in frame.as_chunks_mut::<3>().0.iter_mut().enumerate() {
         let [r, g, b, _] = state.colour_at(i);
-        led.copy_from_slice(&[r, g, b]);
+        *led = [r, g, b];
     }
 }
 
