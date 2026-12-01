@@ -37,7 +37,7 @@ jobs:
         with:
           packages: qemu-system-x86 cpio flex bison bc libelf-dev libssl-dev dwarves clang lld llvm libclang-dev
           version: kernel-qemu-v1
-      # The rustup toolchain (1.99.0 with rust-src, from rust-toolchain.toml), keyed on that file.
+      # The rustup toolchain (1.100.1 with rust-src, from rust-toolchain.toml), keyed on that file.
       - uses: actions/cache@v4
         with:
           path: ~/.rustup
@@ -110,7 +110,7 @@ jobs:
         with:
           packages: qemu-system-x86 cpio flex bison bc libelf-dev libssl-dev dwarves clang lld llvm libclang-dev
           version: kernel-qemu-v1
-      # The rustup toolchain (1.99.0 with rust-src, from rust-toolchain.toml), keyed on that file.
+      # The rustup toolchain (1.100.1 with rust-src, from rust-toolchain.toml), keyed on that file.
       - uses: actions/cache@v4
         with:
           path: ~/.rustup

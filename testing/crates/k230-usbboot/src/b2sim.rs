@@ -472,9 +472,9 @@ impl Core {
                 }
                 if value & GRSTCTL_TXFFLSH != 0 {
                     let n = (value >> 6) & 0x1f;
-                    for i in 0..2 {
+                    for (i, tx) in s.tx.iter_mut().enumerate() {
                         if n == 0x10 || n as usize == i {
-                            s.tx[i].clear();
+                            tx.clear();
                         }
                     }
                 }

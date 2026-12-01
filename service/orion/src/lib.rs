@@ -16,6 +16,8 @@
 //! the devices come back as they are listed again. Losing Orion connects again and says everything
 //! again.
 
+use lemnos_shipped_features as _;
+
 pub mod backoff;
 pub mod calls;
 pub mod config;

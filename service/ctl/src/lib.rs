@@ -1,6 +1,7 @@
 //! `lemnos-ctl`: everything it knows about a device comes from that device's
 //! description, so it works on devices nobody has written tooling for.
 
+use lemnos_shipped_features as _;
 use std::io::Write;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};

@@ -2542,7 +2542,6 @@ dependencies = [
 name = "lemnos-driver-k230-vpu-sys"
 version = "2.0.1-dev"
 dependencies = [
- "lemnos-linux-sys",
  "libc",
 ]
 
@@ -3864,7 +3863,6 @@ name = "lemnos-grow-host"
 version = "2.0.1-dev"
 dependencies = [
  "lemnos-core",
- "lemnos-driver-host-clock",
  "lemnos-driver-hw-watchdog",
  "lemnos-driver-system-slots",
  "lemnos-host",
@@ -4201,7 +4199,6 @@ version = "2.0.1-dev"
 dependencies = [
  "lemnos-client",
  "lemnos-ctl",
- "lemnos-daemon-ready",
  "lemnos-host",
  "lemnos-linux-sys",
  "orion-connect",

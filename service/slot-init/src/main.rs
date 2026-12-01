@@ -5,6 +5,8 @@
 //!
 //! Built static for the initramfs: `docs/slots.md` has the build and what goes beside it.
 
+use lemnos_shipped_features as _;
+
 mod boot;
 mod cmdline;
 mod decide;

@@ -13,7 +13,6 @@ workspace = true
 lemnos-core = { path = "../../../engine/core" }
 lemnos-host = { path = "../../../engine/host" }
 lemnos-linux = { path = "../../../backends/linux" }
-lemnos-driver-host-clock = { path = "../../../drivers/host-clock" }
 lemnos-driver-hw-watchdog = { path = "../../../drivers/hw-watchdog" }
 lemnos-driver-system-slots = { path = "../../../drivers/system-slots" }
 # The `testing` feature is the boot-chain seam (`boot_node::TEST_ROOTS`): a test stands the boot

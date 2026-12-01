@@ -611,8 +611,8 @@ impl BackEnd {
         let grid = tiling.grid();
         let count = tiling.len();
         *out = BeTilesConfig::default();
-        for n in 0..count {
-            out.tiles[n] = self.hw_tile(n, &tiling.tile(n), grid)?;
+        for (n, tile) in out.tiles[..count].iter_mut().enumerate() {
+            *tile = self.hw_tile(n, &tiling.tile(n), grid)?;
         }
         out.num_tiles = count as u32;
         self.check_tiles(&out.tiles[..count], &tc)?;

@@ -12,7 +12,7 @@ crate-type = ["staticlib"]
 [lints]
 workspace = true
 
-[dependencies]
+[target.'cfg(all(target_arch = "riscv64", target_os = "none"))'.dependencies]
 lemnos-driver-k230-usbboot-sys = { path = "../k230-usbboot-sys" }
 
 [features]

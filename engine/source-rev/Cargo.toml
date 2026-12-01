@@ -5,7 +5,6 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 repository.workspace = true
-homepage.workspace = true
 publish = false
 description = "Build-script helper: embeds the Lemnos source commit in a binary's version line"
 

@@ -5,7 +5,6 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 repository.workspace = true
-homepage.workspace = true
 publish = false
 description = "Reads a boot partition image as the Pi firmware does and says, one line per rule, whether every file it loads is stored at its exact size and name"
 

@@ -19,7 +19,6 @@ version = "2.0.1-dev"
 license = "MIT OR Apache-2.0"
 rust-version = "1.94"
 repository = "https://github.com/Prometheus-Dynamics/Lemnos"
-homepage = "https://github.com/Prometheus-Dynamics/Lemnos"
 
 [workspace.dependencies]
 embedded-hal = "1.0.0"

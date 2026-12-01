@@ -5,7 +5,6 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 repository.workspace = true
-homepage.workspace = true
 description = "no_std hardware vocabulary for Lemnos: embedded-hal 1.0, register maps over I2C/SPI, regulators, clocks, and portable error kinds"
 readme = "README.md"
 keywords = ["embedded-hal", "no-std", "i2c", "spi", "register"]

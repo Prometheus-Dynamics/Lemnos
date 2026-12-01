@@ -5,7 +5,6 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 repository.workspace = true
-homepage.workspace = true
 description = "Asks the board's firmware for its way back at the next boot (RPIBOOT, through the property mailbox), from an initramfs or anywhere, with no daemon"
 publish = false
 

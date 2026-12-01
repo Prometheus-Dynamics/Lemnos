@@ -5,7 +5,6 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 repository.workspace = true
-homepage.workspace = true
 description = "Safe Rust interfaces to Linux V4L2 video nodes, subdevices, the media controller and V4L2 events, in pure Rust"
 
 [lints]

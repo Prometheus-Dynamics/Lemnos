@@ -1211,8 +1211,8 @@ fn a_wedge_past_the_table_says_nine_or_more_not_a_wrong_number() {
     let (mut be, hw) = setup(&streams);
     streams.configure(&config());
     CameraIsp::start(&mut be).unwrap();
-    for at in 0..12 {
-        be.jobs[at] = Some(lent_flight(1));
+    for job in &mut be.jobs[..12] {
+        *job = Some(lent_flight(1));
     }
     hw.with(|m| m.wedged_on_stop = true);
     be.stop_block();

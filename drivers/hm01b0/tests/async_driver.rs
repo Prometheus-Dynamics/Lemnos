@@ -49,9 +49,9 @@ impl AsyncMockHm01b0I2c {
     }
 
     fn write_reg(&mut self, addr: u16, val: u8) {
-        for i in 0..self.count {
-            if self.regs[i].0 == addr {
-                self.regs[i].1 = val;
+        for &mut (reg, ref mut slot) in &mut self.regs[..self.count] {
+            if reg == addr {
+                *slot = val;
                 return;
             }
         }
@@ -61,9 +61,9 @@ impl AsyncMockHm01b0I2c {
     }
 
     fn read_reg(&self, addr: u16) -> u8 {
-        for i in 0..self.count {
-            if self.regs[i].0 == addr {
-                return self.regs[i].1;
+        for &(reg, val) in &self.regs[..self.count] {
+            if reg == addr {
+                return val;
             }
         }
         0

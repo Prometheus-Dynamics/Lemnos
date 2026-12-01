@@ -6,6 +6,8 @@
 //! subscriptions, and one more keeps devices retrying. A backend that can say
 //! when hardware comes and goes gets a thread too: see [`Service::watch`].
 
+use lemnos_shipped_features as _;
+
 pub mod builtin;
 mod clock;
 mod conn;

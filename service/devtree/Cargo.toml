@@ -5,7 +5,6 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 repository.workspace = true
-homepage.workspace = true
 description = "Makes a device-tree overlay from a Lemnos board file and a SoC map, and checks a live device tree against both"
 
 [lints]

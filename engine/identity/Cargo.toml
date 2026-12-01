@@ -5,7 +5,6 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 repository.workspace = true
-homepage.workspace = true
 description = "A board's identity facts (family, serial, model, running slot) read from its board file and the slot files, as a library: no daemon, no device code"
 
 [lints]

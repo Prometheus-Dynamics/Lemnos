@@ -5,7 +5,6 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 repository.workspace = true
-homepage.workspace = true
 description = "Publish every Lemnos device to Orion: a lemnosd client and an Orion provider, with no code for any kind of device"
 
 [lints]
