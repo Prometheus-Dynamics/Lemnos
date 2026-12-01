@@ -65,7 +65,8 @@ pub enum SensorFault {
     /// the camera makes no frames, until the fault is cleared. The sensor stays bound and its
     /// stream stays attached.
     Failed = 1,
-    /// The sensor reports `Gone` once, and the host binds it again. Its sequence restarts.
+    /// The sensor is gone from its bus until the fault is cleared: it reports `Gone`, and the host's
+    /// binds of it find no device until then. Cleared, a bind finds it, and its sequence restarts.
     Gone = 2,
 }
 

@@ -53,7 +53,8 @@ use lemnos_contract_camera_sensor::{
     Mode, Rect, SensorInfo, fps_milli_of, landing_of, launch_frame, write_frame,
 };
 use lemnos_core::{
-    Config, ConfigError, Dev, Health, Key, Kind, Lifecycle, RefusalKind, Result, Status, driver,
+    Config, ConfigError, Dev, Health, Key, Kind, Lifecycle, RefusalKind, Result, ResumeRecord,
+    Status, driver,
 };
 
 use crate::chain::{Home, SensorFault};
@@ -88,6 +89,17 @@ pub const DROP_FRAMES: u8 = 2;
 pub const TEST_PATTERNS: u16 = 3;
 /// How often a driver holding posts reads the receiver's count, at least (ns).
 const HELD_POLL_MIN_NS: u64 = 200_000;
+/// The synthetic sensor driver's resume record: its layout's version, and its length.
+const RESUME_VERSION: u8 = 1;
+const RESUME_LEN: usize = 17;
+const RESUME_SELECTED: u8 = 1 << 0;
+const RESUME_STREAMING: u8 = 1 << 1;
+const RESUME_FLIP_H: u8 = 1 << 2;
+const RESUME_FLIP_V: u8 = 1 << 3;
+/// How often a streaming sensor driver looks at its sensor, so the host reads its health: the
+/// OV9782 driver's receiver watch (`RECEIVER_WATCH_NS`, 100 ms), which a board's sensor runs while
+/// it streams. A sensor fault is seen within one watch, as on the board.
+pub const SENSOR_WATCH_NS: u64 = 100_000_000;
 
 /// One mode: its size, its line time and its top rate. The frame length's minimum is the whole
 /// line count whose rate is nearest the top rate.
@@ -771,6 +783,13 @@ impl Lifecycle for SynthDriver {
             .str("camera")
             .ok_or(Status::INVALID_ARGUMENT)?
             .to_string();
+        // A gone sensor is not found by a bind, until its fault is cleared.
+        if matches!(
+            home.chain().faults_of(Some(&camera)).sensor,
+            Some(SensorFault::Gone(_))
+        ) {
+            return Err(Status::NO_DEVICE);
+        }
         // A camera the chain does not have yet is made from the device's settings, so a board file
         // alone describes one (the off-board daemon's way); an instance's builder made its own
         // from the same settings already.
@@ -805,27 +824,100 @@ impl Lifecycle for SynthDriver {
             last: None,
         })
     }
+    /// A gone sensor stays gone until its fault is cleared, as hardware that has left its bus does:
+    /// the host binds the device again, and the bind finds no device until then.
     fn health(&self) -> Health {
-        let mut faults = self.home.chain().faults_of(Some(&self.camera));
-        match faults.sensor {
+        match self.home.chain().faults_of(Some(&self.camera)).sensor {
             Some(SensorFault::Failed(why)) => Health::Failed(why),
-            Some(SensorFault::Gone(why)) => {
-                faults.sensor = None;
-                Health::Gone(why)
-            }
+            Some(SensorFault::Gone(why)) => Health::Gone(why),
             None => Health::Ok,
         }
     }
+    /// Streaming: a tick every [`SENSOR_WATCH_NS`] at most, as the board's sensor driver watches its
+    /// sensor, so the host reads its health; sooner while posts are held. Stopped: nothing is due.
     fn tick(&mut self, now_ns: u64) -> Option<u64> {
-        if !self.streaming || self.held.is_empty() {
+        if !self.streaming {
             return None;
+        }
+        let watch = now_ns.saturating_add(SENSOR_WATCH_NS);
+        if self.held.is_empty() {
+            return Some(watch);
         }
         self.write_held();
         if self.held.is_empty() {
-            return None;
+            return Some(watch);
         }
         let quarter = self.state(|s| s.period_ns()).unwrap_or(0) / 4;
-        Some(now_ns.saturating_add(quarter.max(HELD_POLL_MIN_NS)))
+        Some(
+            now_ns
+                .saturating_add(quarter.max(HELD_POLL_MIN_NS))
+                .min(watch),
+        )
+    }
+
+    /// What a rebind after [`Health::Gone`] keeps, as the OV9782 driver's record does: the selected
+    /// mode with its codes and clamp bits, the flips, and whether the sensor was streaming. The
+    /// camera's own state (its lanes, its test pattern) is the chain's and outlives the driver.
+    fn resume_record(&self) -> Option<ResumeRecord> {
+        let mut out = [0u8; RESUME_LEN];
+        out[0] = RESUME_VERSION;
+        let flags = [
+            (self.current.is_some(), RESUME_SELECTED),
+            (self.streaming, RESUME_STREAMING),
+            (self.flips.0, RESUME_FLIP_H),
+            (self.flips.1, RESUME_FLIP_V),
+        ];
+        out[1] = flags
+            .iter()
+            .fold(0, |bits, (on, bit)| if *on { bits | bit } else { bits });
+        let (index, codes, clamp) = self.current.unwrap_or_default();
+        out[2..4].copy_from_slice(&index.to_le_bytes());
+        out[4..8].copy_from_slice(&codes.exposure.to_le_bytes());
+        out[8..12].copy_from_slice(&codes.analogue_gain.to_le_bytes());
+        out[12..16].copy_from_slice(&codes.frame_length.to_le_bytes());
+        out[16] = clamp;
+        ResumeRecord::new(&out)
+    }
+
+    /// Restores [`Lifecycle::resume_record`]'s record on the freshly bound driver. A streaming
+    /// sensor starts again, as the OV9782 driver programs and starts its sensor again on a resume;
+    /// a record that does not decode, or a camera the chain no longer has, is a fresh start.
+    fn resume(&mut self, record: &ResumeRecord) -> bool {
+        let bytes = record.bytes();
+        if bytes.len() != RESUME_LEN || bytes[0] != RESUME_VERSION || self.current.is_some() {
+            return false;
+        }
+        let flags = bytes[1];
+        let word = |at: usize| {
+            u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
+        };
+        self.flips = (flags & RESUME_FLIP_H != 0, flags & RESUME_FLIP_V != 0);
+        if flags & RESUME_SELECTED != 0 {
+            let codes = Codes {
+                exposure: word(4),
+                analogue_gain: word(8),
+                frame_length: word(12),
+            };
+            self.current = Some((u16::from_le_bytes([bytes[2], bytes[3]]), codes, bytes[16]));
+        }
+        if flags & RESUME_STREAMING == 0 {
+            return true;
+        }
+        if self.current.is_none() {
+            return false;
+        }
+        let now = self.home.chain().source_now();
+        let started = self.state(|s| {
+            s.streaming = true;
+            s.started_at = now;
+            s.frames = 0;
+        });
+        if started.is_none() {
+            self.current = None;
+            return false;
+        }
+        self.streaming = true;
+        true
     }
 }
 
@@ -844,11 +936,12 @@ impl SynthDriver {
         self.home.chain().with_synth(&self.camera, f)
     }
 
-    /// `IO` while the sensor's fault says it fails.
+    /// `IO` while the sensor's fault says it fails; `NO_DEVICE` while it is gone.
     fn check_fault(&self) -> Result<()> {
         match self.home.chain().faults_of(Some(&self.camera)).sensor {
             Some(SensorFault::Failed(_)) => Err(Status::IO),
-            _ => Ok(()),
+            Some(SensorFault::Gone(_)) => Err(Status::NO_DEVICE),
+            None => Ok(()),
         }
     }
 

@@ -48,7 +48,9 @@ fn started(sim: &Sim, mode: u16) -> Consumer {
 }
 
 fn next(consumer: &mut Consumer) -> SimFrame {
+    let until = Instant::now() + WAIT;
     loop {
+        assert!(Instant::now() < until, "no frame within {WAIT:?}");
         match consumer.next(WAIT).unwrap() {
             Event::Frame(frame) => return frame,
             Event::Idle => {}
@@ -591,4 +593,81 @@ fn with_vary_bytes_each_frames_bytes_follow_its_sequence() {
             consumer.release(f).unwrap();
         }
     }
+}
+
+/// Waits for the stream's stall report, releasing what frames come meanwhile; its start.
+fn stalled(consumer: &mut Consumer, within: Duration) -> u64 {
+    let until = Instant::now() + within;
+    loop {
+        match consumer.recv(Duration::from_millis(20)).unwrap() {
+            Event::Stalled { since_ns } => return since_ns,
+            Event::Frame(f) => consumer.release(f).unwrap(),
+            Event::Ended => panic!("the stream ended"),
+            Event::Idle | Event::Resumed => {}
+        }
+        assert!(
+            Instant::now() < until,
+            "the stream was never reported stalled"
+        );
+    }
+}
+
+/// Waits for the resume report, then takes the next frame (in lock-step a frame is made only for
+/// a `next`, so none comes while this waits); returns it.
+fn resumed(consumer: &mut Consumer) -> SimFrame {
+    let until = Instant::now() + WAIT;
+    loop {
+        match consumer.recv(Duration::from_millis(20)).unwrap() {
+            Event::Resumed => return next(consumer),
+            Event::Frame(f) => consumer.release(f).unwrap(),
+            Event::Ended => panic!("the stream ended"),
+            Event::Idle | Event::Stalled { .. } => {}
+        }
+        assert!(
+            Instant::now() < until,
+            "the stream was never reported resumed"
+        );
+    }
+}
+
+/// A fault that comes while the camera streams, with no call to the sensor: the host reads the
+/// sensor's health at its watch tick, as on a board, and reports the stream stalled from then; the
+/// fault cleared, the stream resumes.
+#[test]
+fn a_synthetic_sensor_that_fails_while_streaming_is_reported_stalled_then_resumed() {
+    let sim = lockstep(SynthSensor::default());
+    let mut consumer = started(&sim, 0);
+    let f = next(&mut consumer);
+    consumer.release(f).unwrap();
+    sim.sensor_fault(lemnos_camera_sim::SensorFault::Failed("test"));
+    // Within a few watches, however loaded the machine.
+    let since = stalled(&mut consumer, Duration::from_secs(5));
+    assert_ne!(since, 0, "the stall says when it began");
+    sim.clear_sensor_fault();
+    let f = resumed(&mut consumer);
+    consumer.release(f).unwrap();
+}
+
+/// A gone sensor stays gone until its fault is cleared: the stream is reported stalled, the host's
+/// binds of the sensor find no device meanwhile, and once cleared a bind finds it and the stream
+/// resumes.
+#[test]
+fn a_gone_synthetic_sensor_stays_gone_until_cleared_and_is_bound_again_after() {
+    let sim = lockstep(SynthSensor::default());
+    let mut consumer = started(&sim, 0);
+    let f = next(&mut consumer);
+    consumer.release(f).unwrap();
+    sim.sensor_fault(lemnos_camera_sim::SensorFault::Gone("test"));
+    let since = stalled(&mut consumer, Duration::from_secs(5));
+    assert_ne!(since, 0);
+    // Still gone a good while later: nothing answers as the sensor.
+    std::thread::sleep(Duration::from_millis(300));
+    let sensor = consumer.sensor().unwrap();
+    assert!(
+        retry(|| sensor.set_test_pattern(1)).is_err(),
+        "a gone sensor answers nothing until it is cleared"
+    );
+    sim.clear_sensor_fault();
+    let f = resumed(&mut consumer);
+    consumer.release(f).unwrap();
 }

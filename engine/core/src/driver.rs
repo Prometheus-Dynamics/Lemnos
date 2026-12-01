@@ -370,6 +370,13 @@ pub trait Lifecycle: Sized {
         Ok(())
     }
     fn describe(&self, _out: &mut Description) {}
+    /// How the device is, as the driver last found it. A producer's streams stall on `Failed` or
+    /// `Gone` and resume on anything else, but the host reads this for that only after a
+    /// [`tick`](Self::tick): after the driver starts, at the time a tick returned, and after each
+    /// method call, all only with [`TICKS`](Self::TICKS) set. A producer that finds its hardware
+    /// failed between calls must therefore tick while it streams, at the interval it should be
+    /// noticed within (the board's sensor drivers watch every 100 ms); one whose tick returns
+    /// `None` while it streams, or that does not tick, never stalls its streams by its health.
     fn health(&self) -> Health {
         Health::Ok
     }

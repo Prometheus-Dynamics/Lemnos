@@ -65,8 +65,9 @@ impl Pace {
 pub enum SensorFault {
     /// The sensor's bus answers with an error until the fault is cleared. The sensor stays bound.
     Failed(&'static str),
-    /// The sensor is gone from its bus: the next transaction to it finds no device, and the fault
-    /// is spent once the host has seen it. The host binds the sensor again.
+    /// The sensor is gone from its bus: every transaction to it finds no device until the fault is
+    /// cleared, and the host's binds of it fail meanwhile (it keeps retrying under the failure rule).
+    /// Cleared, the next bind finds it again.
     Gone(&'static str),
 }
 
