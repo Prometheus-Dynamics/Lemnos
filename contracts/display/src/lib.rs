@@ -9,8 +9,10 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod bands;
 pub mod timing;
 
+pub use bands::{BandPlanError, DirtyBand, DirtyBandIter, DirtyRectBandPlanner};
 pub use timing::{
     DisplayBusKind, DisplayTimingError, DisplayTimingInfo, DisplayTimingMetrics,
     DisplayTimingProfile, PanelBusValidator,
