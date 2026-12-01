@@ -73,16 +73,18 @@ impl Client {
     /// device providing it when `name` is empty.
     ///
     /// The device's description is read once, here, and checked against `C` (see
-    /// [`bind`](crate::bind)): a device whose base methods differ, or that lacks a method or
-    /// field `C` uses, is refused, and nothing is called on it.
+    /// [`bind`](crate::bind)): a device without the contract, or whose base methods differ, is
+    /// refused, and nothing is called on it. A method the device lacks, or has without a field `C`
+    /// uses, is refused at its call (`NOT_SUPPORTED`, the reason in [`RemoteCaller::refused`]);
+    /// the others are called as usual.
     pub fn open<C: Contract + ?Sized>(&self, name: &str) -> Result<Bound<C, RemoteCaller>, Error> {
-        let (handle, description) = {
+        let (mut handle, description) = {
             let mut session = self.lock();
             let handle = session.open(name, C::TAG.as_str())?;
             let description = session.describe(handle.device())?;
             (handle, description)
         };
-        crate::bind::verify::<C>(&description)?;
+        handle.set_refused(crate::bind::verify::<C>(&description)?);
         Ok(Bound::new(RemoteCaller {
             session: Arc::clone(&self.session),
             handle,
@@ -330,6 +332,14 @@ pub struct RemoteCaller {
     session: Arc<Mutex<Session>>,
     handle: Handle,
     args: [u8; ARGS],
+}
+
+impl RemoteCaller {
+    /// The methods this client's open found the device without, each with its reason: a call of
+    /// one answers `NOT_SUPPORTED` and sends nothing.
+    pub fn refused(&self) -> &[(u16, Error)] {
+        self.handle.refused()
+    }
 }
 
 impl Caller for RemoteCaller {

@@ -51,6 +51,8 @@ pub struct Control {
     pub answers: AtomicU32,
     pub unsubscribed: AtomicU32,
     pub power_calls: AtomicU32,
+    /// Every Call frame the service was sent.
+    pub calls: AtomicU32,
     pub values_before_reply: AtomicU32,
     pub names: Mutex<Vec<String>>,
     pub stream: Mutex<Option<StreamScript>>,
@@ -360,6 +362,7 @@ fn serve_connection(mut stream: UnixStream, control: Arc<Control>, session: u32)
                     args,
                     ..
                 } => {
+                    control.calls.fetch_add(1, Ordering::SeqCst);
                     if target != device {
                         send(
                             Frame::Refusal {

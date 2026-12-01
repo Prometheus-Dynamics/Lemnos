@@ -145,9 +145,9 @@ impl AsyncClient {
     /// [`Session::open_typed`]: opens contract `C` on the device called `name`, checked against `C`
     /// before the handle is returned.
     pub async fn open_typed<C: Contract + ?Sized>(&mut self, name: &str) -> Result<Handle, Error> {
-        let handle = self.open(name, C::TAG.as_str()).await?;
+        let mut handle = self.open(name, C::TAG.as_str()).await?;
         let description = self.describe(handle.device()).await?;
-        crate::bind::verify::<C>(&description)?;
+        handle.set_refused(crate::bind::verify::<C>(&description)?);
         Ok(handle)
     }
 
