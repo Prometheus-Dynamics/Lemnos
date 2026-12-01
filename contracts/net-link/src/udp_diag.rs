@@ -1,5 +1,5 @@
 //! Zero-allocation `#![no_std]` UDP diagnostic responder for `"PING"`, `"HLTH"`, `"PEER"`,
-//! `"STAT"`, `"LLDP"`, `"TIME"`, `"MDNS"`, and `"ARPS"` probes.
+//! `"STAT"`, `"LLDP"`, `"TIME"`, `"MDNS"`, `"ARPS"`, and `"IGMP"` probes.
 //!
 //! [`UdpDiagResponder`] inspects incoming Ethernet II + IPv4 + UDP frames addressed to a
 //! configured diagnostic port (default [`DEFAULT_UDP_DIAG_PORT`], `5811`) and writes unicast
@@ -20,6 +20,8 @@
 //!   optional mDNS peer-table summary (or fallback derived from [`LanHealthSnapshot`]).
 //! - `"ARPS"` (`4` bytes) -> 48-byte `"NLA1"` [`LanArpSummarySnapshot`] encoded from an
 //!   optional ARP neighbor-table summary (or fallback derived from [`LanHealthSnapshot`]).
+//! - `"IGMP"` (`4` bytes) -> 64-byte `"NLI1"` [`LanIgmpSummarySnapshot`] encoded from an
+//!   optional IGMPv2 multicast membership summary (or fallback derived from [`LanHealthSnapshot`]).
 //!
 //! Uses no heap allocation, `core::fmt`, floating-point math, 64-bit division, variable 64-bit
 //! shifts, or `unsafe` code.
@@ -29,10 +31,11 @@ use crate::frame::{
     ETH_IPV4_UDP_HEADER_LEN, UdpFrameParams, build_eth_ipv4_udp, parse_eth_ipv4_udp,
 };
 use crate::health::{
-    LAN_HEALTH_BEACON_LEN, LAN_SUBSYSTEM_ARP, LAN_SUBSYSTEM_MDNS, LAN_SUBSYSTEM_PTP,
-    LAN_SUBSYSTEM_SNTP, LanHealthSnapshot, encode_lan_health_beacon,
+    LAN_HEALTH_BEACON_LEN, LAN_SUBSYSTEM_ARP, LAN_SUBSYSTEM_IGMP, LAN_SUBSYSTEM_MDNS,
+    LAN_SUBSYSTEM_PTP, LAN_SUBSYSTEM_SNTP, LanHealthSnapshot, encode_lan_health_beacon,
 };
 use crate::health_peers::LanHealthFleetSummary;
+use crate::igmp::{IgmpV2Client, is_joinable_multicast_group};
 use crate::lldp::{LldpNeighbor, LldpNeighborTable};
 use crate::mdns_peers::MdnsPeerCache;
 use crate::ptp::{PtpTransport, PtpV2Client};
@@ -73,6 +76,10 @@ pub const UDP_DIAG_CMD_MDNS: [u8; 4] = *b"MDNS";
 
 /// Four-byte ASCII command payload requesting a 48-byte `"NLA1"` ARP neighbor-table summary reply.
 pub const UDP_DIAG_CMD_ARPS: [u8; 4] = *b"ARPS";
+
+/// Four-byte ASCII command payload requesting a 64-byte `"NLI1"` IGMPv2 multicast group summary
+/// reply.
+pub const UDP_DIAG_CMD_IGMP: [u8; 4] = *b"IGMP";
 
 /// Four-byte magic prefix for compact binary LAN fleet-peer summary payloads (`"NLP1"`).
 pub const LAN_FLEET_PEERS_MAGIC: [u8; 4] = *b"NLP1";
@@ -207,6 +214,29 @@ const LAN_ARP_SUMMARY_VALID_FLAGS: u8 = LAN_ARP_SUMMARY_FLAG_CACHE_ENABLED
     | LAN_ARP_SUMMARY_FLAG_HAS_LATEST
     | LAN_ARP_SUMMARY_FLAG_LATEST_GRATUITOUS;
 
+/// Four-byte magic prefix for compact binary IGMPv2 multicast group summary payloads (`"NLI1"`).
+pub const LAN_IGMP_SUMMARY_MAGIC: [u8; 4] = *b"NLI1";
+
+/// Wire format version for `"NLI1"` IGMPv2 multicast group summary payloads (`1`).
+pub const LAN_IGMP_SUMMARY_VERSION: u8 = 1;
+
+/// Fixed wire length in bytes of an `"NLI1"` IGMPv2 multicast group summary payload (`64`).
+pub const LAN_IGMP_SUMMARY_WIRE_LEN: usize = 64;
+
+/// Maximum number of inline joined multicast group addresses carried in [`LanIgmpSummarySnapshot`]
+/// (`4`).
+pub const LAN_IGMP_SUMMARY_MAX_GROUPS: usize = 4;
+
+/// Flag bit indicating that an [`IgmpV2Client`] is installed on the sender.
+pub const LAN_IGMP_SUMMARY_FLAG_CLIENT_ENABLED: u8 = 1 << 0;
+
+/// Flag bit indicating that more joined groups exist than fit in the 4 inline group slots.
+pub const LAN_IGMP_SUMMARY_FLAG_TRUNCATED: u8 = 1 << 1;
+
+/// Bitmask of all defined `"NLI1"` flag bits (bits `0..=1`; bits `2..=7` must be zero).
+const LAN_IGMP_SUMMARY_VALID_FLAGS: u8 =
+    LAN_IGMP_SUMMARY_FLAG_CLIENT_ENABLED | LAN_IGMP_SUMMARY_FLAG_TRUNCATED;
+
 /// Fixed wire length in bytes of an Ethernet II + IPv4 + UDP `"PONG"` reply frame (`46`).
 pub const UDP_DIAG_PING_REPLY_FRAME_LEN: usize = ETH_IPV4_UDP_HEADER_LEN + 4;
 
@@ -240,6 +270,11 @@ pub const UDP_DIAG_MDNS_REPLY_FRAME_LEN: usize =
 /// Fixed wire length in bytes of an Ethernet II + IPv4 + UDP `"NLA1"` ARP neighbor-table summary
 /// reply frame (`90`).
 pub const UDP_DIAG_ARPS_REPLY_FRAME_LEN: usize = ETH_IPV4_UDP_HEADER_LEN + LAN_ARP_SUMMARY_WIRE_LEN;
+
+/// Fixed wire length in bytes of an Ethernet II + IPv4 + UDP `"NLI1"` IGMPv2 multicast group
+/// summary reply frame (`106`).
+pub const UDP_DIAG_IGMP_REPLY_FRAME_LEN: usize =
+    ETH_IPV4_UDP_HEADER_LEN + LAN_IGMP_SUMMARY_WIRE_LEN;
 
 /// Mask covering the IPv4 More Fragments (MF) bit and 13-bit fragment offset field.
 const IPV4_FRAG_MASK: u16 = 0x3FFF;
@@ -1763,12 +1798,285 @@ const fn fallback_arp_from_health(
     snap
 }
 
+/// Point-in-time `Copy` summary of RFC 2236 IGMPv2 multicast group membership state and up to
+/// [`LAN_IGMP_SUMMARY_MAX_GROUPS`] (`4`) joined multicast group addresses, serialized into the
+/// fixed 64-byte `"NLI1"` wire payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct LanIgmpSummarySnapshot {
+    /// `true` when an [`IgmpV2Client`] is installed on the sender.
+    pub client_enabled: bool,
+    /// `true` when more joined groups exist than fit in the 4 inline group slots.
+    pub truncated: bool,
+    /// Sender-side monotonic timestamp in milliseconds when this summary was captured.
+    pub now_ms: u32,
+    /// Current number of actively joined multicast groups.
+    pub active_groups: u16,
+    /// Fixed slot capacity of the sender's [`IgmpV2Client`].
+    pub capacity: u16,
+    /// Current number of queued Leave Group frames waiting to be transmitted.
+    pub pending_leaves: u16,
+    /// Total IGMPv2 Membership Report frames transmitted.
+    pub reports_sent: u32,
+    /// Total IGMPv2 Leave Group frames transmitted.
+    pub leaves_sent: u32,
+    /// Total valid IGMPv2 General and Group-Specific Queries received.
+    pub queries_received: u32,
+    /// Total pending Membership Reports suppressed after hearing a peer report.
+    pub reports_suppressed: u32,
+    /// Total malformed IGMP-protocol frames rejected fail-closed.
+    pub rejected_malformed: u32,
+    /// Number of valid joined multicast group addresses populated in [`Self::groups`] (`0..=4`).
+    pub listed_groups: u8,
+    /// Up to 4 joined multicast group addresses in slot order; unused trailing slots are
+    /// [`Ipv4Addr::UNSPECIFIED`].
+    pub groups: [Ipv4Addr; LAN_IGMP_SUMMARY_MAX_GROUPS],
+}
+
+impl Default for LanIgmpSummarySnapshot {
+    fn default() -> Self {
+        Self::zero()
+    }
+}
+
+impl LanIgmpSummarySnapshot {
+    /// Returns a zeroed IGMPv2 multicast group summary usable in `const` and `static` contexts.
+    pub const fn zero() -> Self {
+        Self {
+            client_enabled: false,
+            truncated: false,
+            now_ms: 0,
+            active_groups: 0,
+            capacity: 0,
+            pending_leaves: 0,
+            reports_sent: 0,
+            leaves_sent: 0,
+            queries_received: 0,
+            reports_suppressed: 0,
+            rejected_malformed: 0,
+            listed_groups: 0,
+            groups: [Ipv4Addr::UNSPECIFIED; LAN_IGMP_SUMMARY_MAX_GROUPS],
+        }
+    }
+
+    /// Packs the boolean state fields into the `"NLI1"` wire flag byte.
+    pub const fn flags(&self) -> u8 {
+        let mut flags = 0u8;
+        if self.client_enabled {
+            flags |= LAN_IGMP_SUMMARY_FLAG_CLIENT_ENABLED;
+        }
+        if self.truncated {
+            flags |= LAN_IGMP_SUMMARY_FLAG_TRUNCATED;
+        }
+        flags
+    }
+
+    /// Returns the valid slice of inline joined multicast group addresses, clamped to
+    /// [`LAN_IGMP_SUMMARY_MAX_GROUPS`].
+    pub fn listed_group_slice(&self) -> &[Ipv4Addr] {
+        let len = usize::from(self.listed_groups).min(LAN_IGMP_SUMMARY_MAX_GROUPS);
+        &self.groups[..len]
+    }
+
+    /// Captures a deterministic summary of `client` at wrap-safe monotonic time `now_ms` without
+    /// allocating.
+    pub fn from_client<const MAX_GROUPS: usize>(
+        client: &IgmpV2Client<MAX_GROUPS>,
+        now_ms: u32,
+    ) -> Self {
+        let stats = client.stats();
+        let active = client.group_count();
+        let mut groups = [Ipv4Addr::UNSPECIFIED; LAN_IGMP_SUMMARY_MAX_GROUPS];
+        let listed = client.snapshot_groups(&mut groups);
+        let truncated = active > listed;
+
+        Self {
+            client_enabled: true,
+            truncated,
+            now_ms,
+            active_groups: u16::try_from(active).unwrap_or(u16::MAX),
+            capacity: u16::try_from(client.capacity()).unwrap_or(u16::MAX),
+            pending_leaves: u16::try_from(client.pending_leave_count()).unwrap_or(u16::MAX),
+            reports_sent: stats.reports_sent,
+            leaves_sent: stats.leaves_sent,
+            queries_received: stats.queries_received,
+            reports_suppressed: stats.reports_suppressed,
+            rejected_malformed: stats.rejected_malformed,
+            listed_groups: listed as u8,
+            groups,
+        }
+    }
+}
+
+const fn validate_igmp_summary(summary: &LanIgmpSummarySnapshot) -> Result<()> {
+    let listed = summary.listed_groups as usize;
+    if listed > LAN_IGMP_SUMMARY_MAX_GROUPS {
+        return Err(Status::INVALID_ARGUMENT);
+    }
+    if (summary.listed_groups as u16) > summary.active_groups {
+        return Err(Status::INVALID_ARGUMENT);
+    }
+    if !summary.client_enabled
+        && (summary.truncated
+            || summary.listed_groups != 0
+            || summary.active_groups != 0
+            || summary.capacity != 0
+            || summary.pending_leaves != 0)
+    {
+        return Err(Status::INVALID_ARGUMENT);
+    }
+    if summary.truncated
+        && (!summary.client_enabled
+            || summary.active_groups <= LAN_IGMP_SUMMARY_MAX_GROUPS as u16
+            || summary.listed_groups != LAN_IGMP_SUMMARY_MAX_GROUPS as u8)
+    {
+        return Err(Status::INVALID_ARGUMENT);
+    }
+    let mut i = 0;
+    while i < listed {
+        if !is_joinable_multicast_group(summary.groups[i]) {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+        i += 1;
+    }
+    while i < LAN_IGMP_SUMMARY_MAX_GROUPS {
+        if !summary.groups[i].is_unspecified() {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+/// Encodes `summary` into a fixed 64-byte little-endian `"NLI1"` IGMPv2 multicast group summary
+/// payload with a trailing Castagnoli CRC-32C checksum over `out[0..60]`.
+///
+/// Returns `Err(Status::BUFFER_TOO_SMALL)` when `out.len() < LAN_IGMP_SUMMARY_WIRE_LEN`,
+/// `Err(Status::INVALID_ARGUMENT)` when `summary` fails coherence or group-address validation, or
+/// `Ok(LAN_IGMP_SUMMARY_WIRE_LEN)` on success.
+pub fn encode_lan_igmp_summary(summary: &LanIgmpSummarySnapshot, out: &mut [u8]) -> Result<usize> {
+    if out.len() < LAN_IGMP_SUMMARY_WIRE_LEN {
+        return Err(Status::BUFFER_TOO_SMALL);
+    }
+    validate_igmp_summary(summary)?;
+
+    out[0..4].copy_from_slice(&LAN_IGMP_SUMMARY_MAGIC);
+    out[4] = LAN_IGMP_SUMMARY_VERSION;
+    out[5] = summary.flags();
+    out[6] = summary.listed_groups;
+    out[7] = 0;
+    out[8..12].copy_from_slice(&summary.now_ms.to_le_bytes());
+    out[12..14].copy_from_slice(&summary.active_groups.to_le_bytes());
+    out[14..16].copy_from_slice(&summary.capacity.to_le_bytes());
+    out[16..18].copy_from_slice(&summary.pending_leaves.to_le_bytes());
+    out[18..20].copy_from_slice(&0u16.to_le_bytes());
+    out[20..24].copy_from_slice(&summary.reports_sent.to_le_bytes());
+    out[24..28].copy_from_slice(&summary.leaves_sent.to_le_bytes());
+    out[28..32].copy_from_slice(&summary.queries_received.to_le_bytes());
+    out[32..36].copy_from_slice(&summary.reports_suppressed.to_le_bytes());
+    out[36..40].copy_from_slice(&summary.rejected_malformed.to_le_bytes());
+    out[40..44].copy_from_slice(&summary.groups[0].octets());
+    out[44..48].copy_from_slice(&summary.groups[1].octets());
+    out[48..52].copy_from_slice(&summary.groups[2].octets());
+    out[52..56].copy_from_slice(&summary.groups[3].octets());
+    out[56..60].fill(0);
+
+    let checksum = crc32c(&out[..60]);
+    out[60..64].copy_from_slice(&checksum.to_le_bytes());
+    Ok(LAN_IGMP_SUMMARY_WIRE_LEN)
+}
+
+/// Decodes and validates an untrusted 64-byte `"NLI1"` IGMPv2 multicast group summary payload
+/// fail-closed.
+///
+/// Returns `Err(Status::BUFFER_TOO_SMALL)` when `buf.len() < LAN_IGMP_SUMMARY_WIRE_LEN`.
+/// Rejects trailing bytes, unknown magic or version, unknown flag bits, non-zero reserved bytes
+/// (`[7]`, `[18..20]`, `[56..60]`), invalid `listed_groups`, incoherent flags or counts,
+/// non-joinable group addresses in active slots, non-zero addresses in unused slots, or Castagnoli
+/// CRC-32C mismatches with `Err(Status::INVALID_ARGUMENT)`.
+pub fn decode_lan_igmp_summary(buf: &[u8]) -> Result<LanIgmpSummarySnapshot> {
+    if buf.len() < LAN_IGMP_SUMMARY_WIRE_LEN {
+        return Err(Status::BUFFER_TOO_SMALL);
+    }
+    if buf.len() != LAN_IGMP_SUMMARY_WIRE_LEN {
+        return Err(Status::INVALID_ARGUMENT);
+    }
+    if buf[0..4] != LAN_IGMP_SUMMARY_MAGIC || buf[4] != LAN_IGMP_SUMMARY_VERSION {
+        return Err(Status::INVALID_ARGUMENT);
+    }
+
+    let flags = buf[5];
+    if (flags & !LAN_IGMP_SUMMARY_VALID_FLAGS) != 0 {
+        return Err(Status::INVALID_ARGUMENT);
+    }
+    let listed_groups = buf[6];
+    if usize::from(listed_groups) > LAN_IGMP_SUMMARY_MAX_GROUPS {
+        return Err(Status::INVALID_ARGUMENT);
+    }
+    if buf[7] != 0
+        || buf[18] != 0
+        || buf[19] != 0
+        || buf[56] != 0
+        || buf[57] != 0
+        || buf[58] != 0
+        || buf[59] != 0
+    {
+        return Err(Status::INVALID_ARGUMENT);
+    }
+
+    let expected_crc = u32::from_le_bytes([buf[60], buf[61], buf[62], buf[63]]);
+    if crc32c(&buf[..60]) != expected_crc {
+        return Err(Status::INVALID_ARGUMENT);
+    }
+
+    let groups = [
+        Ipv4Addr::new(buf[40], buf[41], buf[42], buf[43]),
+        Ipv4Addr::new(buf[44], buf[45], buf[46], buf[47]),
+        Ipv4Addr::new(buf[48], buf[49], buf[50], buf[51]),
+        Ipv4Addr::new(buf[52], buf[53], buf[54], buf[55]),
+    ];
+
+    let summary = LanIgmpSummarySnapshot {
+        client_enabled: (flags & LAN_IGMP_SUMMARY_FLAG_CLIENT_ENABLED) != 0,
+        truncated: (flags & LAN_IGMP_SUMMARY_FLAG_TRUNCATED) != 0,
+        now_ms: u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]),
+        active_groups: u16::from_le_bytes([buf[12], buf[13]]),
+        capacity: u16::from_le_bytes([buf[14], buf[15]]),
+        pending_leaves: u16::from_le_bytes([buf[16], buf[17]]),
+        reports_sent: u32::from_le_bytes([buf[20], buf[21], buf[22], buf[23]]),
+        leaves_sent: u32::from_le_bytes([buf[24], buf[25], buf[26], buf[27]]),
+        queries_received: u32::from_le_bytes([buf[28], buf[29], buf[30], buf[31]]),
+        reports_suppressed: u32::from_le_bytes([buf[32], buf[33], buf[34], buf[35]]),
+        rejected_malformed: u32::from_le_bytes([buf[36], buf[37], buf[38], buf[39]]),
+        listed_groups,
+        groups,
+    };
+
+    validate_igmp_summary(&summary)?;
+    Ok(summary)
+}
+
+const fn fallback_igmp_from_health(
+    health: &LanHealthSnapshot,
+    now_ms: u32,
+) -> LanIgmpSummarySnapshot {
+    let client_enabled = (health.active_subsystems & LAN_SUBSYSTEM_IGMP) != 0;
+    let mut snap = LanIgmpSummarySnapshot::zero();
+    snap.client_enabled = client_enabled;
+    snap.now_ms = now_ms;
+    snap.active_groups = if client_enabled {
+        health.igmp_groups
+    } else {
+        0
+    };
+    snap
+}
+
 /// Borrowed diagnostic context passed to
 /// [`UdpDiagResponder::handle_ethernet_frame_with_diag_context`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UdpDiagContext<'a> {
     /// Required node health snapshot used for `"HLTH"` replies and `"STAT"`/`"TIME"`/`"MDNS"`/
-    /// `"ARPS"` fallbacks.
+    /// `"ARPS"`/`"IGMP"` fallbacks.
     pub health: &'a LanHealthSnapshot,
     /// Optional fleet peer summary used for `"PEER"` replies.
     pub fleet: Option<&'a LanHealthFleetSummary>,
@@ -1782,6 +2090,8 @@ pub struct UdpDiagContext<'a> {
     pub mdns: Option<&'a LanMdnsSummarySnapshot>,
     /// Optional ARP neighbor-table summary used for `"ARPS"` replies.
     pub arp: Option<&'a LanArpSummarySnapshot>,
+    /// Optional IGMPv2 multicast group summary used for `"IGMP"` replies.
+    pub igmp: Option<&'a LanIgmpSummarySnapshot>,
 }
 
 impl<'a> UdpDiagContext<'a> {
@@ -1795,6 +2105,7 @@ impl<'a> UdpDiagContext<'a> {
             time_sync: None,
             mdns: None,
             arp: None,
+            igmp: None,
         }
     }
 
@@ -1833,6 +2144,12 @@ impl<'a> UdpDiagContext<'a> {
         self.arp = Some(arp);
         self
     }
+
+    /// Attaches an IGMPv2 multicast group summary for `"IGMP"` replies.
+    pub const fn with_igmp(mut self, igmp: &'a LanIgmpSummarySnapshot) -> Self {
+        self.igmp = Some(igmp);
+        self
+    }
 }
 
 /// Saturating counters recorded by [`UdpDiagResponder`].
@@ -1857,6 +2174,9 @@ pub struct UdpDiagStats {
     /// Total `"NLA1"` ARP neighbor-table summary reply frames emitted in response to `"ARPS"`
     /// probes.
     pub arps_replies_sent: u32,
+    /// Total `"NLI1"` IGMPv2 multicast group summary reply frames emitted in response to `"IGMP"`
+    /// probes.
+    pub igmp_replies_sent: u32,
     /// Total 4-byte requests carrying an unrecognized diagnostic command.
     pub unknown_commands: u32,
     /// Total requests rejected due to invalid headers, addresses, ports, or payload lengths.
@@ -1877,6 +2197,7 @@ impl UdpDiagStats {
             time_replies_sent: 0,
             mdns_replies_sent: 0,
             arps_replies_sent: 0,
+            igmp_replies_sent: 0,
             unknown_commands: 0,
             malformed_requests: 0,
             buffer_too_small: 0,
@@ -1885,7 +2206,8 @@ impl UdpDiagStats {
 
     /// Returns the saturating sum of [`Self::ping_replies_sent`], [`Self::health_replies_sent`],
     /// [`Self::peer_replies_sent`], [`Self::stat_replies_sent`], [`Self::lldp_replies_sent`],
-    /// [`Self::time_replies_sent`], [`Self::mdns_replies_sent`], and [`Self::arps_replies_sent`].
+    /// [`Self::time_replies_sent`], [`Self::mdns_replies_sent`], [`Self::arps_replies_sent`], and
+    /// [`Self::igmp_replies_sent`].
     pub const fn total_replies_sent(&self) -> u32 {
         self.ping_replies_sent
             .saturating_add(self.health_replies_sent)
@@ -1895,6 +2217,7 @@ impl UdpDiagStats {
             .saturating_add(self.time_replies_sent)
             .saturating_add(self.mdns_replies_sent)
             .saturating_add(self.arps_replies_sent)
+            .saturating_add(self.igmp_replies_sent)
     }
 }
 
@@ -1928,6 +2251,9 @@ pub enum UdpDiagRxEvent {
     /// Encoded a unicast `"NLA1"` ARP neighbor-table summary reply frame of `len` bytes into
     /// `out[..len]`.
     ArpsReply(usize),
+    /// Encoded a unicast `"NLI1"` IGMPv2 multicast group summary reply frame of `len` bytes into
+    /// `out[..len]`.
+    IgmpReply(usize),
     /// Received a valid 4-byte request carrying an unknown command.
     UnknownCommand,
     /// Received a request on this responder's port with invalid IPv4/UDP fields or payload length.
@@ -1935,7 +2261,7 @@ pub enum UdpDiagRxEvent {
 }
 
 /// Zero-allocation `#![no_std]` UDP diagnostic responder answering `"PING"`, `"HLTH"`, `"PEER"`,
-/// `"STAT"`, `"LLDP"`, `"TIME"`, `"MDNS"`, and `"ARPS"` requests.
+/// `"STAT"`, `"LLDP"`, `"TIME"`, `"MDNS"`, `"ARPS"`, and `"IGMP"` requests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UdpDiagResponder {
     port: u16,
@@ -2047,6 +2373,7 @@ impl UdpDiagResponder {
             time_sync: None,
             mdns: None,
             arp: None,
+            igmp: None,
         };
         self.handle_ethernet_frame_with_diag_context(frame, local_mac, local_ip, now_ms, &ctx, out)
     }
@@ -2075,6 +2402,7 @@ impl UdpDiagResponder {
             time_sync: None,
             mdns: None,
             arp: None,
+            igmp: None,
         };
         self.handle_ethernet_frame_with_diag_context(frame, local_mac, local_ip, now_ms, &ctx, out)
     }
@@ -2084,7 +2412,7 @@ impl UdpDiagResponder {
     /// reply into `out`.
     ///
     /// Delegates to [`Self::handle_ethernet_frame_with_diag_context`] with `time_sync = None`,
-    /// `mdns = None`, and `arp = None`.
+    /// `mdns = None`, `arp = None`, and `igmp = None`.
     #[allow(clippy::too_many_arguments)]
     pub fn handle_ethernet_frame_full(
         &mut self,
@@ -2106,6 +2434,7 @@ impl UdpDiagResponder {
             time_sync: None,
             mdns: None,
             arp: None,
+            igmp: None,
         };
         self.handle_ethernet_frame_with_diag_context(frame, local_mac, local_ip, now_ms, &ctx, out)
     }
@@ -2131,8 +2460,10 @@ impl UdpDiagResponder {
     ///   written to `out[..len]`.
     /// - `Ok(UdpDiagRxEvent::ArpsReply(len))` when an `"NLA1"` ARP neighbor-table summary reply
     ///   was written to `out[..len]`.
+    /// - `Ok(UdpDiagRxEvent::IgmpReply(len))` when an `"NLI1"` IGMPv2 multicast group summary
+    ///   reply was written to `out[..len]`.
     /// - `Ok(UdpDiagRxEvent::UnknownCommand)` for valid 4-byte payloads other than `"PING"`,
-    ///   `"HLTH"`, `"PEER"`, `"STAT"`, `"LLDP"`, `"TIME"`, `"MDNS"`, or `"ARPS"`.
+    ///   `"HLTH"`, `"PEER"`, `"STAT"`, `"LLDP"`, `"TIME"`, `"MDNS"`, `"ARPS"`, or `"IGMP"`.
     /// - `Ok(UdpDiagRxEvent::Malformed)` for fragmented packets, invalid source ports/IPs, or
     ///   non-4-byte payloads.
     /// - `Err(Status::BUFFER_TOO_SMALL)` when a valid reply does not fit in `out`.
@@ -2409,6 +2740,34 @@ impl UdpDiagResponder {
                     self.ip_id = self.ip_id.wrapping_add(1);
                     self.stats.arps_replies_sent = self.stats.arps_replies_sent.saturating_add(1);
                     Ok(UdpDiagRxEvent::ArpsReply(len))
+                }
+                Err(Status::BUFFER_TOO_SMALL) => {
+                    self.stats.buffer_too_small = self.stats.buffer_too_small.saturating_add(1);
+                    Err(Status::BUFFER_TOO_SMALL)
+                }
+                Err(err) => Err(err),
+            }
+        } else if parsed.payload == UDP_DIAG_CMD_IGMP {
+            let summary = match ctx.igmp {
+                Some(s) => *s,
+                None => fallback_igmp_from_health(health, now_ms),
+            };
+            let mut buf = [0u8; LAN_IGMP_SUMMARY_WIRE_LEN];
+            let payload_len = encode_lan_igmp_summary(&summary, &mut buf)?;
+            let mut params = UdpFrameParams::new(
+                local_mac,
+                parsed.eth.src_mac,
+                local_ip,
+                parsed.ipv4.src_ip,
+                self.port,
+                parsed.udp.src_port,
+            );
+            params.identification = self.ip_id;
+            match build_eth_ipv4_udp(&params, &buf[..payload_len], out) {
+                Ok(len) => {
+                    self.ip_id = self.ip_id.wrapping_add(1);
+                    self.stats.igmp_replies_sent = self.stats.igmp_replies_sent.saturating_add(1);
+                    Ok(UdpDiagRxEvent::IgmpReply(len))
                 }
                 Err(Status::BUFFER_TOO_SMALL) => {
                     self.stats.buffer_too_small = self.stats.buffer_too_small.saturating_add(1);
@@ -6030,5 +6389,663 @@ mod tests {
         assert_eq!(resp.stats().mdns_replies_sent, 1);
         assert_eq!(resp.stats().arps_replies_sent, 4);
         assert_eq!(resp.stats().total_replies_sent(), 11);
+    }
+
+    #[test]
+    fn lan_igmp_summary_encode_decode_roundtrip_and_from_client() {
+        use crate::igmp::{
+            IGMP_ALL_SYSTEMS_GROUP, build_igmpv2_query_frame, build_igmpv2_report_frame,
+        };
+
+        const ZERO_SNAP: LanIgmpSummarySnapshot = LanIgmpSummarySnapshot::zero();
+        const ZERO_FLAGS: u8 = ZERO_SNAP.flags();
+        assert_eq!(ZERO_SNAP, LanIgmpSummarySnapshot::default());
+        assert_eq!(ZERO_FLAGS, 0);
+        assert_eq!(ZERO_SNAP.listed_group_slice(), &[]);
+        assert_eq!(LAN_IGMP_SUMMARY_WIRE_LEN, 64);
+        assert_eq!(LAN_IGMP_SUMMARY_MAX_GROUPS, 4);
+        assert_eq!(UDP_DIAG_IGMP_REPLY_FRAME_LEN, 106);
+
+        let mut wire = [0u8; LAN_IGMP_SUMMARY_WIRE_LEN];
+
+        // 1. Disabled summary round-trip.
+        let disabled = LanIgmpSummarySnapshot {
+            now_ms: 4_321,
+            ..LanIgmpSummarySnapshot::zero()
+        };
+        assert_eq!(
+            encode_lan_igmp_summary(&disabled, &mut wire),
+            Ok(LAN_IGMP_SUMMARY_WIRE_LEN)
+        );
+        assert_eq!(&wire[0..4], &LAN_IGMP_SUMMARY_MAGIC);
+        assert_eq!(wire[4], LAN_IGMP_SUMMARY_VERSION);
+        assert_eq!(wire[5], 0);
+        assert_eq!(wire[6], 0);
+        assert_eq!(wire[7], 0);
+        assert_eq!(&wire[18..20], &[0, 0]);
+        assert_eq!(&wire[56..60], &[0, 0, 0, 0]);
+        assert_eq!(decode_lan_igmp_summary(&wire), Ok(disabled));
+
+        // 2. Empty enabled client round-trip.
+        let mut client: IgmpV2Client<4> = IgmpV2Client::new();
+        let empty_snap = LanIgmpSummarySnapshot::from_client(&client, 1_000);
+        assert!(empty_snap.client_enabled);
+        assert!(!empty_snap.truncated);
+        assert_eq!(empty_snap.now_ms, 1_000);
+        assert_eq!(empty_snap.active_groups, 0);
+        assert_eq!(empty_snap.capacity, 4);
+        assert_eq!(empty_snap.pending_leaves, 0);
+        assert_eq!(empty_snap.listed_groups, 0);
+        assert_eq!(empty_snap.listed_group_slice(), &[]);
+        assert_eq!(
+            encode_lan_igmp_summary(&empty_snap, &mut wire),
+            Ok(LAN_IGMP_SUMMARY_WIRE_LEN)
+        );
+        assert_eq!(wire[5], LAN_IGMP_SUMMARY_FLAG_CLIENT_ENABLED);
+        assert_eq!(decode_lan_igmp_summary(&wire), Ok(empty_snap));
+
+        // 3. Active groups (1..=4), pending leaves, and protocol counters.
+        let g1 = Ipv4Addr::new(239, 255, 10, 1);
+        let g2 = Ipv4Addr::new(239, 255, 10, 2);
+        let g3 = Ipv4Addr::new(239, 255, 10, 3);
+        let g4 = Ipv4Addr::new(224, 0, 0, 251);
+        let g5 = Ipv4Addr::new(239, 255, 10, 5);
+        let mut frame = [0u8; 64];
+
+        client.join_group(g1, 1_100).unwrap();
+        let _ = client
+            .poll_tx(LOCAL_MAC, LOCAL_IP, 1_100, &mut frame)
+            .unwrap();
+        assert_eq!(
+            LanIgmpSummarySnapshot::from_client(&client, 1_150).listed_group_slice(),
+            &[g1]
+        );
+
+        client.join_group(g2, 1_200).unwrap();
+        client.join_group(g3, 1_200).unwrap();
+        // Trigger a General Query, a peer report suppression, and a malformed frame.
+        let q_len =
+            build_igmpv2_query_frame(PEER_MAC, PEER_IP, Ipv4Addr::UNSPECIFIED, 20, 1, &mut frame)
+                .unwrap();
+        let _ = client.handle_ethernet_frame(&frame[..q_len], Some(LOCAL_IP), 1_250);
+        let r_len = build_igmpv2_report_frame(PEER_MAC, PEER_IP, g2, 2, &mut frame).unwrap();
+        let _ = client.handle_ethernet_frame(&frame[..r_len], Some(LOCAL_IP), 1_260);
+        frame[41] ^= 0xFF;
+        let _ = client.handle_ethernet_frame(&frame[..r_len], Some(LOCAL_IP), 1_270);
+
+        // Leave g2 (creates pending leave) and drain it, then leave g3 (kept pending).
+        assert!(client.leave_group(g2));
+        let _ = client
+            .poll_tx(LOCAL_MAC, LOCAL_IP, 1_280, &mut frame)
+            .unwrap();
+        assert!(client.leave_group(g3));
+        assert_eq!(client.pending_leave_count(), 1);
+        client.join_group(g4, 1_300).unwrap();
+
+        let live_snap = LanIgmpSummarySnapshot::from_client(&client, 1_400);
+        assert!(live_snap.client_enabled);
+        assert!(!live_snap.truncated);
+        assert_eq!(live_snap.now_ms, 1_400);
+        assert_eq!(live_snap.active_groups, 2);
+        assert_eq!(live_snap.capacity, 4);
+        assert_eq!(live_snap.pending_leaves, 1);
+        assert_eq!(live_snap.reports_sent, 1);
+        assert_eq!(live_snap.leaves_sent, 1);
+        assert_eq!(live_snap.queries_received, 1);
+        assert_eq!(live_snap.reports_suppressed, 1);
+        assert_eq!(live_snap.rejected_malformed, 1);
+        assert_eq!(live_snap.listed_groups, 2);
+        assert_eq!(live_snap.listed_group_slice(), &[g1, g4]);
+        assert_eq!(live_snap.groups[2], Ipv4Addr::UNSPECIFIED);
+        assert_eq!(live_snap.groups[3], Ipv4Addr::UNSPECIFIED);
+
+        assert_eq!(
+            encode_lan_igmp_summary(&live_snap, &mut wire),
+            Ok(LAN_IGMP_SUMMARY_WIRE_LEN)
+        );
+        assert_eq!(&wire[0..4], &LAN_IGMP_SUMMARY_MAGIC);
+        assert_eq!(wire[4], LAN_IGMP_SUMMARY_VERSION);
+        assert_eq!(wire[5], LAN_IGMP_SUMMARY_FLAG_CLIENT_ENABLED);
+        assert_eq!(wire[6], 2);
+        assert_eq!(wire[7], 0);
+        assert_eq!(
+            u32::from_le_bytes([wire[8], wire[9], wire[10], wire[11]]),
+            1_400
+        );
+        assert_eq!(u16::from_le_bytes([wire[12], wire[13]]), 2);
+        assert_eq!(u16::from_le_bytes([wire[14], wire[15]]), 4);
+        assert_eq!(u16::from_le_bytes([wire[16], wire[17]]), 1);
+        assert_eq!(&wire[18..20], &[0, 0]);
+        assert_eq!(
+            u32::from_le_bytes([wire[20], wire[21], wire[22], wire[23]]),
+            1
+        );
+        assert_eq!(
+            u32::from_le_bytes([wire[24], wire[25], wire[26], wire[27]]),
+            1
+        );
+        assert_eq!(
+            u32::from_le_bytes([wire[28], wire[29], wire[30], wire[31]]),
+            1
+        );
+        assert_eq!(
+            u32::from_le_bytes([wire[32], wire[33], wire[34], wire[35]]),
+            1
+        );
+        assert_eq!(
+            u32::from_le_bytes([wire[36], wire[37], wire[38], wire[39]]),
+            1
+        );
+        assert_eq!(&wire[40..44], &g1.octets());
+        assert_eq!(&wire[44..48], &g4.octets());
+        assert_eq!(&wire[48..52], &[0, 0, 0, 0]);
+        assert_eq!(&wire[52..56], &[0, 0, 0, 0]);
+        assert_eq!(&wire[56..60], &[0, 0, 0, 0]);
+        assert_eq!(
+            u32::from_le_bytes([wire[60], wire[61], wire[62], wire[63]]),
+            crc32c(&wire[..60])
+        );
+        assert_eq!(decode_lan_igmp_summary(&wire), Ok(live_snap));
+
+        // 4. Truncated >4 groups on custom IgmpV2Client<6>.
+        let mut big_client: IgmpV2Client<6> = IgmpV2Client::new();
+        for g in [g1, g2, g3, g4, g5] {
+            big_client.join_group(g, 2_000).unwrap();
+        }
+        assert_eq!(
+            big_client.join_group(IGMP_ALL_SYSTEMS_GROUP, 2_000),
+            Err(Status::INVALID_ARGUMENT)
+        );
+        let trunc_snap = LanIgmpSummarySnapshot::from_client(&big_client, 2_100);
+        assert!(trunc_snap.client_enabled);
+        assert!(trunc_snap.truncated);
+        assert_eq!(
+            trunc_snap.flags(),
+            LAN_IGMP_SUMMARY_FLAG_CLIENT_ENABLED | LAN_IGMP_SUMMARY_FLAG_TRUNCATED
+        );
+        assert_eq!(trunc_snap.active_groups, 5);
+        assert_eq!(trunc_snap.capacity, 6);
+        assert_eq!(trunc_snap.listed_groups, 4);
+        assert_eq!(trunc_snap.listed_group_slice(), &[g1, g2, g3, g4]);
+        assert_eq!(
+            encode_lan_igmp_summary(&trunc_snap, &mut wire),
+            Ok(LAN_IGMP_SUMMARY_WIRE_LEN)
+        );
+        assert_eq!(decode_lan_igmp_summary(&wire), Ok(trunc_snap));
+    }
+
+    #[test]
+    fn lan_igmp_summary_fail_closed_rejections() {
+        use crate::igmp::IGMP_ALL_SYSTEMS_GROUP;
+
+        let resign_crc = |wire: &mut [u8; LAN_IGMP_SUMMARY_WIRE_LEN]| {
+            let crc = crc32c(&wire[..60]);
+            wire[60..64].copy_from_slice(&crc.to_le_bytes());
+        };
+
+        let g1 = Ipv4Addr::new(239, 255, 1, 1);
+        let g2 = Ipv4Addr::new(239, 255, 1, 2);
+        let g3 = Ipv4Addr::new(239, 255, 1, 3);
+        let g4 = Ipv4Addr::new(239, 255, 1, 4);
+
+        let valid = LanIgmpSummarySnapshot {
+            client_enabled: true,
+            truncated: false,
+            now_ms: 9_000,
+            active_groups: 2,
+            capacity: 4,
+            pending_leaves: 1,
+            reports_sent: 5,
+            leaves_sent: 2,
+            queries_received: 3,
+            reports_suppressed: 1,
+            rejected_malformed: 1,
+            listed_groups: 2,
+            groups: [g1, g2, Ipv4Addr::UNSPECIFIED, Ipv4Addr::UNSPECIFIED],
+        };
+
+        let mut wire = [0u8; LAN_IGMP_SUMMARY_WIRE_LEN];
+        assert_eq!(
+            encode_lan_igmp_summary(&valid, &mut wire),
+            Ok(LAN_IGMP_SUMMARY_WIRE_LEN)
+        );
+        assert_eq!(decode_lan_igmp_summary(&wire), Ok(valid));
+
+        // Encode buffer too small.
+        let mut small = [0u8; LAN_IGMP_SUMMARY_WIRE_LEN - 1];
+        assert_eq!(
+            encode_lan_igmp_summary(&valid, &mut small),
+            Err(Status::BUFFER_TOO_SMALL)
+        );
+
+        // Encode coherence rejections.
+        let mut bad = valid;
+        bad.listed_groups = 5; // > LAN_IGMP_SUMMARY_MAX_GROUPS
+        bad.active_groups = 5;
+        assert_eq!(
+            encode_lan_igmp_summary(&bad, &mut wire),
+            Err(Status::INVALID_ARGUMENT)
+        );
+
+        let mut bad = valid;
+        bad.active_groups = 1; // listed_groups (2) > active_groups (1)
+        assert_eq!(
+            encode_lan_igmp_summary(&bad, &mut wire),
+            Err(Status::INVALID_ARGUMENT)
+        );
+
+        // !client_enabled rejects truncated, listed_groups, active_groups, capacity, pending_leaves.
+        let disabled_mutators: [fn(&mut LanIgmpSummarySnapshot); 5] = [
+            |s| s.truncated = true,
+            |s| {
+                s.listed_groups = 1;
+                s.active_groups = 1;
+                s.groups[0] = Ipv4Addr::new(239, 255, 1, 1);
+            },
+            |s| s.active_groups = 1,
+            |s| s.capacity = 4,
+            |s| s.pending_leaves = 1,
+        ];
+        for mutate in disabled_mutators {
+            let mut m = LanIgmpSummarySnapshot::zero();
+            mutate(&mut m);
+            assert_eq!(
+                encode_lan_igmp_summary(&m, &mut wire),
+                Err(Status::INVALID_ARGUMENT)
+            );
+        }
+
+        // truncated requires client_enabled && active_groups > 4 && listed_groups == 4.
+        let valid_trunc = LanIgmpSummarySnapshot {
+            client_enabled: true,
+            truncated: true,
+            now_ms: 9_100,
+            active_groups: 5,
+            capacity: 6,
+            pending_leaves: 0,
+            reports_sent: 0,
+            leaves_sent: 0,
+            queries_received: 0,
+            reports_suppressed: 0,
+            rejected_malformed: 0,
+            listed_groups: 4,
+            groups: [g1, g2, g3, g4],
+        };
+        assert_eq!(
+            encode_lan_igmp_summary(&valid_trunc, &mut wire),
+            Ok(LAN_IGMP_SUMMARY_WIRE_LEN)
+        );
+
+        let mut bad_trunc = valid_trunc;
+        bad_trunc.active_groups = 4; // not > 4
+        assert_eq!(
+            encode_lan_igmp_summary(&bad_trunc, &mut wire),
+            Err(Status::INVALID_ARGUMENT)
+        );
+
+        let mut bad_trunc = valid_trunc;
+        bad_trunc.listed_groups = 3; // not == 4
+        bad_trunc.groups[3] = Ipv4Addr::UNSPECIFIED;
+        assert_eq!(
+            encode_lan_igmp_summary(&bad_trunc, &mut wire),
+            Err(Status::INVALID_ARGUMENT)
+        );
+
+        // Non-joinable IP in active group slot (all-systems 224.0.0.1, unicast, unspecified).
+        for bad_ip in [IGMP_ALL_SYSTEMS_GROUP, PEER_IP, Ipv4Addr::UNSPECIFIED] {
+            let mut m = valid;
+            m.groups[1] = bad_ip;
+            assert_eq!(
+                encode_lan_igmp_summary(&m, &mut wire),
+                Err(Status::INVALID_ARGUMENT)
+            );
+        }
+
+        // Non-zero IP in unused trailing slot.
+        let mut bad_trailing = valid;
+        bad_trailing.groups[2] = g3;
+        assert_eq!(
+            encode_lan_igmp_summary(&bad_trailing, &mut wire),
+            Err(Status::INVALID_ARGUMENT)
+        );
+
+        // Re-encode valid payload for decode mutation checks.
+        encode_lan_igmp_summary(&valid, &mut wire).unwrap();
+
+        // Decode length checks.
+        assert_eq!(
+            decode_lan_igmp_summary(&wire[..LAN_IGMP_SUMMARY_WIRE_LEN - 1]),
+            Err(Status::BUFFER_TOO_SMALL)
+        );
+        let mut oversized = [0u8; LAN_IGMP_SUMMARY_WIRE_LEN + 1];
+        oversized[..LAN_IGMP_SUMMARY_WIRE_LEN].copy_from_slice(&wire);
+        assert_eq!(
+            decode_lan_igmp_summary(&oversized),
+            Err(Status::INVALID_ARGUMENT)
+        );
+
+        // Bad magic.
+        let mut bad_wire = wire;
+        bad_wire[0] = b'X';
+        resign_crc(&mut bad_wire);
+        assert_eq!(
+            decode_lan_igmp_summary(&bad_wire),
+            Err(Status::INVALID_ARGUMENT)
+        );
+
+        // Bad version.
+        let mut bad_wire = wire;
+        bad_wire[4] = 2;
+        resign_crc(&mut bad_wire);
+        assert_eq!(
+            decode_lan_igmp_summary(&bad_wire),
+            Err(Status::INVALID_ARGUMENT)
+        );
+
+        // Unknown flag bits (bits 2..=7).
+        for bit in 2..8 {
+            let mut bad_wire = wire;
+            bad_wire[5] |= 1 << bit;
+            resign_crc(&mut bad_wire);
+            assert_eq!(
+                decode_lan_igmp_summary(&bad_wire),
+                Err(Status::INVALID_ARGUMENT)
+            );
+        }
+
+        // Non-zero reserved bytes [7], [18..20], and [56..60].
+        for reserved_idx in [7usize, 18, 19, 56, 57, 58, 59] {
+            let mut bad_wire = wire;
+            bad_wire[reserved_idx] = 0x01;
+            resign_crc(&mut bad_wire);
+            assert_eq!(
+                decode_lan_igmp_summary(&bad_wire),
+                Err(Status::INVALID_ARGUMENT)
+            );
+        }
+
+        // Invalid listed_groups (> 4) with valid CRC.
+        let mut bad_wire = wire;
+        bad_wire[6] = 5;
+        resign_crc(&mut bad_wire);
+        assert_eq!(
+            decode_lan_igmp_summary(&bad_wire),
+            Err(Status::INVALID_ARGUMENT)
+        );
+
+        // Incoherent truncated flag with valid CRC.
+        let mut bad_wire = wire;
+        bad_wire[5] = LAN_IGMP_SUMMARY_FLAG_CLIENT_ENABLED | LAN_IGMP_SUMMARY_FLAG_TRUNCATED;
+        resign_crc(&mut bad_wire);
+        assert_eq!(
+            decode_lan_igmp_summary(&bad_wire),
+            Err(Status::INVALID_ARGUMENT)
+        );
+
+        // Non-joinable IP in active group slot with valid CRC.
+        let mut bad_wire = wire;
+        bad_wire[40..44].copy_from_slice(&IGMP_ALL_SYSTEMS_GROUP.octets());
+        resign_crc(&mut bad_wire);
+        assert_eq!(
+            decode_lan_igmp_summary(&bad_wire),
+            Err(Status::INVALID_ARGUMENT)
+        );
+
+        // Non-zero IP in unused trailing slot with valid CRC.
+        let mut bad_wire = wire;
+        bad_wire[52..56].copy_from_slice(&g4.octets());
+        resign_crc(&mut bad_wire);
+        assert_eq!(
+            decode_lan_igmp_summary(&bad_wire),
+            Err(Status::INVALID_ARGUMENT)
+        );
+
+        // CRC-32C mismatch.
+        let mut bad_wire = wire;
+        bad_wire[63] ^= 0x01;
+        assert_eq!(
+            decode_lan_igmp_summary(&bad_wire),
+            Err(Status::INVALID_ARGUMENT)
+        );
+    }
+
+    #[test]
+    fn udp_diag_igmp_unicast_broadcast_fallback_and_all_commands() {
+        let mut resp = UdpDiagResponder::with_default_port();
+        let mut snap = sample_health();
+        snap.active_subsystems |= LAN_SUBSYSTEM_IGMP;
+        snap.igmp_groups = 6;
+
+        let g1 = Ipv4Addr::new(239, 255, 42, 1);
+        let g2 = Ipv4Addr::new(239, 255, 42, 2);
+        let explicit_igmp = LanIgmpSummarySnapshot {
+            client_enabled: true,
+            truncated: false,
+            now_ms: 55_555,
+            active_groups: 2,
+            capacity: 4,
+            pending_leaves: 1,
+            reports_sent: 4,
+            leaves_sent: 1,
+            queries_received: 2,
+            reports_suppressed: 1,
+            rejected_malformed: 0,
+            listed_groups: 2,
+            groups: [g1, g2, Ipv4Addr::UNSPECIFIED, Ipv4Addr::UNSPECIFIED],
+        };
+
+        let mut req = [0u8; 128];
+        let mut out = [0u8; 256];
+
+        // 1. Unicast IGMP with explicit UdpDiagContext -> IgmpReply(106).
+        let unicast_len = build_req(
+            PEER_MAC,
+            LOCAL_MAC,
+            PEER_IP,
+            LOCAL_IP,
+            48_301,
+            DEFAULT_UDP_DIAG_PORT,
+            &UDP_DIAG_CMD_IGMP,
+            &mut req,
+        );
+        assert!(resp.is_candidate_frame(&req[..unicast_len]));
+        let ctx_explicit = UdpDiagContext::new(&snap).with_igmp(&explicit_igmp);
+        let ev = resp
+            .handle_ethernet_frame_with_diag_context(
+                &req[..unicast_len],
+                LOCAL_MAC,
+                LOCAL_IP,
+                55_555,
+                &ctx_explicit,
+                &mut out,
+            )
+            .unwrap();
+        assert_eq!(ev, UdpDiagRxEvent::IgmpReply(UDP_DIAG_IGMP_REPLY_FRAME_LEN));
+        let parsed = parse_eth_ipv4_udp(&out[..UDP_DIAG_IGMP_REPLY_FRAME_LEN]).unwrap();
+        assert_eq!(parsed.eth.src_mac, LOCAL_MAC);
+        assert_eq!(parsed.eth.dst_mac, PEER_MAC);
+        assert_eq!(parsed.ipv4.src_ip, LOCAL_IP);
+        assert_eq!(parsed.ipv4.dst_ip, PEER_IP);
+        assert_eq!(parsed.ipv4.identification, 0);
+        assert_eq!(parsed.udp.src_port, DEFAULT_UDP_DIAG_PORT);
+        assert_eq!(parsed.udp.dst_port, 48_301);
+        assert_eq!(parsed.payload.len(), LAN_IGMP_SUMMARY_WIRE_LEN);
+        assert_eq!(&parsed.payload[..4], &LAN_IGMP_SUMMARY_MAGIC);
+        assert_eq!(
+            decode_lan_igmp_summary(parsed.payload).unwrap(),
+            explicit_igmp
+        );
+
+        // 2. Broadcast IGMP with igmp = None and health.igmp_groups = 6 (> 4) -> coherent fallback.
+        let bcast_len = build_req(
+            PEER_MAC,
+            MacAddr::BROADCAST,
+            PEER_IP,
+            Ipv4Addr::BROADCAST,
+            48_302,
+            DEFAULT_UDP_DIAG_PORT,
+            &UDP_DIAG_CMD_IGMP,
+            &mut req,
+        );
+        let ctx_fallback = UdpDiagContext::new(&snap);
+        let ev = resp
+            .handle_ethernet_frame_with_diag_context(
+                &req[..bcast_len],
+                LOCAL_MAC,
+                LOCAL_IP,
+                66_666,
+                &ctx_fallback,
+                &mut out,
+            )
+            .unwrap();
+        assert_eq!(ev, UdpDiagRxEvent::IgmpReply(UDP_DIAG_IGMP_REPLY_FRAME_LEN));
+        let parsed_fb = parse_eth_ipv4_udp(&out[..UDP_DIAG_IGMP_REPLY_FRAME_LEN]).unwrap();
+        assert_eq!(parsed_fb.eth.dst_mac, PEER_MAC);
+        assert_eq!(parsed_fb.ipv4.dst_ip, PEER_IP);
+        assert_eq!(parsed_fb.ipv4.identification, 1);
+        let decoded_fb = decode_lan_igmp_summary(parsed_fb.payload).unwrap();
+        assert!(decoded_fb.client_enabled);
+        assert!(!decoded_fb.truncated);
+        assert_eq!(decoded_fb.now_ms, 66_666);
+        assert_eq!(decoded_fb.active_groups, 6);
+        assert_eq!(decoded_fb.listed_groups, 0);
+        assert_eq!(decoded_fb.listed_group_slice(), &[]);
+
+        // 3. Fallback via backwards-compatible handle_ethernet_frame when IGMP subsystem is off.
+        let mut no_igmp_snap = snap;
+        no_igmp_snap.active_subsystems &= !LAN_SUBSYSTEM_IGMP;
+        let ev_compat = resp
+            .handle_ethernet_frame(
+                &req[..unicast_len],
+                LOCAL_MAC,
+                LOCAL_IP,
+                &no_igmp_snap,
+                &mut out,
+            )
+            .unwrap();
+        assert_eq!(
+            ev_compat,
+            UdpDiagRxEvent::IgmpReply(UDP_DIAG_IGMP_REPLY_FRAME_LEN)
+        );
+        let parsed_off = parse_eth_ipv4_udp(&out[..UDP_DIAG_IGMP_REPLY_FRAME_LEN]).unwrap();
+        let decoded_off = decode_lan_igmp_summary(parsed_off.payload).unwrap();
+        assert!(!decoded_off.client_enabled);
+        assert!(!decoded_off.truncated);
+        assert_eq!(decoded_off.active_groups, 0);
+        assert_eq!(decoded_off.listed_groups, 0);
+        assert_eq!(decoded_off.now_ms, no_igmp_snap.captured_ms as u32);
+
+        // 4. BUFFER_TOO_SMALL increments buffer_too_small without advancing igmp_replies_sent.
+        let mut small = [0u8; UDP_DIAG_IGMP_REPLY_FRAME_LEN - 1];
+        assert_eq!(
+            resp.handle_ethernet_frame_with_diag_context(
+                &req[..unicast_len],
+                LOCAL_MAC,
+                LOCAL_IP,
+                77_000,
+                &ctx_explicit,
+                &mut small,
+            ),
+            Err(Status::BUFFER_TOO_SMALL)
+        );
+        assert_eq!(resp.stats().igmp_replies_sent, 3);
+        assert_eq!(resp.stats().buffer_too_small, 1);
+
+        // 5. All 9 commands through UdpDiagContext builders verify stats and ip_id.
+        let fleet = LanHealthFleetSummary::zero();
+        let counters = LanStackCountersSnapshot::zero();
+        let lldp = LanLldpSummarySnapshot::zero();
+        let time_sync = LanTimeSyncSummarySnapshot::zero();
+        let mdns = LanMdnsSummarySnapshot::zero();
+        let arp = LanArpSummarySnapshot::zero();
+        let ctx_all = UdpDiagContext::new(&snap)
+            .with_fleet(&fleet)
+            .with_counters(&counters)
+            .with_lldp(&lldp)
+            .with_time_sync(&time_sync)
+            .with_mdns(&mdns)
+            .with_arp(&arp)
+            .with_igmp(&explicit_igmp);
+        for (port_off, cmd, expected_ev) in [
+            (
+                40u16,
+                UDP_DIAG_CMD_PING,
+                UdpDiagRxEvent::PingReply(UDP_DIAG_PING_REPLY_FRAME_LEN),
+            ),
+            (
+                41u16,
+                UDP_DIAG_CMD_HEALTH,
+                UdpDiagRxEvent::HealthReply(UDP_DIAG_HEALTH_REPLY_FRAME_LEN),
+            ),
+            (
+                42u16,
+                UDP_DIAG_CMD_PEER,
+                UdpDiagRxEvent::PeerReply(UDP_DIAG_PEER_REPLY_FRAME_LEN),
+            ),
+            (
+                43u16,
+                UDP_DIAG_CMD_STAT,
+                UdpDiagRxEvent::StatReply(UDP_DIAG_STAT_REPLY_FRAME_LEN),
+            ),
+            (
+                44u16,
+                UDP_DIAG_CMD_LLDP,
+                UdpDiagRxEvent::LldpReply(UDP_DIAG_LLDP_REPLY_FRAME_LEN),
+            ),
+            (
+                45u16,
+                UDP_DIAG_CMD_TIME,
+                UdpDiagRxEvent::TimeReply(UDP_DIAG_TIME_REPLY_FRAME_LEN),
+            ),
+            (
+                46u16,
+                UDP_DIAG_CMD_MDNS,
+                UdpDiagRxEvent::MdnsReply(UDP_DIAG_MDNS_REPLY_FRAME_LEN),
+            ),
+            (
+                47u16,
+                UDP_DIAG_CMD_ARPS,
+                UdpDiagRxEvent::ArpsReply(UDP_DIAG_ARPS_REPLY_FRAME_LEN),
+            ),
+            (
+                48u16,
+                UDP_DIAG_CMD_IGMP,
+                UdpDiagRxEvent::IgmpReply(UDP_DIAG_IGMP_REPLY_FRAME_LEN),
+            ),
+        ] {
+            let len = build_req(
+                PEER_MAC,
+                LOCAL_MAC,
+                PEER_IP,
+                LOCAL_IP,
+                48_300 + port_off,
+                DEFAULT_UDP_DIAG_PORT,
+                &cmd,
+                &mut req,
+            );
+            assert_eq!(
+                resp.handle_ethernet_frame_with_diag_context(
+                    &req[..len],
+                    LOCAL_MAC,
+                    LOCAL_IP,
+                    77_100,
+                    &ctx_all,
+                    &mut out,
+                ),
+                Ok(expected_ev)
+            );
+        }
+        let parsed_last = parse_eth_ipv4_udp(&out[..UDP_DIAG_IGMP_REPLY_FRAME_LEN]).unwrap();
+        assert_eq!(parsed_last.ipv4.identification, 11);
+        assert_eq!(resp.stats().ping_replies_sent, 1);
+        assert_eq!(resp.stats().health_replies_sent, 1);
+        assert_eq!(resp.stats().peer_replies_sent, 1);
+        assert_eq!(resp.stats().stat_replies_sent, 1);
+        assert_eq!(resp.stats().lldp_replies_sent, 1);
+        assert_eq!(resp.stats().time_replies_sent, 1);
+        assert_eq!(resp.stats().mdns_replies_sent, 1);
+        assert_eq!(resp.stats().arps_replies_sent, 1);
+        assert_eq!(resp.stats().igmp_replies_sent, 4);
+        assert_eq!(resp.stats().total_replies_sent(), 12);
     }
 }

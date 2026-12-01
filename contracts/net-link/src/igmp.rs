@@ -445,6 +445,35 @@ impl<const MAX_GROUPS: usize> IgmpV2Client<MAX_GROUPS> {
         count
     }
 
+    /// Returns the number of queued Leave Group frames waiting for [`Self::poll_tx`].
+    pub const fn pending_leave_count(&self) -> usize {
+        let mut count = 0;
+        let mut i = 0;
+        while i < MAX_GROUPS {
+            if self.pending_leaves[i].is_some() {
+                count += 1;
+            }
+            i += 1;
+        }
+        count
+    }
+
+    /// Copies up to `out.len()` currently joined multicast group addresses in slot order into
+    /// `out` and returns the number written.
+    pub fn snapshot_groups(&self, out: &mut [Ipv4Addr]) -> usize {
+        let mut written = 0;
+        for slot in &self.groups {
+            if written >= out.len() {
+                break;
+            }
+            if let Some(entry) = *slot {
+                out[written] = entry.group_ip;
+                written += 1;
+            }
+        }
+        written
+    }
+
     /// Returns `true` when `group_ip` is currently joined.
     pub const fn is_joined(&self, group_ip: Ipv4Addr) -> bool {
         let target = group_ip.to_u32();
@@ -1399,5 +1428,60 @@ mod tests {
         );
         assert_eq!(client.next_action_ms(), None);
         assert_eq!(client.stats().reports_sent, 4);
+    }
+
+    #[test]
+    fn pending_leave_count_and_snapshot_groups() {
+        const EMPTY: IgmpV2Client<4> = IgmpV2Client::new();
+        const EMPTY_LEAVES: usize = EMPTY.pending_leave_count();
+        assert_eq!(EMPTY_LEAVES, 0);
+
+        let mut client: IgmpV2Client<4> = IgmpV2Client::new();
+        let mut out = [Ipv4Addr::UNSPECIFIED; 4];
+        assert_eq!(client.snapshot_groups(&mut out), 0);
+        assert_eq!(client.snapshot_groups(&mut []), 0);
+        assert_eq!(client.pending_leave_count(), 0);
+
+        client.join_group(GROUP_A, 100).unwrap();
+        client.join_group(GROUP_B, 100).unwrap();
+        client.join_group(GROUP_C, 100).unwrap();
+
+        // Full snapshot preserves slot order.
+        assert_eq!(client.snapshot_groups(&mut out), 3);
+        assert_eq!(&out[..3], &[GROUP_A, GROUP_B, GROUP_C]);
+
+        // Short destination buffer truncates cleanly without modifying remaining slots.
+        let mut short = [Ipv4Addr::UNSPECIFIED; 2];
+        assert_eq!(client.snapshot_groups(&mut short), 2);
+        assert_eq!(short, [GROUP_A, GROUP_B]);
+
+        // Leaving middle slot keeps remaining groups in slot order and increments pending_leave_count.
+        assert!(client.leave_group(GROUP_B));
+        assert_eq!(client.pending_leave_count(), 1);
+        out = [Ipv4Addr::UNSPECIFIED; 4];
+        assert_eq!(client.snapshot_groups(&mut out), 2);
+        assert_eq!(&out[..2], &[GROUP_A, GROUP_C]);
+
+        // Leaving a second group increments pending_leave_count to 2.
+        assert!(client.leave_group(GROUP_A));
+        assert_eq!(client.pending_leave_count(), 2);
+
+        // Re-joining GROUP_B cancels its queued leave and reuses the first free slot (slot 0).
+        assert_eq!(client.join_group(GROUP_B, 200), Ok(true));
+        assert_eq!(client.pending_leave_count(), 1);
+        out = [Ipv4Addr::UNSPECIFIED; 4];
+        assert_eq!(client.snapshot_groups(&mut out), 2);
+        assert_eq!(&out[..2], &[GROUP_B, GROUP_C]);
+
+        // Draining the queued Leave via poll_tx reduces pending_leave_count to 0.
+        let mut tx_buf = [0u8; 64];
+        let leave_len = client
+            .poll_tx(SRC_MAC, SRC_IP, 200, &mut tx_buf)
+            .unwrap()
+            .unwrap();
+        let msg = parse_igmpv2_frame(&tx_buf[..leave_len]).unwrap();
+        assert_eq!(msg.msg_type, IGMP_MSG_LEAVE);
+        assert_eq!(msg.group_ip, GROUP_A);
+        assert_eq!(client.pending_leave_count(), 0);
     }
 }

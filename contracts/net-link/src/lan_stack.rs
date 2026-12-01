@@ -40,7 +40,7 @@ use crate::responder::ResponderAction;
 use crate::sntp_client::SntpClockSample;
 use crate::udp_beacon::{BeaconRxStats, BeaconTxStats, UdpBroadcastBeacon, UdpBroadcastBeaconRx};
 use crate::udp_diag::{
-    LanArpSummarySnapshot, LanLldpSummarySnapshot, LanMdnsSummarySnapshot,
+    LanArpSummarySnapshot, LanIgmpSummarySnapshot, LanLldpSummarySnapshot, LanMdnsSummarySnapshot,
     LanStackCountersSnapshot, LanTimeSyncSummarySnapshot, UdpDiagContext, UdpDiagResponder,
     UdpDiagRxEvent, UdpDiagStats,
 };
@@ -741,13 +741,15 @@ impl<'a, const MAX_PEERS: usize, const MAX_ARP: usize> LanServiceStack<'a, MAX_P
             let time_sync = self.time_sync_summary_snapshot(now_ms);
             let mdns_sum = self.mdns_summary_snapshot(now_ms);
             let arp_sum = self.arp_summary_snapshot(now_ms);
+            let igmp_sum = self.igmp_summary_snapshot(now_ms);
             let local_mac = self.auto_ip.mac();
             let mut ctx = UdpDiagContext::new(&health)
                 .with_counters(&counters)
                 .with_lldp(&lldp_sum)
                 .with_time_sync(&time_sync)
                 .with_mdns(&mdns_sum)
-                .with_arp(&arp_sum);
+                .with_arp(&arp_sum)
+                .with_igmp(&igmp_sum);
             if let Some(f) = fleet.as_ref() {
                 ctx = ctx.with_fleet(f);
             }
@@ -768,7 +770,8 @@ impl<'a, const MAX_PEERS: usize, const MAX_ARP: usize> LanServiceStack<'a, MAX_P
                         | UdpDiagRxEvent::LldpReply(len)
                         | UdpDiagRxEvent::TimeReply(len)
                         | UdpDiagRxEvent::MdnsReply(len)
-                        | UdpDiagRxEvent::ArpsReply(len),
+                        | UdpDiagRxEvent::ArpsReply(len)
+                        | UdpDiagRxEvent::IgmpReply(len),
                     ) => {
                         return LanStackAction::SendFrame(len);
                     }
@@ -1308,6 +1311,20 @@ impl<'a, const MAX_PEERS: usize, const MAX_ARP: usize> LanServiceStack<'a, MAX_P
     /// `now_ms`.
     pub fn arp_summary_snapshot(&self, now_ms: u64) -> LanArpSummarySnapshot {
         LanArpSummarySnapshot::from_cache(&self.arp_cache, now_ms as u32)
+    }
+
+    /// Captures a deterministic [`LanIgmpSummarySnapshot`] from the installed [`IgmpV2Client`] at
+    /// `now_ms`, or returns a zeroed summary with `client_enabled == false` when no IGMPv2 client
+    /// is installed.
+    pub fn igmp_summary_snapshot(&self, now_ms: u64) -> LanIgmpSummarySnapshot {
+        let now_ms_u32 = now_ms as u32;
+        match &self.igmp {
+            Some(igmp) => LanIgmpSummarySnapshot::from_client(igmp, now_ms_u32),
+            None => LanIgmpSummarySnapshot {
+                now_ms: now_ms_u32,
+                ..LanIgmpSummarySnapshot::zero()
+            },
+        }
     }
 
     /// Captures [`Self::health_snapshot`] at `now_ms`, encodes the 64-byte `"NLH1"` health beacon
@@ -6451,5 +6468,156 @@ mod tests {
         assert_eq!(down_snap.active_neighbors, 0);
         assert_eq!(down_snap.stale_neighbors, 0);
         assert_eq!(down_snap.expired_neighbors, 0);
+    }
+
+    #[test]
+    fn lan_service_stack_udp_diag_igmp_and_acl_gate() {
+        use crate::frame::{UdpFrameParams, build_eth_ipv4_udp};
+        use crate::igmp::{
+            DEFAULT_IGMP_MAX_GROUPS, build_igmpv2_query_frame, build_igmpv2_report_frame,
+        };
+        use crate::udp_diag::{
+            DEFAULT_UDP_DIAG_PORT, LAN_IGMP_SUMMARY_MAGIC, LAN_IGMP_SUMMARY_WIRE_LEN,
+            UDP_DIAG_CMD_IGMP, UDP_DIAG_IGMP_REPLY_FRAME_LEN, decode_lan_igmp_summary,
+        };
+
+        let svc = MdnsServiceConfig::new("node-diag-igmp", "_http._tcp", 80, Ipv4Addr::UNSPECIFIED)
+            .with_ttl(60);
+        let mut stack: LanServiceStack<'_, 4, 8> =
+            LanServiceStack::new(DEV_MAC, svc).with_udp_diag(UdpDiagResponder::with_default_port());
+
+        let server_cfg = server_offer_cfg(3_600);
+        let mut tx_buf = [0u8; 512];
+        let mut rx_buf = [0u8; 512];
+
+        let disc_len = stack.on_link_change(true, 1_000, &mut tx_buf).unwrap();
+        complete_dhcp_handshake(&mut stack, &server_cfg, 1_020, &tx_buf[..disc_len]);
+
+        // 1. Query IGMP when no IgmpV2Client is installed -> disabled summary.
+        let igmp_req_params = UdpFrameParams::new(
+            PEER_MAC,
+            DEV_MAC,
+            PEER_IP,
+            OFFERED_IP,
+            49_801,
+            DEFAULT_UDP_DIAG_PORT,
+        );
+        let req_len =
+            build_eth_ipv4_udp(&igmp_req_params, &UDP_DIAG_CMD_IGMP, &mut rx_buf).unwrap();
+        assert_eq!(
+            stack.handle_ethernet_frame(&rx_buf[..req_len], 1_100, 0, &mut tx_buf),
+            LanStackAction::SendFrame(UDP_DIAG_IGMP_REPLY_FRAME_LEN)
+        );
+        let parsed = parse_eth_ipv4_udp(&tx_buf[..UDP_DIAG_IGMP_REPLY_FRAME_LEN]).unwrap();
+        assert_eq!(parsed.payload.len(), LAN_IGMP_SUMMARY_WIRE_LEN);
+        assert_eq!(&parsed.payload[..4], &LAN_IGMP_SUMMARY_MAGIC);
+        let decoded_off = decode_lan_igmp_summary(parsed.payload).unwrap();
+        assert_eq!(decoded_off, stack.igmp_summary_snapshot(1_100));
+        assert!(!decoded_off.client_enabled);
+        assert!(!decoded_off.truncated);
+        assert_eq!(decoded_off.now_ms, 1_100);
+        assert_eq!(decoded_off.active_groups, 0);
+        assert_eq!(decoded_off.capacity, 0);
+        assert_eq!(decoded_off.listed_groups, 0);
+
+        // 2. Install IgmpV2Client, join groups, trigger query/suppression/leave.
+        stack.set_igmp(Some(IgmpV2Client::new()));
+        let g1 = Ipv4Addr::new(239, 255, 50, 1);
+        let g2 = Ipv4Addr::new(239, 255, 50, 2);
+        let g3 = Ipv4Addr::new(239, 255, 50, 3);
+        assert_eq!(stack.join_multicast_group(g1, 1_200), Ok(true));
+        assert_eq!(stack.join_multicast_group(g2, 1_200), Ok(true));
+        assert_eq!(stack.join_multicast_group(g3, 1_200), Ok(true));
+
+        // Emit one report directly through poll_tx (drain until at least one IGMP report is sent).
+        let _ = stack
+            .igmp_mut()
+            .unwrap()
+            .poll_tx(DEV_MAC, OFFERED_IP, 1_200, &mut tx_buf)
+            .unwrap();
+
+        // Feed a General Query and a peer report suppression for g2.
+        let q_len = build_igmpv2_query_frame(
+            SERVER_MAC,
+            SERVER_IP,
+            Ipv4Addr::UNSPECIFIED,
+            20,
+            1,
+            &mut rx_buf,
+        )
+        .unwrap();
+        assert_eq!(
+            stack.handle_ethernet_frame(&rx_buf[..q_len], 1_250, 0, &mut tx_buf),
+            LanStackAction::None
+        );
+        let r_len = build_igmpv2_report_frame(PEER_MAC, PEER_IP, g2, 2, &mut rx_buf).unwrap();
+        assert_eq!(
+            stack.handle_ethernet_frame(&rx_buf[..r_len], 1_260, 0, &mut tx_buf),
+            LanStackAction::None
+        );
+
+        // Leave g2 so pending_leaves == 1 and active groups are [g1, g3].
+        assert!(stack.leave_multicast_group(g2));
+
+        // 3. Query IGMP at t=1_300 -> enabled summary with [g1, g3], pending_leaves = 1.
+        let req_len =
+            build_eth_ipv4_udp(&igmp_req_params, &UDP_DIAG_CMD_IGMP, &mut rx_buf).unwrap();
+        assert_eq!(
+            stack.handle_ethernet_frame(&rx_buf[..req_len], 1_300, 0, &mut tx_buf),
+            LanStackAction::SendFrame(UDP_DIAG_IGMP_REPLY_FRAME_LEN)
+        );
+        let parsed_live = parse_eth_ipv4_udp(&tx_buf[..UDP_DIAG_IGMP_REPLY_FRAME_LEN]).unwrap();
+        let decoded_live = decode_lan_igmp_summary(parsed_live.payload).unwrap();
+        assert_eq!(decoded_live, stack.igmp_summary_snapshot(1_300));
+        assert!(decoded_live.client_enabled);
+        assert!(!decoded_live.truncated);
+        assert_eq!(decoded_live.now_ms, 1_300);
+        assert_eq!(decoded_live.active_groups, 2);
+        assert_eq!(decoded_live.capacity, DEFAULT_IGMP_MAX_GROUPS as u16);
+        assert_eq!(decoded_live.pending_leaves, 1);
+        assert_eq!(decoded_live.reports_sent, 1);
+        assert_eq!(decoded_live.leaves_sent, 0);
+        assert_eq!(decoded_live.queries_received, 1);
+        assert_eq!(decoded_live.reports_suppressed, 1);
+        assert_eq!(decoded_live.rejected_malformed, 0);
+        assert_eq!(decoded_live.listed_groups, 2);
+        assert_eq!(decoded_live.listed_group_slice(), &[g1, g3]);
+
+        // 4. Fail-closed ACL blocks external IGMP probes while allowing LAN IGMP probes.
+        let mut acl = NetAclFilter::lan_only();
+        acl.allow_udp_port(DEFAULT_UDP_DIAG_PORT).unwrap();
+        stack.set_acl(Some(acl));
+
+        let ext_params = UdpFrameParams::new(
+            PEER_MAC,
+            DEV_MAC,
+            Ipv4Addr::new(198, 51, 100, 42),
+            OFFERED_IP,
+            49_802,
+            DEFAULT_UDP_DIAG_PORT,
+        );
+        let ext_len = build_eth_ipv4_udp(&ext_params, &UDP_DIAG_CMD_IGMP, &mut rx_buf).unwrap();
+        assert_eq!(
+            stack.handle_ethernet_frame(&rx_buf[..ext_len], 1_400, 0, &mut tx_buf),
+            LanStackAction::None
+        );
+        assert_eq!(stack.acl_stats().total_denied(), 1);
+        assert_eq!(stack.udp_diag_stats().igmp_replies_sent, 2);
+
+        let lan_len =
+            build_eth_ipv4_udp(&igmp_req_params, &UDP_DIAG_CMD_IGMP, &mut rx_buf).unwrap();
+        assert_eq!(
+            stack.handle_ethernet_frame(&rx_buf[..lan_len], 1_500, 0, &mut tx_buf),
+            LanStackAction::SendFrame(UDP_DIAG_IGMP_REPLY_FRAME_LEN)
+        );
+        assert_eq!(stack.udp_diag_stats().igmp_replies_sent, 3);
+        assert_eq!(stack.udp_diag_stats().total_replies_sent(), 3);
+
+        // 5. Clearing IGMP transitions igmp_summary_snapshot back to disabled.
+        stack.clear_igmp();
+        let after_clear = stack.igmp_summary_snapshot(1_600);
+        assert!(!after_clear.client_enabled);
+        assert_eq!(after_clear.active_groups, 0);
+        assert_eq!(after_clear.listed_groups, 0);
     }
 }
