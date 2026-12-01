@@ -37,6 +37,13 @@ pub struct Options {
     /// when the root phase may feed the watchdog across the start (a first start, or a restart of a
     /// daemon that was healthy). Off by default: nothing is fed until the daemon is alive.
     pub feed_keepalive_at_start: bool,
+    /// How many restarts of one running driver within [`restart_window`](Self::restart_window)
+    /// are taken as a loop: one more than this degrades the device, naming the count, the window
+    /// and the last cause, and says so once in the journal. At least 1.
+    pub restart_warn: u32,
+    /// The window restarts are counted in. The warning clears once a whole window passes without a
+    /// restart.
+    pub restart_window: Duration,
 }
 
 /// The shortest [`Options::read_floor`]: 1 ms, at most a thousand reads a second of one reading.
@@ -55,6 +62,8 @@ impl Default for Options {
             hint_gap: Duration::from_millis(250),
             read_floor: Duration::from_millis(10),
             feed_keepalive_at_start: false,
+            restart_warn: 5,
+            restart_window: Duration::from_secs(60),
         }
     }
 }

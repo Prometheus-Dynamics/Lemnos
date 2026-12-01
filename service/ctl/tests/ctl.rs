@@ -423,6 +423,10 @@ fn validate_shows_the_defaults_with_no_host_section() {
         text.contains("host: call deadline 2000 ms, first retry 1000 ms, retry cap 8000 ms"),
         "{text}"
     );
+    assert!(
+        text.contains("restarts: degraded past 5 in 60 s\n"),
+        "{text}"
+    );
     assert!(text.contains("auto-off: none"), "{text}");
 }
 
@@ -430,12 +434,17 @@ fn validate_shows_the_defaults_with_no_host_section() {
 fn validate_shows_what_the_host_section_and_the_devices_set() {
     let text = validate(&format!(
         "{HEAD}[host]\ncall_deadline_ms = 500\nretry_first_ms = 250\nretry_cap_ms = 4000\n\
+         restart_warn = 2\nrestart_window_s = 30\n\
          [[devices]]\nid = \"a\"\ndriver = \"x\"\nauto_off_after = 3\n\
          [[devices]]\nid = \"b\"\ndriver = \"x\"\n"
     ))
     .unwrap();
     assert!(
         text.contains("host: call deadline 500 ms, first retry 250 ms, retry cap 4000 ms"),
+        "{text}"
+    );
+    assert!(
+        text.contains("restarts: degraded past 2 in 30 s\n"),
         "{text}"
     );
     assert!(text.contains("auto-off: a after 3\n"), "{text}");
