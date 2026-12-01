@@ -25,6 +25,7 @@
 #   MODE_RAW8    the side pass's mode, 1280x800 RAW8 [1]
 #   LINES_60_RAW10 LINES_60_RAW8   the frame lengths for 60 fps [1742 2091]
 #   SECONDS_STEP seconds of each streaming step [60]
+#   TICK_S       seconds between the tick markers a running step writes [2]
 #   ONLY         run only the steps named (space separated), for a rehearsal or a re-run
 #   CAMERA_UNIT  the camera service's systemd unit, which must not be active; required, `-` when
 #                the image has none
@@ -37,7 +38,8 @@
 # lemnos-stream-replay (the camera service's path: the receiver's own stream, no front end, each frame
 # unpacked to 16-bit and sent through the back end with the service's configuration): receiver,
 # receiver-read, be-first, be-two-outputs, be-read, be-two-in-flight, controls, cpu-load
-# (these last three with two jobs in flight, as the service runs); then the side pass
+# (these last three with two jobs in flight, as the service runs), with cpu-only (every core busy, no
+# camera) and cpu-receiver (every core busy, the receiver streaming) before cpu-load; then the side pass
 # raw8-receiver.
 #
 # Exit status: 0 when every step ran and ended 0; 1 when a step failed (the run goes on to the
@@ -56,6 +58,7 @@ MODE_RAW10=${MODE_RAW10:-0}
 LINES_60_RAW10=${LINES_60_RAW10:-1742}
 LINES_60_RAW8=${LINES_60_RAW8:-2091}
 SECONDS_STEP=${SECONDS_STEP:-60}
+TICK_S=${TICK_S:-2}
 BE_CONFIG=${BE_CONFIG:-$BIN/../be-config.bin}
 ONLY=${ONLY:-}
 CAMERA_UNIT=${CAMERA_UNIT:-}
@@ -104,8 +107,19 @@ step() {
   shift
   wanted "$name" || return 0
   mark "start step=$name"
+  # A tick every TICK_S seconds while the step runs: a reset leaves the throttled word from just
+  # before it.
+  (
+    while :; do
+      sleep "$TICK_S"
+      mark "tick step=$name"
+    done
+  ) &
+  ticker=$!
   "$@" >"$RUN/$name.log" 2>&1
   rc=$?
+  kill "$ticker" 2>/dev/null
+  wait "$ticker" 2>/dev/null
   sync
   mark "end step=$name rc=$rc"
   echo "step $name: rc=$rc"
@@ -193,14 +207,12 @@ step be-two-in-flight replay $RAW10 --seconds "$SECONDS_STEP" --be-config "$BE_C
 # The application's controls arriving while it reads.
 step controls replay $RAW10 --seconds "$SECONDS_STEP" --be-config "$BE_CONFIG" --read 1 --controls 1 --in-flight 2
 
-# Every core busy while all of the above runs: the current step of a loaded application. The loops
-# are this run's, stopped by PID.
-cpu_load() {
-  # Busy loops only on the board: a PC rehearsal (REQUIRE_ROOT=0) starts none, and runs the step
-  # without them (starve it from outside, by the rehearsal unit's CPU quota, if needed).
+# Every core busy: one busy loop per core, this run's, stopped by PID. Only on the board: a PC
+# rehearsal (REQUIRE_ROOT=0) starts none (starve it from outside, by the rehearsal unit's CPU
+# quota, if needed).
+busy_start() {
   if [ "$REQUIRE_ROOT" = 0 ]; then
-    mark "cpu-load busy cores=0 (rehearsal: no busy loops off the board)"
-    replay $RAW10 --seconds "$SECONDS_STEP" --be-config "$BE_CONFIG" --read 1 --controls 1 --in-flight 2
+    mark "busy cores=0 (rehearsal: no busy loops off the board)"
     return
   fi
   cores=$(grep -c '^processor' /proc/cpuinfo)
@@ -210,12 +222,35 @@ cpu_load() {
     PIDS="$PIDS $!"
     i=$((i + 1))
   done
-  mark "cpu-load busy cores=$cores"
+  mark "busy cores=$cores"
+}
+
+# Every core busy and no camera at all: the CPU and the board's power alone.
+cpu_only() {
+  busy_start
+  sleep "$SECONDS_STEP"
+  stop_ours
+}
+
+# Every core busy with the receiver streaming, no back end.
+cpu_receiver() {
+  busy_start
+  replay $RAW10 --seconds "$SECONDS_STEP" --read 1
+  rc=$?
+  stop_ours
+  return "$rc"
+}
+
+# Every core busy while the whole service path runs: the current step of a loaded application.
+cpu_load() {
+  busy_start
   replay $RAW10 --seconds "$SECONDS_STEP" --be-config "$BE_CONFIG" --read 1 --controls 1 --in-flight 2
   rc=$?
   stop_ours
   return "$rc"
 }
+step cpu-only cpu_only
+step cpu-receiver cpu_receiver
 step cpu-load cpu_load
 
 # The side pass: 1280x800 RAW8 at 60 fps into the receiver only (the back end refuses 8-bit input).

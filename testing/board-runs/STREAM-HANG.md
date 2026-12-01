@@ -32,8 +32,12 @@ in, and reads the firmware's throttled word (tag `0x00030046`) before and after 
 configuration writes both, and a job naming one is refused `bad-config`),
 then as the service runs, two jobs in flight (the next frame unpacked, its configuration written
 and its job posted while the last runs): `be-two-in-flight`, `controls`, `cpu-load` (a busy loop
-per core, this run's PIDs only); the side pass `raw8-receiver` (receiver
+per core, this run's PIDs only), with `cpu-only` (every core busy, no camera) and `cpu-receiver`
+(every core busy, the receiver streaming) before it; the side pass `raw8-receiver` (receiver
 only: the back end refuses 8-bit input).
+
+Every step also writes a `tick` marker every `TICK_S` seconds (2) while it runs, so a reset leaves
+the throttled word and the uptime from just before it, and whether user space was still running.
 
 ## Running it
 
