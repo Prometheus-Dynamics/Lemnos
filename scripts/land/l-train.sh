@@ -216,11 +216,11 @@ qemu_part() { local d; d=$(kernel modules kernel.config) || return 1
   # LAND_SCRATCH: where the harness writes (its work dir and cargo target), when the stack's own disk is unwell.
   local sc=$LAND_SCRATCH; mkdir -p "$sc/qemu-tmp" "$sc/qemu-modules"
   # Every stanza runs each train. Most trains deal them over three guests side by side (the two
-  # longest, orion-link with the poison stanza that starts from it, and gadget with route-a, each
+  # longest, orion-link with the stall and poison stanzas that start from it, and gadget with route-a, each
   # get their own); every LAND_WHOLE_EVERY-th train
   # (default 10) runs them all in one boot, so the one-boot order is still checked. The modules are
   # kept by the hash of all they are built from (run.sh), so an unchanged kernel/ builds none.
-  local how=(--split orion-link,ncm-after-controller gadget,route-a)
+  local how=(--split orion-link,in-stall,ncm-after-controller gadget,route-a)
   [ $(( n % ${LAND_WHOLE_EVERY:-10} )) = 0 ] && how=() && echo "qemu: train $n runs every stanza in one boot" > "$L/qemu-mode.log"
   PATH="$d/lld:$PATH" KDIR=$d/build KERNEL=$d/build/arch/x86/boot/bzImage JOBS=$LAND_JOBS_QEMU CC="zig cc -target x86_64-linux-musl" TMPDIR="$sc/qemu-tmp" \
     LEMNOS_QEMU_MODULES=$sc/qemu-modules CARGO_TARGET_DIR=$sc/target-qemu CARGO_BUILD_JOBS=$LAND_JOBS_QEMU_CARGO taskset -c $LAND_CPUS_QEMU timeout -k 20 1000 testing/qemu/run.sh "${how[@]}" > "$L/qemu.log" 2>&1

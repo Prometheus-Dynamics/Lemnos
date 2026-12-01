@@ -69,7 +69,7 @@ A train runs five lanes at once, each with its own CPU set and its own bound:
 - `qemu`: the modules QEMU harness, on `LAND_CPUS_QEMU`. Its kernel comes from `LAND_QK_DIR`, built when missing.
   Its modules are kept under `$LAND_SCRATCH/qemu-modules` by the hash of all they are built from
   (`LEMNOS_QEMU_MODULES`), so a train that does not change them builds none. Every stanza runs each train:
-  most trains deal them over three guests side by side (`run.sh --split orion-link,ncm-after-controller
+  most trains deal them over three guests side by side (`run.sh --split orion-link,in-stall,ncm-after-controller
   gadget,route-a`), and every `LAND_WHOLE_EVERY`-th train (default 10) runs them all in one boot, so the
   one-boot order is still checked. Bound 1000 s.
 - `off`: the modules-off kernel and the built-in and the watchdog runs, side by side on `LAND_CPUS_OFF`.
