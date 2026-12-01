@@ -407,6 +407,13 @@ const fn default_job_bytes() -> u32 {
 }
 
 impl StreamSpec {
+    /// Whether the counts and sizes make a stream the host can lay out, as a board file is checked
+    /// when it is read: for a caller that changes a parsed spec (a simulator building its board).
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        self.checked_layout().is_some() && self.working < self.buffers
+    }
+
     fn checked_layout(&self) -> Option<Layout> {
         Layout::new(
             self.buffers,

@@ -83,6 +83,7 @@ pub struct SimBuilder {
     pisp: bool,
     shared_back_end: bool,
     vary_bytes: bool,
+    receiver_buffers: Option<u32>,
 }
 
 impl Default for SimBuilder {
@@ -98,6 +99,7 @@ impl Default for SimBuilder {
             pisp: false,
             shared_back_end: false,
             vary_bytes: false,
+            receiver_buffers: None,
         }
     }
 }
@@ -121,6 +123,15 @@ impl SimBuilder {
     #[must_use]
     pub fn memory(mut self, memory: Memory) -> Self {
         self.memory = memory;
+        self
+    }
+
+    /// How many buffers each receiver's frame stream has, as a board's `buffers` setting for the
+    /// stream says: every camera's receiver. Left unset, the reference board's 8. The host checks it
+    /// as it checks a board file's, so a count the stream cannot have fails [`SimBuilder::start`].
+    #[must_use]
+    pub fn receiver_buffers(mut self, buffers: u32) -> Self {
+        self.receiver_buffers = Some(buffers);
         self
     }
 
@@ -195,9 +206,6 @@ impl SimBuilder {
         };
         let n = NEXT.fetch_add(1, Ordering::SeqCst);
         let name = format!("camera-sim-{}-{n}", std::process::id());
-        let dir = std::env::temp_dir().join(format!("cs-{}-{n}", std::process::id()));
-        std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-        let socket = dir.join("lemnosd.sock");
 
         let chain = Arc::new(Chain::instance(self.model));
         chain.set_pace(self.pace);
@@ -243,6 +251,22 @@ impl SimBuilder {
         if !self.synth.is_empty() {
             synth_devices(&mut board, &chain, self.synth, pisp, self.shared_back_end)?;
         }
+        // Every receiver's frame stream, the reference one and each synthetic camera's copy.
+        if let Some(buffers) = self.receiver_buffers {
+            for device in &mut board.devices {
+                if device.driver == "rp1-csi2"
+                    && let Some(frames) = device.streams.get_mut("frames")
+                {
+                    frames.buffers = buffers;
+                    if !frames.is_valid() {
+                        return Err(format!(
+                            "receiver_buffers {buffers}: {}'s frame stream can't have that many",
+                            device.id
+                        ));
+                    }
+                }
+            }
+        }
         // The test's control of the instance over its socket (`sim.camera/1`).
         board.devices.push(
             toml::from_str("id = \"sim-control\"\ndriver = \"camera-sim-control\"\n")
@@ -252,6 +276,11 @@ impl SimBuilder {
             .dma_buf
             .store(self.memory == Memory::DmaHeap, Ordering::SeqCst);
 
+        // The directory is made only once nothing before the service can refuse, and goes with a
+        // service that does not start: a refused instance leaves nothing behind.
+        let dir = std::env::temp_dir().join(format!("cs-{}-{n}", std::process::id()));
+        std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        let socket = dir.join("lemnosd.sock");
         let registration: Registration = Home::register(&name, chain.clone());
         let lines = lemnos_sim::SimBoard::new();
         lines.add_line("gpio:pinctrl-rp1:34");
@@ -271,7 +300,10 @@ impl SimBuilder {
             },
             Arc::new(buffers),
         )
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| {
+            let _ = std::fs::remove_dir_all(&dir);
+            e.to_string()
+        })?;
         Ok(Sim {
             chain,
             socket,

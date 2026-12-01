@@ -60,6 +60,7 @@ Synthetic sensor (`SimBuilder::synth`; tests in `tests/synth.rs`):
 | shared memory and dma-buf; paced on the period | `a_real_paced_synthetic_camera_runs_on_its_period_in_dma_buf_or_memfd` |
 | with `vary_bytes`, frame n's bytes are `size - (n mod 4) * stride` | `with_vary_bytes_each_frames_bytes_follow_its_sequence` |
 | sensor `Failed` refuses with `IO` until cleared | `a_failed_synthetic_sensor_refuses_with_io_until_cleared_and_its_frames_go_on` |
+| `receiver_buffers(n)`: every receiver's frame stream has `n` buffers, as a board's stream `buffers` gives it, told in `describe`; 8 when unset; a count the stream can't have is refused at start (`tests/buffers.rs`) | `every_synthetic_cameras_receiver_has_the_buffers_asked_for_and_frames_flow`, `left_unset_the_receiver_has_the_reference_boards_eight`, `the_reference_camera_takes_the_count_too`, `a_count_the_stream_cannot_have_is_refused_at_start` |
 | with `starts(n)`, the receiver says each frame's start before the frame, as a real receiver does from its frame start interrupt; the frame follows one period later in real time (at once in the stepped paces, which wait on frames); every `n`th start (sequences `n-1`, `2n-1`, ...) is abandoned and its frame never published (`n` 0: none) | `in_real_time_each_frame_is_told_at_its_start_and_every_fourth_start_is_abandoned`, `in_lock_step_a_frame_follows_its_start_at_once_and_a_frame_reader_is_not_held_up` (`tests/starts.rs`) |
 
 `sim.camera/1` over the socket (driver `camera-sim-control`; tests in `tests/control.rs`):
