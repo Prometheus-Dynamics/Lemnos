@@ -805,6 +805,23 @@ pub enum UsbFunctionEvent {
     },
 }
 
+/// The traffic counts of a USB function's network interface, as the kernel keeps them: what a
+/// stall watch sets against each other. A transmit count that stands still while the interface
+/// has carrier and has something to send is an IN path that no longer moves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct NetCounters {
+    /// The host has the network function's data interface selected (the link is up).
+    pub carrier: bool,
+    /// Packets the host took from the board, counted as each transfer completed.
+    pub tx_packets: u64,
+    /// Packets the board took from the host.
+    pub rx_packets: u64,
+    /// Packets the interface failed to send.
+    pub tx_errors: u64,
+    /// Packets the interface dropped before sending.
+    pub tx_dropped: u64,
+}
+
 /// This board appearing as a USB device.
 ///
 /// # States
@@ -915,6 +932,27 @@ pub trait UsbFunction {
     ///
     /// The default says nothing, so a function that has no such string needs no change.
     fn serial_string_set(&mut self) -> Result<Option<bool>, Self::Error> {
+        Ok(None)
+    }
+    /// The traffic counts of the function's network interface (its NCM function), read now: `None`
+    /// when the function has no network interface, is not enabled, or the backend cannot read
+    /// them. Never waits. The default says nothing.
+    fn net_counters(&mut self) -> Result<Option<NetCounters>, Self::Error> {
+        Ok(None)
+    }
+    /// Sends one small datagram out of the function's network interface, so that a working IN path
+    /// moves the transmit count ([`net_counters`](Self::net_counters)). It goes to the link's
+    /// all-nodes address and a port nothing serves, so it asks nothing of the host. `Ok(true)` when
+    /// it was handed to the interface, `Ok(false)` when the interface cannot send one (no network
+    /// interface, or no address family to send it with). Never waits. The default sends nothing.
+    fn net_probe(&mut self) -> Result<bool, Self::Error> {
+        Ok(false)
+    }
+    /// How many interrupts the controller has raised since the system started, read now, for
+    /// the record of a stall: an IN endpoint the host polls and the controller never answers
+    /// shows as interrupts that keep coming while nothing moves, or none at all. `None` when the
+    /// backend cannot say. Never waits. The default says nothing.
+    fn controller_interrupts(&mut self) -> Result<Option<u64>, Self::Error> {
         Ok(None)
     }
     /// What the last [`enable`](Self::enable) met, in words: why it failed, when its error kind
