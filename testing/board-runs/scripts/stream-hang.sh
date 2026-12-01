@@ -7,6 +7,9 @@
 # in as the last start line with no end line. Every line carries the firmware's throttled state
 # (lemnos-throttled: tag 0x00030046 through /dev/vcio, sticky bits kept), and the uptime.
 #
+# Uses only the board image's busybox applets (cat cut date flock grep head id mkdir sh sleep sync
+# wc and the shell's own builtins); no dirname, no flock -w.
+#
 # Run as root on the board, with the installed lemnosd running (this script talks to it through
 # its socket; it never stops, restarts or reconfigures it) and nothing else using the camera: the
 # run refuses while CAMERA_UNIT is active. It takes the board lock itself.
@@ -136,12 +139,18 @@ if [ "$CAMERA_UNIT" != - ] && command -v systemctl >/dev/null 2>&1 &&
   systemctl is-active -q "$CAMERA_UNIT" 2>/dev/null; then
   refuse "$CAMERA_UNIT is active: stop it first, nothing else may use the camera"
 fi
-mkdir -p "$RUN" "$(dirname "$MARKERS")" || refuse "can't make $RUN"
+mkdir -p "$RUN" "${MARKERS%/*}" || refuse "can't make $RUN"
 
 # The board lock, held for the whole run on descriptor 9.
 exec 9>>"$LOCKFILE" || refuse "can't open $LOCKFILE"
+# busybox's flock has no -w: -n, tried each second for up to 900 s.
 if command -v flock >/dev/null 2>&1; then
-  flock -w 900 9 || refuse "the board lock $LOCKFILE is held"
+  waited=0
+  until flock -n 9; do
+    [ "$waited" -lt 900 ] || refuse "the board lock $LOCKFILE is held"
+    sleep 1
+    waited=$((waited + 1))
+  done
 fi
 
 mark "run begins run=$RUN socket=$SOCKET sensor=$SENSOR isp=$ISP"
