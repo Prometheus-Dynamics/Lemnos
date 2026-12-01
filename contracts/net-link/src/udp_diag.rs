@@ -1,5 +1,5 @@
 //! Zero-allocation `#![no_std]` UDP diagnostic responder for `"PING"`, `"HLTH"`, `"PEER"`,
-//! `"STAT"`, `"LLDP"`, `"TIME"`, `"MDNS"`, `"ARPS"`, and `"IGMP"` probes.
+//! `"STAT"`, `"LLDP"`, `"TIME"`, `"MDNS"`, `"ARPS"`, `"IGMP"`, and `"SECU"` probes.
 //!
 //! [`UdpDiagResponder`] inspects incoming Ethernet II + IPv4 + UDP frames addressed to a
 //! configured diagnostic port (default [`DEFAULT_UDP_DIAG_PORT`], `5811`) and writes unicast
@@ -22,17 +22,22 @@
 //!   optional ARP neighbor-table summary (or fallback derived from [`LanHealthSnapshot`]).
 //! - `"IGMP"` (`4` bytes) -> 64-byte `"NLI1"` [`LanIgmpSummarySnapshot`] encoded from an
 //!   optional IGMPv2 multicast membership summary (or fallback derived from [`LanHealthSnapshot`]).
+//! - `"SECU"` (`4` bytes) -> 64-byte `"NLW1"` [`LanSecuSummarySnapshot`] encoded from an
+//!   optional WoL / ACD / ACL security summary (or fallback derived from [`LanHealthSnapshot`]).
 //!
 //! Uses no heap allocation, `core::fmt`, floating-point math, 64-bit division, variable 64-bit
 //! shifts, or `unsafe` code.
 
+use crate::acd::{AcdMonitor, AcdState};
+use crate::acl::NetAclFilter;
 use crate::arp_cache::ArpNeighborCache;
 use crate::frame::{
     ETH_IPV4_UDP_HEADER_LEN, UdpFrameParams, build_eth_ipv4_udp, parse_eth_ipv4_udp,
 };
 use crate::health::{
-    LAN_HEALTH_BEACON_LEN, LAN_SUBSYSTEM_ARP, LAN_SUBSYSTEM_IGMP, LAN_SUBSYSTEM_MDNS,
-    LAN_SUBSYSTEM_PTP, LAN_SUBSYSTEM_SNTP, LanHealthSnapshot, encode_lan_health_beacon,
+    LAN_HEALTH_BEACON_LEN, LAN_SUBSYSTEM_ACD, LAN_SUBSYSTEM_ACL, LAN_SUBSYSTEM_ARP,
+    LAN_SUBSYSTEM_IGMP, LAN_SUBSYSTEM_MDNS, LAN_SUBSYSTEM_PTP, LAN_SUBSYSTEM_SNTP,
+    LAN_SUBSYSTEM_WOL, LanHealthSnapshot, encode_lan_health_beacon,
 };
 use crate::health_peers::LanHealthFleetSummary;
 use crate::igmp::{IgmpV2Client, is_joinable_multicast_group};
@@ -42,6 +47,7 @@ use crate::ptp::{PtpTransport, PtpV2Client};
 use crate::sntp_client::{SNTP_MAX_STRATUM, SntpClockSample};
 use crate::telemetry_udp::crc32c;
 use crate::udp_beacon::is_ipv4_multicast;
+use crate::wol::WolDetector;
 use crate::{Ipv4Addr, MacAddr};
 use lemnos_core::{Result, Status};
 
@@ -80,6 +86,10 @@ pub const UDP_DIAG_CMD_ARPS: [u8; 4] = *b"ARPS";
 /// Four-byte ASCII command payload requesting a 64-byte `"NLI1"` IGMPv2 multicast group summary
 /// reply.
 pub const UDP_DIAG_CMD_IGMP: [u8; 4] = *b"IGMP";
+
+/// Four-byte ASCII command payload requesting a 64-byte `"NLW1"` WoL / ACD / ACL security summary
+/// reply.
+pub const UDP_DIAG_CMD_SECU: [u8; 4] = *b"SECU";
 
 /// Four-byte magic prefix for compact binary LAN fleet-peer summary payloads (`"NLP1"`).
 pub const LAN_FLEET_PEERS_MAGIC: [u8; 4] = *b"NLP1";
@@ -237,6 +247,33 @@ pub const LAN_IGMP_SUMMARY_FLAG_TRUNCATED: u8 = 1 << 1;
 const LAN_IGMP_SUMMARY_VALID_FLAGS: u8 =
     LAN_IGMP_SUMMARY_FLAG_CLIENT_ENABLED | LAN_IGMP_SUMMARY_FLAG_TRUNCATED;
 
+/// Four-byte magic prefix for compact binary WoL / ACD / ACL security summary payloads (`"NLW1"`).
+pub const LAN_SECU_SUMMARY_MAGIC: [u8; 4] = *b"NLW1";
+
+/// Wire format version for `"NLW1"` security summary payloads (`1`).
+pub const LAN_SECU_SUMMARY_VERSION: u8 = 1;
+
+/// Fixed wire length in bytes of an `"NLW1"` security summary payload (`64`).
+pub const LAN_SECU_SUMMARY_WIRE_LEN: usize = 64;
+
+/// Flag bit indicating that a [`WolDetector`] is installed on the sender.
+pub const LAN_SECU_SUMMARY_FLAG_WOL_ENABLED: u8 = 1 << 0;
+
+/// Flag bit indicating that an [`AcdMonitor`] is installed on the sender.
+pub const LAN_SECU_SUMMARY_FLAG_ACD_ENABLED: u8 = 1 << 1;
+
+/// Flag bit indicating that a [`NetAclFilter`] is installed on the sender.
+pub const LAN_SECU_SUMMARY_FLAG_ACL_ENABLED: u8 = 1 << 2;
+
+/// Flag bit indicating that `acd_candidate_ip` is present (`Some`).
+pub const LAN_SECU_SUMMARY_FLAG_ACD_HAS_CANDIDATE_IP: u8 = 1 << 3;
+
+/// Bitmask of all defined `"NLW1"` flag bits (bits `0..=3`; bits `4..=7` must be zero).
+const LAN_SECU_SUMMARY_VALID_FLAGS: u8 = LAN_SECU_SUMMARY_FLAG_WOL_ENABLED
+    | LAN_SECU_SUMMARY_FLAG_ACD_ENABLED
+    | LAN_SECU_SUMMARY_FLAG_ACL_ENABLED
+    | LAN_SECU_SUMMARY_FLAG_ACD_HAS_CANDIDATE_IP;
+
 /// Fixed wire length in bytes of an Ethernet II + IPv4 + UDP `"PONG"` reply frame (`46`).
 pub const UDP_DIAG_PING_REPLY_FRAME_LEN: usize = ETH_IPV4_UDP_HEADER_LEN + 4;
 
@@ -275,6 +312,11 @@ pub const UDP_DIAG_ARPS_REPLY_FRAME_LEN: usize = ETH_IPV4_UDP_HEADER_LEN + LAN_A
 /// summary reply frame (`106`).
 pub const UDP_DIAG_IGMP_REPLY_FRAME_LEN: usize =
     ETH_IPV4_UDP_HEADER_LEN + LAN_IGMP_SUMMARY_WIRE_LEN;
+
+/// Fixed wire length in bytes of an Ethernet II + IPv4 + UDP `"NLW1"` WoL / ACD / ACL security
+/// summary reply frame (`106`).
+pub const UDP_DIAG_SECU_REPLY_FRAME_LEN: usize =
+    ETH_IPV4_UDP_HEADER_LEN + LAN_SECU_SUMMARY_WIRE_LEN;
 
 /// Mask covering the IPv4 More Fragments (MF) bit and 13-bit fragment offset field.
 const IPV4_FRAG_MASK: u16 = 0x3FFF;
@@ -2071,12 +2113,388 @@ const fn fallback_igmp_from_health(
     snap
 }
 
+/// Wire state code for the RFC 5227 IPv4 Address Conflict Detection monitor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[repr(u8)]
+pub enum AcdStateCode {
+    /// No [`AcdMonitor`] is installed.
+    #[default]
+    Disabled = 0,
+    /// Monitor is installed and idle.
+    Idle = 1,
+    /// Monitor is probing a candidate IPv4 address.
+    Probing = 2,
+    /// Monitor is announcing a claimed IPv4 address.
+    Announcing = 3,
+    /// Monitor is actively defending a claimed IPv4 address.
+    Active = 4,
+    /// Monitor retreated after an address conflict.
+    Conflicted = 5,
+}
+
+impl AcdStateCode {
+    /// Decodes a wire `u8` state byte into an [`AcdStateCode`].
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Disabled),
+            1 => Some(Self::Idle),
+            2 => Some(Self::Probing),
+            3 => Some(Self::Announcing),
+            4 => Some(Self::Active),
+            5 => Some(Self::Conflicted),
+            _ => None,
+        }
+    }
+
+    /// Returns the wire `u8` encoding of this state.
+    pub const fn to_u8(self) -> u8 {
+        self as u8
+    }
+
+    /// Converts an optional [`AcdState`] into its wire [`AcdStateCode`].
+    pub const fn from_acd_state(state: Option<AcdState>) -> Self {
+        match state {
+            None => Self::Disabled,
+            Some(AcdState::Idle) => Self::Idle,
+            Some(AcdState::Probing { .. }) => Self::Probing,
+            Some(AcdState::Announcing { .. }) => Self::Announcing,
+            Some(AcdState::Active) => Self::Active,
+            Some(AcdState::Conflicted { .. }) => Self::Conflicted,
+        }
+    }
+}
+
+/// Point-in-time `Copy` summary of Wake-on-LAN, RFC 5227 ACD, and fail-closed ACL state,
+/// serialized into the fixed 64-byte `"NLW1"` wire payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct LanSecuSummarySnapshot {
+    /// `true` when a [`WolDetector`] is installed on the sender.
+    pub wol_enabled: bool,
+    /// `true` when an [`AcdMonitor`] is installed on the sender.
+    pub acd_enabled: bool,
+    /// `true` when a [`NetAclFilter`] is installed on the sender.
+    pub acl_enabled: bool,
+    /// Wire state code of the RFC 5227 ACD monitor.
+    pub acd_state: AcdStateCode,
+    /// Sender-side monotonic timestamp in milliseconds when this summary was captured.
+    pub now_ms: u32,
+    /// Total Wake-on-LAN magic packets accepted across Layer 2 and UDP.
+    pub wol_wakes_matched: u32,
+    /// Total Layer 2 EtherType `0x0842` Wake-on-LAN magic packets accepted.
+    pub wol_l2_wakes_matched: u32,
+    /// Total IPv4 UDP Wake-on-LAN magic packets accepted.
+    pub wol_udp_wakes_matched: u32,
+    /// Total Wake-on-LAN packets rejected due to a SecureOn password mismatch.
+    pub wol_rejected_bad_password: u32,
+    /// Total RFC 5227 address conflicts detected.
+    pub acd_conflicts_detected: u32,
+    /// Total RFC 5227 conflict defense announcements sent.
+    pub acd_defenses_sent: u32,
+    /// Total RFC 5227 conflict retreats recorded.
+    pub acd_retreats: u32,
+    /// Total frames evaluated by the fail-closed ACL filter.
+    pub acl_inspected: u32,
+    /// Total frames denied by IP, CIDR, ARP, or default ACL policy.
+    pub acl_denied_ip: u32,
+    /// Total frames denied by destination port ACL policy.
+    pub acl_denied_port: u32,
+    /// Total frames denied as malformed, fragmented, or unsupported by ACL policy.
+    pub acl_denied_malformed: u32,
+    /// Monitored non-zero candidate IPv4 address held by the ACD monitor, if any.
+    pub acd_candidate_ip: Option<Ipv4Addr>,
+}
+
+impl Default for LanSecuSummarySnapshot {
+    fn default() -> Self {
+        Self::zero()
+    }
+}
+
+impl LanSecuSummarySnapshot {
+    /// Returns a zeroed security summary usable in `const` and `static` contexts.
+    pub const fn zero() -> Self {
+        Self {
+            wol_enabled: false,
+            acd_enabled: false,
+            acl_enabled: false,
+            acd_state: AcdStateCode::Disabled,
+            now_ms: 0,
+            wol_wakes_matched: 0,
+            wol_l2_wakes_matched: 0,
+            wol_udp_wakes_matched: 0,
+            wol_rejected_bad_password: 0,
+            acd_conflicts_detected: 0,
+            acd_defenses_sent: 0,
+            acd_retreats: 0,
+            acl_inspected: 0,
+            acl_denied_ip: 0,
+            acl_denied_port: 0,
+            acl_denied_malformed: 0,
+            acd_candidate_ip: None,
+        }
+    }
+
+    /// Packs the boolean state fields into the `"NLW1"` wire flag byte.
+    pub const fn flags(&self) -> u8 {
+        let mut flags = 0u8;
+        if self.wol_enabled {
+            flags |= LAN_SECU_SUMMARY_FLAG_WOL_ENABLED;
+        }
+        if self.acd_enabled {
+            flags |= LAN_SECU_SUMMARY_FLAG_ACD_ENABLED;
+        }
+        if self.acl_enabled {
+            flags |= LAN_SECU_SUMMARY_FLAG_ACL_ENABLED;
+        }
+        if self.acd_candidate_ip.is_some() {
+            flags |= LAN_SECU_SUMMARY_FLAG_ACD_HAS_CANDIDATE_IP;
+        }
+        flags
+    }
+
+    /// Returns `acl_denied_ip + acl_denied_port + acl_denied_malformed` using saturating
+    /// arithmetic.
+    pub const fn acl_total_denied(&self) -> u32 {
+        self.acl_denied_ip
+            .saturating_add(self.acl_denied_port)
+            .saturating_add(self.acl_denied_malformed)
+    }
+
+    /// Captures a deterministic security summary from optional WoL, ACD, and ACL sources at
+    /// `now_ms` without allocating.
+    pub fn from_sources(
+        wol: Option<&WolDetector>,
+        acd: Option<&AcdMonitor>,
+        acl: Option<&NetAclFilter>,
+        now_ms: u32,
+    ) -> Self {
+        let mut snap = Self::zero();
+        snap.now_ms = now_ms;
+
+        if let Some(detector) = wol {
+            let stats = detector.stats();
+            snap.wol_enabled = true;
+            snap.wol_wakes_matched = stats.wakes_matched;
+            snap.wol_l2_wakes_matched = stats.l2_wakes_matched;
+            snap.wol_udp_wakes_matched = stats.udp_wakes_matched;
+            snap.wol_rejected_bad_password = stats.rejected_bad_password;
+        }
+
+        if let Some(monitor) = acd {
+            let stats = monitor.stats();
+            snap.acd_enabled = true;
+            snap.acd_state = AcdStateCode::from_acd_state(Some(monitor.state()));
+            snap.acd_conflicts_detected = stats.conflicts_detected;
+            snap.acd_defenses_sent = stats.defenses_sent;
+            snap.acd_retreats = stats.retreats;
+            snap.acd_candidate_ip = match monitor.candidate_ip() {
+                Some(ip) if !ip.is_unspecified() => Some(ip),
+                _ => None,
+            };
+        }
+
+        if let Some(filter) = acl {
+            let stats = filter.stats();
+            snap.acl_enabled = true;
+            snap.acl_inspected = stats.inspected;
+            snap.acl_denied_ip = stats.denied_ip;
+            snap.acl_denied_port = stats.denied_port;
+            snap.acl_denied_malformed = stats.denied_malformed;
+        }
+
+        snap
+    }
+}
+
+const fn validate_secu_summary(summary: &LanSecuSummarySnapshot) -> Result<()> {
+    if !summary.wol_enabled
+        && (summary.wol_wakes_matched != 0
+            || summary.wol_l2_wakes_matched != 0
+            || summary.wol_udp_wakes_matched != 0
+            || summary.wol_rejected_bad_password != 0)
+    {
+        return Err(Status::INVALID_ARGUMENT);
+    }
+    if !summary.acd_enabled {
+        if !matches!(summary.acd_state, AcdStateCode::Disabled)
+            || summary.acd_candidate_ip.is_some()
+            || summary.acd_conflicts_detected != 0
+            || summary.acd_defenses_sent != 0
+            || summary.acd_retreats != 0
+        {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+    } else if matches!(summary.acd_state, AcdStateCode::Disabled) {
+        return Err(Status::INVALID_ARGUMENT);
+    }
+    if let Some(ip) = summary.acd_candidate_ip
+        && ip.is_unspecified()
+    {
+        return Err(Status::INVALID_ARGUMENT);
+    }
+    if !summary.acl_enabled
+        && (summary.acl_inspected != 0
+            || summary.acl_denied_ip != 0
+            || summary.acl_denied_port != 0
+            || summary.acl_denied_malformed != 0)
+    {
+        return Err(Status::INVALID_ARGUMENT);
+    }
+    Ok(())
+}
+
+/// Encodes `summary` into a fixed 64-byte little-endian `"NLW1"` WoL / ACD / ACL security summary
+/// payload with a trailing Castagnoli CRC-32C checksum over `out[0..60]`.
+///
+/// Returns `Err(Status::BUFFER_TOO_SMALL)` when `out.len() < LAN_SECU_SUMMARY_WIRE_LEN`,
+/// `Err(Status::INVALID_ARGUMENT)` when `summary` fails coherence validation, or
+/// `Ok(LAN_SECU_SUMMARY_WIRE_LEN)` on success.
+pub fn encode_lan_secu_summary(summary: &LanSecuSummarySnapshot, out: &mut [u8]) -> Result<usize> {
+    if out.len() < LAN_SECU_SUMMARY_WIRE_LEN {
+        return Err(Status::BUFFER_TOO_SMALL);
+    }
+    validate_secu_summary(summary)?;
+
+    let candidate_octets = match summary.acd_candidate_ip {
+        Some(ip) => ip.octets(),
+        None => [0u8; 4],
+    };
+
+    out[0..4].copy_from_slice(&LAN_SECU_SUMMARY_MAGIC);
+    out[4] = LAN_SECU_SUMMARY_VERSION;
+    out[5] = summary.flags();
+    out[6] = summary.acd_state.to_u8();
+    out[7] = 0;
+    out[8..12].copy_from_slice(&summary.now_ms.to_le_bytes());
+    out[12..16].copy_from_slice(&summary.wol_wakes_matched.to_le_bytes());
+    out[16..20].copy_from_slice(&summary.wol_l2_wakes_matched.to_le_bytes());
+    out[20..24].copy_from_slice(&summary.wol_udp_wakes_matched.to_le_bytes());
+    out[24..28].copy_from_slice(&summary.wol_rejected_bad_password.to_le_bytes());
+    out[28..32].copy_from_slice(&summary.acd_conflicts_detected.to_le_bytes());
+    out[32..36].copy_from_slice(&summary.acd_defenses_sent.to_le_bytes());
+    out[36..40].copy_from_slice(&summary.acd_retreats.to_le_bytes());
+    out[40..44].copy_from_slice(&summary.acl_inspected.to_le_bytes());
+    out[44..48].copy_from_slice(&summary.acl_denied_ip.to_le_bytes());
+    out[48..52].copy_from_slice(&summary.acl_denied_port.to_le_bytes());
+    out[52..56].copy_from_slice(&summary.acl_denied_malformed.to_le_bytes());
+    out[56..60].copy_from_slice(&candidate_octets);
+
+    let checksum = crc32c(&out[..60]);
+    out[60..64].copy_from_slice(&checksum.to_le_bytes());
+    Ok(LAN_SECU_SUMMARY_WIRE_LEN)
+}
+
+/// Decodes and validates an untrusted 64-byte `"NLW1"` WoL / ACD / ACL security summary payload
+/// fail-closed.
+///
+/// Returns `Err(Status::BUFFER_TOO_SMALL)` when `buf.len() < LAN_SECU_SUMMARY_WIRE_LEN`.
+/// Rejects trailing bytes, unknown magic or version, unknown flag bits, invalid `acd_state`
+/// (`> 5`), non-zero reserved byte `[7]`, incoherent flags/state/counters/candidate IP, or
+/// Castagnoli CRC-32C mismatches with `Err(Status::INVALID_ARGUMENT)`.
+pub fn decode_lan_secu_summary(buf: &[u8]) -> Result<LanSecuSummarySnapshot> {
+    if buf.len() < LAN_SECU_SUMMARY_WIRE_LEN {
+        return Err(Status::BUFFER_TOO_SMALL);
+    }
+    if buf.len() != LAN_SECU_SUMMARY_WIRE_LEN {
+        return Err(Status::INVALID_ARGUMENT);
+    }
+    if buf[0..4] != LAN_SECU_SUMMARY_MAGIC || buf[4] != LAN_SECU_SUMMARY_VERSION {
+        return Err(Status::INVALID_ARGUMENT);
+    }
+
+    let flags = buf[5];
+    if (flags & !LAN_SECU_SUMMARY_VALID_FLAGS) != 0 {
+        return Err(Status::INVALID_ARGUMENT);
+    }
+    let Some(acd_state) = AcdStateCode::from_u8(buf[6]) else {
+        return Err(Status::INVALID_ARGUMENT);
+    };
+    if buf[7] != 0 {
+        return Err(Status::INVALID_ARGUMENT);
+    }
+
+    let expected_crc = u32::from_le_bytes([buf[60], buf[61], buf[62], buf[63]]);
+    if crc32c(&buf[..60]) != expected_crc {
+        return Err(Status::INVALID_ARGUMENT);
+    }
+
+    let raw_candidate = Ipv4Addr::new(buf[56], buf[57], buf[58], buf[59]);
+    let has_candidate = (flags & LAN_SECU_SUMMARY_FLAG_ACD_HAS_CANDIDATE_IP) != 0;
+    let acd_candidate_ip = if has_candidate {
+        if raw_candidate.is_unspecified() {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+        Some(raw_candidate)
+    } else {
+        if !raw_candidate.is_unspecified() {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+        None
+    };
+
+    let summary = LanSecuSummarySnapshot {
+        wol_enabled: (flags & LAN_SECU_SUMMARY_FLAG_WOL_ENABLED) != 0,
+        acd_enabled: (flags & LAN_SECU_SUMMARY_FLAG_ACD_ENABLED) != 0,
+        acl_enabled: (flags & LAN_SECU_SUMMARY_FLAG_ACL_ENABLED) != 0,
+        acd_state,
+        now_ms: u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]),
+        wol_wakes_matched: u32::from_le_bytes([buf[12], buf[13], buf[14], buf[15]]),
+        wol_l2_wakes_matched: u32::from_le_bytes([buf[16], buf[17], buf[18], buf[19]]),
+        wol_udp_wakes_matched: u32::from_le_bytes([buf[20], buf[21], buf[22], buf[23]]),
+        wol_rejected_bad_password: u32::from_le_bytes([buf[24], buf[25], buf[26], buf[27]]),
+        acd_conflicts_detected: u32::from_le_bytes([buf[28], buf[29], buf[30], buf[31]]),
+        acd_defenses_sent: u32::from_le_bytes([buf[32], buf[33], buf[34], buf[35]]),
+        acd_retreats: u32::from_le_bytes([buf[36], buf[37], buf[38], buf[39]]),
+        acl_inspected: u32::from_le_bytes([buf[40], buf[41], buf[42], buf[43]]),
+        acl_denied_ip: u32::from_le_bytes([buf[44], buf[45], buf[46], buf[47]]),
+        acl_denied_port: u32::from_le_bytes([buf[48], buf[49], buf[50], buf[51]]),
+        acl_denied_malformed: u32::from_le_bytes([buf[52], buf[53], buf[54], buf[55]]),
+        acd_candidate_ip,
+    };
+
+    validate_secu_summary(&summary)?;
+    Ok(summary)
+}
+
+const fn fallback_secu_from_health(
+    health: &LanHealthSnapshot,
+    now_ms: u32,
+) -> LanSecuSummarySnapshot {
+    let wol_enabled = (health.active_subsystems & LAN_SUBSYSTEM_WOL) != 0;
+    let acd_enabled = (health.active_subsystems & LAN_SUBSYSTEM_ACD) != 0;
+    let acl_enabled = (health.active_subsystems & LAN_SUBSYSTEM_ACL) != 0;
+    let acd_state = if acd_enabled {
+        match AcdStateCode::from_acd_state(health.acd_state) {
+            AcdStateCode::Disabled => AcdStateCode::Idle,
+            other => other,
+        }
+    } else {
+        AcdStateCode::Disabled
+    };
+
+    let mut snap = LanSecuSummarySnapshot::zero();
+    snap.wol_enabled = wol_enabled;
+    snap.acd_enabled = acd_enabled;
+    snap.acl_enabled = acl_enabled;
+    snap.acd_state = acd_state;
+    snap.now_ms = now_ms;
+    snap.wol_wakes_matched = if wol_enabled {
+        health.wol_wakes_matched
+    } else {
+        0
+    };
+    snap.acd_conflicts_detected = if acd_enabled { health.acd_conflicts } else { 0 };
+    snap.acd_retreats = if acd_enabled { health.acd_retreats } else { 0 };
+    snap.acl_denied_ip = if acl_enabled { health.acl_denied } else { 0 };
+    snap
+}
+
 /// Borrowed diagnostic context passed to
 /// [`UdpDiagResponder::handle_ethernet_frame_with_diag_context`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UdpDiagContext<'a> {
     /// Required node health snapshot used for `"HLTH"` replies and `"STAT"`/`"TIME"`/`"MDNS"`/
-    /// `"ARPS"`/`"IGMP"` fallbacks.
+    /// `"ARPS"`/`"IGMP"`/`"SECU"` fallbacks.
     pub health: &'a LanHealthSnapshot,
     /// Optional fleet peer summary used for `"PEER"` replies.
     pub fleet: Option<&'a LanHealthFleetSummary>,
@@ -2092,6 +2510,8 @@ pub struct UdpDiagContext<'a> {
     pub arp: Option<&'a LanArpSummarySnapshot>,
     /// Optional IGMPv2 multicast group summary used for `"IGMP"` replies.
     pub igmp: Option<&'a LanIgmpSummarySnapshot>,
+    /// Optional WoL / ACD / ACL security summary used for `"SECU"` replies.
+    pub secu: Option<&'a LanSecuSummarySnapshot>,
 }
 
 impl<'a> UdpDiagContext<'a> {
@@ -2106,6 +2526,7 @@ impl<'a> UdpDiagContext<'a> {
             mdns: None,
             arp: None,
             igmp: None,
+            secu: None,
         }
     }
 
@@ -2150,6 +2571,12 @@ impl<'a> UdpDiagContext<'a> {
         self.igmp = Some(igmp);
         self
     }
+
+    /// Attaches a WoL / ACD / ACL security summary for `"SECU"` replies.
+    pub const fn with_secu(mut self, secu: &'a LanSecuSummarySnapshot) -> Self {
+        self.secu = Some(secu);
+        self
+    }
 }
 
 /// Saturating counters recorded by [`UdpDiagResponder`].
@@ -2177,6 +2604,9 @@ pub struct UdpDiagStats {
     /// Total `"NLI1"` IGMPv2 multicast group summary reply frames emitted in response to `"IGMP"`
     /// probes.
     pub igmp_replies_sent: u32,
+    /// Total `"NLW1"` WoL / ACD / ACL security summary reply frames emitted in response to
+    /// `"SECU"` probes.
+    pub secu_replies_sent: u32,
     /// Total 4-byte requests carrying an unrecognized diagnostic command.
     pub unknown_commands: u32,
     /// Total requests rejected due to invalid headers, addresses, ports, or payload lengths.
@@ -2198,6 +2628,7 @@ impl UdpDiagStats {
             mdns_replies_sent: 0,
             arps_replies_sent: 0,
             igmp_replies_sent: 0,
+            secu_replies_sent: 0,
             unknown_commands: 0,
             malformed_requests: 0,
             buffer_too_small: 0,
@@ -2206,8 +2637,8 @@ impl UdpDiagStats {
 
     /// Returns the saturating sum of [`Self::ping_replies_sent`], [`Self::health_replies_sent`],
     /// [`Self::peer_replies_sent`], [`Self::stat_replies_sent`], [`Self::lldp_replies_sent`],
-    /// [`Self::time_replies_sent`], [`Self::mdns_replies_sent`], [`Self::arps_replies_sent`], and
-    /// [`Self::igmp_replies_sent`].
+    /// [`Self::time_replies_sent`], [`Self::mdns_replies_sent`], [`Self::arps_replies_sent`],
+    /// [`Self::igmp_replies_sent`], and [`Self::secu_replies_sent`].
     pub const fn total_replies_sent(&self) -> u32 {
         self.ping_replies_sent
             .saturating_add(self.health_replies_sent)
@@ -2218,6 +2649,7 @@ impl UdpDiagStats {
             .saturating_add(self.mdns_replies_sent)
             .saturating_add(self.arps_replies_sent)
             .saturating_add(self.igmp_replies_sent)
+            .saturating_add(self.secu_replies_sent)
     }
 }
 
@@ -2254,6 +2686,9 @@ pub enum UdpDiagRxEvent {
     /// Encoded a unicast `"NLI1"` IGMPv2 multicast group summary reply frame of `len` bytes into
     /// `out[..len]`.
     IgmpReply(usize),
+    /// Encoded a unicast `"NLW1"` WoL / ACD / ACL security summary reply frame of `len` bytes into
+    /// `out[..len]`.
+    SecuReply(usize),
     /// Received a valid 4-byte request carrying an unknown command.
     UnknownCommand,
     /// Received a request on this responder's port with invalid IPv4/UDP fields or payload length.
@@ -2261,7 +2696,7 @@ pub enum UdpDiagRxEvent {
 }
 
 /// Zero-allocation `#![no_std]` UDP diagnostic responder answering `"PING"`, `"HLTH"`, `"PEER"`,
-/// `"STAT"`, `"LLDP"`, `"TIME"`, `"MDNS"`, `"ARPS"`, and `"IGMP"` requests.
+/// `"STAT"`, `"LLDP"`, `"TIME"`, `"MDNS"`, `"ARPS"`, `"IGMP"`, and `"SECU"` requests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UdpDiagResponder {
     port: u16,
@@ -2374,6 +2809,7 @@ impl UdpDiagResponder {
             mdns: None,
             arp: None,
             igmp: None,
+            secu: None,
         };
         self.handle_ethernet_frame_with_diag_context(frame, local_mac, local_ip, now_ms, &ctx, out)
     }
@@ -2403,6 +2839,7 @@ impl UdpDiagResponder {
             mdns: None,
             arp: None,
             igmp: None,
+            secu: None,
         };
         self.handle_ethernet_frame_with_diag_context(frame, local_mac, local_ip, now_ms, &ctx, out)
     }
@@ -2412,7 +2849,7 @@ impl UdpDiagResponder {
     /// reply into `out`.
     ///
     /// Delegates to [`Self::handle_ethernet_frame_with_diag_context`] with `time_sync = None`,
-    /// `mdns = None`, `arp = None`, and `igmp = None`.
+    /// `mdns = None`, `arp = None`, `igmp = None`, and `secu = None`.
     #[allow(clippy::too_many_arguments)]
     pub fn handle_ethernet_frame_full(
         &mut self,
@@ -2435,6 +2872,7 @@ impl UdpDiagResponder {
             mdns: None,
             arp: None,
             igmp: None,
+            secu: None,
         };
         self.handle_ethernet_frame_with_diag_context(frame, local_mac, local_ip, now_ms, &ctx, out)
     }
@@ -2462,8 +2900,11 @@ impl UdpDiagResponder {
     ///   was written to `out[..len]`.
     /// - `Ok(UdpDiagRxEvent::IgmpReply(len))` when an `"NLI1"` IGMPv2 multicast group summary
     ///   reply was written to `out[..len]`.
+    /// - `Ok(UdpDiagRxEvent::SecuReply(len))` when an `"NLW1"` WoL / ACD / ACL security summary
+    ///   reply was written to `out[..len]`.
     /// - `Ok(UdpDiagRxEvent::UnknownCommand)` for valid 4-byte payloads other than `"PING"`,
-    ///   `"HLTH"`, `"PEER"`, `"STAT"`, `"LLDP"`, `"TIME"`, `"MDNS"`, `"ARPS"`, or `"IGMP"`.
+    ///   `"HLTH"`, `"PEER"`, `"STAT"`, `"LLDP"`, `"TIME"`, `"MDNS"`, `"ARPS"`, `"IGMP"`, or
+    ///   `"SECU"`.
     /// - `Ok(UdpDiagRxEvent::Malformed)` for fragmented packets, invalid source ports/IPs, or
     ///   non-4-byte payloads.
     /// - `Err(Status::BUFFER_TOO_SMALL)` when a valid reply does not fit in `out`.
@@ -2768,6 +3209,34 @@ impl UdpDiagResponder {
                     self.ip_id = self.ip_id.wrapping_add(1);
                     self.stats.igmp_replies_sent = self.stats.igmp_replies_sent.saturating_add(1);
                     Ok(UdpDiagRxEvent::IgmpReply(len))
+                }
+                Err(Status::BUFFER_TOO_SMALL) => {
+                    self.stats.buffer_too_small = self.stats.buffer_too_small.saturating_add(1);
+                    Err(Status::BUFFER_TOO_SMALL)
+                }
+                Err(err) => Err(err),
+            }
+        } else if parsed.payload == UDP_DIAG_CMD_SECU {
+            let summary = match ctx.secu {
+                Some(s) => *s,
+                None => fallback_secu_from_health(health, now_ms),
+            };
+            let mut buf = [0u8; LAN_SECU_SUMMARY_WIRE_LEN];
+            let payload_len = encode_lan_secu_summary(&summary, &mut buf)?;
+            let mut params = UdpFrameParams::new(
+                local_mac,
+                parsed.eth.src_mac,
+                local_ip,
+                parsed.ipv4.src_ip,
+                self.port,
+                parsed.udp.src_port,
+            );
+            params.identification = self.ip_id;
+            match build_eth_ipv4_udp(&params, &buf[..payload_len], out) {
+                Ok(len) => {
+                    self.ip_id = self.ip_id.wrapping_add(1);
+                    self.stats.secu_replies_sent = self.stats.secu_replies_sent.saturating_add(1);
+                    Ok(UdpDiagRxEvent::SecuReply(len))
                 }
                 Err(Status::BUFFER_TOO_SMALL) => {
                     self.stats.buffer_too_small = self.stats.buffer_too_small.saturating_add(1);
@@ -7047,5 +7516,691 @@ mod tests {
         assert_eq!(resp.stats().arps_replies_sent, 1);
         assert_eq!(resp.stats().igmp_replies_sent, 4);
         assert_eq!(resp.stats().total_replies_sent(), 12);
+    }
+
+    #[test]
+    fn lan_secu_summary_roundtrip_and_from_sources() {
+        use crate::acd::{AcdDefensePolicy, AcdRxEvent, build_acd_announcement_frame};
+        use crate::wol::{WOL_UDP_PORT, WolPassword, build_wol_l2_frame, build_wol_udp_frame};
+
+        assert_eq!(UDP_DIAG_SECU_REPLY_FRAME_LEN, 106);
+
+        // 1. AcdStateCode round-trip and conversion from AcdState.
+        for (raw, code) in [
+            (0u8, AcdStateCode::Disabled),
+            (1, AcdStateCode::Idle),
+            (2, AcdStateCode::Probing),
+            (3, AcdStateCode::Announcing),
+            (4, AcdStateCode::Active),
+            (5, AcdStateCode::Conflicted),
+        ] {
+            assert_eq!(AcdStateCode::from_u8(raw), Some(code));
+            assert_eq!(code.to_u8(), raw);
+        }
+        assert_eq!(AcdStateCode::from_u8(6), None);
+        assert_eq!(AcdStateCode::from_u8(u8::MAX), None);
+        assert_eq!(AcdStateCode::from_acd_state(None), AcdStateCode::Disabled);
+        assert_eq!(
+            AcdStateCode::from_acd_state(Some(AcdState::Idle)),
+            AcdStateCode::Idle
+        );
+        assert_eq!(
+            AcdStateCode::from_acd_state(Some(AcdState::Probing { probes_sent: 2 })),
+            AcdStateCode::Probing
+        );
+        assert_eq!(
+            AcdStateCode::from_acd_state(Some(AcdState::Announcing {
+                announcements_sent: 1,
+            })),
+            AcdStateCode::Announcing
+        );
+        assert_eq!(
+            AcdStateCode::from_acd_state(Some(AcdState::Active)),
+            AcdStateCode::Active
+        );
+        assert_eq!(
+            AcdStateCode::from_acd_state(Some(AcdState::Conflicted { peer_mac: PEER_MAC })),
+            AcdStateCode::Conflicted
+        );
+
+        // 2. All-disabled summary round-trip.
+        let disabled = LanSecuSummarySnapshot::from_sources(None, None, None, 4_200);
+        assert_eq!(disabled.now_ms, 4_200);
+        assert!(!disabled.wol_enabled);
+        assert!(!disabled.acd_enabled);
+        assert!(!disabled.acl_enabled);
+        assert_eq!(disabled.acd_state, AcdStateCode::Disabled);
+        assert_eq!(disabled.acd_candidate_ip, None);
+        assert_eq!(disabled.flags(), 0);
+        assert_eq!(disabled.acl_total_denied(), 0);
+
+        let mut wire = [0u8; LAN_SECU_SUMMARY_WIRE_LEN];
+        assert_eq!(
+            encode_lan_secu_summary(&disabled, &mut wire),
+            Ok(LAN_SECU_SUMMARY_WIRE_LEN)
+        );
+        assert_eq!(&wire[0..4], &LAN_SECU_SUMMARY_MAGIC);
+        assert_eq!(wire[4], LAN_SECU_SUMMARY_VERSION);
+        assert_eq!(wire[5], 0);
+        assert_eq!(wire[6], 0);
+        assert_eq!(wire[7], 0);
+        assert_eq!(decode_lan_secu_summary(&wire), Ok(disabled));
+
+        // 3. Active WoL + ACD conflicted + ACL denials built via from_sources.
+        let pw = WolPassword::Len4([0x12, 0x34, 0x56, 0x78]);
+        let bad_pw = WolPassword::Len4([0x99, 0x88, 0x77, 0x66]);
+        let mut wol = WolDetector::new(LOCAL_MAC).with_password(pw);
+        let mut frame = [0u8; 256];
+
+        let l2_len = build_wol_l2_frame(PEER_MAC, LOCAL_MAC, pw, &mut frame).unwrap();
+        assert!(wol.handle_ethernet_frame(&frame[..l2_len]).is_some());
+        let udp_len = build_wol_udp_frame(
+            PEER_MAC,
+            LOCAL_MAC,
+            PEER_IP,
+            LOCAL_IP,
+            WOL_UDP_PORT,
+            LOCAL_MAC,
+            pw,
+            &mut frame,
+        )
+        .unwrap();
+        assert!(wol.handle_ethernet_frame(&frame[..udp_len]).is_some());
+        let bad_len = build_wol_l2_frame(PEER_MAC, LOCAL_MAC, bad_pw, &mut frame).unwrap();
+        assert!(wol.handle_ethernet_frame(&frame[..bad_len]).is_none());
+
+        let mut acd = AcdMonitor::new(LOCAL_MAC).with_policy(AcdDefensePolicy::DefendOnce);
+        acd.start_active(LOCAL_IP, 1_000).unwrap();
+        let mut arp_buf = [0u8; 64];
+        let mut acd_out = [0u8; 64];
+        let conflict_len = build_acd_announcement_frame(PEER_MAC, LOCAL_IP, &mut arp_buf).unwrap();
+        assert!(matches!(
+            acd.handle_ethernet_frame(&arp_buf[..conflict_len], 2_000, &mut acd_out),
+            Ok(AcdRxEvent::Defend(_))
+        ));
+        assert!(matches!(
+            acd.handle_ethernet_frame(&arp_buf[..conflict_len], 3_000, &mut acd_out),
+            Ok(AcdRxEvent::Retreat { .. })
+        ));
+
+        let mut acl = NetAclFilter::lan_only();
+        acl.allow_udp_port(DEFAULT_UDP_DIAG_PORT).unwrap();
+        // 1 allowed LAN diag frame.
+        let ok_len = build_req(
+            PEER_MAC,
+            LOCAL_MAC,
+            PEER_IP,
+            LOCAL_IP,
+            41_000,
+            DEFAULT_UDP_DIAG_PORT,
+            &UDP_DIAG_CMD_SECU,
+            &mut frame,
+        );
+        assert!(acl.is_allowed(&frame[..ok_len]));
+        // 1 denied IP (public source IP).
+        let ext_len = build_req(
+            PEER_MAC,
+            LOCAL_MAC,
+            Ipv4Addr::new(198, 51, 100, 7),
+            LOCAL_IP,
+            41_001,
+            DEFAULT_UDP_DIAG_PORT,
+            &UDP_DIAG_CMD_SECU,
+            &mut frame,
+        );
+        assert!(!acl.is_allowed(&frame[..ext_len]));
+        // 1 denied port (disallowed UDP port).
+        let port_len = build_req(
+            PEER_MAC, LOCAL_MAC, PEER_IP, LOCAL_IP, 41_002, 9_999, b"nope", &mut frame,
+        );
+        assert!(!acl.is_allowed(&frame[..port_len]));
+        // 1 denied malformed (truncated frame).
+        assert!(!acl.is_allowed(&[0u8; 10]));
+
+        let live = LanSecuSummarySnapshot::from_sources(Some(&wol), Some(&acd), Some(&acl), 9_876);
+        assert!(live.wol_enabled);
+        assert!(live.acd_enabled);
+        assert!(live.acl_enabled);
+        assert_eq!(live.acd_state, AcdStateCode::Conflicted);
+        assert_eq!(live.now_ms, 9_876);
+        assert_eq!(live.wol_wakes_matched, 2);
+        assert_eq!(live.wol_l2_wakes_matched, 1);
+        assert_eq!(live.wol_udp_wakes_matched, 1);
+        assert_eq!(live.wol_rejected_bad_password, 1);
+        assert_eq!(live.acd_conflicts_detected, 2);
+        assert_eq!(live.acd_defenses_sent, 1);
+        assert_eq!(live.acd_retreats, 1);
+        assert_eq!(live.acl_inspected, 4);
+        assert_eq!(live.acl_denied_ip, 1);
+        assert_eq!(live.acl_denied_port, 1);
+        assert_eq!(live.acl_denied_malformed, 1);
+        assert_eq!(live.acl_total_denied(), 3);
+        assert_eq!(live.acd_candidate_ip, Some(LOCAL_IP));
+        assert_eq!(
+            live.flags(),
+            LAN_SECU_SUMMARY_FLAG_WOL_ENABLED
+                | LAN_SECU_SUMMARY_FLAG_ACD_ENABLED
+                | LAN_SECU_SUMMARY_FLAG_ACL_ENABLED
+                | LAN_SECU_SUMMARY_FLAG_ACD_HAS_CANDIDATE_IP
+        );
+
+        assert_eq!(
+            encode_lan_secu_summary(&live, &mut wire),
+            Ok(LAN_SECU_SUMMARY_WIRE_LEN)
+        );
+        assert_eq!(&wire[0..4], &LAN_SECU_SUMMARY_MAGIC);
+        assert_eq!(wire[4], LAN_SECU_SUMMARY_VERSION);
+        assert_eq!(wire[5], live.flags());
+        assert_eq!(wire[6], AcdStateCode::Conflicted.to_u8());
+        assert_eq!(wire[7], 0);
+        assert_eq!(&wire[8..12], &9_876u32.to_le_bytes());
+        assert_eq!(&wire[12..16], &2u32.to_le_bytes());
+        assert_eq!(&wire[16..20], &1u32.to_le_bytes());
+        assert_eq!(&wire[20..24], &1u32.to_le_bytes());
+        assert_eq!(&wire[24..28], &1u32.to_le_bytes());
+        assert_eq!(&wire[28..32], &2u32.to_le_bytes());
+        assert_eq!(&wire[32..36], &1u32.to_le_bytes());
+        assert_eq!(&wire[36..40], &1u32.to_le_bytes());
+        assert_eq!(&wire[40..44], &4u32.to_le_bytes());
+        assert_eq!(&wire[44..48], &1u32.to_le_bytes());
+        assert_eq!(&wire[48..52], &1u32.to_le_bytes());
+        assert_eq!(&wire[52..56], &1u32.to_le_bytes());
+        assert_eq!(&wire[56..60], &LOCAL_IP.octets());
+        assert_eq!(decode_lan_secu_summary(&wire), Ok(live));
+    }
+
+    #[test]
+    fn lan_secu_summary_fail_closed_validation() {
+        let resign_crc = |buf: &mut [u8; LAN_SECU_SUMMARY_WIRE_LEN]| {
+            let c = crc32c(&buf[..60]);
+            buf[60..64].copy_from_slice(&c.to_le_bytes());
+        };
+
+        let valid = LanSecuSummarySnapshot {
+            wol_enabled: true,
+            acd_enabled: true,
+            acl_enabled: true,
+            acd_state: AcdStateCode::Active,
+            now_ms: 12_345,
+            wol_wakes_matched: 3,
+            wol_l2_wakes_matched: 2,
+            wol_udp_wakes_matched: 1,
+            wol_rejected_bad_password: 1,
+            acd_conflicts_detected: 2,
+            acd_defenses_sent: 1,
+            acd_retreats: 0,
+            acl_inspected: 20,
+            acl_denied_ip: 2,
+            acl_denied_port: 3,
+            acl_denied_malformed: 1,
+            acd_candidate_ip: Some(LOCAL_IP),
+        };
+
+        let mut wire = [0u8; LAN_SECU_SUMMARY_WIRE_LEN];
+        assert_eq!(
+            encode_lan_secu_summary(&valid, &mut wire),
+            Ok(LAN_SECU_SUMMARY_WIRE_LEN)
+        );
+        assert_eq!(decode_lan_secu_summary(&wire), Ok(valid));
+
+        // Encode buffer too small.
+        let mut small = [0u8; LAN_SECU_SUMMARY_WIRE_LEN - 1];
+        assert_eq!(
+            encode_lan_secu_summary(&valid, &mut small),
+            Err(Status::BUFFER_TOO_SMALL)
+        );
+
+        // Encode coherence rejections: unspecified candidate IP.
+        let mut bad = valid;
+        bad.acd_candidate_ip = Some(Ipv4Addr::UNSPECIFIED);
+        assert_eq!(
+            encode_lan_secu_summary(&bad, &mut wire),
+            Err(Status::INVALID_ARGUMENT)
+        );
+
+        // Encode coherence rejections: acd_enabled with Disabled state.
+        let mut bad = valid;
+        bad.acd_state = AcdStateCode::Disabled;
+        assert_eq!(
+            encode_lan_secu_summary(&bad, &mut wire),
+            Err(Status::INVALID_ARGUMENT)
+        );
+
+        // Encode coherence rejections: disabled subsystem with non-zero state/counters/IP.
+        let disabled_mutators: [fn(&mut LanSecuSummarySnapshot); 13] = [
+            |s| s.wol_wakes_matched = 1,
+            |s| s.wol_l2_wakes_matched = 1,
+            |s| s.wol_udp_wakes_matched = 1,
+            |s| s.wol_rejected_bad_password = 1,
+            |s| s.acd_state = AcdStateCode::Idle,
+            |s| s.acd_candidate_ip = Some(LOCAL_IP),
+            |s| s.acd_conflicts_detected = 1,
+            |s| s.acd_defenses_sent = 1,
+            |s| s.acd_retreats = 1,
+            |s| s.acl_inspected = 1,
+            |s| s.acl_denied_ip = 1,
+            |s| s.acl_denied_port = 1,
+            |s| s.acl_denied_malformed = 1,
+        ];
+        for mutate in disabled_mutators {
+            let mut m = LanSecuSummarySnapshot::zero();
+            mutate(&mut m);
+            assert_eq!(
+                encode_lan_secu_summary(&m, &mut wire),
+                Err(Status::INVALID_ARGUMENT)
+            );
+        }
+
+        // Re-encode valid payload for decode mutation checks.
+        encode_lan_secu_summary(&valid, &mut wire).unwrap();
+
+        // Decode length checks.
+        assert_eq!(
+            decode_lan_secu_summary(&wire[..LAN_SECU_SUMMARY_WIRE_LEN - 1]),
+            Err(Status::BUFFER_TOO_SMALL)
+        );
+        let mut oversized = [0u8; LAN_SECU_SUMMARY_WIRE_LEN + 1];
+        oversized[..LAN_SECU_SUMMARY_WIRE_LEN].copy_from_slice(&wire);
+        assert_eq!(
+            decode_lan_secu_summary(&oversized),
+            Err(Status::INVALID_ARGUMENT)
+        );
+
+        // Bad magic.
+        let mut bad_wire = wire;
+        bad_wire[0] = b'X';
+        resign_crc(&mut bad_wire);
+        assert_eq!(
+            decode_lan_secu_summary(&bad_wire),
+            Err(Status::INVALID_ARGUMENT)
+        );
+
+        // Bad version.
+        let mut bad_wire = wire;
+        bad_wire[4] = 2;
+        resign_crc(&mut bad_wire);
+        assert_eq!(
+            decode_lan_secu_summary(&bad_wire),
+            Err(Status::INVALID_ARGUMENT)
+        );
+
+        // Unknown flag bits (bits 4..=7).
+        for bit in 4..8 {
+            let mut bad_wire = wire;
+            bad_wire[5] |= 1 << bit;
+            resign_crc(&mut bad_wire);
+            assert_eq!(
+                decode_lan_secu_summary(&bad_wire),
+                Err(Status::INVALID_ARGUMENT)
+            );
+        }
+
+        // Invalid acd_state (> 5).
+        for bad_state in [6u8, 7, 255] {
+            let mut bad_wire = wire;
+            bad_wire[6] = bad_state;
+            resign_crc(&mut bad_wire);
+            assert_eq!(
+                decode_lan_secu_summary(&bad_wire),
+                Err(Status::INVALID_ARGUMENT)
+            );
+        }
+
+        // Non-zero reserved byte [7].
+        let mut bad_wire = wire;
+        bad_wire[7] = 1;
+        resign_crc(&mut bad_wire);
+        assert_eq!(
+            decode_lan_secu_summary(&bad_wire),
+            Err(Status::INVALID_ARGUMENT)
+        );
+
+        // HAS_CANDIDATE_IP set with [0; 4] candidate IP.
+        let mut bad_wire = wire;
+        bad_wire[56..60].fill(0);
+        resign_crc(&mut bad_wire);
+        assert_eq!(
+            decode_lan_secu_summary(&bad_wire),
+            Err(Status::INVALID_ARGUMENT)
+        );
+
+        // HAS_CANDIDATE_IP clear with non-zero [56..60].
+        let mut bad_wire = wire;
+        bad_wire[5] &= !LAN_SECU_SUMMARY_FLAG_ACD_HAS_CANDIDATE_IP;
+        resign_crc(&mut bad_wire);
+        assert_eq!(
+            decode_lan_secu_summary(&bad_wire),
+            Err(Status::INVALID_ARGUMENT)
+        );
+
+        // Disabled subsystem with non-zero counters/state on wire with valid CRC.
+        let mut bad_wire = wire;
+        bad_wire[5] &= !LAN_SECU_SUMMARY_FLAG_WOL_ENABLED;
+        resign_crc(&mut bad_wire);
+        assert_eq!(
+            decode_lan_secu_summary(&bad_wire),
+            Err(Status::INVALID_ARGUMENT)
+        );
+
+        let mut bad_wire = wire;
+        bad_wire[5] &= !LAN_SECU_SUMMARY_FLAG_ACL_ENABLED;
+        resign_crc(&mut bad_wire);
+        assert_eq!(
+            decode_lan_secu_summary(&bad_wire),
+            Err(Status::INVALID_ARGUMENT)
+        );
+
+        let mut bad_wire = wire;
+        bad_wire[5] &=
+            !(LAN_SECU_SUMMARY_FLAG_ACD_ENABLED | LAN_SECU_SUMMARY_FLAG_ACD_HAS_CANDIDATE_IP);
+        bad_wire[6] = AcdStateCode::Disabled.to_u8();
+        bad_wire[56..60].fill(0);
+        resign_crc(&mut bad_wire);
+        // acd_conflicts_detected and acd_defenses_sent are still non-zero -> rejected.
+        assert_eq!(
+            decode_lan_secu_summary(&bad_wire),
+            Err(Status::INVALID_ARGUMENT)
+        );
+
+        // CRC-32C mismatch.
+        let mut bad_wire = wire;
+        bad_wire[63] ^= 0x01;
+        assert_eq!(
+            decode_lan_secu_summary(&bad_wire),
+            Err(Status::INVALID_ARGUMENT)
+        );
+    }
+
+    #[test]
+    fn udp_diag_secu_unicast_broadcast_fallback_and_all_commands() {
+        let mut resp = UdpDiagResponder::with_default_port();
+        let mut snap = sample_health();
+        snap.active_subsystems |= LAN_SUBSYSTEM_WOL | LAN_SUBSYSTEM_ACD | LAN_SUBSYSTEM_ACL;
+        snap.wol_wakes_matched = 4;
+        snap.acd_state = Some(AcdState::Conflicted { peer_mac: PEER_MAC });
+        snap.acd_conflicts = 3;
+        snap.acd_retreats = 1;
+        snap.acl_denied = 7;
+
+        let explicit_secu = LanSecuSummarySnapshot {
+            wol_enabled: true,
+            acd_enabled: true,
+            acl_enabled: true,
+            acd_state: AcdStateCode::Active,
+            now_ms: 44_444,
+            wol_wakes_matched: 5,
+            wol_l2_wakes_matched: 3,
+            wol_udp_wakes_matched: 2,
+            wol_rejected_bad_password: 1,
+            acd_conflicts_detected: 2,
+            acd_defenses_sent: 2,
+            acd_retreats: 0,
+            acl_inspected: 50,
+            acl_denied_ip: 4,
+            acl_denied_port: 2,
+            acl_denied_malformed: 1,
+            acd_candidate_ip: Some(LOCAL_IP),
+        };
+
+        let mut req = [0u8; 128];
+        let mut out = [0u8; 256];
+
+        // 1. Unicast SECU with explicit UdpDiagContext -> SecuReply(106).
+        let unicast_len = build_req(
+            PEER_MAC,
+            LOCAL_MAC,
+            PEER_IP,
+            LOCAL_IP,
+            48_401,
+            DEFAULT_UDP_DIAG_PORT,
+            &UDP_DIAG_CMD_SECU,
+            &mut req,
+        );
+        assert!(resp.is_candidate_frame(&req[..unicast_len]));
+        let ctx_explicit = UdpDiagContext::new(&snap).with_secu(&explicit_secu);
+        let ev = resp
+            .handle_ethernet_frame_with_diag_context(
+                &req[..unicast_len],
+                LOCAL_MAC,
+                LOCAL_IP,
+                44_444,
+                &ctx_explicit,
+                &mut out,
+            )
+            .unwrap();
+        assert_eq!(ev, UdpDiagRxEvent::SecuReply(UDP_DIAG_SECU_REPLY_FRAME_LEN));
+        let parsed = parse_eth_ipv4_udp(&out[..UDP_DIAG_SECU_REPLY_FRAME_LEN]).unwrap();
+        assert_eq!(parsed.eth.src_mac, LOCAL_MAC);
+        assert_eq!(parsed.eth.dst_mac, PEER_MAC);
+        assert_eq!(parsed.ipv4.src_ip, LOCAL_IP);
+        assert_eq!(parsed.ipv4.dst_ip, PEER_IP);
+        assert_eq!(parsed.ipv4.identification, 0);
+        assert_eq!(parsed.udp.src_port, DEFAULT_UDP_DIAG_PORT);
+        assert_eq!(parsed.udp.dst_port, 48_401);
+        assert_eq!(parsed.payload.len(), LAN_SECU_SUMMARY_WIRE_LEN);
+        assert_eq!(&parsed.payload[..4], &LAN_SECU_SUMMARY_MAGIC);
+        assert_eq!(
+            decode_lan_secu_summary(parsed.payload).unwrap(),
+            explicit_secu
+        );
+
+        // 2. Broadcast SECU with secu = None -> coherent fallback from health.
+        let bcast_len = build_req(
+            PEER_MAC,
+            MacAddr::BROADCAST,
+            PEER_IP,
+            Ipv4Addr::BROADCAST,
+            48_402,
+            DEFAULT_UDP_DIAG_PORT,
+            &UDP_DIAG_CMD_SECU,
+            &mut req,
+        );
+        let ctx_fallback = UdpDiagContext::new(&snap);
+        let ev = resp
+            .handle_ethernet_frame_with_diag_context(
+                &req[..bcast_len],
+                LOCAL_MAC,
+                LOCAL_IP,
+                55_555,
+                &ctx_fallback,
+                &mut out,
+            )
+            .unwrap();
+        assert_eq!(ev, UdpDiagRxEvent::SecuReply(UDP_DIAG_SECU_REPLY_FRAME_LEN));
+        let parsed_fb = parse_eth_ipv4_udp(&out[..UDP_DIAG_SECU_REPLY_FRAME_LEN]).unwrap();
+        assert_eq!(parsed_fb.eth.dst_mac, PEER_MAC);
+        assert_eq!(parsed_fb.ipv4.dst_ip, PEER_IP);
+        assert_eq!(parsed_fb.ipv4.identification, 1);
+        let decoded_fb = decode_lan_secu_summary(parsed_fb.payload).unwrap();
+        assert!(decoded_fb.wol_enabled);
+        assert!(decoded_fb.acd_enabled);
+        assert!(decoded_fb.acl_enabled);
+        assert_eq!(decoded_fb.acd_state, AcdStateCode::Conflicted);
+        assert_eq!(decoded_fb.now_ms, 55_555);
+        assert_eq!(decoded_fb.wol_wakes_matched, 4);
+        assert_eq!(decoded_fb.acd_conflicts_detected, 3);
+        assert_eq!(decoded_fb.acd_retreats, 1);
+        assert_eq!(decoded_fb.acl_denied_ip, 7);
+        assert_eq!(decoded_fb.acd_candidate_ip, None);
+
+        // 3. Fallback when ACD bit is set but health.acd_state is None -> AcdStateCode::Idle.
+        let mut idle_acd_snap = snap;
+        idle_acd_snap.acd_state = None;
+        let ctx_idle_fb = UdpDiagContext::new(&idle_acd_snap);
+        let ev_idle = resp
+            .handle_ethernet_frame_with_diag_context(
+                &req[..unicast_len],
+                LOCAL_MAC,
+                LOCAL_IP,
+                56_000,
+                &ctx_idle_fb,
+                &mut out,
+            )
+            .unwrap();
+        assert_eq!(
+            ev_idle,
+            UdpDiagRxEvent::SecuReply(UDP_DIAG_SECU_REPLY_FRAME_LEN)
+        );
+        let decoded_idle = decode_lan_secu_summary(
+            parse_eth_ipv4_udp(&out[..UDP_DIAG_SECU_REPLY_FRAME_LEN])
+                .unwrap()
+                .payload,
+        )
+        .unwrap();
+        assert!(decoded_idle.acd_enabled);
+        assert_eq!(decoded_idle.acd_state, AcdStateCode::Idle);
+
+        // 4. Fallback via backwards-compatible handle_ethernet_frame when WoL/ACD/ACL are off.
+        let mut off_snap = snap;
+        off_snap.active_subsystems &= !(LAN_SUBSYSTEM_WOL | LAN_SUBSYSTEM_ACD | LAN_SUBSYSTEM_ACL);
+        let ev_compat = resp
+            .handle_ethernet_frame(
+                &req[..unicast_len],
+                LOCAL_MAC,
+                LOCAL_IP,
+                &off_snap,
+                &mut out,
+            )
+            .unwrap();
+        assert_eq!(
+            ev_compat,
+            UdpDiagRxEvent::SecuReply(UDP_DIAG_SECU_REPLY_FRAME_LEN)
+        );
+        let decoded_off = decode_lan_secu_summary(
+            parse_eth_ipv4_udp(&out[..UDP_DIAG_SECU_REPLY_FRAME_LEN])
+                .unwrap()
+                .payload,
+        )
+        .unwrap();
+        assert!(!decoded_off.wol_enabled);
+        assert!(!decoded_off.acd_enabled);
+        assert!(!decoded_off.acl_enabled);
+        assert_eq!(decoded_off.acd_state, AcdStateCode::Disabled);
+        assert_eq!(decoded_off.wol_wakes_matched, 0);
+        assert_eq!(decoded_off.acd_conflicts_detected, 0);
+        assert_eq!(decoded_off.acd_retreats, 0);
+        assert_eq!(decoded_off.acl_denied_ip, 0);
+        assert_eq!(decoded_off.now_ms, off_snap.captured_ms as u32);
+
+        // 5. BUFFER_TOO_SMALL increments buffer_too_small without advancing secu_replies_sent.
+        let mut small = [0u8; UDP_DIAG_SECU_REPLY_FRAME_LEN - 1];
+        assert_eq!(
+            resp.handle_ethernet_frame_with_diag_context(
+                &req[..unicast_len],
+                LOCAL_MAC,
+                LOCAL_IP,
+                60_000,
+                &ctx_explicit,
+                &mut small,
+            ),
+            Err(Status::BUFFER_TOO_SMALL)
+        );
+        assert_eq!(resp.stats().secu_replies_sent, 4);
+        assert_eq!(resp.stats().buffer_too_small, 1);
+
+        // 6. All 10 commands through UdpDiagContext builders verify stats and ip_id.
+        let fleet = LanHealthFleetSummary::zero();
+        let counters = LanStackCountersSnapshot::zero();
+        let lldp = LanLldpSummarySnapshot::zero();
+        let time_sync = LanTimeSyncSummarySnapshot::zero();
+        let mdns = LanMdnsSummarySnapshot::zero();
+        let arp = LanArpSummarySnapshot::zero();
+        let igmp = LanIgmpSummarySnapshot::zero();
+        let ctx_all = UdpDiagContext::new(&snap)
+            .with_fleet(&fleet)
+            .with_counters(&counters)
+            .with_lldp(&lldp)
+            .with_time_sync(&time_sync)
+            .with_mdns(&mdns)
+            .with_arp(&arp)
+            .with_igmp(&igmp)
+            .with_secu(&explicit_secu);
+        for (port_off, cmd, expected_ev) in [
+            (
+                50u16,
+                UDP_DIAG_CMD_PING,
+                UdpDiagRxEvent::PingReply(UDP_DIAG_PING_REPLY_FRAME_LEN),
+            ),
+            (
+                51u16,
+                UDP_DIAG_CMD_HEALTH,
+                UdpDiagRxEvent::HealthReply(UDP_DIAG_HEALTH_REPLY_FRAME_LEN),
+            ),
+            (
+                52u16,
+                UDP_DIAG_CMD_PEER,
+                UdpDiagRxEvent::PeerReply(UDP_DIAG_PEER_REPLY_FRAME_LEN),
+            ),
+            (
+                53u16,
+                UDP_DIAG_CMD_STAT,
+                UdpDiagRxEvent::StatReply(UDP_DIAG_STAT_REPLY_FRAME_LEN),
+            ),
+            (
+                54u16,
+                UDP_DIAG_CMD_LLDP,
+                UdpDiagRxEvent::LldpReply(UDP_DIAG_LLDP_REPLY_FRAME_LEN),
+            ),
+            (
+                55u16,
+                UDP_DIAG_CMD_TIME,
+                UdpDiagRxEvent::TimeReply(UDP_DIAG_TIME_REPLY_FRAME_LEN),
+            ),
+            (
+                56u16,
+                UDP_DIAG_CMD_MDNS,
+                UdpDiagRxEvent::MdnsReply(UDP_DIAG_MDNS_REPLY_FRAME_LEN),
+            ),
+            (
+                57u16,
+                UDP_DIAG_CMD_ARPS,
+                UdpDiagRxEvent::ArpsReply(UDP_DIAG_ARPS_REPLY_FRAME_LEN),
+            ),
+            (
+                58u16,
+                UDP_DIAG_CMD_IGMP,
+                UdpDiagRxEvent::IgmpReply(UDP_DIAG_IGMP_REPLY_FRAME_LEN),
+            ),
+            (
+                59u16,
+                UDP_DIAG_CMD_SECU,
+                UdpDiagRxEvent::SecuReply(UDP_DIAG_SECU_REPLY_FRAME_LEN),
+            ),
+        ] {
+            let len = build_req(
+                PEER_MAC,
+                LOCAL_MAC,
+                PEER_IP,
+                LOCAL_IP,
+                48_400 + port_off,
+                DEFAULT_UDP_DIAG_PORT,
+                &cmd,
+                &mut req,
+            );
+            assert_eq!(
+                resp.handle_ethernet_frame_with_diag_context(
+                    &req[..len],
+                    LOCAL_MAC,
+                    LOCAL_IP,
+                    61_000,
+                    &ctx_all,
+                    &mut out,
+                ),
+                Ok(expected_ev)
+            );
+        }
+        let parsed_last = parse_eth_ipv4_udp(&out[..UDP_DIAG_SECU_REPLY_FRAME_LEN]).unwrap();
+        assert_eq!(parsed_last.ipv4.identification, 13);
+        assert_eq!(resp.stats().ping_replies_sent, 1);
+        assert_eq!(resp.stats().health_replies_sent, 1);
+        assert_eq!(resp.stats().peer_replies_sent, 1);
+        assert_eq!(resp.stats().stat_replies_sent, 1);
+        assert_eq!(resp.stats().lldp_replies_sent, 1);
+        assert_eq!(resp.stats().time_replies_sent, 1);
+        assert_eq!(resp.stats().mdns_replies_sent, 1);
+        assert_eq!(resp.stats().arps_replies_sent, 1);
+        assert_eq!(resp.stats().igmp_replies_sent, 1);
+        assert_eq!(resp.stats().secu_replies_sent, 5);
+        assert_eq!(resp.stats().total_replies_sent(), 14);
     }
 }

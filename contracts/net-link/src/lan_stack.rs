@@ -41,8 +41,8 @@ use crate::sntp_client::SntpClockSample;
 use crate::udp_beacon::{BeaconRxStats, BeaconTxStats, UdpBroadcastBeacon, UdpBroadcastBeaconRx};
 use crate::udp_diag::{
     LanArpSummarySnapshot, LanIgmpSummarySnapshot, LanLldpSummarySnapshot, LanMdnsSummarySnapshot,
-    LanStackCountersSnapshot, LanTimeSyncSummarySnapshot, UdpDiagContext, UdpDiagResponder,
-    UdpDiagRxEvent, UdpDiagStats,
+    LanSecuSummarySnapshot, LanStackCountersSnapshot, LanTimeSyncSummarySnapshot, UdpDiagContext,
+    UdpDiagResponder, UdpDiagRxEvent, UdpDiagStats,
 };
 use crate::wol::{ETHERTYPE_WOL, WolDetector, WolStats, WolTransport};
 use crate::{Ipv4Addr, LinkTransport, MacAddr, NetLinkSnapshot};
@@ -742,6 +742,7 @@ impl<'a, const MAX_PEERS: usize, const MAX_ARP: usize> LanServiceStack<'a, MAX_P
             let mdns_sum = self.mdns_summary_snapshot(now_ms);
             let arp_sum = self.arp_summary_snapshot(now_ms);
             let igmp_sum = self.igmp_summary_snapshot(now_ms);
+            let secu_sum = self.secu_summary_snapshot(now_ms);
             let local_mac = self.auto_ip.mac();
             let mut ctx = UdpDiagContext::new(&health)
                 .with_counters(&counters)
@@ -749,7 +750,8 @@ impl<'a, const MAX_PEERS: usize, const MAX_ARP: usize> LanServiceStack<'a, MAX_P
                 .with_time_sync(&time_sync)
                 .with_mdns(&mdns_sum)
                 .with_arp(&arp_sum)
-                .with_igmp(&igmp_sum);
+                .with_igmp(&igmp_sum)
+                .with_secu(&secu_sum);
             if let Some(f) = fleet.as_ref() {
                 ctx = ctx.with_fleet(f);
             }
@@ -771,7 +773,8 @@ impl<'a, const MAX_PEERS: usize, const MAX_ARP: usize> LanServiceStack<'a, MAX_P
                         | UdpDiagRxEvent::TimeReply(len)
                         | UdpDiagRxEvent::MdnsReply(len)
                         | UdpDiagRxEvent::ArpsReply(len)
-                        | UdpDiagRxEvent::IgmpReply(len),
+                        | UdpDiagRxEvent::IgmpReply(len)
+                        | UdpDiagRxEvent::SecuReply(len),
                     ) => {
                         return LanStackAction::SendFrame(len);
                     }
@@ -1325,6 +1328,17 @@ impl<'a, const MAX_PEERS: usize, const MAX_ARP: usize> LanServiceStack<'a, MAX_P
                 ..LanIgmpSummarySnapshot::zero()
             },
         }
+    }
+
+    /// Captures a deterministic [`LanSecuSummarySnapshot`] from the installed Wake-on-LAN
+    /// detector, RFC 5227 ACD monitor, and fail-closed ACL filter at `now_ms`.
+    pub fn secu_summary_snapshot(&self, now_ms: u64) -> LanSecuSummarySnapshot {
+        LanSecuSummarySnapshot::from_sources(
+            self.wol.as_ref(),
+            self.acd.as_ref(),
+            self.acl.as_ref(),
+            now_ms as u32,
+        )
     }
 
     /// Captures [`Self::health_snapshot`] at `now_ms`, encodes the 64-byte `"NLH1"` health beacon
@@ -6619,5 +6633,189 @@ mod tests {
         assert!(!after_clear.client_enabled);
         assert_eq!(after_clear.active_groups, 0);
         assert_eq!(after_clear.listed_groups, 0);
+    }
+
+    #[test]
+    fn lan_service_stack_udp_diag_secu_and_acl_gate() {
+        use crate::acd::{ACD_FRAME_LEN, AcdDefensePolicy, build_acd_announcement_frame};
+        use crate::frame::{UdpFrameParams, build_eth_ipv4_udp};
+        use crate::udp_diag::{
+            AcdStateCode, DEFAULT_UDP_DIAG_PORT, LAN_SECU_SUMMARY_MAGIC, LAN_SECU_SUMMARY_WIRE_LEN,
+            UDP_DIAG_CMD_SECU, UDP_DIAG_SECU_REPLY_FRAME_LEN, decode_lan_secu_summary,
+        };
+        use crate::wol::{WOL_UDP_PORT, WolPassword, build_wol_l2_frame, build_wol_udp_frame};
+
+        let svc = MdnsServiceConfig::new("node-diag-secu", "_http._tcp", 80, Ipv4Addr::UNSPECIFIED)
+            .with_ttl(60);
+        let mut stack: LanServiceStack<'_, 4, 8> =
+            LanServiceStack::new(DEV_MAC, svc).with_udp_diag(UdpDiagResponder::with_default_port());
+
+        let server_cfg = server_offer_cfg(3_600);
+        let mut tx_buf = [0u8; 512];
+        let mut rx_buf = [0u8; 512];
+
+        let disc_len = stack.on_link_change(true, 1_000, &mut tx_buf).unwrap();
+        complete_dhcp_handshake(&mut stack, &server_cfg, 1_020, &tx_buf[..disc_len]);
+
+        // 1. Query SECU before WoL, ACD, or ACL are installed -> all disabled.
+        let secu_req_params = UdpFrameParams::new(
+            PEER_MAC,
+            DEV_MAC,
+            PEER_IP,
+            OFFERED_IP,
+            49_901,
+            DEFAULT_UDP_DIAG_PORT,
+        );
+        let req_len =
+            build_eth_ipv4_udp(&secu_req_params, &UDP_DIAG_CMD_SECU, &mut rx_buf).unwrap();
+        assert_eq!(
+            stack.handle_ethernet_frame(&rx_buf[..req_len], 1_100, 0, &mut tx_buf),
+            LanStackAction::SendFrame(UDP_DIAG_SECU_REPLY_FRAME_LEN)
+        );
+        let parsed = parse_eth_ipv4_udp(&tx_buf[..UDP_DIAG_SECU_REPLY_FRAME_LEN]).unwrap();
+        assert_eq!(parsed.payload.len(), LAN_SECU_SUMMARY_WIRE_LEN);
+        assert_eq!(&parsed.payload[..4], &LAN_SECU_SUMMARY_MAGIC);
+        let decoded_off = decode_lan_secu_summary(parsed.payload).unwrap();
+        assert_eq!(decoded_off, stack.secu_summary_snapshot(1_100));
+        assert!(!decoded_off.wol_enabled);
+        assert!(!decoded_off.acd_enabled);
+        assert!(!decoded_off.acl_enabled);
+        assert_eq!(decoded_off.acd_state, AcdStateCode::Disabled);
+        assert_eq!(decoded_off.acd_candidate_ip, None);
+
+        // 2. Install WoL (with SecureOn), ACD (DefendOnce), and fail-closed ACL.
+        let pw = WolPassword::Len4([0xDE, 0xAD, 0xBE, 0xEF]);
+        let bad_pw = WolPassword::Len4([0x00, 0x11, 0x22, 0x33]);
+        stack.set_wol(Some(WolDetector::new(DEV_MAC).with_password(pw)));
+        stack.set_acd(Some(
+            AcdMonitor::new(DEV_MAC).with_policy(AcdDefensePolicy::DefendOnce),
+        ));
+        let mut acl = NetAclFilter::lan_only();
+        acl.allow_udp_port(DEFAULT_UDP_DIAG_PORT).unwrap();
+        acl.allow_udp_port(WOL_UDP_PORT).unwrap();
+        stack.set_acl(Some(acl));
+
+        // Trigger live L2 WoL wake, UDP WoL wake, and bad-password rejection.
+        let l2_wol_len = build_wol_l2_frame(PEER_MAC, DEV_MAC, pw, &mut rx_buf).unwrap();
+        assert_eq!(
+            stack.handle_ethernet_frame(&rx_buf[..l2_wol_len], 1_200, 0, &mut tx_buf),
+            LanStackAction::WakeOnLan {
+                src_mac: PEER_MAC,
+                src_ip: None,
+                transport: WolTransport::EtherType,
+            }
+        );
+        let udp_wol_len = build_wol_udp_frame(
+            PEER_MAC,
+            DEV_MAC,
+            PEER_IP,
+            OFFERED_IP,
+            WOL_UDP_PORT,
+            DEV_MAC,
+            pw,
+            &mut rx_buf,
+        )
+        .unwrap();
+        assert_eq!(
+            stack.handle_ethernet_frame(&rx_buf[..udp_wol_len], 1_210, 0, &mut tx_buf),
+            LanStackAction::WakeOnLan {
+                src_mac: PEER_MAC,
+                src_ip: Some(PEER_IP),
+                transport: WolTransport::Udp {
+                    dst_port: WOL_UDP_PORT,
+                },
+            }
+        );
+        let bad_wol_len = build_wol_l2_frame(PEER_MAC, DEV_MAC, bad_pw, &mut rx_buf).unwrap();
+        assert_eq!(
+            stack.handle_ethernet_frame(&rx_buf[..bad_wol_len], 1_220, 0, &mut tx_buf),
+            LanStackAction::None
+        );
+
+        // Trigger ACD conflict defense then retreat into Conflicted state.
+        let conflict_len = build_acd_announcement_frame(PEER_MAC, OFFERED_IP, &mut rx_buf).unwrap();
+        assert_eq!(
+            stack.handle_ethernet_frame(&rx_buf[..conflict_len], 1_300, 0, &mut tx_buf),
+            LanStackAction::SendFrame(ACD_FRAME_LEN)
+        );
+        assert_eq!(
+            stack.handle_ethernet_frame(&rx_buf[..conflict_len], 1_400, 0, &mut tx_buf),
+            LanStackAction::AddressConflict {
+                conflict_ip: OFFERED_IP,
+                peer_mac: PEER_MAC,
+            }
+        );
+
+        // Trigger all three ACL denial categories: external SECU probe (IP), blocked port,
+        // and truncated frame (malformed).
+        let ext_params = UdpFrameParams::new(
+            PEER_MAC,
+            DEV_MAC,
+            Ipv4Addr::new(198, 51, 100, 42),
+            OFFERED_IP,
+            49_902,
+            DEFAULT_UDP_DIAG_PORT,
+        );
+        let ext_len = build_eth_ipv4_udp(&ext_params, &UDP_DIAG_CMD_SECU, &mut rx_buf).unwrap();
+        assert_eq!(
+            stack.handle_ethernet_frame(&rx_buf[..ext_len], 1_500, 0, &mut tx_buf),
+            LanStackAction::None
+        );
+        assert_eq!(stack.udp_diag_stats().secu_replies_sent, 1);
+
+        let blocked_port_params =
+            UdpFrameParams::new(PEER_MAC, DEV_MAC, PEER_IP, OFFERED_IP, 49_903, 9_999);
+        let blocked_len = build_eth_ipv4_udp(&blocked_port_params, b"drop", &mut rx_buf).unwrap();
+        assert_eq!(
+            stack.handle_ethernet_frame(&rx_buf[..blocked_len], 1_510, 0, &mut tx_buf),
+            LanStackAction::None
+        );
+        assert_eq!(
+            stack.handle_ethernet_frame(&[0u8; 8], 1_520, 0, &mut tx_buf),
+            LanStackAction::None
+        );
+
+        // 3. Query SECU from LAN -> ACL allows, reply carries live WoL/ACD/ACL state.
+        let req_len =
+            build_eth_ipv4_udp(&secu_req_params, &UDP_DIAG_CMD_SECU, &mut rx_buf).unwrap();
+        assert_eq!(
+            stack.handle_ethernet_frame(&rx_buf[..req_len], 1_600, 0, &mut tx_buf),
+            LanStackAction::SendFrame(UDP_DIAG_SECU_REPLY_FRAME_LEN)
+        );
+        let parsed_live = parse_eth_ipv4_udp(&tx_buf[..UDP_DIAG_SECU_REPLY_FRAME_LEN]).unwrap();
+        let decoded_live = decode_lan_secu_summary(parsed_live.payload).unwrap();
+        assert_eq!(decoded_live, stack.secu_summary_snapshot(1_600));
+        assert!(decoded_live.wol_enabled);
+        assert!(decoded_live.acd_enabled);
+        assert!(decoded_live.acl_enabled);
+        assert_eq!(decoded_live.acd_state, AcdStateCode::Conflicted);
+        assert_eq!(decoded_live.now_ms, 1_600);
+        assert_eq!(decoded_live.wol_wakes_matched, 2);
+        assert_eq!(decoded_live.wol_l2_wakes_matched, 1);
+        assert_eq!(decoded_live.wol_udp_wakes_matched, 1);
+        assert_eq!(decoded_live.wol_rejected_bad_password, 1);
+        assert_eq!(decoded_live.acd_conflicts_detected, 2);
+        assert_eq!(decoded_live.acd_defenses_sent, 1);
+        assert_eq!(decoded_live.acd_retreats, 1);
+        assert_eq!(decoded_live.acl_inspected, 9);
+        assert_eq!(decoded_live.acl_denied_ip, 1);
+        assert_eq!(decoded_live.acl_denied_port, 1);
+        assert_eq!(decoded_live.acl_denied_malformed, 1);
+        assert_eq!(decoded_live.acl_total_denied(), 3);
+        assert_eq!(decoded_live.acd_candidate_ip, Some(OFFERED_IP));
+        assert_eq!(stack.udp_diag_stats().secu_replies_sent, 2);
+        assert_eq!(stack.udp_diag_stats().total_replies_sent(), 2);
+
+        // 4. Clearing WoL, ACD, and ACL transitions secu_summary_snapshot back to disabled.
+        stack.clear_wol();
+        stack.clear_acd();
+        stack.clear_acl();
+        let after_clear = stack.secu_summary_snapshot(1_700);
+        assert!(!after_clear.wol_enabled);
+        assert!(!after_clear.acd_enabled);
+        assert!(!after_clear.acl_enabled);
+        assert_eq!(after_clear.acd_state, AcdStateCode::Disabled);
+        assert_eq!(after_clear.acd_candidate_ip, None);
+        assert_eq!(after_clear.acl_total_denied(), 0);
     }
 }
