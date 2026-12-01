@@ -48,7 +48,7 @@ use lemnos_client::{
 use lemnos_contract_camera_receiver::{CameraReceiver, LinkConfig, MAX_STREAM_NAME, Packing};
 use lemnos_daemon_ready::Ready;
 use lemnos_linux_stream::LinuxStreams;
-use lemnos_linux_sys::test_csi2::{FE_ACK, FS, fire};
+use lemnos_linux_sys::test_csi2::{FE_ACK, FS, fire, peek};
 use lemnos_linux_sys::time::monotonic_ns;
 
 /// The receiver's name in the board file.
@@ -246,6 +246,21 @@ fn start_daemon(lemnosd: &Path, dir: &Path, board: &str) -> Result<(Daemon, Path
     let mut daemon = Daemon(step("start lemnosd", command.spawn())?);
     ready.wait(&mut daemon.0, READY_WAIT)?;
     Ok((daemon, socket))
+}
+
+/// Waits up to 2 s until the fake channel has a buffer armed (a nonzero ADDR0) and returns the
+/// address, or 0 when none was armed in time. On the board a channel with no address makes no frame
+/// start at all (testing/board-runs/D5.md, "Nothing armed, nothing seen"), so a start fired before
+/// the driver armed the consumer's buffer is not the case under test: it is waited out, never fired.
+fn wait_armed(node: &std::fs::File) -> Result<u32, String> {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let addr0 = step("peek the fake receiver", peek(node.as_fd()))?.addr0;
+        if addr0 != 0 || Instant::now() >= deadline {
+            return Ok(addr0);
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
 }
 
 /// The next frame start the stream tells, waiting up to two seconds for it.
@@ -582,18 +597,20 @@ fn run(lemnosd: &Path, receiver: &str, heap: &str, report: &mut Report) -> Resul
     )?;
     // The new consumer's buffers reach the block only once the driver has taken them: frames are
     // fired until one comes through, and the starts said for them are passed over.
-    let mut through = false;
+    let mut through = None;
     for _ in 0..50 {
         step("fire a frame", fire(node.as_fd(), FS | FE_ACK))?;
         if let Some(frame) = step(
             "read a frame",
             progress.next_frame(Duration::from_millis(100)),
         )? {
+            through = Some(frame.sequence());
             step("release a frame", progress.release(frame))?;
-            through = true;
             break;
         }
     }
+    let warm_up = through;
+    let through = through.is_some();
     report.check(
         through,
         "frames reach the new stream before its starts are watched",
@@ -601,6 +618,10 @@ fn run(lemnosd: &Path, receiver: &str, heap: &str, report: &mut Report) -> Resul
     while progress.next_start().is_some() {}
     let mut matched = 0;
     for n in 0..3 {
+        // The released buffer goes back to the block through the driver, and under load that can
+        // come after the next fire: wait until it is armed (FLAKE-COMPOSE-START0, ltrain 75).
+        let before = step("counters", camera.counters())?;
+        let addr0 = wait_armed(&node)?;
         step("fire a frame start", fire(node.as_fd(), FS))?;
         let start = wait_start(&mut progress)?;
         step("fire a frame end", fire(node.as_fd(), FE_ACK))?;
@@ -625,6 +646,21 @@ fn run(lemnosd: &Path, receiver: &str, heap: &str, report: &mut Report) -> Resul
                 frame.as_ref().map(|f| (f.buffer(), f.sequence(), f.timestamp_ns()))
             ),
         );
+        if !same {
+            let after = step("counters", camera.counters())?;
+            let _ = writeln!(
+                std::io::stdout(),
+                "diag: frame start {n}: warm-up frame sequence {warm_up:?}; ADDR0 {addr0:#x} when fired \
+                 (0: nothing armed within 2 s); counters before frames {} dropped {} errors {}, \
+                 after frames {} dropped {} errors {}",
+                before.frames,
+                before.dropped,
+                before.errors,
+                after.frames,
+                after.dropped,
+                after.errors
+            );
+        }
         matched += u32::from(same);
         if let Some(frame) = frame {
             step("release a frame", progress.release(frame))?;
