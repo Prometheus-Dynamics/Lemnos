@@ -206,16 +206,22 @@ A typed client was built with a contract `C`: its tag, its base hash and each of
 and added. Before it calls anything, the bind check compares them with the device's description, in
 this order:
 
-1. the device provides the contract's tag (else `ContractMissing`: the device does not provide it);
+1. the device provides the contract's tag (else `ContractMissing`: the device does not provide it,
+   and the open fails);
 2. the device's base hash for the contract equals the client's base hash (else
    `ContractMismatch`, which names the contract and both hashes: a base method is laid out
-   differently);
-3. for every method the client has, the device has a method with the same number and name and the
-   same method hash (else the refusal below); and the device has every added field the client's
-   method uses, by the field's hash (else the field refusal below).
+   differently, and the open fails);
+3. for each method the client has, the device has a method with the same number and name and the
+   same method hash, and every added field the client's method uses, by the field's hash. A method
+   that is not so is **refused at its call**, with the refusal below, and nothing is sent; the open
+   goes ahead, and every other method is called as usual. So a new client works with an older
+   daemon for everything both have, and fails only where it uses what the older daemon lacks.
 
-Extra methods and fields on the device are ignored, so a new driver serves an old client. The
-refusal texts, for contract `camera.sensor/1`, method 12 `identity`:
+Extra methods and fields on the device are ignored, so a new driver serves an old client. The open
+handle lists what it refused (`Handle::refused`, and `RemoteCaller::refused` behind a typed
+client's `caller`); a generated client's call of one of them answers its status (`NOT_SUPPORTED` or
+`VERSION_MISMATCH`), and a session's call the named error. The texts, for contract
+`camera.sensor/1`, method 12 `identity`:
 
 - ``contract camera.sensor/1: this client needs method 12 `identity`; the device's driver does not provide it``
   (`MethodMissing`, `NOT_SUPPORTED`);
@@ -226,7 +232,8 @@ refusal texts, for contract `camera.sensor/1`, method 12 `identity`:
 - ``contract camera.sensor/1: a base method is laid out differently (the device's base hash ..., this client's ...)``
   (`ContractMismatch`, `VERSION_MISMATCH`).
 
-Nothing is called on a contract the check refuses. The wire carries no per-contract additions level:
+Nothing is called on a contract the check refuses, nor sent for a method it refused. The wire
+carries no per-contract additions level:
 the per-method check above gives the same guarantee, and says which method is missing.
 
 ### Typed opens and the C API

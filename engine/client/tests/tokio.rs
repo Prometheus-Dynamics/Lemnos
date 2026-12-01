@@ -195,12 +195,23 @@ fn the_async_typed_open_runs_the_same_bind_check() {
     *host.control.provides.lock().unwrap() = Some(&[PLAIN]);
     block_on(async {
         let mut client = AsyncClient::connect(&host.path, "t").await.unwrap();
-        let error = client.open_typed::<dyn Needs>("").await.unwrap_err();
+        // The device lacks method 2: the open goes ahead, and a call of it is refused, with the
+        // reason, and not sent. Method 1 is served.
+        let needs = client.open_typed::<dyn Needs>("").await.unwrap();
+        let mut reply = [0; 4];
+        let error = client
+            .call(&needs, 2, &[9, 0, 0, 0], &mut reply)
+            .await
+            .unwrap_err();
         assert_eq!(
             error.to_string(),
             "contract example.counter/1: this client needs method 2 `twice`; the device's driver does not provide it"
         );
-        // Nothing was called on the refused device: the typed open that passes still works.
+        let n = client
+            .call(&needs, 1, &[9, 0, 0, 0], &mut reply)
+            .await
+            .unwrap();
+        assert_eq!(&reply[..n], [9, 0, 0, 0]);
         let handle = client.open_typed::<dyn Plain>("").await.unwrap();
         let mut reply = [0; 4];
         let n = client

@@ -196,9 +196,32 @@ pub struct Handle {
     device: u32,
     contract: u8,
     generation: u64,
+    /// The methods a typed open found the device without, or with another shape, each with the
+    /// error a call of it gets. Empty for an untyped open. Kept across a reconnect.
+    refused: Vec<(u16, Error)>,
 }
 
 impl Handle {
+    /// The methods of the contract this handle was opened for that the device does not have as
+    /// the client's contract has them: a method missing, of another shape, or without an added
+    /// field the client's method carries. A call of one is refused here with the error named, and
+    /// nothing is sent; every other method is called as usual (see [`bind`](crate::bind)).
+    pub fn refused(&self) -> &[(u16, Error)] {
+        &self.refused
+    }
+
+    /// The error a call of `method` gets without being sent, if the open found it unusable.
+    fn refusal(&self, method: u16) -> Result<(), Error> {
+        match self.refused.iter().find(|(id, _)| *id == method) {
+            Some((_, error)) => Err(error.clone()),
+            None => Ok(()),
+        }
+    }
+
+    pub(crate) fn set_refused(&mut self, refused: Vec<(u16, Error)>) {
+        self.refused = refused;
+    }
+
     pub const fn device(&self) -> u32 {
         self.device
     }
@@ -1422,6 +1445,7 @@ impl Session {
                 device,
                 contract,
                 generation,
+                refused: Vec::new(),
             })),
             _ => None,
         }))
@@ -1454,6 +1478,8 @@ impl Session {
         if handle.generation != self.generation {
             return Err(Error::Stale);
         }
+        // A method the open found unusable is refused here, with its reason, and not sent.
+        handle.refusal(method)?;
         let id = self.shared.id();
         self.queue(&Frame::CallToken {
             id,
@@ -1480,6 +1506,8 @@ impl Session {
         if handle.generation != self.generation {
             return Err(Error::Stale);
         }
+        // A method the open found unusable is refused here, with its reason, and not sent.
+        handle.refusal(method)?;
         let id = self.shared.id();
         self.queue(&Frame::Call {
             id,
@@ -1504,6 +1532,8 @@ impl Session {
         if handle.generation != self.generation {
             return Err(Error::Stale);
         }
+        // A method the open found unusable is refused here, with its reason, and not sent.
+        handle.refusal(method)?;
         // Only a service that said so knows the request. To any other it is an unknown kind,
         // which ends the connection.
         if self.shared.features & feature::JOBS == 0 {
@@ -1608,7 +1638,7 @@ impl Session {
         only_changes: bool,
     ) -> Result<u64, Error> {
         if handle.generation != self.generation {
-            *handle = self.open(&handle.name.clone(), &handle.tag.clone())?;
+            self.reopen(handle)?;
         }
         self.subscribe_pending_on(handle, method, period_us, only_changes)
     }
@@ -1742,13 +1772,23 @@ impl Session {
     }
 
     /// Opens contract `C` on the device called `name`, checked against `C` before the handle is
-    /// returned: the same bind check as [`Client::open`](crate::Client::open). Nothing is called on
-    /// a device the check refuses.
+    /// returned: the same bind check as [`Client::open`](crate::Client::open). A device the check
+    /// refuses (no such contract, other base methods) is not opened; a method the device lacks is
+    /// refused at its call ([`Handle::refused`]).
     pub fn open_typed<C: Contract + ?Sized>(&mut self, name: &str) -> Result<Handle, Error> {
-        let handle = self.open(name, C::TAG.as_str())?;
+        let mut handle = self.open(name, C::TAG.as_str())?;
         let description = self.describe(handle.device())?;
-        crate::bind::verify::<C>(&description)?;
+        handle.refused = crate::bind::verify::<C>(&description)?;
         Ok(handle)
+    }
+
+    /// Opens a handle from before a reconnect again, by name and tag. What its typed open refused
+    /// stays refused.
+    fn reopen(&mut self, handle: &mut Handle) -> Result<(), Error> {
+        let refused = core::mem::take(&mut handle.refused);
+        *handle = self.open(&handle.name.clone(), &handle.tag.clone())?;
+        handle.refused = refused;
+        Ok(())
     }
 
     /// What a device provides and how it presents itself.
@@ -1771,7 +1811,7 @@ impl Session {
             self.settle()?;
         }
         if handle.generation != self.generation {
-            *handle = self.open(&handle.name.clone(), &handle.tag.clone())?;
+            self.reopen(handle)?;
         }
         let (id, pick) = self.op_call(handle, method, args, reply)?;
         self.wait(id, pick)
@@ -1793,7 +1833,7 @@ impl Session {
             self.settle()?;
         }
         if handle.generation != self.generation {
-            *handle = self.open(&handle.name.clone(), &handle.tag.clone())?;
+            self.reopen(handle)?;
         }
         if self.shared.features & lemnos_wire::CALL_OUTCOME == 0 {
             let (id, pick) = self.op_call(handle, method, args, reply)?;
@@ -1841,7 +1881,7 @@ impl Session {
             self.settle()?;
         }
         if handle.generation != self.generation {
-            *handle = self.open(&handle.name.clone(), &handle.tag.clone())?;
+            self.reopen(handle)?;
         }
         let (id, local, pick) = self.op_subscribe(handle, method, period_us, only_changes)?;
         let result = self.wait(id, pick);
@@ -1882,7 +1922,7 @@ impl Session {
             self.settle()?;
         }
         if handle.generation != self.generation {
-            *handle = self.open(&handle.name.clone(), &handle.tag.clone())?;
+            self.reopen(handle)?;
         }
         let (id, pick) = self.op_start_job(handle, method, args)?;
         self.wait(id, pick)

@@ -876,8 +876,9 @@ not move the base hash, and a method whose argument struct gained a field keeps 
 A typed client binds a contract by one rule that gives the same guarantee as an additions level on
 the wire, with a precise message: the device's base hash must equal the client's base hash, and for
 every method the client has, base or added, the device must have a method with the same number, name
-and method hash, and must have every added field the client's method uses. Extra methods and fields
-on the device are ignored. The additions level (how many methods are added) is kept for diagnostics
+and method hash, and must have every added field the client's method uses. A method that fails that is refused at
+its call and the rest are served: the base hash is the only thing that refuses the open. Extra
+methods and fields on the device are ignored. The additions level (how many methods are added) is kept for diagnostics
 and the C API (`lemnos_contract_hash`), not compared at bind. [Client](client.md#the-typed-bind)
 gives the refusal texts.
 
