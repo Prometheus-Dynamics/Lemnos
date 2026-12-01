@@ -201,7 +201,7 @@ optional and keeps its default when left out:
 | `confirm_uptime_s` | `30` | 0 up | How long the daemon must have run in the trial before it may confirm |
 | `confirm_deadline_s` | `600` | at least `confirm_uptime_s` | The time, from the daemon's start, by which every condition must hold |
 | `reboot_at_deadline` | `true` | `true`, `false` | At the deadline with a condition unmet: record why, and restart into the default. Ignored with `auto_confirm = false` |
-| `trial_attempts` | `3` | 1 to 3 | Boots in a row that may fail to reach a running daemon before a trial falls back. A boot that reaches the daemon gives its attempt back |
+| `trial_attempts` | `3` | 1 to 3 | Trial boots that may end without a confirm before a trial falls back, whether they reached the daemon or not (a hang or a power cut uses one). A restart the trial asks for through the daemon gives its attempt back, at most this many times |
 | `health` | `[]` | a list of strings | Extra conditions for a trial to confirm. Each is `device:<id>` (that device's health is Ok), `file:<path>` (the file exists and was modified since this boot began) `socket:<path>` (the Unix socket accepts a connection, checked without waiting: a full backlog is busy, and busy for 2 s is not good) or `tcp:<address>:<port>` (the TCP port accepts a connection, checked the same way; see below). A checked path must be absolute |
 
 `health` is an array of strings in the device's `config` (`health = ["device:x", "file:/run/y"]`).

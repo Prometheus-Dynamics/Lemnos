@@ -19,6 +19,7 @@ use crate::boot::{BootRecord, hex};
 use crate::install::Install;
 use crate::json::Json;
 use crate::manifest::BLOCK;
+use crate::resolve::give_back_before_restart;
 use crate::store::{self, Layout, Meta, State};
 use crate::trial::{Log, Resolved, Source};
 use crate::{SystemReboot, SystemSlots, TrustedKey};
@@ -2575,41 +2576,141 @@ fn a_slot_state_that_cant_be_written_does_not_confirm() {
 }
 
 #[test]
-fn a_power_cut_on_each_of_three_boots_is_still_tried_and_the_fourth_confirms() {
+fn a_trial_that_reaches_the_daemon_and_resets_on_each_boot_falls_back_with_no_further_trial() {
+    // The pv1496 loop: each trial boot reaches the daemon, then the board resets (a hang and the
+    // watchdog, or a power cut) before the confirm. The daemon starting is not health: each such
+    // boot uses its attempt up, and the default starts once they are gone.
     let mut board = trial_board();
     board.baseline("a", "dev builtin\n");
     let view = View(vec![("dev", Origin::BuiltIn, true, GOOD)]);
-    for n in 1..=3 {
-        assert_eq!(board.next_boot(n), "b", "boot {n} is tried");
+    for n in 1..=3u8 {
+        assert_eq!(board.next_boot(u32::from(n)), "b", "boot {n} is tried");
         board.settle_at(0, &view);
-        board.settle_at(10, &view); // the power goes here, before the uptime
+        board.settle_at(10, &view); // the reset comes here, before the uptime
         assert_eq!(
             board.told.trial(),
-            ("b".to_string(), 3),
-            "attempt given back"
+            ("b".to_string(), 3 - n),
+            "the attempt stays taken"
         );
-        assert_eq!(board.state().trial, "b");
+        // A second start within the same boot counts nothing more and gives nothing back.
+        board.slots.resolve_at_start();
+        assert_eq!(board.told.trial().1, 3 - n);
     }
-    // Recorded: each boot is an attempt.
     let trial = board.slots.trial_json(&board.state());
-    assert!(trial.contains("\"attempts_left\":3"), "{trial}");
+    assert!(trial.contains("\"attempts_left\":0"), "{trial}");
     assert!(
         trial.contains("\"last\":\"daemon-reached-not-yet-confirmed\""),
         "{trial}"
     );
-    assert_eq!(board.next_boot(4), "b");
-    // A second start within the same boot gives nothing back twice.
-    board.slots.resolve_at_start();
+    // The default starts, and the trial is out: marked failed, recorded, no attempt left to start it.
+    assert_eq!(board.next_boot(4), "a", "the default starts");
+    let record = resolved(&board);
+    assert_eq!(
+        (
+            record.slot.as_str(),
+            record.outcome.as_str(),
+            record.by.as_str()
+        ),
+        ("b", "fell-back", "auto")
+    );
+    assert!(
+        record
+            .reason
+            .starts_with("slot b was not confirmed in 3 boots"),
+        "{}",
+        record.reason
+    );
+    assert_eq!(board.state().trial, "");
+    assert!(
+        board.meta("b").failed(),
+        "the trial's slot is marked failed"
+    );
     assert_eq!(
         board.told.trial(),
-        ("b".to_string(), 3),
-        "the same boot gives nothing more back"
+        (String::new(), 0),
+        "no trial left to start"
     );
-    assert_eq!(board.settle_at(31, &view), None);
-    assert_eq!(board.state().default, "b");
-    assert_eq!(resolved(&board).by, "auto");
+    assert_eq!(
+        board.next_boot(5),
+        "a",
+        "and the boots after it start the default"
+    );
 }
 
+#[test]
+fn with_one_attempt_a_trial_that_resets_after_the_daemon_starts_is_tried_once() {
+    // As the board that looped: `trial_attempts = 1`.
+    let mut board = Board::new("a");
+    board.slots.policy.attempts = 1;
+    board.install_ok("b");
+    board.trial_slot("b");
+    board.baseline("a", "dev builtin\n");
+    assert_eq!(board.next_boot(1), "b");
+    let view = View(vec![("dev", Origin::BuiltIn, true, GOOD)]);
+    board.settle_at(5, &view);
+    assert_eq!(
+        board.told.trial(),
+        ("b".to_string(), 0),
+        "nothing given back at start"
+    );
+    assert_eq!(
+        board.next_boot(2),
+        "a",
+        "the reset's next boot starts the default"
+    );
+    assert_eq!(resolved(&board).outcome, "fell-back");
+    assert_eq!(board.told.trial().0, "");
+}
+
+#[test]
+fn a_restart_the_trial_asks_for_gives_its_attempt_back_once_per_boot_and_at_most_its_attempts_times()
+ {
+    let mut board = trial_board();
+    board.baseline("a", "dev builtin\n");
+    let view = View(vec![("dev", Origin::BuiltIn, true, GOOD)]);
+    let layout = board.layout().clone();
+    for n in 1..=3u32 {
+        assert_eq!(board.next_boot(n), "b", "boot {n} is tried");
+        board.settle_at(5, &view);
+        assert_eq!(board.told.trial().1, 2, "the loader took one");
+        let boot = format!("boot-{n}");
+        let given = give_back_before_restart(&layout, &mut board.told, &boot);
+        assert!(
+            given.is_some(),
+            "boot {n}: the asked-for restart gives back"
+        );
+        assert_eq!(board.told.trial(), ("b".to_string(), 3));
+        // Twice in one boot gives back once.
+        assert_eq!(
+            give_back_before_restart(&layout, &mut board.told, &boot),
+            None
+        );
+        // Another boot's id is not this trial boot's.
+        assert_eq!(
+            give_back_before_restart(&layout, &mut board.told, "not-this-boot"),
+            None
+        );
+    }
+    // The fourth asked-for restart gives nothing back: a trial that keeps restarting still ends.
+    assert_eq!(board.next_boot(4), "b");
+    board.settle_at(5, &view);
+    assert_eq!(
+        give_back_before_restart(&layout, &mut board.told, "boot-4"),
+        None,
+        "at most trial_attempts give-backs"
+    );
+    assert_eq!(board.told.trial().1, 2);
+    // A boot of the default (not the trial's) gives nothing back either.
+    let mut other = trial_board();
+    other.next_boot(1);
+    other.boot_into("a");
+    other.slots.boot = "boot-9".into();
+    let layout = other.layout().clone();
+    assert_eq!(
+        give_back_before_restart(&layout, &mut other.told, "boot-9"),
+        None
+    );
+}
 #[test]
 fn three_boots_that_never_reach_the_daemon_fall_back_with_the_reason_and_it_is_recorded_on_the_next_boot()
  {
