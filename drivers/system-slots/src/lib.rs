@@ -626,6 +626,7 @@ fn guard_check(
     node: core::result::Result<PathBuf, String>,
     record: Box<dyn BootRecord>,
     firmware: Option<count::Firmware>,
+    boot: String,
 ) -> Check {
     let record = Mutex::new(record);
     Check(Arc::new(move |restart| {
@@ -637,6 +638,16 @@ fn guard_check(
             return Ok(None);
         }
         let note = boot_guard::check(&layout, &node, record.as_mut(), restart)?;
+        // A restart this boot asked for, in a trial that reached the daemon, gives its attempt back:
+        // only here, never at start, so a reset (a hang and the watchdog, a power cut) uses it up.
+        let note = if restart {
+            match resolve::give_back_before_restart(&layout, record.as_mut(), &boot) {
+                Some(given) => Some(note.map_or(given.clone(), |n| format!("{n}; {given}"))),
+                None => note,
+            }
+        } else {
+            note
+        };
         // The U-Boot form's restart count is cleared before an intended restart too, with a write only
         // when it is not already 0 (see `count`).
         if restart
@@ -1985,8 +1996,9 @@ fn trial_policy<'a>(cfg: &Config<'a>) -> core::result::Result<Policy, ConfigErro
     Ok(policy)
 }
 
-/// This boot's id, from the kernel. Where the kernel doesn't say, a value unique to this start:
-/// then a boot may give its attempt back more than once, never fewer than once.
+/// This boot's id, from the kernel. Where the kernel doesn't say, a value unique to each call: then
+/// a boot counts its attempt more than once, never fewer, and an asked-for restart gives nothing
+/// back (the check's id never matches the trial's), so the trial only ends sooner.
 fn read_boot_id() -> String {
     match fs::read_to_string("/proc/sys/kernel/random/boot_id") {
         Ok(id) if !id.trim().is_empty() => id.trim().to_string(),
@@ -2300,7 +2312,13 @@ impl Lifecycle for SystemSlots {
         let node = boot_node_of(cfg);
         let firmware = firmware_of(cfg);
         let base = record_for(cfg, &layout, &ubi_write, None)?;
-        let check = guard_check(layout.clone(), node.clone(), base, firmware.clone());
+        let check = guard_check(
+            layout.clone(),
+            node.clone(),
+            base,
+            firmware.clone(),
+            read_boot_id(),
+        );
         let look = guard_look(
             layout.clone(),
             node.clone(),
@@ -2752,7 +2770,7 @@ impl Lifecycle for SystemReboot {
         let (layout, ubi_write) = layout_of(cfg);
         let node = boot_node_of(cfg);
         let base = record_for(cfg, &layout, &ubi_write, None)?;
-        let check = guard_check(layout, node, base, firmware_of(cfg));
+        let check = guard_check(layout, node, base, firmware_of(cfg), read_boot_id());
         Ok(Self {
             restarter: restarter(cfg, Some(check)),
             data: PathBuf::from(cfg.str("data").unwrap_or("/data")),

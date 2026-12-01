@@ -14,6 +14,42 @@ use crate::boot;
 use crate::store::{self, Meta, valid_id};
 use crate::trial::{self, Dev, Log, Resolved};
 
+/// Before a restart this boot asked for (through the restart check, so never on a reset): when this
+/// boot is the trial's and reached the daemon, the attempt its loader took is given back, so an
+/// asked-for restart during a trial (an install's, an operator's) does not use one up. At most once
+/// per boot and at most `cap` times per trial, so a trial that keeps asking for restarts still ends.
+/// A record that can't be read or written gives nothing back: the attempt stays taken, which only
+/// ends the trial sooner.
+pub(crate) fn give_back_before_restart(
+    layout: &store::Layout,
+    record: &mut dyn crate::boot::BootRecord,
+    boot: &str,
+) -> Option<String> {
+    let mut log = Log::load(layout)?;
+    if boot.is_empty() || log.boot != boot || log.returned == boot || log.given >= log.cap {
+        return None;
+    }
+    if store::State::load(layout).trial != log.slot {
+        return None;
+    }
+    let (slot, left) = record.pending().ok().flatten()?;
+    if slot != log.slot {
+        return None;
+    }
+    let back = (left + 1).min(log.cap);
+    crate::boot::loader_reads_record(&*record)
+        .and_then(|()| record.set_attempts(back))
+        .ok()?;
+    log.seen = back;
+    log.given += 1;
+    log.returned = boot.to_string();
+    log.note("restart-asked-not-yet-confirmed");
+    let _ = log.save(layout);
+    Some(format!(
+        "trial {slot}: an asked-for restart gives its attempt back ({back} left)"
+    ))
+}
+
 /// Who confirms a trial: the board itself, or a caller.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum By {
@@ -44,10 +80,12 @@ pub struct GiveUp {
 impl SystemSlots {
     /// Starts one boot's accounting for a pending trial, before anything else runs.
     ///
-    /// In the trial slot, the daemon running means the attempt the loader took is given back, once
-    /// per boot. In any other slot the boots since the last look that never reached the daemon
-    /// are recorded as used, and a trial with no attempts left falls back, recorded as
-    /// `resolved`.
+    /// In the trial slot, the boot is counted as an attempt, once per boot. The daemon running is
+    /// not health: the attempt the loader took stays taken, so a trial that reaches the daemon and
+    /// then resets (a hang and the watchdog, or a power cut) uses it up. Only a restart this boot
+    /// asks for gives it back ([`give_back_before_restart`]), and only the confirm ends the trial
+    /// well. In any other slot the boots since the last look that never reached the daemon are
+    /// recorded as used, and a trial with no attempts left falls back, recorded as `resolved`.
     pub(crate) fn resolve_at_start(&mut self) {
         let state = self.state();
         if state.trial.is_empty() {
@@ -68,15 +106,12 @@ impl SystemSlots {
                 seen: self.policy.attempts,
                 ..Log::default()
             });
+        if log.cap == 0 {
+            log.cap = self.policy.attempts;
+        }
         if running == trial {
             if log.boot != self.boot {
-                let given_back = (left + 1).min(self.policy.attempts);
-                if pending.is_some() {
-                    // Refused while the loader can't read the record: the attempt is not counted there.
-                    let _ = crate::boot::loader_reads_record(self.record.as_ref())
-                        .and_then(|()| self.record.set_attempts(given_back));
-                }
-                log.seen = given_back;
+                log.seen = left;
                 log.add_attempt();
                 log.note("daemon-reached-not-yet-confirmed");
                 log.boot = self.boot.clone();
@@ -103,10 +138,17 @@ impl SystemSlots {
             reason
         } else {
             self.trial_reason(&trial).unwrap_or_else(|| {
-                format!(
-                    "slot {trial} did not reach a running daemon in {} boots",
-                    log.attempts.len()
-                )
+                if log.boot.is_empty() {
+                    format!(
+                        "slot {trial} did not reach a running daemon in {} boots",
+                        log.attempts.len()
+                    )
+                } else {
+                    format!(
+                        "slot {trial} was not confirmed in {} boots: the last reached the daemon and then restarted without asking (a reset: a hang and the watchdog, or a power cut)",
+                        log.attempts.len()
+                    )
+                }
             })
         };
         log.note("fell-back");

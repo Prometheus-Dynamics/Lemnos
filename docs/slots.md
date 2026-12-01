@@ -1319,7 +1319,7 @@ The decisions, by caller in `system-slots` (and `service/slot-init`, which is ou
 | `Slots::install` completion (`lib.rs`) | the bays and the slot's files; no environment write | written; the install's reply says the boot loader will not start it |
 | `resolve`: confirm's switch to the running slot (`confirm_as`) | `default`, then `trial` cleared | refused before anything is written; the trial stays pending |
 | `resolve`: confirm's trial-only branch | clears `trial` | allowed: removing a trial starts nothing |
-| `resolve`: give-back of an attempt (`resolve_at_start`) | `trial_attempts` to the count given back | refused; the attempt is not counted in the record |
+| restart check: give-back of an attempt before an asked-for restart in the trial (`give_back_before_restart`) | `trial_attempts` to the count given back | refused; the attempt stays taken |
 | `resolve`: `writes_work` | `trial_attempts` rewritten to the count left | refused when a count is left; a count of 0 is written |
 | `resolve`: fallback, back-on, and the give-up | clears `trial`, or sets `trial_attempts` to 0 | allowed: they stop a trial |
 | `boot_guard::repoint` | the default moves to the previous slot | refused before the old default is marked failed; the restart is refused with the reason |
@@ -2854,10 +2854,23 @@ a robot updates, reboots and runs with nobody connected, so a trial confirms its
 
 **Attempts.** The record holds `trial_attempts`, 3 by default: the boots that may still start the
 trial. Before each trial boot the loader takes one. The script does that for `uboot` and `ubi`,
-`lemnos-slot-init` for `tryboot` and `file`. A boot that never reaches the daemon has used its
-attempt, and three in a row fall back. When the daemon starts in the trial slot, the driver gives
-the attempt back, once per boot. So a trial survives power cuts while its daemon has come up, and
-keeps its attempts until it confirms or runs out.
+`lemnos-slot-init` for `tryboot` and `file`. Every trial boot that ends without a confirm has used
+its attempt, whether it reached the daemon or not: a daemon that starts is not a healthy slot, and a
+trial that starts its daemon and then hangs (the watchdog resets it) or loses power is a boot that
+failed. So `trial_attempts` boots in a row end in the default, the trial marked failed, and no further
+trial boot. Only the confirm ends a trial well.
+
+The one boot that gives its attempt back is one that restarts because it asked to: a restart through
+the driver (`reboot`, `system.slots`' own restarts, an install's) in the trial slot, after the daemon
+started, gives the attempt back just before it restarts, from the restart check, so an operator's
+or an install's restart during a trial does not use an attempt up. A reset never goes through that
+check. One boot gives back at most once, and a trial gives back at most `trial_attempts` times, so
+a trial that keeps restarting itself still ends. A restart of the board from outside the daemon
+(`systemctl reboot`) gives nothing back.
+
+Before this rule the daemon gave the attempt back as soon as it started: a trial that reached the
+daemon and then hung restarted into itself forever (each default boot took the attempt, each trial
+boot gave it back).
 
 **Confirmation.** After a trial boot, the driver confirms on its own once every condition holds:
 
@@ -2920,7 +2933,9 @@ the failure as `trial.record_error`, and it is null once the reason is kept.
 
 **Fallen back.** A trial that is out of attempts is resolved on the first boot of the default: its
 state is `rolled-back`, the slot is marked failed with a reason (the trial slot's own `FAIL_REASON`
-when it has one, else "did not reach a running daemon in N boots"), and `resolved` says so.
+when it has one, else "did not reach a running daemon in N boots", or, when the trial's boots reached
+the daemon, "was not confirmed in N boots: the last reached the daemon and then restarted without
+asking"), and `resolved` says so.
 
 **Paging `list`.** `list` is one reply, so a board whose slots do not fit one reply (about 170 slots
 in the bridge's 60 KiB; a slot is about 350 bytes of JSON) uses `list_page`. Its page is the slots
