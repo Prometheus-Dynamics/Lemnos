@@ -1,5 +1,5 @@
-//! The Raspberry Pi firmware's property mailbox, on `/dev/vcio`, for the boot count and nothing
-//! else: the one place the `rpi-tryboot` fallback touches the firmware.
+//! The Raspberry Pi firmware's property mailbox, on `/dev/vcio`, for the boot count, the reboot
+//! order and the throttled state: the one place Lemnos touches the firmware.
 //!
 //! The firmware counts boots in an 8-bit register (`boot_count`, wrapping at 256) that is cleared
 //! when power is removed. The OS reads it at `/proc/device-tree/chosen/bootloader/count`; this
@@ -22,6 +22,12 @@
 //! the board then waits for a USB host until it is flashed or power-cycled. Nothing else here
 //! changes the firmware's configuration, and nothing reads the device-tree files (those are the
 //! caller's, see `lemnos-driver-system-slots` and `lemnos-slot-init`).
+//!
+//! [`Mailbox::throttled`] reads the firmware's throttled state, tag `0x00030046`
+//! (`RPI_FIRMWARE_GET_THROTTLED` in the Raspberry Pi kernel's `raspberrypi-firmware.h`), with the
+//! value 0. The kernel's `raspberrypi-hwmon` sends `0xffff` instead, which asks the firmware to
+//! clear the sticky bits after the read; the value 0 leaves them, so they say what happened since
+//! boot (or since the last clear). The bits are decoded by [`Throttled`].
 
 #![cfg(target_os = "linux")]
 
@@ -40,6 +46,8 @@ pub const TAG_GET_BOOT_COUNT: u32 = 0x0003_008d;
 pub const TAG_SET_BOOT_COUNT: u32 = 0x0003_808d;
 /// The tag that sets the reboot order for the next boot only.
 pub const TAG_SET_REBOOT_ORDER: u32 = 0x0003_808b;
+/// The tag that reads the throttled state.
+pub const TAG_GET_THROTTLED: u32 = 0x0003_0046;
 /// The reboot order value for RPIBOOT.
 pub const REBOOT_ORDER_RPIBOOT: u32 = 0x3;
 /// The default device node.
@@ -89,6 +97,52 @@ impl Message {
             && w[4] == (RESPONSE_OK | 4)
             && w[6] == END;
         ok.then_some(w[5])
+    }
+}
+
+/// The firmware's throttled state: the word [`Mailbox::throttled`] reads. Bits 0 to 3 are now,
+/// bits 16 to 19 the same four since boot or the last clear (sticky).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Throttled(pub u32);
+
+impl Throttled {
+    /// The supply is below the firmware's under-voltage threshold now.
+    pub const UNDER_VOLTAGE: u32 = 1 << 0;
+    /// The ARM frequency is capped now.
+    pub const FREQUENCY_CAPPED: u32 = 1 << 1;
+    /// The board is throttled now.
+    pub const THROTTLED: u32 = 1 << 2;
+    /// The soft temperature limit is active now.
+    pub const SOFT_TEMPERATURE_LIMIT: u32 = 1 << 3;
+    /// The sticky copy of a bit 0 to 3 is that bit shifted by this.
+    pub const STICKY_SHIFT: u32 = 16;
+
+    /// The word as `vcgencmd get_throttled` prints it, then each set bit by name, now and sticky:
+    /// `0x50005 under-voltage-now throttled-now under-voltage-occurred throttled-occurred`, or
+    /// `0x0 none`.
+    #[must_use]
+    pub fn describe(self) -> String {
+        const NAMES: [(u32, &str); 4] = [
+            (Throttled::UNDER_VOLTAGE, "under-voltage"),
+            (Throttled::FREQUENCY_CAPPED, "frequency-capped"),
+            (Throttled::THROTTLED, "throttled"),
+            (Throttled::SOFT_TEMPERATURE_LIMIT, "soft-temperature-limit"),
+        ];
+        let mut out = format!("0x{:x}", self.0);
+        if self.0 == 0 {
+            out.push_str(" none");
+        }
+        for (bit, name) in NAMES {
+            if self.0 & bit != 0 {
+                out.push_str(&format!(" {name}-now"));
+            }
+        }
+        for (bit, name) in NAMES {
+            if self.0 & (bit << Self::STICKY_SHIFT) != 0 {
+                out.push_str(&format!(" {name}-occurred"));
+            }
+        }
+        out
     }
 }
 
@@ -143,6 +197,14 @@ impl Mailbox {
         u8::try_from(value).map_err(|_| io::Error::from(io::ErrorKind::InvalidData))
     }
 
+    /// The firmware's throttled state, read without clearing its sticky bits.
+    ///
+    /// # Errors
+    /// The ioctl's error, or `InvalidData` for a reply that is not one to this tag.
+    pub fn throttled(&self) -> io::Result<Throttled> {
+        self.exchange(TAG_GET_THROTTLED, 0).map(Throttled)
+    }
+
     /// Clears the boot count to zero.
     pub fn clear_boot_count(&self) -> io::Result<()> {
         self.exchange(TAG_SET_BOOT_COUNT, 0).map(drop)
@@ -194,6 +256,30 @@ impl Mailbox {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The throttled read is the kernel's tag with the value 0, so the sticky bits stay.
+    #[test]
+    fn the_throttled_read_sends_the_kernels_tag_and_clears_nothing() {
+        assert_eq!(TAG_GET_THROTTLED, 0x0003_0046);
+        let m = Message::request(TAG_GET_THROTTLED, 0);
+        assert_eq!(&m.0[..7], &[28, 0, 0x0003_0046, 4, 0, 0, 0]);
+        let reply = Message([28, 0x8000_0000, 0x0003_0046, 4, 0x8000_0004, 0x5_0005, 0, 0]);
+        assert_eq!(reply.reply_value(TAG_GET_THROTTLED), Some(0x5_0005));
+    }
+
+    /// Each bit is named, now and sticky, in the order of the bits.
+    #[test]
+    fn the_throttled_word_is_named_bit_by_bit() {
+        assert_eq!(Throttled(0).describe(), "0x0 none");
+        assert_eq!(
+            Throttled(0x5_0005).describe(),
+            "0x50005 under-voltage-now throttled-now under-voltage-occurred throttled-occurred"
+        );
+        assert_eq!(
+            Throttled(0xa_000a).describe(),
+            "0xa000a frequency-capped-now soft-temperature-limit-now frequency-capped-occurred soft-temperature-limit-occurred"
+        );
+    }
 
     /// The tags are the firmware's: `boot_count` read and set, from `conditional.adoc`.
     #[test]

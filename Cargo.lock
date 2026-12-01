@@ -1039,6 +1039,7 @@ dependencies = [
  "lemnos-driver-pisp",
  "lemnos-driver-pisp-sys",
  "lemnos-driver-rp1-csi2",
+ "lemnos-driver-rpi-firmware-sys",
  "lemnos-hal",
  "lemnos-host",
  "lemnos-linux",

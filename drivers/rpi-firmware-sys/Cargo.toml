@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish = false
-description = "The Raspberry Pi firmware's property mailbox on /dev/vcio, for the boot count only: the one place the rpi-tryboot fallback touches unsafe code"
+description = "The Raspberry Pi firmware's property mailbox on /dev/vcio: the boot count, the reboot order and the throttled state"
 
 # One of the crates allowed `unsafe`, with the lint table of lemnos-driver-hw-watchdog-sys: every
 # block carries a `SAFETY` comment and holds one operation.

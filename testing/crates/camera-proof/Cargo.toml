@@ -28,6 +28,7 @@ lemnos-driver-ov9782 = { path = "../../../drivers/ov9782" }
 lemnos-driver-rp1-csi2 = { path = "../../../drivers/rp1-csi2" }
 lemnos-hal = { path = "../../../engine/hal", features = ["std"] }
 lemnos-linux = { path = "../../../backends/linux" }
+lemnos-driver-rpi-firmware-sys = { path = "../../../drivers/rpi-firmware-sys" }
 
 
 [dev-dependencies]
