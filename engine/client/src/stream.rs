@@ -593,6 +593,21 @@ impl FrameStream {
         self
     }
 
+    /// Rings the host's job doorbell after each post the producer may sleep for (the job-bell
+    /// part).
+    pub(crate) fn with_job_bell(mut self, bell: Option<shm_ring_doorbell::Bell>) -> Self {
+        if let Some(bell) = bell {
+            self.consumer.jobs().set_bell(bell);
+        }
+        self
+    }
+
+    /// Whether this stream's job posts ring the host: it gave a job doorbell.
+    #[must_use]
+    pub fn jobs_ring(&self) -> bool {
+        self.consumer.jobs_ring()
+    }
+
     /// Ties the stream to the session's record of it, so that dropping it queues its close.
     pub(crate) fn with_hold(mut self, hold: Hold) -> Self {
         self.hold = Some(hold);

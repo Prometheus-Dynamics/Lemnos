@@ -226,6 +226,16 @@ fn vectors() -> BTreeMap<&'static str, Frame<'static>> {
             },
         ),
         (
+            "stream-open-bell",
+            Frame::StreamOpenBell {
+                id: 14,
+                device: 3,
+                name: "s",
+                hold: 2,
+                handles: true,
+            },
+        ),
+        (
             "stream-ring-handles",
             Frame::StreamRingHandles {
                 id: 13,
@@ -1282,13 +1292,15 @@ mod layout {
                 "shared-rings",
                 "endpoints",
                 "consumer-hold",
-                "frame-starts"
+                "frame-starts",
+                "job-bell"
             ]
         );
         // The frame-starts part's bit is 1 << 9: 64, 128 and 256 are feature bits that are not parts.
-        assert_eq!(PART_BITS, [1, 2, 4, 8, 16, 32, 512]);
-        assert_eq!(feature::EVERY, 63 | 512);
-        assert_eq!(PARTS, 7);
+        // The job-bell part's is 1 << 10.
+        assert_eq!(PART_BITS, [1, 2, 4, 8, 16, 32, 512, 1024]);
+        assert_eq!(feature::EVERY, 63 | 512 | 1024);
+        assert_eq!(PARTS, 8);
         assert_eq!(
             feature::EVERY & (crate::ENDPOINTS_END | crate::BOARD_ID | crate::CALL_OUTCOME),
             0,
@@ -1371,6 +1383,12 @@ mod layout {
     #[test]
     fn the_frame_starts_part_hash_is_the_recorded_one() {
         assert_recorded_part("frame-starts", 0x2fa7_a806_ad3b_ef26);
+    }
+
+    /// The job-bell part: its one frame, StreamOpenBell.
+    #[test]
+    fn the_job_bell_part_hash_is_the_recorded_one() {
+        assert_recorded_part("job-bell", 0xd506_c23f_837b_62d5);
     }
 
     /// The hash of the part called `name` is `expected`: the value `docs/wire.md` records.

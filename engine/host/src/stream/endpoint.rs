@@ -63,6 +63,31 @@ struct Attached {
     cut_at: Box<[Option<(u64, u64)>]>,
     /// How many cut-offs of readers this attachment has seen.
     cut_total: u64,
+    /// The watcher of the job doorbell, when the consumer was given one: stopped when the
+    /// attachment goes, by whatever path.
+    job_watch: Option<JobWatch>,
+}
+
+/// What stops a job doorbell's watcher thread: set `stop`, then knock so its wait returns.
+pub(crate) struct JobWatch {
+    pub(crate) stop: Arc<std::sync::atomic::AtomicBool>,
+    knock: shm_ring_doorbell::Watcher,
+}
+
+impl Drop for JobWatch {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+        self.knock.knock();
+    }
+}
+
+/// A job doorbell given to the attached consumer: the two descriptors its answer carries (the
+/// eventfd, then the page read-only), and the watcher for the host's thread, with the flag that
+/// tells the thread to stop.
+pub(crate) struct JobBell {
+    pub(crate) descriptors: [OwnedFd; 2],
+    pub(crate) watcher: shm_ring_doorbell::Watcher,
+    pub(crate) stop: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// Counts that aren't buffer states.
@@ -451,6 +476,7 @@ impl StreamCore {
             grants: Vec::new(),
             cut_at: vec![None; shm_ring_buffers::MAX_READERS as usize].into_boxed_slice(),
             cut_total: 0,
+            job_watch: None,
         });
         if let Some(frame) = self.kept.take() {
             self.deliver(frame);
@@ -876,6 +902,44 @@ impl StreamCore {
         }
     }
 
+    /// Gives the attached consumer, `caller`, a job doorbell: from now on the producer sleeps on it
+    /// when it finds the job ring empty, and the consumer rings it after a post (the job-bell
+    /// part). `NOT_FOUND` when `caller` is not the attached consumer; `BUSY` when it has one.
+    pub(crate) fn job_bell(&mut self, caller: CallerId) -> Result<JobBell, Status> {
+        let attached = self
+            .attached
+            .as_mut()
+            .filter(|a| a.caller == caller)
+            .ok_or(Status::NOT_FOUND)?;
+        if attached.job_watch.is_some() {
+            return Err(Status::BUSY);
+        }
+        let doorbell = Doorbell::create().map_err(|_| Status::IO)?;
+        let (eventfd, page) = doorbell.bell_fds().map_err(|_| Status::IO)?;
+        let watcher = doorbell.watcher().map_err(|_| Status::IO)?;
+        let knock = doorbell.watcher().map_err(|_| Status::IO)?;
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        attached.jobs.set_bell(doorbell);
+        attached.job_watch = Some(JobWatch {
+            stop: Arc::clone(&stop),
+            knock,
+        });
+        Ok(JobBell {
+            descriptors: [eventfd, page],
+            watcher,
+            stop,
+        })
+    }
+
+    /// Takes back the job doorbell `caller` was given, when the host could not start its watcher:
+    /// the producer then reads the ring as it would for a consumer that never rings.
+    pub(crate) fn drop_job_bell(&mut self, caller: CallerId) {
+        if let Some(attached) = self.attached.as_mut().filter(|a| a.caller == caller) {
+            attached.jobs.clear_bell();
+            attached.job_watch = None;
+        }
+    }
+
     pub(crate) fn detach_if(&mut self, caller: CallerId) -> Result<(), Status> {
         if self.attached.as_ref().is_some_and(|a| a.caller == caller) {
             self.detach(STATE_CLOSED);
@@ -1215,6 +1279,11 @@ impl StreamCore {
                 Ok(None)
             }
         }
+    }
+
+    /// Whether the attached consumer rings the job doorbell when it posts.
+    fn jobs_ring(&self) -> bool {
+        self.attached.as_ref().is_some_and(|a| a.jobs.rings())
     }
 
     /// Whether `buffer` is one the producer holds (not published, not kept).
@@ -1596,6 +1665,10 @@ impl StreamEndpoint for ProducerEndpoint {
 
     fn next_job(&mut self, out: &mut [u8]) -> Result<Option<usize>, ErrorKind> {
         lock(&self.core).next_job(out)
+    }
+
+    fn jobs_ring(&self) -> bool {
+        lock(&self.core).jobs_ring()
     }
 
     fn write(&mut self, buffer: u32, offset: usize, data: &[u8]) -> Result<bool, ErrorKind> {

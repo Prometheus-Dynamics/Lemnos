@@ -268,6 +268,10 @@ impl<T: StreamEndpoint<Error = ErrorKind>> StreamEndpoint for Faulty<T> {
         self.inner.buffer_kind()
     }
 
+    fn jobs_ring(&self) -> bool {
+        self.inner.jobs_ring()
+    }
+
     forward! {
         publish(frame: StreamFrame) -> ();
         publish_start(start: StreamStart) -> ();

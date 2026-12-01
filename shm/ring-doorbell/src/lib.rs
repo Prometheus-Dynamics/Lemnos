@@ -148,6 +148,56 @@ impl Doorbell {
     }
 }
 
+/// A watcher of a doorbell whose owner does not sleep on it itself: a duplicate of the eventfd,
+/// waited on by a thread that wakes the owner some other way. The owner arms and looks again as
+/// [`Doorbell::arm`] says, and marks itself awake with [`Doorbell::awake`]; the watcher takes each
+/// ring out of the eventfd as it wakes, so one ring wakes it once.
+#[derive(Debug)]
+pub struct Watcher {
+    eventfd: OwnedFd,
+}
+
+impl Watcher {
+    /// Blocks until a publisher rings, or `timeout` passes, and takes the ring out of the eventfd.
+    /// `true` if it was rung.
+    ///
+    /// # Errors
+    ///
+    /// If `poll` fails.
+    pub fn wait(&self, timeout: Option<Duration>) -> io::Result<bool> {
+        let rung = eventfd::wait(self.eventfd.as_fd(), timeout)?;
+        if rung {
+            eventfd::drain(self.eventfd.as_fd());
+        }
+        Ok(rung)
+    }
+
+    /// Makes the watcher's next [`wait`](Self::wait) return at once, as a ring does: for whoever
+    /// ends the watcher's thread, after it has told it to stop.
+    pub fn knock(&self) {
+        eventfd::ring(self.eventfd.as_fd());
+    }
+}
+
+impl Doorbell {
+    /// A [`Watcher`] on this doorbell's eventfd.
+    ///
+    /// # Errors
+    ///
+    /// If the descriptor can't be duplicated.
+    pub fn watcher(&self) -> Result<Watcher, RingError> {
+        Ok(Watcher {
+            eventfd: self.eventfd.try_clone()?,
+        })
+    }
+
+    /// Says "I am awake" and leaves the eventfd alone: for an owner whose [`Watcher`] takes the
+    /// rings out. No system call.
+    pub fn awake(&mut self) {
+        protocol::disarm(&self.page, self.sleeps);
+    }
+}
+
 /// The doorbell is pollable: it reads as ready when a publisher has rung.
 impl AsFd for Doorbell {
     fn as_fd(&self) -> BorrowedFd<'_> {

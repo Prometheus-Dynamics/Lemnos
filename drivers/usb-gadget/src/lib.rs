@@ -78,8 +78,11 @@
 //! that ended or a transfer that completed ticks the driver at once. Its own ticks come only when
 //! something is due (a data stage reaching the control timeout) or at [`BACKSTOP_NS`], which
 //! catches a wake that was lost. A function without one is looked at every [`POLL_NS`]. Either
-//! way the data stream is served every [`SERVE_NS`] while a consumer has it open (at once when
-//! bytes moved and more wait), since nothing yet tells the driver that a consumer posted a job.
+//! way the data stream is served at once while bytes moved and more wait. Otherwise, while a
+//! consumer has it open: a consumer that rings the job bell
+//! ([`StreamEndpoint::jobs_ring`](lemnos_hal::StreamEndpoint::jobs_ring)) wakes the driver when it
+//! posts, so a function that wakes the driver is then not polled at all; any other consumer's
+//! stream, or any stream of a function that doesn't wake it, is served every [`SERVE_NS`].
 //! When enabling fails, or the function reports
 //! that its controller let go, the driver disables the function and enables it again after a
 //! backoff that starts at `retry_first_ms` (1 s when not set), doubles, and stops at
@@ -143,9 +146,9 @@ use lemnos_core::{
     Lifecycle, MethodId, Note, Notes, RefusalKind, Result, Retry, Status, StreamHandle,
     UsbFunctionHandle, driver, status_of,
 };
-use lemnos_hal::ErrorKind;
 use lemnos_hal::blocks::{TookUp, UsbFunctionEvent};
 use lemnos_hal::usb_descriptors::{self, UsbDescriptors};
+use lemnos_hal::{ErrorKind, StreamEndpoint};
 use serve::Serve;
 
 const NS_PER_MS: u64 = 1_000_000;
@@ -172,7 +175,8 @@ pub const RETRY_FIRST_ZERO: &str =
 /// Why `retry_first_ms` is refused when it is longer than the cap it doubles to.
 pub const RETRY_FIRST_OVER_CAP: &str =
     "must be at most retry_cap_ms (8000 when retry_cap_ms is not set)";
-/// How often the data stream is served while a consumer has it open.
+/// How often the data stream is served while a consumer that doesn't ring the job bell has it
+/// open, or the function doesn't wake the driver.
 pub const SERVE_NS: u64 = NS_PER_MS;
 /// The longest an enabled function that wakes the driver
 /// ([`UsbFunction::wait_handle`](lemnos_hal::UsbFunction::wait_handle)) goes without a tick when
@@ -632,9 +636,13 @@ impl UsbGadget {
         // Events left unread with nobody's answer awaited: the next tick reads on at once.
         let unread = !drained && self.serve.request_deadline_ns.is_none();
         let wakes = self.function.wait_handle().is_some();
+        // A consumer that rings the job bell wakes the driver when it posts, as the function does
+        // when transfers move: neither is polled, and the backstop catches a lost wake.
+        let rings = self.data.as_deref().is_some_and(StreamEndpoint::jobs_ring);
         self.next_ns = match (serving, again) {
             (true, true) => now_ns,
             (_, false) if unread && wakes => now_ns,
+            (true, false) if wakes && rings => self.due(now_ns),
             // Nothing tells the driver a consumer has posted a job, so the stream is polled.
             (true, false) => now_ns.saturating_add(SERVE_NS),
             (false, _) if wakes => self.due(now_ns),

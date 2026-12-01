@@ -1532,3 +1532,62 @@ fn ends_between() -> (Rig, std::sync::Arc<std::sync::Mutex<Option<bool>>>) {
     assert_eq!(rig.event(9).kind, EventKind::Configured);
     (rig, armed)
 }
+
+/// The tick a serving driver asks for once nothing is left to do, from a function that wakes the
+/// driver or not, and a consumer that rings the job bell or not. A ringing consumer on a waking
+/// function is not polled: its post wakes the driver (the host's watcher of the bell ticks it at
+/// once), and only the backstop is asked for. Every other pair keeps the 1 ms serve. In each, a job
+/// posted while the driver sleeps is served on the next tick, whichever brought it.
+#[cfg(unix)]
+#[test]
+fn a_consumer_that_rings_the_job_bell_is_served_on_its_ring_and_not_polled() {
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+    for (wakes, rings, idle) in [
+        (true, true, BACKSTOP_NS),
+        (true, false, SERVE_NS),
+        (false, true, SERVE_NS),
+        (false, false, SERVE_NS),
+    ] {
+        let (wait, _ringer) = UnixStream::pair().unwrap();
+        let host = if wakes {
+            MockUsbFunction::new().with_wait_file(OwnedFd::from(wait))
+        } else {
+            MockUsbFunction::new()
+        };
+        let consumer = MockStream::with_bytes(BUFFERS, BYTES);
+        consumer.set_jobs_ring(rings);
+        let driver = bind_on(
+            Box::new(host.clone()),
+            Some(Box::new(consumer.clone())),
+            &[],
+        );
+        let mut rig = Rig {
+            driver,
+            host,
+            consumer,
+            now: 0,
+        };
+        rig.tick();
+        rig.host.event(UsbFunctionEvent::Configured);
+        rig.tick();
+        rig.tick();
+        assert!(rig.driver.configured(), "wakes {wakes}, rings {rings}");
+        let at = rig.now;
+        let next = Driver::tick(&mut rig.driver, at).unwrap();
+        assert_eq!(next - at, idle, "idle: wakes {wakes}, rings {rings}");
+        // A post while the driver sleeps; the ring ticks it before `next`, or the serve poll at it.
+        rig.send(1, IN, 0, b"rung");
+        // A function that doesn't wake the driver is ticked only when due: an early tick does
+        // nothing (see the lib tests), so its post is served at the 1 ms serve.
+        let woken = if wakes { at + 1 } else { next };
+        let after = Driver::tick(&mut rig.driver, woken).unwrap();
+        assert_eq!(
+            rig.done(1),
+            b"",
+            "served on the wake: wakes {wakes}, rings {rings}"
+        );
+        assert_eq!(rig.host.host_received(), [(IN, b"rung".to_vec())]);
+        assert!(after <= woken + idle, "wakes {wakes}, rings {rings}");
+    }
+}

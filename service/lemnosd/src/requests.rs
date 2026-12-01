@@ -10,10 +10,10 @@ use lemnos_host::stream::StreamMemory;
 use lemnos_host::{CallSink, CallTrace, DeviceInfo};
 use lemnos_wire::ring::fds;
 use lemnos_wire::{
-    CORE_HASH, Frame, Identity, LEMNOS, LemnosName, MAX_FRAME, MAX_PLANES, PART_BYTES,
-    PLANE_LENGTH_BYTES, REPLY_OVERHEAD, RunningJob, Tail, VERSION, WireError, check_parts, decode,
-    encode_description, feature, handle_descriptors, package_mode, running_jobs_text,
-    stream_layout_text, stream_standby_text,
+    CORE_HASH, Frame, Identity, JOB_BELL_DESCRIPTORS, LEMNOS, LemnosName, MAX_FRAME, MAX_PLANES,
+    PART_BYTES, PLANE_LENGTH_BYTES, REPLY_OVERHEAD, RunningJob, Tail, VERSION, WireError,
+    check_parts, decode, encode_description, feature, handle_descriptors, package_mode,
+    running_jobs_text, stream_layout_text, stream_standby_text,
 };
 
 use crate::Core;
@@ -173,6 +173,13 @@ impl Client {
             Frame::Unsubscribe { id, subscription } => self.unsubscribe(id, subscription),
             Frame::SetPower { id, device, on } => self.set_power(id, device, on),
             Frame::StreamOpen { id, device, name } => self.stream_open(id, device, name, false),
+            Frame::StreamOpenBell {
+                id,
+                device,
+                name,
+                hold,
+                handles,
+            } => self.stream_open_as(id, device, name, handles, (hold != 0).then_some(hold), true),
             Frame::StreamOpenHandles { id, device, name } => {
                 self.stream_open(id, device, name, true)
             }
@@ -182,7 +189,7 @@ impl Client {
                 name,
                 hold,
                 handles,
-            } => self.stream_open_as(id, device, name, handles, Some(hold)),
+            } => self.stream_open_as(id, device, name, handles, Some(hold), false),
             Frame::StreamClose { id, device, name } => self.stream_close(id, device, name),
             Frame::StreamTicket {
                 id,
@@ -670,12 +677,13 @@ impl Client {
     /// `takes_handles` is whether the client asked in the way that says it can take one
     /// descriptor per buffer for an answer.
     fn stream_open(&self, id: u32, device: u32, name: &str, takes_handles: bool) -> Keep {
-        self.stream_open_as(id, device, name, takes_handles, None)
+        self.stream_open_as(id, device, name, takes_handles, None, false)
     }
 
     /// As [`stream_open`](Self::stream_open). `hold` is the consumer's declared hold, when it made
     /// one: the host reserves that many buffers for it, and a declaration that does not fit is
-    /// refused with its reason.
+    /// refused with its reason. `bell` asks for the job doorbell too (StreamOpenBell): its
+    /// [`JOB_BELL_DESCRIPTORS`] descriptors go at the end of the answer, counted in `descriptors`.
     fn stream_open_as(
         &self,
         id: u32,
@@ -683,6 +691,7 @@ impl Client {
         name: &str,
         takes_handles: bool,
         hold: Option<u32>,
+        bell: bool,
     ) -> Keep {
         let Some(memory) = self.core.host.stream_memory(device, name) else {
             return self.refuse(id, Status::NOT_FOUND, "can't open the stream");
@@ -721,20 +730,40 @@ impl Client {
             }
             Err((status, _)) => return self.refuse(id, status, "can't open the stream"),
         };
+        let bell = if bell {
+            match self.core.host.stream_job_bell(device, name, self.conn.id) {
+                Ok(fds) => Some(fds),
+                Err(status) => {
+                    let _ = self.core.host.stream_detach(device, name, self.conn.id);
+                    return self.refuse(id, status, "can't give the stream's job bell");
+                }
+            }
+        } else {
+            None
+        };
+        let bell_count = if bell.is_some() {
+            JOB_BELL_DESCRIPTORS
+        } else {
+            0
+        };
+        let mut sent = lease.descriptors;
         let layout = lease.layout;
         if let Some(handles) = lease.handles {
             let planes = lease.planes.count();
-            let descriptors = handle_descriptors(layout.buffers, planes).filter(|_| {
-                takes_handles
-                    && lease.descriptors.len() == fds::BEFORE + handles.len()
-                    && handles.len() == layout.buffers as usize * planes as usize
-            });
+            let descriptors = handle_descriptors(layout.buffers, planes)
+                .filter(|_| {
+                    takes_handles
+                        && sent.len() == fds::BEFORE + handles.len()
+                        && handles.len() == layout.buffers as usize * planes as usize
+                })
+                .and_then(|count| count.checked_add(bell_count));
             let mut plane_bytes = [0; PLANE_LENGTH_BYTES * MAX_PLANES as usize];
             let plane_len = lease.planes.encode(&mut plane_bytes);
             let Some(descriptors) = descriptors else {
                 let _ = self.core.host.stream_detach(device, name, self.conn.id);
                 return self.refuse(id, Status::IO, "the stream's descriptors can't be sent");
             };
+            sent.extend(bell.into_iter().flatten());
             // The descriptors close here if this connection has already gone, and the host's
             // hold on the buffers goes with them.
             self.conn.answer_with_descriptors(
@@ -752,11 +781,12 @@ impl Client {
                         lease.kind == lemnos_host::stream::StreamKind::JobDriven,
                     )),
                 },
-                lease.descriptors,
+                sent,
             );
             return true;
         }
-        let Ok(descriptors) = u8::try_from(lease.descriptors.len()) else {
+        sent.extend(bell.into_iter().flatten());
+        let Ok(descriptors) = u8::try_from(sent.len()) else {
             let _ = self.core.host.stream_detach(device, name, self.conn.id);
             return self.refuse(id, Status::IO, "too many descriptors");
         };
@@ -776,7 +806,7 @@ impl Client {
                     lease.kind == lemnos_host::stream::StreamKind::JobDriven,
                 )),
             },
-            lease.descriptors,
+            sent,
         );
         true
     }
