@@ -498,6 +498,8 @@ struct StreamState {
     job_ends: VecDeque<(u64, u32, u64)>,
     /// Frame starts the producer announced, in order.
     starts: VecDeque<StreamStart>,
+    /// Whether the test's consumer rings the job bell when it posts.
+    jobs_ring: bool,
 }
 
 /// A stream with a test playing the consumer.
@@ -695,6 +697,12 @@ impl MockStream {
     pub fn post_job(&self, job: &[u8]) {
         with(&self.state, |s| s.jobs.push_back(job.to_vec()));
     }
+
+    /// Says the consumer rings the job bell when it posts ([`StreamEndpoint::jobs_ring`]). The
+    /// mock rings nothing: the test plays the wake by ticking the producer.
+    pub fn set_jobs_ring(&self, rings: bool) {
+        with(&self.state, |s| s.jobs_ring = rings);
+    }
 }
 
 impl StreamEndpoint for MockStream {
@@ -764,6 +772,10 @@ impl StreamEndpoint for MockStream {
             }
             Some(buffer)
         }))
+    }
+
+    fn jobs_ring(&self) -> bool {
+        with(&self.state, |s| s.jobs_ring)
     }
 
     fn next_job(&mut self, out: &mut [u8]) -> Result<Option<usize>, ErrorKind> {

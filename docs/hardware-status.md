@@ -278,6 +278,7 @@ board: no production path on the board is known to take the controller's device 
 | [`D6.md`](../testing/board-runs/D6.md) | `pisp-be`: a 1000-job round trip against the stock driver, equal output, refusal, the wedge test |
 | [`D15.md`](../testing/board-runs/D15.md) | `pisp-be` output into the stream's own dma-bufs |
 | [`SHARED-BE.md`](../testing/board-runs/SHARED-BE.md) | Not run on the board. Two cameras' jobs through one `pisp-be`, each lent from its own front end (`lent_source`): both at full rate, one camera stopped leaves the other at full rate, a source past the last refused `bad-config` |
+| [`JOB-BELL.md`](../testing/board-runs/JOB-BELL.md) | Not run on the board. A consumer's job post rings the producer (the job-bell part): the gadget is not polled while a ringing consumer holds its data stream; an older client is served by the 1 ms poll |
 | [`D16.md`](../testing/board-runs/D16.md) | Receiver and front-end frames reaching a client of the daemon |
 | [`D17.md`](../testing/board-runs/D17.md) | `pisp-be` taking its configuration and input from a client |
 | [`D18.md`](../testing/board-runs/D18.md) | `pisp-fe` taking its configuration from a client and returning statistics |

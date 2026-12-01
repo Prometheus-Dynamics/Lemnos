@@ -10,9 +10,10 @@ use lemnos_core::{Contract, Status, Tail};
 use lemnos_wire::refusal::Refusal;
 use lemnos_wire::ring::{Layout, Mapping};
 use lemnos_wire::{
-    CORE_HASH, DeviceDescription, Frame, LEMNOS, LemnosName, MAX_QUEUED_BYTES, PART_BITS,
-    PART_BYTES, PART_HASHES, PART_NAMES, Parts, Planes, VERSION, WireError, append, check_parts,
-    decode, decode_description, feature, handle_descriptors, health, package_mode, state,
+    CORE_HASH, DeviceDescription, Frame, JOB_BELL_DESCRIPTORS, LEMNOS, LemnosName,
+    MAX_QUEUED_BYTES, PART_BITS, PART_BYTES, PART_HASHES, PART_NAMES, Parts, Planes, VERSION,
+    WireError, append, check_parts, decode, decode_description, feature, handle_descriptors,
+    health, package_mode, state,
 };
 
 use crate::connection::{Connection, Taker};
@@ -387,6 +388,9 @@ pub(crate) struct StreamAnswer {
     working: u32,
     /// Whether the producer's frames are job results (`StreamRings::kind` is 1).
     job_driven: bool,
+    /// Whether the request was StreamOpenBell: the answer's last [`JOB_BELL_DESCRIPTORS`]
+    /// descriptors are the job doorbell.
+    asked_bell: bool,
 }
 
 impl Shared {
@@ -2301,16 +2305,29 @@ impl Session {
         // Only a service that said so knows the second way of asking. To any other it is an
         // unknown kind, which ends the connection.
         let asked_handles = self.shared.features & feature::STREAM_HANDLES != 0;
+        // A declared hold goes only to a service that announced it: any other would take the
+        // frame as an unknown kind, or drop the declaration, and the caller is told so instead.
+        if hold.is_some() && self.shared.features & feature::CONSUMER_HOLD == 0 {
+            return Err(self.shared.unusable(
+                feature::CONSUMER_HOLD,
+                "the service can't take a consumer's declared hold",
+            ));
+        }
+        // The job bell, likewise, only from a service that announced it. A service without it
+        // gets the older frames, and its producer reads the job ring on its own schedule.
+        let asked_bell = self.shared.features & feature::JOB_BELL != 0;
         match hold {
-            // A declared hold goes only to a service that announced it: any other would take the
-            // frame as an unknown kind, or drop the declaration, and the caller is told so instead.
+            // A hold of 0 is refused by name; the bell's frame would read it as no declaration.
+            _ if asked_bell && hold != Some(0) => {
+                self.queue(&Frame::StreamOpenBell {
+                    id,
+                    device,
+                    name,
+                    hold: hold.unwrap_or(0),
+                    handles: asked_handles,
+                })?;
+            }
             Some(hold) => {
-                if self.shared.features & feature::CONSUMER_HOLD == 0 {
-                    return Err(self.shared.unusable(
-                        feature::CONSUMER_HOLD,
-                        "the service can't take a consumer's declared hold",
-                    ));
-                }
                 self.queue(&Frame::StreamOpenHeld {
                     id,
                     device,
@@ -2402,6 +2419,7 @@ impl Session {
                 asked_handles,
                 working,
                 job_driven,
+                asked_bell,
             }))
         }))
     }
@@ -2428,7 +2446,7 @@ impl Session {
             }
             Err(error) => return Err(error),
         };
-        let fds = taker.ok_or(Error::Disconnected)?.fds;
+        let mut fds = taker.ok_or(Error::Disconnected)?.fds;
         let StreamAnswer {
             layout,
             descriptors,
@@ -2437,7 +2455,14 @@ impl Session {
             asked_handles,
             working,
             job_driven,
+            asked_bell,
         } = answer;
+        // The job doorbell's descriptors, the last two, are not the stream's: counted apart.
+        let bell_count = if asked_bell { JOB_BELL_DESCRIPTORS } else { 0 };
+        let Some(descriptors) = descriptors.checked_sub(bell_count) else {
+            self.lost();
+            return Err(Error::Wire(lemnos_wire::WireError::Malformed));
+        };
         // Every number here came off the socket. For a descriptor per buffer or plane, the
         // planes must add up to the buffer, the count must be the one the buffers and planes
         // give, no more than one message carries, and the answer one this client asked for.
@@ -2450,9 +2475,22 @@ impl Session {
             None => false,
         };
         let planes = planes.unwrap_or(Planes::one(layout.buffer_bytes));
-        if !consistent || usize::from(descriptors) != fds.len() {
+        if !consistent || usize::from(descriptors) + usize::from(bell_count) != fds.len() {
             // `fds` drops, closing whatever did arrive.
             self.lost();
+            return Err(Error::Wire(lemnos_wire::WireError::Malformed));
+        }
+        let bell = if asked_bell {
+            let mut bell = fds.split_off(usize::from(descriptors)).into_iter();
+            match (bell.next(), bell.next()) {
+                (Some(eventfd), Some(page)) => shm_ring_doorbell::Bell::attach(eventfd, page).ok(),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if asked_bell && bell.is_none() {
+            self.give_back(device, name);
             return Err(Error::Wire(lemnos_wire::WireError::Malformed));
         }
         let built = FrameStream::new(
@@ -2471,6 +2509,7 @@ impl Session {
             let token = self.shared.holds.register(self.generation, device, name);
             stream
                 .with_starts(self.shared.features & feature::FRAME_STARTS != 0)
+                .with_job_bell(bell)
                 .with_hold(Hold::new(Arc::clone(&self.shared.holds), token))
         })
     }

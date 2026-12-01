@@ -4531,6 +4531,59 @@ impl Host {
             .attach_declared(device, name, caller, hold)
     }
 
+    /// Gives `caller`, who has `device`'s stream `name` open as its consumer, the stream's job
+    /// doorbell (the job-bell part): the two descriptors to pass it, its eventfd and then its page,
+    /// read-only. From then on the producer sleeps on it when it finds the job ring empty, a
+    /// thread of the host's waits on it, and the consumer's next post makes the producer's tick
+    /// due at once; the producer's [`StreamEndpoint::jobs_ring`] reads `true`. The bell lasts as
+    /// long as the attachment.
+    ///
+    /// # Errors
+    ///
+    /// `NOT_FOUND` (no such stream, or `caller` is not its consumer), `BUSY` (it has a bell),
+    /// `IO` (the doorbell or its thread could not be made; nothing changed).
+    ///
+    /// [`StreamEndpoint::jobs_ring`]: lemnos_hal::StreamEndpoint::jobs_ring
+    pub fn stream_job_bell(
+        &self,
+        device: u32,
+        name: &str,
+        caller: CallerId,
+    ) -> core::result::Result<[OwnedFd; 2], Status> {
+        let bell = self.inner.streams.job_bell(device, name, caller)?;
+        let inner = self.inner;
+        let (watcher, stop) = (bell.watcher, bell.stop);
+        let spawned = std::thread::Builder::new()
+            .name("lemnos-job-bell".into())
+            .spawn(move || {
+                loop {
+                    let waited = watcher.wait(None);
+                    if stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    // Only a bad descriptor fails other than by a signal: the producer is kicked
+                    // once more, then ticks at its own deadlines.
+                    if waited
+                        .as_ref()
+                        .is_err_and(|e| e.kind() != io::ErrorKind::Interrupted)
+                    {
+                        if let Some(slot) = inner.slot(device) {
+                            inner.kick(&slot);
+                        }
+                        break;
+                    }
+                    if let Some(slot) = inner.slot(device) {
+                        inner.kick(&slot);
+                    }
+                }
+            });
+        if spawned.is_err() {
+            self.inner.streams.drop_job_bell(device, name, caller);
+            return Err(Status::IO);
+        }
+        Ok(bell.descriptors)
+    }
+
     /// Gives up a stream `caller` holds. `NOT_FOUND` if it doesn't hold it.
     pub fn stream_detach(
         &self,

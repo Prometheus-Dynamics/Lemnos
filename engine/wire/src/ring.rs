@@ -1060,6 +1060,9 @@ pub struct JobPoster {
     acks: ReadMap,
     job_bytes: u32,
     slots: u32,
+    /// The job doorbell, when the host gave one (the job-bell part): rung after a post while the
+    /// host's page says the producer sleeps.
+    bell: Option<shm_ring_doorbell::Bell>,
 }
 
 impl core::fmt::Debug for JobPoster {
@@ -1084,7 +1087,20 @@ impl JobPoster {
             acks,
             job_bytes: layout.job_bytes,
             slots: layout.job_slots,
+            bell: None,
         })
+    }
+
+    /// Rings `bell` after each post the producer may be asleep for: the job doorbell the host
+    /// passed at the end of a StreamOpenBell's answer (its eventfd and page, read-only).
+    pub fn set_bell(&mut self, bell: shm_ring_doorbell::Bell) {
+        self.bell = Some(bell);
+    }
+
+    /// Whether posts ring the host: the host gave this poster a job doorbell.
+    #[must_use]
+    pub fn rings(&self) -> bool {
+        self.bell.is_some()
     }
 
     /// The producer's state, read as one consistent set; `None` from a host whose page has no room
@@ -1128,6 +1144,13 @@ impl JobPoster {
         self.ring
             .publish(FieldId(0), SampleTime::ZERO, Flags::NONE, job)
             .map_err(|_| RingError::BadLayout)?;
+        // The lost-wakeup rule, the consumer's half (see `JobCollector::next` for the host's): the
+        // publish above stored the job ring's head (Release); `Bell::ring` then fences (SeqCst) and
+        // reads the host's page word 0 (Acquire), and writes the eventfd only if the host is
+        // asleep and was not rung for this sleep already. One ring per sleep, however many posts.
+        if let Some(bell) = self.bell.as_mut() {
+            bell.ring();
+        }
         Ok(true)
     }
 }
@@ -1141,6 +1164,9 @@ pub struct JobCollector {
     /// The producer words' sequence lock, as this end last wrote it.
     seq: u64,
     job_bytes: u32,
+    /// The job doorbell, the host's side, when the consumer asked for one; and whether its page
+    /// says "asleep" now.
+    bell: Option<(shm_ring_doorbell::Doorbell, bool)>,
 }
 
 impl core::fmt::Debug for JobCollector {
@@ -1165,7 +1191,25 @@ impl JobCollector {
             collected: 0,
             seq: 0,
             job_bytes: layout.job_bytes,
+            bell: None,
         })
+    }
+
+    /// Sleeps on `bell` whenever the ring is found empty (see [`next`](Self::next)): the job
+    /// doorbell whose publisher's side the consumer was given.
+    pub fn set_bell(&mut self, bell: shm_ring_doorbell::Doorbell) {
+        self.bell = Some((bell, false));
+    }
+
+    /// Stops sleeping on the job doorbell: the ring is read as it was before [`set_bell`](Self::set_bell).
+    pub fn clear_bell(&mut self) {
+        self.bell = None;
+    }
+
+    /// Whether the consumer rings when it posts: this end has a job doorbell.
+    #[must_use]
+    pub fn rings(&self) -> bool {
+        self.bell.is_some()
     }
 
     /// Writes the producer's state into the page, under the sequence lock. A page with no room for
@@ -1193,8 +1237,33 @@ impl JobCollector {
     /// The next job in `out`, its length; `None` if there is none. A job the reader lost (the
     /// consumer posted more than the ring holds) is [`RingError::Broken`]: the consumer broke the
     /// rules, and nothing it posted after the lost job can be trusted in order.
+    ///
+    /// With a job doorbell, an empty ring puts the producer to sleep on it. The lost-wakeup rule,
+    /// the host's half: `Doorbell::arm` stores "asleep" in the page's word 0 (SeqCst) and fences
+    /// (SeqCst), and then the ring's head is read once more. The consumer's half stores the head,
+    /// fences, and reads word 0 ([`JobPoster::post`]). The two fences are in one total order: if
+    /// this one is first the consumer sees "asleep" and rings, and if the consumer's is first this
+    /// look finds its job. A job found while asleep marks the page awake.
+    ///
+    /// Every empty look arms a new sleep, even when the page already says asleep. The consumer
+    /// rings once per sleep, and the watcher takes the ring out of the eventfd before this end
+    /// looks: a ring may already be spent, by a post whose job an earlier look took, and a look
+    /// that then finds nothing must not stay in that sleep, or the next post (which sees it rung)
+    /// rings no one. The `job_model` loom test found that interleaving.
     pub fn next(&mut self, out: &mut [u8]) -> Result<Option<usize>, RingError> {
-        match self.reader.next() {
+        let mut next = self.reader.next();
+        if let Some((bell, asleep)) = self.bell.as_mut() {
+            if matches!(next, shm_ring::Next::Empty) {
+                bell.arm();
+                *asleep = true;
+                next = self.reader.next();
+            }
+            if *asleep && !matches!(next, shm_ring::Next::Empty) {
+                bell.awake();
+                *asleep = false;
+            }
+        }
+        match next {
             shm_ring::Next::Empty => Ok(None),
             shm_ring::Next::Skipped(_) => Err(RingError::Broken),
             shm_ring::Next::Sample(sample) => {
@@ -1619,6 +1688,12 @@ impl Consumer {
     /// Posts jobs. See [`JobPoster::post`].
     pub fn jobs(&mut self) -> &mut JobPoster {
         &mut self.jobs
+    }
+
+    /// Whether this consumer's job posts ring the host (see [`JobPoster::rings`]).
+    #[must_use]
+    pub fn jobs_ring(&self) -> bool {
+        self.jobs.rings()
     }
 
     /// The doorbell the host rings after each frame, for a consumer that sleeps until one comes.

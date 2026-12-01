@@ -460,6 +460,13 @@ pub trait StreamEndpoint {
     /// Copies the consumer's next job into `out` and returns its length. What
     /// the bytes mean is between the driver and the consumer.
     fn next_job(&mut self, out: &mut [u8]) -> Result<Option<usize>, Self::Error>;
+    /// Whether the attached consumer rings when it posts a job: then a [`next_job`](Self::next_job)
+    /// that finds none leaves the producer asleep on the job doorbell, and the consumer's next post
+    /// wakes its tick. A producer that serves jobs need not look on a timer while this is true. The
+    /// default is `false`: no consumer, or one that never rings.
+    fn jobs_ring(&self) -> bool {
+        false
+    }
     /// Copies `data` into `buffer` at `offset`, for a producer whose hardware doesn't fill the
     /// buffer itself. `false` when no consumer is attached, so there was nowhere for it to land.
     /// Refused for a buffer the producer doesn't hold (taken with `next_buffer` and not yet

@@ -462,6 +462,25 @@ impl Streams {
         endpoint::lock(&core).attach_declared(caller, hold)
     }
 
+    /// Gives `caller`, the attached consumer of `device`'s stream `name`, a job doorbell (see
+    /// [`endpoint::JobBell`]).
+    pub(crate) fn job_bell(
+        &self,
+        device: u32,
+        name: &str,
+        caller: CallerId,
+    ) -> Result<endpoint::JobBell, Status> {
+        let core = self.core(device, name).ok_or(Status::NOT_FOUND)?;
+        endpoint::lock(&core).job_bell(caller)
+    }
+
+    /// Takes back a job doorbell whose watcher could not start.
+    pub(crate) fn drop_job_bell(&self, device: u32, name: &str, caller: CallerId) {
+        if let Some(core) = self.core(device, name) {
+            endpoint::lock(&core).drop_job_bell(caller);
+        }
+    }
+
     /// Gives up a stream `caller` holds.
     pub(crate) fn detach(&self, device: u32, name: &str, caller: CallerId) -> Result<(), Status> {
         let core = self.core(device, name).ok_or(Status::NOT_FOUND)?;

@@ -751,7 +751,22 @@ frames! {
     // 1 << 6 to 1 << 8 are feature bits that are not parts (ENDPOINTS_END, BOARD_ID, CALL_OUTCOME).
     "frame-starts" = 7 bit FRAME_STARTS = (1 << 9) folds crate::ring::fold_frame_starts {
     }
+    // The job-bell part: a consumer's job post wakes the producer. The consumer asks for the job
+    // doorbell when it opens the stream, and rings it after a post when the host's page says the
+    // producer sleeps (`crate::ring` "The job bell"). Its bit is 1 << 10.
+    "job-bell" = 8 bit JOB_BELL = (1 << 10) {
+        /// StreamOpenHeld, and the job doorbell too. `hold` is as StreamOpenHeld's, with 0 for no
+        /// declaration (as StreamOpen). Answered with StreamRings or StreamRingHandles whose last
+        /// [`JOB_BELL_DESCRIPTORS`] descriptors are the job doorbell: its eventfd, then its page,
+        /// read-only. `descriptors` counts them. Sent only to a host whose Welcome set
+        /// [`feature::JOB_BELL`]; nobody else is ever sent those descriptors.
+        46 StreamOpenBell { id: u32, device: u32, name: &'a str, hold: u32, handles: bool }
+    }
 }
+
+/// The descriptors the job doorbell adds at the end of a StreamOpenBell's answer: the eventfd the
+/// consumer rings, and the page that says whether the producer sleeps, read-only.
+pub const JOB_BELL_DESCRIPTORS: u8 = 2;
 
 /// How many descriptors StreamRingHandles carries for a stream of `buffers` buffers of `planes`
 /// planes each, or `None` when that many can't each be a descriptor.

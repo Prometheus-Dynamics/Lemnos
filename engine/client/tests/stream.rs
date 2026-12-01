@@ -1990,3 +1990,86 @@ fn next_or_end_and_a_stream_without_starts_never_give_a_start() {
         "a host that did not agree the part gives no start"
     );
 }
+
+/// A service that announced the job bell is asked with StreamOpenBell, and the two descriptors
+/// after the stream's are the bell: a post while the host's page says asleep rings its eventfd.
+#[test]
+fn a_service_with_the_job_bell_gives_one_and_a_post_rings_it() {
+    let (_host, mut fds) = good();
+    let mut doorbell = Doorbell::create().unwrap();
+    let (eventfd, page) = doorbell.bell_fds().unwrap();
+    fds.extend([eventfd, page]);
+    let fake = FakeHost::start();
+    fake.control
+        .features
+        .store(feature::SHARED_RINGS | feature::JOB_BELL, Ordering::SeqCst);
+    *fake.control.stream.lock().unwrap() = Some(StreamScript {
+        layout: layout(),
+        claimed: 10,
+        fds,
+    });
+    let mut session = Session::connect(&fake.path, "t").unwrap();
+    let mut stream = session.open_stream(7, "s", platform()).unwrap();
+    let bell_kind = lemnos_wire::Frame::StreamOpenBell {
+        id: 0,
+        device: 0,
+        name: "",
+        hold: 0,
+        handles: false,
+    }
+    .kind();
+    assert_eq!(*fake.control.opens.lock().unwrap(), [bell_kind]);
+    assert!(stream.jobs_ring());
+    let watcher = doorbell.watcher().unwrap();
+    assert!(
+        !watcher.wait(Some(Duration::ZERO)).unwrap(),
+        "nothing rang yet"
+    );
+    // The host's page says asleep: the post rings.
+    doorbell.arm();
+    assert!(stream.post_job(&[1]).unwrap());
+    assert!(watcher.wait(Some(Duration::from_secs(1))).unwrap(), "rung");
+}
+
+/// A service from before the job bell is asked as before, and gives none: the stream's posts ring
+/// nothing, and its producer reads the ring on its own schedule.
+#[test]
+fn a_service_without_the_job_bell_is_asked_as_before() {
+    let (_host, fds) = good();
+    let (fake, mut session) = host_with(layout(), 8, fds);
+    let stream = session.open_stream(7, "s", platform()).unwrap();
+    let open_kind = lemnos_wire::Frame::StreamOpen {
+        id: 0,
+        device: 0,
+        name: "",
+    }
+    .kind();
+    assert_eq!(*fake.control.opens.lock().unwrap(), [open_kind]);
+    assert!(!stream.jobs_ring());
+}
+
+/// A bell asked for and not given (the descriptors stop at the stream's) is refused: the last two
+/// descriptors are taken as the bell, so what is left is not the stream's, and the open fails
+/// rather than read a stream from the wrong descriptors.
+#[test]
+fn a_bell_answer_short_of_its_two_descriptors_is_refused() {
+    let (_host, fds) = good();
+    let fake = FakeHost::start();
+    fake.control
+        .features
+        .store(feature::SHARED_RINGS | feature::JOB_BELL, Ordering::SeqCst);
+    *fake.control.stream.lock().unwrap() = Some(StreamScript {
+        layout: layout(),
+        claimed: 8,
+        fds,
+    });
+    let mut session = Session::connect(&fake.path, "t").unwrap();
+    let error = session.open_stream(7, "s", platform()).unwrap_err();
+    assert!(
+        matches!(
+            error,
+            Error::Wire(lemnos_wire::WireError::Malformed) | Error::Stream(_)
+        ),
+        "{error:?}"
+    );
+}
