@@ -58,3 +58,31 @@ fn check_config_refuses_a_pattern_that_does_not_parse() {
     let edge = [("state.failed", ConfigValue::Str("blink #ff0000 period=100"))];
     assert_eq!(refusal(&edge), None);
 }
+
+#[test]
+fn the_named_indexes_are_the_states_they_say() {
+    assert_eq!(STATES[IDLE], "idle");
+    assert_eq!(STATES[DONE], "done");
+    assert_eq!(STATES[LINK_LOST], "link_lost");
+    let working: Vec<&str> = WORKING.iter().map(|&i| STATES[i]).collect();
+    assert_eq!(
+        working,
+        [
+            "receiving",
+            "writing",
+            "verifying",
+            "waiting",
+            "connected",
+            "backing_up",
+            "erasing"
+        ]
+    );
+    assert_eq!(pattern::defaults().len(), STATES.len());
+    // Every state has its key.
+    for name in STATES {
+        assert!(
+            KEYS.iter().any(|k| k.name == key(name)),
+            "no key for {name}"
+        );
+    }
+}
