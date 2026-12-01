@@ -39,6 +39,18 @@ one thing it needs is named), **parked** (in `PARKED.md`).
 - [ ] `JOB-BELL` (next, after `SHARED-BE`; part 2 of `GADGET-WAIT-NOT-POLL`): a new wire part with a
   feature bit, and a new open frame. JobPoster rings the host doorbell. It is tested old consumer
   with new host and new consumer with old host, and lands on its own.
+- [ ] `FAKE-CSI2-NO-ADDR` (next, after `SIM-FAULTS`; ahead of `G3/G6/G7/G8`): the QEMU fake receiver
+  (`testing/qemu/test_block/block_csi2.rs`) raises a frame start whatever ADDR0 holds. The board raises
+  none while ADDR0 is 0, and its frame counter does not move (`testing/board-runs/D5.md`, "Nothing armed,
+  nothing seen"). So the fake shows a dropped start (the driver counts `dropped` and `frames`, and the
+  sequence skips one) where the board shows nothing. Make the fake match the board. Move
+  `rp1-csi2-check`'s two drop cases ("a frame start with no buffer armed is dropped", "a frame start
+  with no job is dropped") to the board's accounting: no start, no count, no gap in the sequence.
+  Question to answer in this row, with what the hardware allows: on the board a frame lost for want of
+  a buffer shows in no counter, so a consumer cannot tell the sensor's frames were lost. Can the driver
+  see it another way, for example a gap between frame-start times of more than 1.5 frame intervals,
+  and count it as `dropped_no_buffer`? If it can, that goes in with the fake fix. If it cannot, the
+  documents say that `dropped` undercounts on hardware.
 - [ ] `STREAM-DROP-CLOSE` (next, after `SIM-FAULTS` (G1+G2)): a `FrameStream` that is dropped and
   not closed is closed only with its client's next write (`engine/client/src/holds.rs`). A client
   that drops a stream and goes quiet holds it BUSY for as long as it stays connected, and a second
@@ -65,6 +77,16 @@ one thing it needs is named), **parked** (in `PARKED.md`).
 
 ## Flakes and their confirmation
 
+- [ ] `FLAKE-COMPOSE-START0` (likely cause fixed, diagnostics in): the QEMU composition check
+      (`testing/crates/stream-compose-check`, guest 3) failed once, in ltrain 75 (SIM-FAULTS candidate
+      `295adaca`, 2026-11-30, load about 115, run_delay up to 3.4 s, beside another repository's gate
+      running about 20 QEMU guests). The failure was "frame start 0 named the buffer, sequence and time
+      its frame came with (start None, frame None)". Starts 1 and 2 matched. The loop fired its first
+      start straight after releasing the warm-up frame, likely before the driver had armed a buffer.
+      Each start now waits for a nonzero ADDR0 (the board shows no start without one). On a miss the
+      check prints the warm-up sequence, ADDR0 at the fire, and the receiver's counters before and
+      after. Not reproduced. If it shows again, the next landing carries a fix from that record. No
+      reruns.
 - [ ] `FLAKE-QEMU-SEEN-FAKES` (unreproduced, diagnostics in): the lander's census self-test
       (`scripts/land/qemu-seen-test.sh`, gate step `qemu-seen`) failed once, in ltrain 73 (SIM-FAULTS
       candidate `9a125368`, 2026-11-30, about 19:15). Neither of its two qemu-named fakes came out of
