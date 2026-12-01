@@ -422,7 +422,10 @@ fn udev_is_done_when_its_database_has_the_devices_entry() {
 
 #[test]
 fn sysfs_is_read_as_the_kernel_writes_it() {
-    let root = std::env::temp_dir().join(format!("b2-sysfs-{}", std::process::id()));
+    let root = lemnos_scratch::Scratch::adopt(
+        std::env::temp_dir().join(format!("b2-sysfs-{}", std::process::id())),
+    );
+    let _ = std::fs::remove_dir_all(&root);
     let dev = root.join("3-4.2.1.4.1");
     std::fs::create_dir_all(dev.join("3-4.2.1.4.1:1.0")).unwrap();
     for (name, value) in [
@@ -442,9 +445,8 @@ fn sysfs_is_read_as_the_kernel_writes_it() {
     )
     .unwrap();
     std::fs::create_dir_all(root.join("usb3")).unwrap();
-    let mut sysfs = Sysfs::at(&root);
+    let mut sysfs = Sysfs::at(root.to_path_buf());
     let seen = sysfs.scan();
-    std::fs::remove_dir_all(&root).unwrap();
     assert_eq!(seen.len(), 1);
     let s = &seen[0];
     assert_eq!((s.vid, s.pid, s.devnum, s.busnum), (0x1209, 1, 121, 3));
@@ -558,18 +560,24 @@ impl SlowTree {
     }
 
     /// Lets every blocked read finish with `value` (the lock released).
-    fn release(&self, path: &std::path::Path, value: &str) {
+    /// Hands `value` to the reader blocked on the FIFO at `path`; `false` when no reader came within
+    /// `wait`, by the clock (a count of tries runs out early on a loaded machine).
+    fn release(&self, path: &std::path::Path, value: &str, wait: Duration) -> bool {
         use std::io::Write;
         use std::os::unix::fs::OpenOptionsExt;
-        // Non-blocking open for writing succeeds only while a reader waits; retry briefly.
-        for _ in 0..200 {
+        // Non-blocking open for writing succeeds only while a reader waits.
+        let until = Instant::now() + wait;
+        loop {
             if let Ok(mut f) = std::fs::OpenOptions::new()
                 .write(true)
                 .custom_flags(0o4000) // O_NONBLOCK
                 .open(path)
             {
                 let _ = f.write_all(value.as_bytes());
-                return;
+                return true;
+            }
+            if Instant::now() >= until {
+                return false;
             }
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -579,7 +587,8 @@ impl SlowTree {
 impl Drop for SlowTree {
     fn drop(&mut self) {
         for fifo in &self.fifos {
-            self.release(fifo, "\n");
+            // Only a reader still blocked needs letting go: a short wait, and none is fine.
+            let _ = self.release(fifo, "\n", Duration::from_secs(2));
         }
         let _ = std::fs::remove_dir_all(&self.root);
     }
@@ -638,8 +647,12 @@ fn a_stage_whose_attributes_block_for_a_while_is_taken_once_they_read() {
         let _ = tx.send((outcome, lines, started.elapsed()));
     });
     std::thread::sleep(Duration::from_millis(1000));
-    tree.release(&product, "Lemnos flash stage\n");
-    tree.release(&config, "1\n");
+    assert!(
+        tree.release(&product, "Lemnos flash stage\n", Duration::from_secs(30)),
+        "the scan never read the product string"
+    );
+    // The scan does not read the configuration on this path; let a reader go if one is there.
+    let _ = tree.release(&config, "1\n", Duration::from_secs(2));
     let (outcome, lines, took) = rx
         .recv_timeout(Duration::from_secs(10))
         .expect("the host check did not end");

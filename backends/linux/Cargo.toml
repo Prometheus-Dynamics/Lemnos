@@ -23,8 +23,10 @@ lemnos-usb = { path = "../usb" }
 libc.workspace = true
 
 [dev-dependencies]
+lemnos-scratch = { path = "../../testing/crates/scratch" }
 lemnos-measure = { path = "../../engine/measure", features = ["alloc-count"] }
 lemnos-linux-sys = { path = "../linux-sys", features = ["test-pty"] }
 lemnos-host = { path = "../../engine/host" }
 lemnos-sim = { path = "../sim" }
 lemnos-driver-bmm150 = { path = "../../drivers/bmm150" }
+lemnos-test-options = { path = "../../testing/crates/test-options" }

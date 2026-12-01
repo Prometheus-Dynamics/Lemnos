@@ -305,7 +305,7 @@ fn start_rig(text: &str) -> Rig {
         Arc::new(clock.clone()),
         Options {
             error_limit: u32::MAX,
-            ..Options::default()
+            ..lemnos_test_options::options()
         },
     )
     .unwrap();
@@ -408,6 +408,27 @@ impl Rig {
         self.host.device("ctl").unwrap().health
     }
 
+    /// The first tick, then seconds until the fan's duty (as `duty` reads it) holds: a controller
+    /// starts at full duty and slews down to its curve, 50 per-mille a second, before a test that
+    /// is about the curve begins. At most a minute of simulated time.
+    fn settle_by(&mut self, duty: impl Fn(&Rig) -> u32) {
+        self.host.tick();
+        let mut last = duty(self);
+        for _ in 0..60 {
+            self.second();
+            let now = duty(self);
+            if now == last {
+                return;
+            }
+            last = now;
+        }
+        panic!("the controller did not settle in a minute: at {last}");
+    }
+
+    fn settle(&mut self) {
+        self.settle_by(Rig::duty);
+    }
+
     /// One second on the simulated clock, then the host's ticks.
     fn second(&mut self) {
         self.clock.advance(Duration::from_secs(1));
@@ -418,11 +439,22 @@ impl Rig {
 #[test]
 fn the_fan_follows_its_curve_and_an_early_tick_does_nothing() {
     let mut rig = start_rig(&board(40_000, false));
-    rig.host.tick();
-    assert_eq!(rig.duty(), 400, "30 to 60 degrees is 300 to 600 per-mille");
+    assert_eq!(
+        rig.duty(),
+        1000,
+        "a new controller writes full duty as it starts"
+    );
     assert_eq!(rig.calls(), 1);
     rig.host.tick();
-    assert_eq!(rig.calls(), 1, "a tick that is not due writes nothing");
+    assert_eq!(rig.duty(), 1000, "and its first step is full duty too");
+    assert_eq!(rig.calls(), 2);
+    rig.host.tick();
+    assert_eq!(rig.calls(), 2, "a tick that is not due writes nothing");
+    rig.second();
+    assert_eq!(rig.duty(), 950, "and slews down to its curve");
+    rig.settle();
+    assert_eq!(rig.duty(), 400, "30 to 60 degrees is 300 to 600 per-mille");
+    let settled = rig.calls();
 
     rig.set_temp(70_000);
     rig.second();
@@ -432,14 +464,15 @@ fn the_fan_follows_its_curve_and_an_early_tick_does_nothing() {
     assert_eq!(rig.duty(), 816, "falling is 50 per-mille a second");
     rig.second();
     assert_eq!(rig.duty(), 766);
-    assert_eq!(rig.calls(), 4, "one write a second");
+    assert_eq!(rig.calls(), settled + 3, "one write a second");
     assert_eq!(rig.state().source, Some(0));
 }
 
 #[test]
 fn a_failing_sensor_keeps_its_last_reading_for_max_age_then_runs_at_full_duty() {
     let mut rig = start_rig(&board(40_000, false));
-    rig.host.tick();
+    rig.settle();
+    let settled = rig.calls();
     rig.fail_temp(1);
     rig.second();
     assert_eq!(rig.duty(), 400, "1 s old: still good");
@@ -453,7 +486,7 @@ fn a_failing_sensor_keeps_its_last_reading_for_max_age_then_runs_at_full_duty() 
     assert!(matches!(rig.health(), Health::Degraded(_)));
     assert_eq!(
         rig.calls(),
-        5,
+        settled + 4,
         "the controller kept stepping while degraded"
     );
 
@@ -547,7 +580,7 @@ fn case_1_writes_refused_and_the_drop_lands_read_back_is_full_duty_once_the_fan_
     // duty, but nothing can read that while it is out, so the duty item is absent. Retries go on past the cap. The fan
     // is bound again and reads full duty: the safe state is applied, and control resumes on the curve.
     let mut rig = start_rig(&board(40_000, false));
-    rig.host.tick();
+    rig.settle();
     assert_eq!(rig.duty(), 400);
     rig.set_knob(6, 1);
     rig.second();
@@ -614,7 +647,7 @@ fn case_2_writes_refused_and_the_drop_refused_too_read_back_is_the_last_duty_and
     // The host binds it out, which is the same: the duty is unknown while it is out. Retries go on past the cap. The
     // fan is bound again, reads 600, and control resumes.
     let mut rig = start_rig(&board(60_000, false));
-    rig.host.tick();
+    rig.settle();
     assert_eq!(rig.duty(), 600);
     rig.set_knob(6, 1);
     rig.set_knob(7, 1);
@@ -725,7 +758,7 @@ fn case_3_writes_and_reads_both_fail_duty_is_absent_and_control_resumes_when_bou
 fn disabling_hands_the_fan_back_and_enabling_takes_it_again() {
     let mut rig = start_rig(&board(40_000, false));
     rig.host.tick();
-    assert_eq!(rig.calls(), 1);
+    assert_eq!(rig.calls(), 2, "the write at start and the first step's");
 
     rig.ctl(8, &enc(&false));
     assert_eq!(
@@ -741,10 +774,10 @@ fn disabling_hands_the_fan_back_and_enabling_takes_it_again() {
     assert_eq!(rig.state().duty, 0);
     rig.second();
     rig.second();
-    assert_eq!(rig.calls(), 1, "no writes while disabled");
+    assert_eq!(rig.calls(), 2, "no writes while disabled");
 
     rig.ctl(8, &enc(&true));
-    assert_eq!(rig.calls(), 2, "enabled: the first step is at once");
+    assert_eq!(rig.calls(), 3, "enabled: the first step is at once");
     assert_eq!(rig.duty(), 400);
 }
 
@@ -771,7 +804,7 @@ fn a_hold_overrides_the_curve_for_its_time_then_the_curve_takes_over() {
 #[test]
 fn a_curve_set_through_the_contract_takes_effect_and_a_restart_forgets_it() {
     let mut rig = start_rig(&board(40_000, false));
-    rig.host.tick();
+    rig.settle();
     assert_eq!(rig.duty(), 400);
     rig.set_temp(35_000);
     rig.second();
@@ -796,15 +829,15 @@ fn a_curve_set_through_the_contract_takes_effect_and_a_restart_forgets_it() {
     assert_eq!(rig.duty(), 600, "the steeper curve at 35 degrees, at once");
 
     // Tuning is in memory only: a new controller starts from the board again.
-    let restarted = start_rig(&board(35_000, false));
-    restarted.host.tick();
+    let mut restarted = start_rig(&board(35_000, false));
+    restarted.settle();
     assert_eq!(restarted.duty(), 350);
 }
 
 #[test]
 fn the_hotter_of_two_temperatures_drives_the_fan() {
-    let rig = start_rig(&board(40_000, true));
-    rig.host.tick();
+    let mut rig = start_rig(&board(40_000, true));
+    rig.settle();
     assert_eq!(
         rig.duty(),
         600,
@@ -966,7 +999,7 @@ fn start_flap(key: &str) -> Rig {
         ],
         Box::new(sim),
         Arc::new(clock.clone()),
-        Options::default(),
+        lemnos_test_options::options(),
     )
     .unwrap();
     Rig { host, clock }
@@ -1041,7 +1074,7 @@ fn a_fan_that_flaps_while_its_writes_are_refused_is_retried_on_a_backoff_that_ca
     use lemnos_driver_fan_control::law::{BOUND_OUT, REBOUND, REFUSED};
     let key = "flap-backoff";
     let mut rig = start_flap(key);
-    rig.host.tick();
+    rig.settle_by(|_| u32::from(flap(key, |fan| fan.duty)));
     assert_eq!(flap(key, |fan| fan.duty), 400, "on the curve at 40 C");
     let before = flap(key, |fan| {
         fan.refusing = true;

@@ -11,10 +11,16 @@
 //! `chosen` and a fake sysfs whose `class/block/<disk>` is the real disk's name. The grow itself
 //! reads and writes the real disk through the real sysfs and the real mount.
 //!
-//! Output (on the console, one line each): `grow-host: resize started` when the slots driver first
-//! reports `resizing` (the harness's kill point), each change of `grow_state`, and at the end the
-//! latency probe's numbers: the calls through `host.call` to the watchdog's `self-test` method every
-//! 100 ms, their longest latency and longest gap between completed calls.
+//! The grow itself runs in the boot, before the daemon (slot-init, `GROW-SLOTINIT`): this harness runs
+//! that boot pass first, with the same rule for an earlier boot's state (`grow::before_pass`) and the
+//! same pass (`grow::run_boot`) on the real disk and the real mount, writing `board/slots/grow-state`
+//! as slot-init does. Then it starts the host, whose slots driver reports that state.
+//!
+//! Output (on the console, one line each): `grow-host: resize started` when the boot pass reports its
+//! attempt (the harness's kill point), `grow-host: boot grow: <state>` for each state the pass leaves,
+//! each change of the driver's `grow_state`, and at the end the latency probe's numbers: the calls
+//! through `host.call` to the watchdog's `self-test` method every 100 ms, their longest latency and
+//! longest gap between completed calls.
 
 use std::fs;
 use std::os::unix::fs::symlink;
@@ -29,6 +35,7 @@ use lemnos_core::{HostClock, MethodId};
 use lemnos_host::board::parse;
 use lemnos_host::{Host, Liveness, Options, entry};
 use lemnos_slot_store::boot_node::{BootRoots, TEST_ROOTS};
+use lemnos_slot_store::grow;
 
 /// The driver clock: nanoseconds since the host started.
 struct Clock(Instant);
@@ -136,6 +143,69 @@ fn field<'a>(json: &'a str, key: &str) -> Option<&'a str> {
     Some(&rest[..end])
 }
 
+/// Writes the grow's state where and as slot-init writes it: `board/slots/grow-state`, durably.
+fn write_grow_state(data: &Path, state: &grow::State) {
+    let dir = data.join("board").join("slots");
+    let _ = fs::create_dir_all(&dir);
+    if let Err(error) = lemnos_slot_store::store::replace(
+        &dir.join(grow::STATE_FILE),
+        grow::encode_state(state).as_bytes(),
+    ) {
+        println!("grow-host: the grow's state can't be written: {error}");
+    }
+}
+
+/// The boot's grow, as slot-init runs it: the earlier boot's state first, then the pass. Returns
+/// false when the pass did not return within its hard bound (a board would stop feeding and reset).
+fn boot_grow(disk: &Path, data: &Path, started: Instant) -> bool {
+    let boot_id = fs::read_to_string("/proc/sys/kernel/random/boot_id")
+        .map(|text| text.trim().to_string())
+        .unwrap_or_default();
+    let previous = fs::read_to_string(data.join("board/slots").join(grow::STATE_FILE))
+        .ok()
+        .and_then(|text| grow::decode_state(&text));
+    match grow::before_pass(previous.as_ref(), &boot_id) {
+        grow::Before::Run => {}
+        grow::Before::Refuse(state) => {
+            write_grow_state(data, &state);
+            println!(
+                "grow-host: boot grow: {}",
+                grow::encode_state(&state).trim_end()
+            );
+            return true;
+        }
+        grow::Before::Keep => {
+            println!("grow-host: boot grow: stays refused as stalled");
+            return true;
+        }
+    }
+    let open = || -> Result<Box<dyn grow::Disk + Send>, String> {
+        Ok(Box::new(grow::Real::new(disk, data)))
+    };
+    let wait = |time: Duration| thread::sleep(time);
+    let now_ms = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+    };
+    let report = |state: &grow::State| {
+        write_grow_state(data, state);
+        if matches!(state, grow::State::Running { .. }) {
+            println!(
+                "grow-host: resize started at t={:.3}s",
+                started.elapsed().as_secs_f64()
+            );
+        }
+        println!(
+            "grow-host: t={:.3}s boot grow: {}",
+            started.elapsed().as_secs_f64(),
+            grow::encode_state(state).trim_end()
+        );
+    };
+    let note = |words: &str| println!("grow-host: boot grow note: {words}");
+    grow::run_boot(&boot_id, &open, &wait, &now_ms, &report, &note).is_some()
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let [disk, data, watchdog_s, max_run_s] = args.as_slice() else {
@@ -166,6 +236,12 @@ fn main() -> ExitCode {
     };
     *TEST_ROOTS.lock().unwrap() = Some(roots);
 
+    let started = Instant::now();
+    if !boot_grow(Path::new(disk), Path::new(data), started) {
+        println!("grow-host: the boot grow did not return within its hard bound");
+        return ExitCode::from(4);
+    }
+
     let board = match parse(&board_text(data, watchdog_s)) {
         Ok(board) => board,
         Err(error) => {
@@ -177,7 +253,6 @@ fn main() -> ExitCode {
         entry::<lemnos_driver_system_slots::SystemSlots>(),
         entry::<lemnos_driver_hw_watchdog::HwWatchdog>(),
     ];
-    let started = Instant::now();
     let host = match Host::start(
         &board,
         &drivers,
@@ -283,16 +358,10 @@ fn main() -> ExitCode {
                 }
                 if state == "resizing" && !resizing_seen {
                     resizing_seen = true;
-                    println!(
-                        "grow-host: resize started at t={:.3}s",
-                        started.elapsed().as_secs_f64()
-                    );
                 }
-                // `grow-too-large` is the named refusal: terminal, nothing else will change.
-                if (state == "none"
-                    && (resizing_seen || started.elapsed() > Duration::from_secs(3)))
-                    || state == "grow-too-large"
-                {
+                // The boot's pass is over before the host starts: `none` (grown or not needed) and
+                // the named refusals are terminal, nothing else will change.
+                if state == "none" || state == "grow-too-large" || state == grow::STALLED {
                     finished = true;
                     break;
                 }

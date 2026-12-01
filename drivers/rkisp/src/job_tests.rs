@@ -25,6 +25,7 @@ fn job(config_buffer: u32, outputs: [u32; 4]) -> IspJob {
         outputs,
         input_lent: false,
         lent_buffer: 0,
+        lent_source: 0,
     }
 }
 

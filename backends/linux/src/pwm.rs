@@ -10,9 +10,23 @@ use lemnos_hal::raw::{Polarity, PwmConfig, RawPwm};
 
 use crate::{Claim, kind_of};
 
-/// How long a freshly exported channel gets to appear.
-const EXPORT_TRIES: u32 = 50;
+/// How long a freshly exported channel gets to appear, by the clock: the kernel makes it during the
+/// export write, so the bound is met at once on a board, and a count of looks would run out early on a
+/// loaded machine where whatever makes the directory is slower (a test's stand-in thread).
+const EXPORT_BOUND: Duration = Duration::from_secs(1);
 const EXPORT_WAIT: Duration = Duration::from_millis(2);
+
+/// Waits for `root` to appear after an export, up to [`EXPORT_BOUND`].
+fn wait_exported(root: &Path) -> io::Result<()> {
+    let until = std::time::Instant::now() + EXPORT_BOUND;
+    while !root.exists() {
+        if std::time::Instant::now() >= until {
+            return Err(io::ErrorKind::NotFound.into());
+        }
+        std::thread::sleep(EXPORT_WAIT);
+    }
+    Ok(())
+}
 
 /// What applying a configuration needs of a channel.
 trait Channel {
@@ -109,14 +123,7 @@ impl SysfsPwm {
         if !root.exists() {
             fs::write(chip.join("export"), channel.to_string())?;
             unexport = Some((chip.join("unexport"), channel));
-            let mut tries = 0;
-            while !root.exists() {
-                tries += 1;
-                if tries == EXPORT_TRIES {
-                    return Err(io::ErrorKind::NotFound.into());
-                }
-                std::thread::sleep(EXPORT_WAIT);
-            }
+            wait_exported(&root)?;
         }
         let pwm = Self {
             period: root.join("period"),
@@ -226,14 +233,7 @@ pub(crate) fn grant(chip: &Path, channel: u32, owner: (u32, u32)) -> io::Result<
     let root = chip.join(format!("pwm{channel}"));
     if !root.exists() {
         fs::write(chip.join("export"), channel.to_string())?;
-        let mut tries = 0;
-        while !root.exists() {
-            tries += 1;
-            if tries == EXPORT_TRIES {
-                return Err(io::ErrorKind::NotFound.into());
-            }
-            std::thread::sleep(EXPORT_WAIT);
-        }
+        wait_exported(&root)?;
     }
     for name in GRANTED {
         let path = root.join(name);
@@ -342,10 +342,17 @@ mod tests {
         assert!(recorder.writes.into_inner().is_empty());
     }
 
-    fn fake_chip(name: &str, exported: bool) -> PathBuf {
-        let chip = std::env::temp_dir().join(format!("lemnos-pwm-{}-{name}", std::process::id()));
+    fn fake_chip(name: &str, exported: bool) -> lemnos_scratch::Scratch {
+        let chip = lemnos_scratch::Scratch::adopt(
+            std::env::temp_dir().join(format!("lemnos-pwm-{}-{name}", std::process::id())),
+        );
         let root = chip.join("pwm1");
-        std::fs::create_dir_all(if exported { &root } else { &chip }).unwrap();
+        std::fs::create_dir_all(if exported {
+            root.as_path()
+        } else {
+            chip.path()
+        })
+        .unwrap();
         if exported {
             for (name, value) in [
                 ("period", "1000\n"),
@@ -367,7 +374,6 @@ mod tests {
         pwm.configure(&config(2000, 500, true)).unwrap();
         assert_eq!(pwm.config(), Ok(config(2000, 500, true)));
         drop(pwm);
-        std::fs::remove_dir_all(chip).unwrap();
     }
 
     #[test]
@@ -380,7 +386,6 @@ mod tests {
             io::ErrorKind::NotFound
         );
         assert_eq!(std::fs::read_to_string(chip.join("export")).unwrap(), "1");
-        std::fs::remove_dir_all(chip).unwrap();
     }
 
     #[test]
@@ -411,7 +416,6 @@ mod tests {
         let mut pwm = SysfsPwm::open(&chip, 1).unwrap();
         pwm.configure(&config(2000, 500, true)).unwrap();
         drop(pwm);
-        std::fs::remove_dir_all(chip).unwrap();
     }
 
     #[test]
@@ -428,7 +432,6 @@ mod tests {
         let chip = fake_chip("left", true);
         drop(SysfsPwm::open(&chip, 1).unwrap());
         assert!(!chip.join("unexport").exists());
-        std::fs::remove_dir_all(chip).unwrap();
     }
 
     #[test]
@@ -446,7 +449,6 @@ mod tests {
         assert!(result.is_ok());
         assert_eq!(n, 0);
         drop(pwm);
-        std::fs::remove_dir_all(chip).unwrap();
     }
 }
 
@@ -473,12 +475,16 @@ mod grant_tests {
         }
     }
 
+    /// Makes channel `n` as the kernel's export does: the directory appears with its attributes
+    /// already in it (built under another name, then renamed into place), never empty first.
     fn channel(chip: &Path, n: u32) {
         let root = chip.join(format!("pwm{n}"));
-        fs::create_dir_all(&root).unwrap();
+        let building = chip.join(format!(".pwm{n}.building"));
+        fs::create_dir_all(&building).unwrap();
         for name in ["period", "duty_cycle", "polarity", "enable", "capture"] {
-            fs::write(root.join(name), "0").unwrap();
+            fs::write(building.join(name), "0").unwrap();
         }
+        fs::rename(&building, &root).unwrap();
     }
 
     fn mode(path: &Path) -> u32 {

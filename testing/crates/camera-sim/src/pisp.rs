@@ -7,7 +7,13 @@
 //! module, reads and writes only what was registered, and finishes the job. What it makes is the
 //! shared scene ([`crate::scene`]): the front end writes it as 16-bit Bayer at the frame rate the
 //! sensor model's registers give, the back end reads its input and writes NV12 whose luma is the
-//! input's high byte.
+//! input's high byte. A front end fed by a synthetic camera ([`crate::synth`]) writes that camera's
+//! frame instead, rendered from the codes in force on it, at the camera's period.
+//!
+//! Each block belongs to the chain of the board its driver was bound on ([`Home::lookup`] by the
+//! board's name, which the driver's settings carry): the process's own chain, or an instance's. The
+//! hook is installed once per process ([`install`]) and serves both, so an instance has blocks of
+//! its own and shares none with another.
 
 use std::collections::VecDeque;
 use std::os::fd::{AsFd, BorrowedFd};
@@ -27,29 +33,29 @@ use lemnos_driver_pisp::uapi::{BeTilesConfig, FeConfig, Wire};
 use lemnos_driver_pisp_sys::CONFIG_BYTES as BE_CONFIG_BYTES;
 use lemnos_linux_sys::mmap::Mapping;
 
+use crate::chain::{Chain, Home, LEGACY, Pace};
 use crate::scene;
+use crate::synth::SynthState;
 
-/// Gives every `pisp-fe` and `pisp-be` this process binds a simulated block. `false` if either
-/// already has a block installed: nothing is changed then.
+/// Gives every `pisp-fe` and `pisp-be` this process binds a simulated block of its board's chain.
+/// `false` if another hook was installed before this crate's: nothing is changed then. Installing
+/// again is `true` and changes nothing.
 #[must_use]
 pub fn install() -> bool {
-    be::install_simulated(|_| Box::new(BeBlock::default()))
-        && fe::install_simulated(|_| {
-            let block = FeBlock::default();
-            FRONT_ENDS
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .push(block.clone());
-            Box::new(block)
-        })
+    static OURS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OURS.get_or_init(|| {
+        be::install_simulated(|settings| Box::new(BeBlock::on(Home::lookup(settings.board()))))
+            && fe::install_simulated(|settings| {
+                let home = Home::lookup(settings.board());
+                let block = FeBlock::on(home.clone(), settings.device());
+                lock(&home.chain().front_ends).push(block.clone());
+                Box::new(block)
+            })
+    })
 }
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use crate::time;
-
-/// Every front end this process has installed, so [`step_front_ends`] can step them.
-static FRONT_ENDS: Mutex<Vec<FeBlock>> = Mutex::new(Vec::new());
 /// Set by a test: the front end is stepped by the sensor and not started by its jobs.
 static PACED: AtomicBool = AtomicBool::new(false);
 /// A test knob: every frame is stamped this many nanoseconds before its start. Zero is the
@@ -68,28 +74,23 @@ pub fn is_paced() -> bool {
     PACED.load(Ordering::SeqCst)
 }
 
-/// The jobs queued in the front ends of this process, in total: the jobs the driver has passed to
+/// The jobs queued in the front ends of the process's own chain, in total: the jobs the driver has passed to
 /// the block and no start has taken yet. A consumer's post reaches the block on the driver's next
 /// tick, so a test that posts and then steps the sensor waits for this count first.
 #[must_use]
 pub fn jobs_queued() -> usize {
-    let blocks: Vec<FeBlock> = FRONT_ENDS
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .clone();
+    let blocks: Vec<FeBlock> = lock(&LEGACY.front_ends).clone();
     blocks
         .iter()
         .map(|block| block.with(|b| b.pending.len()))
         .sum()
 }
 
-/// One sensor start, for every front end: each with a job queued makes its frame; each with none
-/// drops the start and counts it, as the hardware counts a start with no buffer.
+/// One sensor start, for every front end of the process's own chain: each with a job queued makes
+/// its frame; each with none drops the start and counts it, as the hardware counts a start with no
+/// buffer.
 pub fn step_front_ends(start: u64) {
-    let blocks: Vec<FeBlock> = FRONT_ENDS
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .clone();
+    let blocks: Vec<FeBlock> = lock(&LEGACY.front_ends).clone();
     for block in blocks {
         block.with(|b| b.step_at(start));
     }
@@ -179,6 +180,12 @@ struct FeState {
     picture: Vec<u8>,
     sequence: u64,
     counters: Counters,
+    /// The chain the block is on, and the synthetic camera that feeds it, if one does (the chain's
+    /// camera whose receiver has the block's device).
+    home: Home,
+    device: String,
+    /// Paced against the clock (an instance's [`Pace::Real`]): the next start due.
+    real_next: Option<u64>,
 }
 
 /// The front end's block.
@@ -200,29 +207,111 @@ impl FeState {
             .is_some_and(|(region, at)| region.map.write_bytes(at, data).is_some())
     }
 
-    /// The sensor's frame period in nanoseconds, from its registers.
-    fn period() -> u64 {
-        crate::period_ns()
+    fn chain(&self) -> &Chain {
+        self.home.chain()
+    }
+
+    /// The synthetic camera feeding this block, if one does.
+    fn camera(&self) -> Option<String> {
+        self.chain().camera_of(&self.device)
+    }
+
+    /// Whether the sensor feeding the block streams, when it started, and its frame period (ns).
+    fn feed(&self) -> (bool, u64, u64) {
+        let chain = self.chain();
+        if let Some(camera) = self.camera() {
+            let failed = chain.faults_of(Some(&camera)).sensor.is_some();
+            return chain
+                .with_synth(&camera, |s| {
+                    (s.streaming && !failed, s.started_at, s.period_ns())
+                })
+                .unwrap_or((false, 0, 1));
+        }
+        let (streaming, started) = chain.with_world(|w| (w.streaming, w.started_at));
+        (streaming, started, chain.period_ns())
     }
 
     /// Demand mode: a queued job starts the sensor's next frame, which is taken from the sensor's
-    /// schedule, so a frame is never stamped late by the host's scheduling.
+    /// schedule, so a frame is never stamped late by the host's scheduling. An instance paced against
+    /// the clock makes its due frames instead ([`FeState::run_real`]).
     fn run(&mut self) {
-        if !self.started || !crate::world(|w| w.streaming) {
+        let (streaming, started, period) = self.feed();
+        if !self.started || !streaming {
+            self.real_next = None;
             return;
         }
-        if PACED.load(Ordering::SeqCst) || self.pending.is_empty() {
+        if self.home.is_instance() && self.chain().pace() == Pace::Real {
+            self.run_real(started, period);
             return;
         }
-        let due = time::take_start(Self::period());
-        time::advance_to(due);
+        if (!self.home.is_instance() && PACED.load(Ordering::SeqCst)) || self.pending.is_empty() {
+            return;
+        }
+        let chain = self.home.chain();
+        let now = chain.clock.now();
+        let due = match self.camera() {
+            Some(camera) => chain
+                .with_synth(&camera, |s| s.take_start(now, period))
+                .unwrap_or(now + period),
+            None => chain.clock.take_start(period),
+        };
+        chain.clock.advance_to(due);
         self.start_frame(due);
+    }
+
+    /// Paced against the clock: each start due since the last look makes a frame with a job queued,
+    /// and is dropped and counted with none. The grid starts a period after the sensor's start.
+    fn run_real(&mut self, started: u64, period: u64) {
+        let now = self.chain().source_now();
+        let mut next = self.real_next.unwrap_or(started + period);
+        while next <= now {
+            if self.pending.is_empty() {
+                self.counters.dropped += 1;
+                self.begin_synth();
+            } else {
+                self.start_frame(next);
+            }
+            next += period;
+        }
+        self.real_next = Some(next);
+    }
+
+    /// A synthetic camera's frame begins (made or dropped): its codes in force, if a camera feeds
+    /// the block.
+    fn begin_synth(&mut self) -> Option<(crate::synth::Codes, String)> {
+        let camera = self.camera()?;
+        let id = self.sequence + self.counters.dropped;
+        let codes = self.chain().with_synth(&camera, |s| s.begin_frame(id))?;
+        Some((codes, camera))
+    }
+
+    /// Output 0's picture for a synthetic camera's frame: its codes rendered, 16-bit little-endian
+    /// with the 10 bits moved up 6, `stride` bytes a line.
+    fn render_synth(&mut self, codes: crate::synth::Codes, camera: &str) {
+        let Some(fixed) = self.fixed else {
+            return;
+        };
+        let stride = fixed.output_stride as usize;
+        let (width, height) = (u32::from(fixed.width), u32::from(fixed.height));
+        let picture = &mut self.picture;
+        self.home.chain().with_synth(camera, |s| {
+            let line_time = s.mode().map_or(0, |m| m.line_time_ps);
+            for y in 0..height {
+                for x in 0..width {
+                    let at = y as usize * stride + x as usize * 2;
+                    let code = s.sensor.code(&codes, line_time, x, y, width) << 6;
+                    if let Some(slot) = picture.get_mut(at..at + 2) {
+                        slot.copy_from_slice(&code.to_le_bytes());
+                    }
+                }
+            }
+        });
     }
 
     /// Paced mode: the sensor's start `start`. With a job queued it makes the frame; with none the
     /// start is dropped and counted (no buffer).
     fn step_at(&mut self, start: u64) {
-        if !self.started || !crate::world(|w| w.streaming) {
+        if !self.started || !self.feed().0 {
             return;
         }
         if self.pending.is_empty() {
@@ -233,7 +322,26 @@ impl FeState {
     }
 
     /// Makes the frame for the oldest queued job, which the sensor started at `due`.
+    ///
+    /// A paused camera (`sim.camera/1` `pause`) sends the block nothing: the start is taken and its
+    /// frame begins on the sensor, but the job stays queued and no frame is made, and the first
+    /// frame left unmade is kept, as the receiver keeps it.
     fn start_frame(&mut self, due: u64) {
+        if self.pending.is_empty() {
+            return;
+        }
+        if let Some(camera) = self.camera() {
+            let mut faults = self.chain().faults_of(Some(&camera));
+            if faults.silent {
+                faults
+                    .first_unmade
+                    .get_or_insert(self.sequence + self.counters.dropped);
+                drop(faults);
+                self.begin_synth();
+                self.sequence += 1;
+                return;
+            }
+        }
         let Some(job) = self.pending.pop_front() else {
             return;
         };
@@ -271,6 +379,9 @@ impl FeState {
             self.counters.errors += 1;
             return;
         };
+        if let Some((codes, camera)) = self.begin_synth() {
+            self.render_synth(codes, &camera);
+        }
         let output0 = self
             .buffers
             .get(job.buffer as usize)
@@ -307,6 +418,17 @@ impl FeState {
 }
 
 impl FeBlock {
+    /// A block on `home`'s chain, for the receiver `device`.
+    #[must_use]
+    pub fn on(home: Home, device: &str) -> Self {
+        let block = Self::default();
+        block.with(|b| {
+            b.home = home;
+            b.device = device.to_string();
+        });
+        block
+    }
+
     fn with<R>(&self, f: impl FnOnce(&mut FeState) -> R) -> R {
         f(&mut lock(&self.0))
     }
@@ -358,7 +480,10 @@ impl fe::Hardware for FeBlock {
 
     fn go(&mut self, start: &fe::Start) -> Result<()> {
         // The module's rule (`crate::EXCLUSIVE`): no front end while a raw stream runs.
-        crate::take(crate::FRONT_END)?;
+        self.with(|b| {
+            let block = b.camera().map(|_| b.device.clone());
+            b.chain().take_on(block.as_deref(), crate::FRONT_END)
+        })?;
         self.with(|b| {
             let narrow = |v: u32| u16::try_from(v).map_err(|_| Status::INVALID_ARGUMENT);
             b.fixed = Some(Fixed {
@@ -373,14 +498,21 @@ impl fe::Hardware for FeBlock {
             b.started = true;
             b.sequence = 0;
             b.counters = Counters::default();
-            time::reset_schedule();
+            b.real_next = None;
+            match b.camera() {
+                Some(camera) => {
+                    b.chain().with_synth(&camera, SynthState::reset_schedule);
+                }
+                None => b.chain().clock.reset_schedule(),
+            }
             Ok(())
         })
     }
 
     fn stop(&mut self) {
-        crate::release(crate::FRONT_END);
         self.with(|b| {
+            let block = b.camera().map(|_| b.device.clone());
+            b.chain().release_on(block.as_deref(), crate::FRONT_END);
             b.started = false;
             b.pending.clear();
             b.regions.clear();
@@ -489,6 +621,8 @@ struct BeState {
     chroma: Vec<u8>,
     /// The strides and size the luma was made for: a job with a different shape converts again.
     shape: (usize, usize, usize, usize),
+    /// The chain whose clock the block's finishes are stamped on.
+    home: Home,
 }
 
 /// The back end's block.
@@ -565,8 +699,9 @@ impl BeState {
         let bytes = if wrote { 4096 } else { 0 };
         // Timestamps strictly increase, as frame completions do. The clock moves to the stamp, so no
         // frame is stamped ahead of the clock it is read on.
-        self.last_ns = time::now().max(self.last_ns + 1);
-        time::advance_to(self.last_ns);
+        let clock = &self.home.chain().clock;
+        self.last_ns = clock.now().max(self.last_ns + 1);
+        clock.advance_to(self.last_ns);
         self.finished.push_back(be::Finished {
             buffer: job.buffer,
             bytes,
@@ -585,6 +720,14 @@ impl BeState {
 pub static LUMA_CONVERSIONS: AtomicU64 = AtomicU64::new(0);
 
 impl BeBlock {
+    /// A block on `home`'s chain.
+    #[must_use]
+    pub fn on(home: Home) -> Self {
+        let block = Self::default();
+        block.with(|b| b.home = home);
+        block
+    }
+
     fn with<R>(&self, f: impl FnOnce(&mut BeState) -> R) -> R {
         f(&mut lock(&self.0))
     }

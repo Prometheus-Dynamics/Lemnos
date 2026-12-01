@@ -1,9 +1,8 @@
 //! An instance of the simulated camera chain, in process: [`Sim`], made by [`SimBuilder`].
 //!
 //! [`Sim::builder`] starts `lemnosd`'s `Service` on a unix socket in a temporary directory, over a
-//! simulated board that carries the reference board's sensor, power switch and receiver (no PiSP
-//! blocks: the driver installs its simulated block once per process, so the front ends stay with
-//! the process's own chain). The instance's state is its own: its sensor bus, clock, sensor-start
+//! simulated board that carries the reference board's sensor, power switch and receiver, and with
+//! [`SimBuilder::pisp`] its front end and back end, on blocks of the instance's own. The instance's state is its own: its sensor bus, clock, sensor-start
 //! queue, receiver switches and lock-step frame log. Two instances in one process share none of
 //! it, and their daemons' drivers find their own chain by the board's name, which the builder makes
 //! unique.
@@ -21,16 +20,17 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use lemnos_client::{Client, FrameStream, HeldFrame, Next, RemoteCaller};
+use lemnos_client::{Client, FrameStart, FrameStream, HeldFrame, Next, RemoteCaller, Waited};
 use lemnos_contract_camera_receiver::{CameraReceiver, Counters, Packing};
 use lemnos_contract_camera_sensor::{CameraSensor, Controls};
 use lemnos_core::{Bound, Status};
-use lemnos_host::Options;
+
 use lemnos_linux_stream::LinuxStreams;
 use lemnosd::{Config, Service};
 
 use crate::chain::{Chain, Control, Home, Meta, Pace, Registration, SensorFault};
 use crate::scene::{self, Scene};
+use crate::synth::{Codes, SettingValue, SynthSensor, SynthState};
 use crate::{Model, SimBuffers, chain_board, instance_drivers};
 
 const REFERENCE_BOARD: &str = include_str!("../../../boards/reference.toml");
@@ -79,6 +79,11 @@ pub struct SimBuilder {
     scene: Scene,
     model: Model,
     auto_off_after: Option<u32>,
+    synth: Vec<SynthSensor>,
+    pisp: bool,
+    shared_back_end: bool,
+    vary_bytes: bool,
+    receiver_buffers: Option<u32>,
 }
 
 impl Default for SimBuilder {
@@ -90,6 +95,11 @@ impl Default for SimBuilder {
             scene: Scene::Pattern,
             model: Model::B1,
             auto_off_after: None,
+            synth: Vec::new(),
+            pisp: false,
+            shared_back_end: false,
+            vary_bytes: false,
+            receiver_buffers: None,
         }
     }
 }
@@ -116,6 +126,15 @@ impl SimBuilder {
         self
     }
 
+    /// How many buffers each receiver's frame stream has, as a board's `buffers` setting for the
+    /// stream says: every camera's receiver. Left unset, the reference board's 8. The host checks it
+    /// as it checks a board file's, so a count the stream cannot have fails [`SimBuilder::start`].
+    #[must_use]
+    pub fn receiver_buffers(mut self, buffers: u32) -> Self {
+        self.receiver_buffers = Some(buffers);
+        self
+    }
+
     /// What the frames show (lock-step frames; paced frames carry their identity's bytes).
     #[must_use]
     pub fn scene(mut self, scene: Scene) -> Self {
@@ -127,6 +146,43 @@ impl SimBuilder {
     #[must_use]
     pub fn model(mut self, model: Model) -> Self {
         self.model = model;
+        self
+    }
+
+    /// Adds a synthetic camera ([`crate::synth`]): the first is `cam0`, the next `cam1`, and so on,
+    /// each a `synth-sensor` (`camN-sensor`) linked to its own receiver (`camN-receiver`). With any,
+    /// the instance has no register sensor and no power switch, and its frames are the synthetic
+    /// cameras' scenes at the codes in force on each frame, in every pace.
+    #[must_use]
+    pub fn synth(mut self, sensor: SynthSensor) -> Self {
+        self.synth.push(sensor);
+        self
+    }
+
+    /// Puts the PiSP blocks in the instance: each camera's receiver links its own front end
+    /// (`camN-fe`), and `cam0-fe` links the back end (`cam0-isp`), which lends its `output0`, as on
+    /// the reference board. The other cameras' front ends link nothing. The blocks are the
+    /// instance's own ([`crate::pisp`]): two instances share none.
+    #[must_use]
+    pub fn pisp(mut self) -> Self {
+        self.pisp = true;
+        self
+    }
+
+    /// With [`SimBuilder::pisp`] and more than one synthetic camera: every front end links the one
+    /// back end, which lends from each, `camN-fe` as source N (camera.isp/1 `lent_source`). More
+    /// than 4 is refused at the back end's bind, as on a board.
+    #[must_use]
+    pub fn shared_back_end(mut self) -> Self {
+        self.shared_back_end = true;
+        self
+    }
+
+    /// Each receiver's frame `n` carries `height - (n mod 4)` lines, so its bytes differ from the
+    /// buffer's size three frames in four (the receiver's `vary_bytes` setting, [`crate::VARY_LINES`]).
+    #[must_use]
+    pub fn vary_bytes(mut self) -> Self {
+        self.vary_bytes = true;
         self
     }
 
@@ -150,9 +206,6 @@ impl SimBuilder {
         };
         let n = NEXT.fetch_add(1, Ordering::SeqCst);
         let name = format!("camera-sim-{}-{n}", std::process::id());
-        let dir = std::env::temp_dir().join(format!("cs-{}-{n}", std::process::id()));
-        std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-        let socket = dir.join("lemnosd.sock");
 
         let chain = Arc::new(Chain::instance(self.model));
         chain.set_pace(self.pace);
@@ -166,22 +219,68 @@ impl SimBuilder {
 
         let mut board = chain_board(REFERENCE_BOARD)?;
         board.board.id = name.clone();
-        // The instance's board: the sensor, the power switch and the receiver. The receiver's link
-        // is left out (its front end is not in an instance), and the back end's hardware with it.
+        if self.pisp && !crate::pisp::install() {
+            return Err("another simulated PiSP block was installed in this process".to_string());
+        }
+        // The instance's board: the sensor, the power switch and the receiver, and with `pisp` the
+        // front end and back end. Without them the receiver's link is left out, and the back end's
+        // hardware with it.
+        let pisp = self.pisp;
         board.devices.retain(|d| {
             matches!(
                 d.id.as_str(),
                 "cam0-power" | "cam0-sensor" | "cam0-receiver"
-            )
+            ) || (pisp && matches!(d.id.as_str(), "cam0-fe" | "cam0-isp"))
         });
         for device in &mut board.devices {
             if device.id == "cam0-receiver" {
-                device.link = None;
+                if !pisp {
+                    device.link = None;
+                }
                 device.auto_off_after = self.auto_off_after;
+                if self.vary_bytes {
+                    device
+                        .config
+                        .insert("vary_bytes".into(), toml::Value::Boolean(true));
+                }
             }
         }
-        board.hardware.retain(|h| h.controller != "pisp-be");
+        if !pisp {
+            board.hardware.retain(|h| h.controller != "pisp-be");
+        }
+        if !self.synth.is_empty() {
+            synth_devices(&mut board, &chain, self.synth, pisp, self.shared_back_end)?;
+        }
+        // Every receiver's frame stream, the reference one and each synthetic camera's copy.
+        if let Some(buffers) = self.receiver_buffers {
+            for device in &mut board.devices {
+                if device.driver == "rp1-csi2"
+                    && let Some(frames) = device.streams.get_mut("frames")
+                {
+                    frames.buffers = buffers;
+                    if !frames.is_valid() {
+                        return Err(format!(
+                            "receiver_buffers {buffers}: {}'s frame stream can't have that many",
+                            device.id
+                        ));
+                    }
+                }
+            }
+        }
+        // The test's control of the instance over its socket (`sim.camera/1`).
+        board.devices.push(
+            toml::from_str("id = \"sim-control\"\ndriver = \"camera-sim-control\"\n")
+                .map_err(|e| format!("the sim-control device: {e}"))?,
+        );
+        chain
+            .dma_buf
+            .store(self.memory == Memory::DmaHeap, Ordering::SeqCst);
 
+        // The directory is made only once nothing before the service can refuse, and goes with a
+        // service that does not start: a refused instance leaves nothing behind.
+        let dir = std::env::temp_dir().join(format!("cs-{}-{n}", std::process::id()));
+        std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        let socket = dir.join("lemnosd.sock");
         let registration: Registration = Home::register(&name, chain.clone());
         let lines = lemnos_sim::SimBoard::new();
         lines.add_line("gpio:pinctrl-rp1:34");
@@ -191,13 +290,20 @@ impl SimBuilder {
                 socket: socket.clone(),
                 name,
                 board,
-                drivers: instance_drivers(),
+                drivers: if pisp {
+                    crate::drivers()
+                } else {
+                    instance_drivers()
+                },
                 backend: Box::new(backend),
-                options: Options::default(),
+                options: lemnos_test_options::options(),
             },
             Arc::new(buffers),
         )
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| {
+            let _ = std::fs::remove_dir_all(&dir);
+            e.to_string()
+        })?;
         Ok(Sim {
             chain,
             socket,
@@ -242,6 +348,15 @@ impl Sim {
         self.chain.clock.now()
     }
 
+    /// Writes the instance's clock to a file at `path` from now on, for a program that reads the
+    /// sim clock (the chain proof's `--clock-file`).
+    ///
+    /// # Errors
+    /// The file cannot be made.
+    pub fn install_clock_file(&self, path: &Path) -> std::io::Result<()> {
+        self.chain.clock.install_file(path)
+    }
+
     /// Moves the injected clock to `ns` (a time not later than now changes nothing). A paced
     /// receiver makes every frame that has fallen due by then, in one tick.
     pub fn advance_to(&self, ns: u64) {
@@ -254,47 +369,60 @@ impl Sim {
         self.chain.with_world(|w| w.streaming)
     }
 
-    /// Sets the sensor fault. [`SensorFault::Failed`] stays until cleared; [`SensorFault::Gone`]
-    /// is spent by the next transaction to the sensor.
-    pub fn sensor_fault(&self, fault: SensorFault) {
-        self.chain.faults().sensor = Some(fault);
+    /// The switches these methods act on: the first synthetic camera's when the instance has one
+    /// (each camera has its own, see [`crate::chain::Chain::faults_of`]), else the register sensor's.
+    fn switches(&self) -> crate::chain::FaultsGuard<'_> {
+        let camera = self.chain.cameras().into_iter().next();
+        self.chain.faults_of(camera.as_deref())
     }
 
-    /// Clears a sensor fault that has not been spent.
+    /// Sets the sensor fault. Either stays until [`clear_sensor_fault`](Self::clear_sensor_fault):
+    /// [`SensorFault::Failed`] keeps the sensor bound and failing; [`SensorFault::Gone`] has the host
+    /// bind it again, and every bind fails until the fault is cleared.
+    pub fn sensor_fault(&self, fault: SensorFault) {
+        self.switches().sensor = Some(fault);
+    }
+
+    /// Clears the sensor fault.
     pub fn clear_sensor_fault(&self) {
-        self.chain.faults().sensor = None;
+        self.switches().sensor = None;
     }
 
     /// The receiver's next `n` starts are refused with `IO`.
     pub fn refuse_receiver_starts(&self, n: u32) {
-        self.chain.faults().refusals = n;
+        self.switches().refusals = n;
     }
 
-    /// The receiver makes no frames while this is on, and raises no fault.
+    /// The receiver makes no frames while this is on, and raises no fault. Turning it on forgets
+    /// the first frame left unmade by an earlier silence; turning it off keeps it.
     pub fn receiver_silent(&self, on: bool) {
-        self.chain.faults().silent = on;
+        let mut faults = self.switches();
+        if on && !faults.silent {
+            faults.first_unmade = None;
+        }
+        faults.silent = on;
     }
 
     /// The first frame the receiver did not make while silent, if it has been silent.
     #[must_use]
     pub fn first_unmade(&self) -> Option<u64> {
-        self.chain.faults().first_unmade
+        self.switches().first_unmade
     }
 
     /// The receiver is gone for good: it reports [`lemnos_core::Health::Gone`] with `reason`.
     pub fn receiver_gone(&self, reason: &'static str) {
-        self.chain.faults().gone = Some(reason);
+        self.switches().gone = Some(reason);
     }
 
     /// How many times the receiver has reported itself gone to the host.
     #[must_use]
     pub fn gone_reports(&self) -> u64 {
-        self.chain.faults().gone_reports
+        self.switches().gone_reports
     }
 
     /// The receiver's next tick ends its consumer (`fault_consumer`).
     pub fn fault_consumer(&self) {
-        self.chain.faults().consumer = true;
+        self.switches().consumer = true;
     }
 
     /// Grants one frame: the receiver makes the next frame when a buffer is free. Lock-step only.
@@ -338,12 +466,42 @@ impl Sim {
         self.chain.lock().meta.get(&frame).copied()
     }
 
+    /// The codes in force on frame `frame` of the synthetic camera `camera` (`cam0`, ...), if the
+    /// frame is among the last [`crate::synth::KEEP_FRAMES`] it made.
+    #[must_use]
+    pub fn synth_frame(&self, camera: &str, frame: u64) -> Option<Codes> {
+        self.chain.with_synth(camera, |s| s.frame(frame)).flatten()
+    }
+
+    /// The last code written to each of the camera's lanes (exposure, analogue gain, frame
+    /// length), whether it has landed or not.
+    #[must_use]
+    pub fn synth_written(&self, camera: &str) -> Option<[Option<u32>; 3]> {
+        self.chain.with_synth(camera, |s| s.last_written())
+    }
+
+    /// How many writes the camera's driver has made: a group, or an immediate write, is one.
+    #[must_use]
+    pub fn synth_writes(&self, camera: &str) -> Option<u64> {
+        self.chain.with_synth(camera, |s| s.writes())
+    }
+
     /// Opens the sensor and the receiver as a client of the socket, configures the receiver for the
     /// sensor's mode 0 and opens its `frames` stream. Nothing is started yet: [`Consumer::start`].
     ///
     /// # Errors
     /// A device is missing or refuses the set-up. The message names which.
     pub fn consumer(&self) -> Result<Consumer, String> {
+        self.consumer_of("cam0", 0)
+    }
+
+    /// As [`Sim::consumer`], for camera `camera` (`cam0`, `cam1`, ...) in mode `mode`.
+    ///
+    /// # Errors
+    /// A device is missing or refuses the set-up. The message names which.
+    pub fn consumer_of(&self, camera: &str, mode: u16) -> Result<Consumer, String> {
+        let sensor_name = format!("{camera}-sensor");
+        let receiver_name = format!("{camera}-receiver");
         let client = Client::connect(&self.socket, "camera-sim").map_err(|e| e.to_string())?;
         client.set_timeout(Duration::from_secs(30));
         let list = client.list().map_err(|e| e.to_string())?;
@@ -353,26 +511,28 @@ impl Sim {
                 .map(|d| d.index)
                 .ok_or(format!("no device {name}"))
         };
-        let receiver_index = index("cam0-receiver")?;
+        let receiver_index = index(&receiver_name)?;
         let mut sensor = client
-            .open::<dyn CameraSensor>("cam0-sensor")
-            .map_err(|e| format!("cam0-sensor: {e}"))?;
+            .open::<dyn CameraSensor>(&sensor_name)
+            .map_err(|e| format!("{sensor_name}: {e}"))?;
         let mut receiver = client
-            .open::<dyn CameraReceiver>("cam0-receiver")
-            .map_err(|e| format!("cam0-receiver: {e}"))?;
+            .open::<dyn CameraReceiver>(&receiver_name)
+            .map_err(|e| format!("{receiver_name}: {e}"))?;
         let _ = sensor.stop();
         sensor
-            .select_mode(0)
+            .select_mode(mode)
             .map_err(|s| format!("select_mode: {s:?}"))?;
-        let mode = sensor.mode(0).map_err(|s| format!("mode: {s:?}"))?;
+        let mode = sensor.mode(mode).map_err(|s| format!("mode: {s:?}"))?;
         receiver
             .configure(mode.link, Packing::Packed)
             .map_err(|s| format!("receiver configure: {s:?}"))?;
         let frames = client
             .open_stream(receiver_index, "frames", Arc::new(LinuxStreams))
             .map_err(|e| format!("frames stream: {e}"))?;
+        let synth = self.chain.with_synth(camera, |_| ()).is_some();
         Ok(Consumer {
             chain: self.chain.clone(),
+            camera: synth.then(|| camera.to_string()),
             client,
             sensor: Some(sensor),
             receiver: Some(receiver),
@@ -386,8 +546,131 @@ impl Drop for Sim {
         if let Some(service) = self.service.take() {
             service.stop();
         }
+        // The front ends hold the chain; they go with the instance.
+        self.chain
+            .front_ends
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
         let _ = std::fs::remove_dir_all(&self.dir);
     }
+}
+
+/// Puts the synthetic cameras on the instance's board in place of the register sensor and its
+/// power switch: for each, a `synth-sensor` linked to a copy of the reference receiver, both named
+/// by the camera, and its state on the chain.
+fn synth_devices(
+    board: &mut lemnos_host::board::BoardFile,
+    chain: &Chain,
+    sensors: Vec<SynthSensor>,
+    pisp: bool,
+    shared_back_end: bool,
+) -> Result<(), String> {
+    let receiver = board
+        .devices
+        .iter()
+        .find(|d| d.id == "cam0-receiver")
+        .cloned()
+        .ok_or("the reference board has no cam0-receiver")?;
+    let sensor = board
+        .devices
+        .iter()
+        .find(|d| d.id == "cam0-sensor")
+        .cloned()
+        .ok_or("the reference board has no cam0-sensor")?;
+    let front_end = board.devices.iter().find(|d| d.id == "cam0-fe").cloned();
+    let back_end = board.devices.iter().find(|d| d.id == "cam0-isp").cloned();
+    board.devices.clear();
+    board.lines.clear();
+    board
+        .hardware
+        .retain(|h| h.controller == "csi0" || (pisp && h.controller == "pisp-be"));
+    if let (true, Some(back_end)) = (pisp, back_end) {
+        board.devices.push(back_end);
+    }
+    for (n, data) in sensors.into_iter().enumerate() {
+        let camera = format!("cam{n}");
+        // Each camera's receiver and front end name their own block.
+        let device = format!("sim-csi{n}");
+        let device_value = toml::Value::String(device.clone());
+        let mut r = receiver.clone();
+        r.id = format!("{camera}-receiver");
+        r.config
+            .insert("camera".into(), toml::Value::String(camera.clone()));
+        r.config.insert("device".into(), device_value.clone());
+        if let Some(abandon_every) = data.starts_setting() {
+            r.config.insert("starts".into(), toml::Value::Boolean(true));
+            r.config.insert(
+                "abandon_every".into(),
+                toml::Value::Integer(i64::from(abandon_every)),
+            );
+        }
+        r.link = None;
+        if let (true, Some(front_end)) = (pisp, front_end.as_ref()) {
+            let mut fe = front_end.clone();
+            fe.id = format!("{camera}-fe");
+            fe.config.insert("device".into(), device_value);
+            if n > 0 && !shared_back_end {
+                fe.link = None;
+            }
+            r.link = Some(fe.id.clone());
+            board.devices.push(fe);
+        }
+        chain.feed(&device, &camera);
+        let mut s = sensor.clone();
+        s.id = format!("{camera}-sensor");
+        s.driver = "synth-sensor".into();
+        s.bus = None;
+        s.uses.clear();
+        s.streams.clear();
+        s.link = Some(r.id.clone());
+        s.config = toml::Table::new();
+        s.config
+            .insert("camera".into(), toml::Value::String(camera.clone()));
+        // The camera's settings, as a board file for the off-board daemon gives them, and the
+        // camera made from them, as that daemon's driver makes it: both ways read the same.
+        let settings = data.settings();
+        let (mut texts, mut lists) = (Vec::new(), Vec::new());
+        for (key, value) in &settings {
+            let value = match value {
+                SettingValue::Str(text) => {
+                    texts.push((*key, text.as_str()));
+                    toml::Value::String(text.clone())
+                }
+                SettingValue::List(list) => {
+                    lists.push((*key, list.iter().map(String::as_str).collect::<Vec<_>>()));
+                    toml::Value::Array(list.iter().cloned().map(toml::Value::String).collect())
+                }
+            };
+            s.config.insert((*key).into(), value);
+        }
+        let entries: Vec<_> = texts
+            .iter()
+            .map(|(key, text)| (*key, lemnos_core::ConfigValue::Str(text)))
+            .collect();
+        let lists: Vec<_> = lists
+            .iter()
+            .map(|(key, list)| (*key, list.as_slice()))
+            .collect();
+        let data =
+            SynthSensor::from_settings(&lemnos_core::Config::new(&entries).with_lists(&lists))
+                .map_err(|why| format!("{camera}: {why}"))?;
+        board.devices.push(r);
+        board.devices.push(s);
+        chain.add_synth(&camera, SynthState::new(data));
+    }
+    Ok(())
+}
+
+/// What [`Consumer::next_or_start`] found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartOrFrame {
+    /// A frame start, said before its frame.
+    Started(FrameStart),
+    /// A frame, already given back.
+    Frame { buffer: u32, sequence: u64 },
+    /// The time passed with neither.
+    Nothing,
 }
 
 /// One event of a lock-step consumer.
@@ -416,6 +699,8 @@ pub struct SimFrame {
 /// A client's view of the instance: the sensor, the receiver and the receiver's frames.
 pub struct Consumer {
     chain: Arc<Chain>,
+    /// The synthetic camera read, whose own grants a lock-step `next` makes.
+    camera: Option<String>,
     client: Client,
     sensor: Option<Bound<dyn CameraSensor, RemoteCaller>>,
     receiver: Option<Bound<dyn CameraReceiver, RemoteCaller>>,
@@ -446,7 +731,14 @@ impl Consumer {
         if self.chain.pace() != Pace::Lockstep {
             return Err("next needs the lock-step pace".to_string());
         }
-        if !self.chain.grant_waiting() {
+        if let Some(camera) = &self.camera {
+            let now = self.chain.clock.now();
+            self.chain.with_synth(camera, |s| {
+                if !s.grant_waiting() {
+                    s.grant(now);
+                }
+            });
+        } else if !self.chain.grant_waiting() {
             self.chain.grant();
         }
         self.recv(timeout)
@@ -507,6 +799,37 @@ impl Consumer {
         self.frames.skipped()
     }
 
+    /// Waits for a frame start or a frame, for a camera whose receiver says starts
+    /// ([`crate::SynthSensor::starts`]): [`Started`] with the start (its state says whether it began
+    /// or was abandoned), [`Frame`] with the frame's buffer and sequence (it is given back here), or
+    /// [`Nothing`] when the time passed. Anything else on the stream is an error.
+    ///
+    /// [`Started`]: StartOrFrame::Started
+    /// [`Frame`]: StartOrFrame::Frame
+    /// [`Nothing`]: StartOrFrame::Nothing
+    ///
+    /// # Errors
+    /// The stream fails, or ends, stalls or ends a job.
+    pub fn next_or_start(&mut self, timeout: Duration) -> Result<StartOrFrame, String> {
+        match self
+            .frames
+            .next_or_start(timeout)
+            .map_err(|e| e.to_string())?
+        {
+            Waited::Started(start) => Ok(StartOrFrame::Started(start)),
+            Waited::Next(Next::Frame(frame)) => {
+                let seen = (frame.buffer(), frame.sequence());
+                self.frames.release(frame).map_err(|e| e.to_string())?;
+                Ok(StartOrFrame::Frame {
+                    buffer: seen.0,
+                    sequence: seen.1,
+                })
+            }
+            Waited::Next(Next::TimedOut) => Ok(StartOrFrame::Nothing),
+            Waited::Next(other) => Err(format!("not a start or a frame: {other:?}")),
+        }
+    }
+
     /// Sets the sensor's frame length in lines (its vertical total): the frame period follows it.
     ///
     /// # Errors
@@ -530,6 +853,12 @@ impl Consumer {
             Some(receiver) => receiver.counters(),
             None => Err(Status::NOT_SUPPORTED),
         }
+    }
+
+    /// The sensor, for the contract's calls a test makes itself (`set_exposure`, `post_values_for`
+    /// and the rest). `None` once it has been given up.
+    pub fn sensor(&mut self) -> Option<&mut Bound<dyn CameraSensor, RemoteCaller>> {
+        self.sensor.as_mut()
     }
 
     /// The client, for the socket's other calls.

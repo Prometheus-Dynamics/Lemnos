@@ -46,8 +46,9 @@ pub mod usb_descriptors;
 pub mod usb_match;
 
 pub use blocks::{
-    Clocks, DmaBuffers, Interrupt, Lend, LendSource, LentBuffer, Parity, Registers, Reset,
-    StopBits, StreamEndpoint, TookUp, Uart, UartFormat, UsbDevice, UsbFunction, UsbHost,
+    Clocks, DmaBuffers, Interrupt, Lend, LendSource, LentBuffer, MAX_LEND_SOURCES, NetCounters,
+    Parity, Registers, Reset, StartState, StopBits, StreamEndpoint, StreamStart, TookUp, Uart,
+    UartFormat, UsbDevice, UsbFunction, UsbHost,
 };
 #[cfg(feature = "async")]
 pub use command_bus::{AsyncCommandBus, AsyncSpiCommandBus};

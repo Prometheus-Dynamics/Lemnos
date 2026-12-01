@@ -48,9 +48,11 @@ lemnos-driver-system-slots = { path = "../../drivers/system-slots" }
 lemnosd = { path = "../lemnosd" }
 
 [dev-dependencies]
+lemnos-scratch = { path = "../../testing/crates/scratch" }
 lemnos-socket-dir = { path = "../../testing/crates/socket-dir" }
 # The restart helper on a socket, for the driver the data-partition tests build.
 lemnos-restart = { path = "../restart-helper", features = ["stand-in"] }
+lemnos-test-options = { path = "../../testing/crates/test-options" }
 syn.workspace = true
 lemnos-driver-named-files = { path = "../../drivers/named-files" }
 lemnos-contract-accelerometer = { path = "../../contracts/accelerometer" }
@@ -82,6 +84,7 @@ lemnos-contract-raw-bus = { path = "../../contracts/raw-bus" }
 lemnos-contract-security = { path = "../../contracts/security" }
 lemnos-contract-security-precondition = { path = "../../contracts/security-precondition" }
 lemnos-contract-self-test = { path = "../../contracts/self-test" }
+lemnos-contract-sim-camera = { path = "../../contracts/sim-camera" }
 lemnos-contract-system-flash = { path = "../../contracts/system-flash" }
 lemnos-contract-system-identity = { path = "../../contracts/system-identity" }
 lemnos-contract-system-reboot = { path = "../../contracts/system-reboot" }
@@ -93,3 +96,7 @@ lemnos-fake-devices = { path = "../../testing/crates/fake-devices" }
 lemnos-sim = { path = "../../backends/sim" }
 lemnos-camera-sim = { path = "../../testing/crates/camera-sim" }
 lemnos-sim-walk = { path = "../../testing/crates/sim-walk" }
+
+[build-dependencies]
+# The commit the binary's version line carries (`--version`, the first journal line).
+lemnos-source-rev = { path = "../../engine/source-rev" }

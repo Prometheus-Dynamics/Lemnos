@@ -38,6 +38,6 @@ pub use session::{
     UsbEndpoints, UsbEndpointsEnd, ValueInfo, follow,
 };
 pub use stream::{
-    Access, Carried, FrameStream, HeldFrame, JobReason, MemoryKind, Next, ProducerState, Region,
-    StreamEnd, StreamPlatform,
+    Access, Carried, FrameStart, FrameStream, HeldFrame, JobReason, MemoryKind, Next,
+    ProducerState, Region, StartState, StreamEnd, StreamPlatform, Waited,
 };

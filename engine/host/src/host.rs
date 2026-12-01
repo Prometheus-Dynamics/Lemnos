@@ -3,7 +3,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::File;
 use std::io::{self, Read, Write};
-use std::os::fd::{AsFd, OwnedFd};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
@@ -599,6 +599,53 @@ fn has_device_needs(slot: &Slot) -> bool {
     })
 }
 
+/// Why a running driver was let go, as the restart warning names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Cause {
+    /// A call or tick ran past the call deadline.
+    Deadline,
+    Panic,
+    /// Calls failed as a device that is gone does, [`Options::error_limit`] in a row.
+    NotAnswering,
+    /// The driver said what it was bound with is gone ([`Health::Gone`]).
+    Gone,
+}
+
+impl Cause {
+    /// The health reason of a device restarted again and again, the last time for this cause.
+    const fn reason(self) -> &'static str {
+        match self {
+            Self::Deadline => "restarted again and again: a call ran past its deadline",
+            Self::Panic => "restarted again and again: its driver panicked",
+            Self::NotAnswering => "restarted again and again: the device stopped answering",
+            Self::Gone => "restarted again and again: its driver said its device is gone",
+        }
+    }
+}
+
+/// The most restart times one device keeps. More than any `restart_warn` a board may set, so the
+/// warning is always reached; a loop faster than this in one window shows this many.
+const MAX_RESTARTS_KEPT: usize = crate::board::MAX_RESTART_WARN as usize + 1;
+
+/// The restarts of one device's running driver within the last window (see
+/// [`Inner::count_restart`]).
+#[derive(Default)]
+struct Restarts {
+    /// When each restart was, on the host's clock, oldest first.
+    times: VecDeque<u64>,
+    last: Option<Cause>,
+    /// The count went past `restart_warn`, and a whole window has not passed since the last one.
+    warned: bool,
+}
+
+impl Restarts {
+    fn forget_before(&mut self, since_ns: u64) {
+        while self.times.front().is_some_and(|&at| at < since_ns) {
+            self.times.pop_front();
+        }
+    }
+}
+
 struct Slot {
     index: u32,
     /// Which lane runs this device: its bus, or itself when it has none.
@@ -645,6 +692,9 @@ struct Slot {
     /// Runs in a row that ended sooner than the retry cap after their bind. A driver that fails
     /// straight after each bind waits longer each time, as a bind that fails does.
     short_runs: AtomicU32,
+    /// The restarts of this device's running driver in the last window, and whether they made a
+    /// warning (see [`Inner::count_restart`]).
+    restarts: Mutex<Restarts>,
     /// The driver's own health last said failed (its streams read retrying for that reason), so a
     /// tick only tells the streams when it changes.
     stalled: AtomicBool,
@@ -668,6 +718,10 @@ struct Slot {
     open_jobs: AtomicU32,
     /// The END descriptor of the hold the caller has, if it was lent with one. See [`EndHold`].
     end: Mutex<Option<EndHold>>,
+    /// Where END holds are kept across a restart, if anywhere ([`EndKeeper`]).
+    keeper: OnceLock<Arc<dyn EndKeeper>>,
+    /// The hold is one taken up from the process before: the first tick says whether it goes on.
+    before: AtomicBool,
     /// The caller an END hold was lent to and has not given up, for a switch-off to wait on (see
     /// [`Host::off`]), with the condition its release signals.
     lent_to: Mutex<Option<CallerId>>,
@@ -692,9 +746,28 @@ struct Slot {
 /// which is how the host tells the holder the hold is over for good.
 struct EndHold {
     caller: CallerId,
-    read: OwnedFd,
-    /// Kept open, and never written to: dropping it is what ends the hold for the holder.
-    _write: OwnedFd,
+    /// The read end copies are made from. `None` for a hold taken up from the process before
+    /// ([`CallerId::BEFORE`]): its holder has its copies, and nobody here asks for more.
+    read: Option<OwnedFd>,
+    /// Kept open, and never written to: dropping it (and every copy an [`EndKeeper`] keeps) is
+    /// what ends the hold for the holder.
+    write: OwnedFd,
+}
+
+/// Where the write end of each END hold is kept while the process that runs the host restarts,
+/// so the holder's END does not read EOF across the restart and its link goes on: lemnosd gives
+/// the service manager's descriptor store. The next process takes the kept write end back
+/// ([`EndKeeper::take`]) and the hold is its, as [`CallerId::BEFORE`]'s, once the device's first
+/// tick says the link was taken up as it was ([`Driver::took_up_link`]); otherwise it ends there.
+pub trait EndKeeper: Send + Sync {
+    /// A hold on `device` began: a copy of `write` is kept for the next process.
+    fn keep(&self, device: &str, write: BorrowedFd<'_>);
+    /// The hold on `device` is over for good: its kept copy goes, so END reads EOF.
+    fn let_go(&self, device: &str);
+    /// The write end the process before kept for `device`, taken once. `None` when it kept none.
+    fn take(&self, device: &str) -> Option<OwnedFd>;
+    /// Whether every read end of the pipe `write` belongs to has closed: the holder has gone.
+    fn readers_gone(&self, write: BorrowedFd<'_>) -> bool;
 }
 
 /// How long a switch-off waits for the holder of an END hold to give it up once END is closed.
@@ -948,6 +1021,8 @@ impl Slot {
             hung: AtomicBool::new(false),
             in_tick: AtomicBool::new(false),
             end: Mutex::new(None),
+            keeper: OnceLock::new(),
+            before: AtomicBool::new(false),
             lent_to: Mutex::new(None),
             released: Condvar::new(),
             kept: Mutex::new(None),
@@ -963,6 +1038,7 @@ impl Slot {
             running_ok_ns: AtomicU64::new(0),
             first_tick_traced: AtomicBool::new(false),
             short_runs: AtomicU32::new(0),
+            restarts: Mutex::new(Restarts::default()),
             stalled: AtomicBool::new(false),
             last_stall: Mutex::new(None),
             hinted: AtomicBool::new(false),
@@ -991,17 +1067,65 @@ impl Slot {
             if hold.caller != caller {
                 return Err(Status::BUSY);
             }
-            return hold.read.try_clone().map_err(|_| Status::IO);
+            return hold
+                .read
+                .as_ref()
+                .ok_or(Status::BUSY)?
+                .try_clone()
+                .map_err(|_| Status::IO);
         }
         let (read, write) = std::io::pipe().map_err(|_| Status::IO)?;
         let read = OwnedFd::from(read);
         let copy = read.try_clone().map_err(|_| Status::IO)?;
+        let write = OwnedFd::from(write);
+        if let Some(keeper) = self.keeper.get() {
+            keeper.keep(&self.spec.id, write.as_fd());
+        }
         *held = Some(EndHold {
             caller,
-            read,
-            _write: OwnedFd::from(write),
+            read: Some(read),
+            write,
         });
         Ok(copy)
+    }
+
+    /// Ends the hold, if there is one: its write end goes, and the copy kept for the next process.
+    fn drop_end(held: &mut Option<EndHold>, keeper: Option<&Arc<dyn EndKeeper>>, id: &str) {
+        if held.take().is_some()
+            && let Some(keeper) = keeper
+        {
+            keeper.let_go(id);
+        }
+    }
+
+    /// Takes up the hold the process before kept for this device, if it kept one: the hold is
+    /// [`CallerId::BEFORE`]'s until the first tick says whether the link was taken up as it was.
+    fn take_up_end(&self) {
+        let Some(keeper) = self.keeper.get() else {
+            return;
+        };
+        let Some(write) = keeper.take(&self.spec.id) else {
+            return;
+        };
+        *lock(&self.end) = Some(EndHold {
+            caller: CallerId::BEFORE,
+            read: None,
+            write,
+        });
+        *lock(&self.lent_to) = Some(CallerId::BEFORE);
+        self.before.store(true, Ordering::Release);
+    }
+
+    /// Whether the hold is one the process before lent and every copy of its END has closed:
+    /// the holder went while no hold was asked of it here.
+    fn before_orphaned(&self) -> bool {
+        let held = lock(&self.end);
+        match (held.as_ref(), self.keeper.get()) {
+            (Some(hold), Some(keeper)) if hold.caller == CallerId::BEFORE => {
+                keeper.readers_gone(hold.write.as_fd())
+            }
+            _ => false,
+        }
     }
 
     /// Ends the hold END belongs to, if `caller` has one: the write end goes, so every copy of
@@ -1009,7 +1133,7 @@ impl Slot {
     fn end_close_for(&self, caller: CallerId) {
         let mut held = lock(&self.end);
         if held.as_ref().is_some_and(|hold| hold.caller == caller) {
-            *held = None;
+            Self::drop_end(&mut held, self.keeper.get(), &self.spec.id);
         }
         drop(held);
         self.holder_released(caller);
@@ -1074,7 +1198,16 @@ impl Slot {
 
     /// Ends whatever hold has an END descriptor, whoever has it.
     fn end_close(&self) {
-        *lock(&self.end) = None;
+        let mut held = lock(&self.end);
+        let caller = held.as_ref().map(|hold| hold.caller);
+        Self::drop_end(&mut held, self.keeper.get(), &self.spec.id);
+        drop(held);
+        // A hold taken up from the process before has no connection to give it up: it is given
+        // up here, whether its first tick came or not.
+        let before = self.before.swap(false, Ordering::AcqRel);
+        if before || caller == Some(CallerId::BEFORE) {
+            self.holder_released(CallerId::BEFORE);
+        }
     }
 
     fn tracks_callers(&self) -> bool {
@@ -1158,6 +1291,8 @@ struct Rule {
 struct Inner {
     /// The board file's `[board] id`, given to every driver as it binds.
     board: String,
+    /// Where END holds are kept across a restart, if anywhere.
+    keeper: Option<Arc<dyn EndKeeper>>,
     /// The daemon's package version, given to every driver as it binds.
     daemon_version: &'static str,
     /// Devices are only ever added, so a device's index stays its own.
@@ -1466,11 +1601,13 @@ impl CallTrace {
 pub(crate) struct TickWork {
     inner: &'static Inner,
     slot: Arc<Slot>,
+    /// The tick is the start's feed (see [`Inner::feed_at_start`]), which may feed a keep-alive device.
+    from_start: bool,
 }
 
 impl TickWork {
     pub(crate) fn run(self) -> Result<usize> {
-        self.inner.tick_here(&self.slot);
+        self.inner.tick_here(&self.slot, self.from_start);
         Ok(0)
     }
 }
@@ -1502,6 +1639,26 @@ fn describe_fault(instance: &dyn Instance, manifest: &Manifest) -> Option<String
     for (at, item) in items.iter().enumerate() {
         if items[..at].iter().any(|earlier| earlier.name == item.name) {
             return Some(format!("item {}: two items have this name", item.name));
+        }
+    }
+    // A value item names a method the manifest's contract gives. One the contract does not give
+    // is answered by nothing: a read of it could never say a value, so the bind refuses it by name.
+    // An item whose contract the manifest does not provide is judged by its description alone.
+    for item in items.iter().filter(|item| item.kind == ItemKind::Value) {
+        let Some(contract) = manifest.provides.get(usize::from(item.method.contract)) else {
+            continue;
+        };
+        if !contract
+            .methods
+            .iter()
+            .any(|method| method.id == item.method.method)
+        {
+            return Some(format!(
+                "item {}: no method answers {}/{}",
+                item.name,
+                contract.tag.as_str(),
+                item.method.method
+            ));
         }
     }
     items
@@ -1599,7 +1756,7 @@ fn failed_job_words(written: &[u8]) -> Vec<u8> {
 }
 
 /// One warning, made only when a sink is set.
-fn warn(event: impl FnOnce() -> String) {
+pub(crate) fn warn(event: impl FnOnce() -> String) {
     if let Some(sink) = WARNING_SINK.get() {
         sink(&event());
     }
@@ -1964,7 +2121,9 @@ impl Inner {
     /// at. Read from the job table alone. None for a device that is not ticked now (see
     /// [`Inner::may_tick`]): its jobs are looked at when it is.
     fn job_due(&self, slot: &Slot) -> Option<u64> {
-        if !slot.runs_jobs() || slot.open_jobs.load(Ordering::Acquire) == 0 || !self.may_tick(slot)
+        if !slot.runs_jobs()
+            || slot.open_jobs.load(Ordering::Acquire) == 0
+            || !self.may_tick(slot, false)
         {
             return None;
         }
@@ -2096,6 +2255,9 @@ impl Inner {
                 return;
             };
             let slot = Arc::new(slot);
+            if let Some(keeper) = &self.keeper {
+                let _ = slot.keeper.set(Arc::clone(keeper));
+            }
             // Its streams are there before anyone can find the device.
             self.streams.add(index, &slot.spec);
             slots.push(Arc::clone(&slot));
@@ -2110,7 +2272,9 @@ impl Inner {
     /// The wait starts again from the shortest only once a driver has run for as long as the
     /// retry cap. One that fails sooner than that after each bind waits twice as long each time,
     /// up to the cap, so no driver can keep the host binding it.
-    fn fault(&self, slot: &Slot, reason: &str) {
+    ///
+    /// A driver that was running is counted as restarted (see [`Inner::count_restart`]).
+    fn fault(&self, slot: &Slot, reason: &str, cause: Cause) {
         slot.stop_wait();
         // Whatever the driver was doing for its callers went with it, and the job's end says why.
         let jobs = self.open_job_ids(slot);
@@ -2126,6 +2290,7 @@ impl Inner {
         }
         self.end_jobs_because(slot, Status::INTERRUPTED, reason.as_bytes());
         let mut state = lock(&slot.state);
+        let running = matches!(*state, DeviceState::Running);
         let attempts = match &*state {
             DeviceState::Off(_) => return,
             DeviceState::Backoff { attempts, .. } => *attempts,
@@ -2146,8 +2311,93 @@ impl Inner {
         let next = self.next_state(slot, attempts, reason, None);
         *state = next.clone();
         drop(state);
+        if running {
+            self.count_restart(slot, reason, cause);
+        }
         self.moved(slot);
         self.streams_follow(slot, &next);
+    }
+
+    /// Counts a restart of `slot`'s running driver. The one that makes more than
+    /// [`Options::restart_warn`] in [`Options::restart_window`] sets the warning, and says so once
+    /// in the journal; the restarts after it in the same loop say nothing more. Not a steady-state
+    /// path: it runs once per restart.
+    fn count_restart(&self, slot: &Slot, reason: &str, cause: Cause) {
+        let now = self.clock.now_ns();
+        let window = self.options.restart_window;
+        let mut restarts = lock(&slot.restarts);
+        restarts.forget_before(now.saturating_sub(window.as_nanos() as u64));
+        if restarts.times.len() == MAX_RESTARTS_KEPT {
+            restarts.times.pop_front();
+        }
+        restarts.times.push_back(now);
+        restarts.last = Some(cause);
+        let count = restarts.times.len();
+        if restarts.warned || count <= self.options.restart_warn as usize {
+            return;
+        }
+        restarts.warned = true;
+        drop(restarts);
+        let deadline = self.options.call_deadline.as_millis();
+        warn(|| {
+            format!(
+                "device {} (driver {}): restarted {count} times in {} s, the last because {}; it reads as degraded until {} s pass without a restart",
+                slot.spec.id,
+                slot.spec.driver,
+                window.as_secs(),
+                match cause {
+                    Cause::Deadline => format!("a call ran past its {deadline} ms deadline"),
+                    _ => reason.to_string(),
+                },
+                window.as_secs(),
+            )
+        });
+    }
+
+    /// The restart warning on `slot`, if it stands: the cause of the last restart and how many
+    /// restarts the window holds. A warning whose last restart is a whole window old clears here,
+    /// and says so once in the journal. Allocates nothing unless it clears.
+    fn restart_warning(&self, slot: &Slot) -> Option<(Cause, usize)> {
+        let mut restarts = lock(&slot.restarts);
+        if !restarts.warned {
+            return None;
+        }
+        let now = self.clock.now_ns();
+        let window = self.options.restart_window;
+        let last = restarts.times.back().copied().unwrap_or(0);
+        if now.saturating_sub(last) < window.as_nanos() as u64 {
+            restarts.forget_before(now.saturating_sub(window.as_nanos() as u64));
+            return Some((restarts.last?, restarts.times.len()));
+        }
+        restarts.warned = false;
+        restarts.times.clear();
+        drop(restarts);
+        warn(|| {
+            format!(
+                "device {} (driver {}): no restart in {} s; the restart warning clears",
+                slot.spec.id,
+                slot.spec.driver,
+                window.as_secs(),
+            )
+        });
+        None
+    }
+
+    /// The figures the restart warning shows after its reason.
+    fn restart_figures(&self, cause: Cause, count: usize) -> Figures {
+        let figures = Figures::NONE
+            .with("restarts", i64::try_from(count).unwrap_or(i64::MAX))
+            .with(
+                "window_s",
+                i64::try_from(self.options.restart_window.as_secs()).unwrap_or(i64::MAX),
+            );
+        match cause {
+            Cause::Deadline => figures.with(
+                "deadline_ms",
+                i64::try_from(self.options.call_deadline.as_millis()).unwrap_or(i64::MAX),
+            ),
+            _ => figures,
+        }
     }
 
     /// What a device's failure means to the consumers of its streams. Retrying: the stream stays
@@ -2286,7 +2536,7 @@ impl Inner {
         {
             drop(catch_unwind(AssertUnwindSafe(move || drop(dead))));
         }
-        self.fault(slot, why);
+        self.fault(slot, why, Cause::Gone);
         // A device the failure rule's policy turned off keeps nothing for a bind that won't come.
         if matches!(*lock(&slot.state), DeviceState::Off(_)) {
             slot.drop_kept("the device is off");
@@ -2330,23 +2580,41 @@ impl Inner {
 
     /// The new instance's first tick has run: the instance kept across the rebind goes, and the
     /// holder's pair is lent to the new one. A lend that fails ends the hold.
+    ///
+    /// The same for a hold taken up from the process before ([`EndKeeper`]): its holder is
+    /// [`CallerId::BEFORE`], and its link went on only if the new instance took it up as it was.
     fn relend_after_rebind(&self, slot: &Slot, instance: &mut dyn Instance) {
-        let Some(kept) = lock(&slot.kept).take() else {
+        let (holder, what) = if let Some(kept) = lock(&slot.kept).take() {
+            let holder = kept.holder;
+            drop(catch_unwind(AssertUnwindSafe(move || drop(kept))));
+            (holder, "the link kept across the rebind")
+        } else if slot.before.swap(false, Ordering::AcqRel) {
+            (CallerId::BEFORE, "the hold the daemon before lent")
+        } else {
             return;
         };
-        let holder = kept.holder;
-        drop(catch_unwind(AssertUnwindSafe(move || drop(kept))));
         let taken = catch_unwind(AssertUnwindSafe(|| instance.took_up_link()))
             .unwrap_or(Err("the new instance panicked when asked"));
         if let Err(why) = taken {
             warn(|| {
                 format!(
-                    "device {} (driver {}): the link kept across the rebind is dropped: {why}; the hold ends",
+                    "device {} (driver {}): {what} is dropped: {why}; the hold ends",
                     slot.spec.id, slot.spec.driver
                 )
             });
             slot.end_close();
+            if holder == CallerId::BEFORE {
+                slot.holder_released(holder);
+            }
             return;
+        }
+        if holder == CallerId::BEFORE {
+            warn(|| {
+                format!(
+                    "device {} (driver {}): {what} is taken up: the holder's link goes on",
+                    slot.spec.id, slot.spec.driver
+                )
+            });
         }
         let lent = catch_unwind(AssertUnwindSafe(|| instance.endpoints(holder)));
         match lent {
@@ -2420,20 +2688,38 @@ impl Inner {
         self.liveness.get().is_some_and(|liveness| liveness.alive())
     }
 
-    /// Whether a device may be ticked now: any device, or a keep-alive one while the daemon is
-    /// healthy. Every tick goes through here, so a keep-alive device is never fed by a call.
-    fn may_tick(&self, slot: &Slot) -> bool {
-        !slot.spec.keepalive || self.alive()
+    /// Whether a device may be ticked now: any device, a keep-alive one while the daemon is healthy,
+    /// or a keep-alive one by the start's feed (`from_start`, see [`Inner::feed_at_start`]). Every
+    /// tick goes through here, so a keep-alive device is never fed by a call.
+    fn may_tick(&self, slot: &Slot, from_start: bool) -> bool {
+        !slot.spec.keepalive || from_start || self.alive()
+    }
+
+    /// The start's feed: after each bind, ticks every running keep-alive device whose tick is due,
+    /// through the normal tick path. A start whose binds together take longer than a watchdog's
+    /// timeout is fed throughout, since the start loop goes on as long as the start does; a start
+    /// that is stuck feeds nothing. Called only by the start loop, and only when
+    /// [`Options::feed_keepalive_at_start`] is set, so it ends when the start does.
+    fn feed_at_start(&'static self, slots: &[Arc<Slot>]) {
+        let now = self.clock.now_ns();
+        for slot in slots {
+            if slot.spec.keepalive
+                && slot.is_running()
+                && slot.next_tick_ns.load(Ordering::Acquire) <= now
+            {
+                self.tick_from(Arc::clone(slot), true);
+            }
+        }
     }
 
     /// Ticks a device on this thread, inside the panic boundary.
-    fn tick_here(&self, slot: &Slot) {
+    fn tick_here(&self, slot: &Slot, from_start: bool) {
         if slot.hung.load(Ordering::Acquire) {
             return;
         }
         // A keep-alive device is not ticked while the daemon is not healthy. It is asked again in
         // a short while, so it resumes as soon as the daemon is.
-        if !self.may_tick(slot) {
+        if !self.may_tick(slot, from_start) {
             self.set_next_tick(
                 slot,
                 Some(self.clock.now_ns().saturating_add(GATED_POLL_NS)),
@@ -2469,19 +2755,25 @@ impl Inner {
                 let dead = guard.take();
                 drop(catch_unwind(AssertUnwindSafe(move || drop(dead))));
                 drop(guard);
-                self.fault(slot, "the driver panicked");
+                self.fault(slot, "the driver panicked", Cause::Panic);
             }
         }
     }
 
     /// Ticks a device on its lane. A busy lane leaves the tick due, for next time.
     fn tick(&'static self, slot: Arc<Slot>) {
+        self.tick_from(slot, false);
+    }
+
+    /// [`Inner::tick`], as the start's feed when `from_start` (see [`Inner::feed_at_start`]).
+    fn tick_from(&'static self, slot: Arc<Slot>, from_start: bool) {
         let Ok(lane) = self.lane(&slot) else {
             return;
         };
         let work = Work::Tick(TickWork {
             inner: self,
             slot: Arc::clone(&slot),
+            from_start,
         });
         if let Err(LaneError::Deadline) = lane.run(&[], &mut [], self.options.call_deadline, work) {
             self.on_deadline(&slot, Ran::Tick);
@@ -2590,7 +2882,7 @@ impl Inner {
                     _ => Status::IO,
                 };
             }
-            if ticks && self.may_tick(slot) {
+            if ticks && self.may_tick(slot, false) {
                 let now = self.clock.now_ns();
                 self.settle(slot, self.tick_instance(slot, instance.as_mut(), now));
             }
@@ -2620,7 +2912,7 @@ impl Inner {
                 let dead = guard.take();
                 drop(catch_unwind(AssertUnwindSafe(move || drop(dead))));
                 drop(guard);
-                self.fault(slot, "the driver panicked");
+                self.fault(slot, "the driver panicked", Cause::Panic);
                 return Err(Status::PANIC);
             }
         };
@@ -2635,7 +2927,7 @@ impl Inner {
             let dead = guard.take();
             drop(catch_unwind(AssertUnwindSafe(move || drop(dead))));
             drop(guard);
-            self.fault(slot, "the device stopped answering");
+            self.fault(slot, "the device stopped answering", Cause::NotAnswering);
         }
         Err(status)
     }
@@ -2690,7 +2982,7 @@ impl Inner {
                 jobs_text(&jobs),
             )
         });
-        self.fault(slot, "a call did not finish in time");
+        self.fault(slot, "a call did not finish in time", Cause::Deadline);
     }
 
     /// What ran, in words: `its tick`, `the call usb.function.control_in from caller 7
@@ -2768,7 +3060,7 @@ impl Inner {
             let outcome = catch_unwind(AssertUnwindSafe(|| {
                 work(instance.as_mut());
                 self.stamp_running_ok(&target, instance.as_ref(), target.is_running());
-                let next = (target.ticks() && self.may_tick(&target)).then(|| {
+                let next = (target.ticks() && self.may_tick(&target, false)).then(|| {
                     let now = self.clock.now_ns();
                     self.tick_instance(&target, instance.as_mut(), now)
                 });
@@ -2783,7 +3075,7 @@ impl Inner {
                     let dead = guard.take();
                     drop(catch_unwind(AssertUnwindSafe(move || drop(dead))));
                     drop(guard);
-                    self.fault(&target, "the driver panicked");
+                    self.fault(&target, "the driver panicked", Cause::Panic);
                 }
             }
             Ok(0)
@@ -2860,7 +3152,7 @@ impl Inner {
                     let dead = guard.take();
                     drop(catch_unwind(AssertUnwindSafe(move || drop(dead))));
                     drop(guard);
-                    self.fault(&target, "the driver panicked");
+                    self.fault(&target, "the driver panicked", Cause::Panic);
                     *lock(&cell) = Some(Err(Status::PANIC));
                 }
             }
@@ -2981,9 +3273,10 @@ impl Inner {
         let dead = old.take();
         drop(old);
         // An instance that parked the holder's link is kept, and the hold with it; one kept by the
-        // rebind before this bind keeps it too. Otherwise the hold ends here.
+        // rebind before this bind keeps it too; a hold taken up from the process before waits for
+        // the first tick of the instance this bind makes. Otherwise the hold ends here.
         let dead = dead.and_then(|dead| self.keep_for_rebind(&slot, dead));
-        if lock(&slot.kept).is_none() {
+        if lock(&slot.kept).is_none() && !slot.before.load(Ordering::Acquire) {
             slot.end_close();
         }
         slot.stop_wait();
@@ -3260,10 +3553,15 @@ impl Inner {
     /// now, so its own health is not known until the call returns. An unsettled device reads as
     /// [`Health::Ok`], as it always has, and its needs are read as they are. Allocates nothing.
     /// The figures of a device's driver, read only while it is running and not in a call. A driver
-    /// that panics, or is in a call, has none to give, so it has none.
+    /// that panics, or is in a call, has none to give, so it has none. While the restart warning
+    /// stands they are the warning's: the restarts in the window, the window, and the deadline when
+    /// a deadline was the last cause.
     fn device_figures(&self, slot: &Slot) -> Figures {
         if !matches!(*lock(&slot.state), DeviceState::Running) {
             return Figures::NONE;
+        }
+        if let Some((cause, count)) = self.restart_warning(slot) {
+            return self.restart_figures(cause, count);
         }
         match slot.instance.try_lock() {
             Ok(guard) => match guard.as_ref() {
@@ -3302,6 +3600,13 @@ impl Inner {
                 Err(_) => (Health::Ok, false),
             },
         };
+        // A driver restarted again and again is degraded while it runs, whatever it says itself.
+        let own = match (own, self.restart_warning(slot)) {
+            (Health::Ok | Health::Degraded(_), Some((cause, _))) => {
+                Health::Degraded(cause.reason())
+            }
+            (own, _) => own,
+        };
         if depth == 0 || matches!(own, Health::Failed(_) | Health::Gone(_)) {
             return (own, settled);
         }
@@ -3328,6 +3633,13 @@ impl Inner {
             };
             let named = slot.spec.uses.contains_key(need.name);
             match (child_health, need.optional) {
+                // A device the driver binds to whether or not it runs: the driver carries its
+                // absence, and says so in its own health. Down, it degrades the driver at most.
+                (Health::Failed(_) | Health::Gone(_), _) if need.may_be_down && named => {
+                    if combined == Health::Ok {
+                        combined = Health::Degraded("a device it runs without is down");
+                    }
+                }
                 (Health::Failed(_) | Health::Gone(_), false) => {
                     return (Health::Failed("a required device failed"), settled);
                 }
@@ -3424,6 +3736,14 @@ impl Binding<'_> {
         status
     }
 
+    /// A lend the board's links cannot give: the board is wrong, and this bind says how.
+    fn lend_refused(&self, why: core::fmt::Arguments<'_>) {
+        let mut refused = self.refused.lock().unwrap_or_else(|e| e.into_inner());
+        if refused.is_none() {
+            *refused = Some((RefusalKind::Failed, why.to_string()));
+        }
+    }
+
     /// A device this one needs that is not running: absent for now, and this bind says so.
     fn not_running(&self, status: Status, id: &str) -> Status {
         if status == Status::NO_DEVICE {
@@ -3493,7 +3813,24 @@ impl Binding<'_> {
 
     /// A call route to `target`'s contract `tag`: refused while it is not running.
     fn caller_of(&self, target: &Slot, tag: Tag) -> Result<LocalCaller> {
-        if !target.is_running() {
+        self.route_to(target, tag, false)
+    }
+
+    /// Whether the driver declares `need` as a device it binds to whether or not it runs.
+    fn may_be_down(&self, need: &str) -> bool {
+        self.slot.entry.is_some_and(|entry| {
+            entry.manifest.needs.iter().any(|declared| {
+                declared.name == need
+                    && declared.may_be_down
+                    && matches!(declared.kind, NeedKind::Device(_))
+            })
+        })
+    }
+
+    /// As [`caller_of`](Self::caller_of); `down_ok` hands the route over while `target` is not
+    /// running too (its calls are answered NO_DEVICE until it is).
+    fn route_to(&self, target: &Slot, tag: Tag, down_ok: bool) -> Result<LocalCaller> {
+        if !down_ok && !target.is_running() {
             return Err(Status::NO_DEVICE);
         }
         let contract = target.contract_index(tag).ok_or(Status::INVALID_ARGUMENT)?;
@@ -3584,6 +3921,11 @@ impl Provider for Binding<'_> {
             return self.slot.spec.lend.is_some();
         }
         if self.slot.spec.uses.contains_key(need) && self.bus_is_absent(need) {
+            // A need the driver binds to whether or not its device runs is there once the device is
+            // on the board: its route answers NO_DEVICE until it runs.
+            if self.may_be_down(need) {
+                return self.target(need).is_some();
+            }
             let running = self.target(need).is_some_and(|target| target.is_running());
             if !running {
                 self.missing.borrow_mut().push(need.to_string());
@@ -3610,7 +3952,10 @@ impl Provider for Binding<'_> {
 
     fn device(&mut self, need: &str, tag: Tag) -> Result<LocalCaller> {
         let target = self.target(need).ok_or(Status::NOT_FOUND)?;
-        self.caller_of(&target, tag)
+        // A need the driver binds to whether or not its device runs: the route is handed over
+        // now, and a call on it answers NO_DEVICE until the device is running.
+        let down_ok = self.may_be_down(need);
+        self.route_to(&target, tag, down_ok)
             .map_err(|status| self.not_running(status, &target.spec.id))
     }
 
@@ -3684,9 +4029,10 @@ impl Provider for Binding<'_> {
     }
 
     fn lend(&mut self, _need: &str) -> Result<lemnos_core::LendHandle> {
-        // The upstream is the one device whose `link` names this one, and the stream is the one this
-        // device's board entry names in `lend`: a block reads exactly that stream. Neither is taken from
-        // the consumer. No `lend` named, no upstream, or more than one: no lend.
+        // The upstreams are every device whose `link` names this one, in board order (source 0
+        // first), and the stream is the one this device's board entry names in `lend`: a block reads
+        // exactly those streams. Neither is taken from the consumer. No `lend` named, no upstream,
+        // or more than a lend reads: no lend.
         let stream = self.slot.spec.lend.as_deref().ok_or(Status::NOT_FOUND)?;
         let me = self.slot.spec.id.as_str();
         let slots = self
@@ -3694,16 +4040,30 @@ impl Provider for Binding<'_> {
             .slots
             .read()
             .unwrap_or_else(PoisonError::into_inner);
-        let mut linked = slots
+        let linked: Vec<(u32, &str)> = slots
             .iter()
             .filter(|slot| slot.spec.link.as_deref() == Some(me))
-            .map(|slot| slot.index);
-        let upstream = linked.next().ok_or(Status::NOT_FOUND)?;
-        if linked.next().is_some() {
+            .map(|slot| (slot.index, slot.spec.id.as_str()))
+            .collect();
+        if linked.is_empty() {
+            self.lend_refused(format_args!(
+                "lend {stream:?}: no device links to {me}, so there is no stream to lend"
+            ));
             return Err(Status::NOT_FOUND);
         }
+        if linked.len() > usize::from(lemnos_hal::MAX_LEND_SOURCES) {
+            let names: Vec<&str> = linked.iter().map(|(_, id)| *id).collect();
+            self.lend_refused(format_args!(
+                "lend {stream:?}: {} devices link to {me} ({}); a lend reads at most {}",
+                linked.len(),
+                names.join(", "),
+                lemnos_hal::MAX_LEND_SOURCES
+            ));
+            return Err(Status::NOT_FOUND);
+        }
+        let upstreams: Vec<u32> = linked.iter().map(|(index, _)| *index).collect();
         drop(slots);
-        let view = self.inner.streams.lend_view(upstream, stream)?;
+        let view = self.inner.streams.lend_view(&upstreams, stream)?;
         Ok(lemnos_core::Held::boxed(Box::new(view)))
     }
 
@@ -3771,6 +4131,28 @@ impl Host {
         options: Options,
         allocator: Arc<dyn StreamAllocator>,
     ) -> core::result::Result<Self, HostError> {
+        Self::start_keeping(
+            daemon_version,
+            board,
+            drivers,
+            backend,
+            (clock, options),
+            allocator,
+            None,
+        )
+    }
+
+    /// [`Host::start_versioned`], with `keeper` keeping each END hold across a restart and
+    /// giving back the ones the process before kept, which are taken up before any device binds.
+    pub fn start_keeping(
+        daemon_version: &'static str,
+        board: &BoardFile,
+        drivers: &[DriverEntry],
+        backend: Box<dyn Provider + Send>,
+        (clock, options): (Arc<dyn HostClock>, Options),
+        allocator: Arc<dyn StreamAllocator>,
+        keeper: Option<Arc<dyn EndKeeper>>,
+    ) -> core::result::Result<Self, HostError> {
         let options = board.host.apply(options);
         let table: BTreeMap<_, _> = drivers
             .iter()
@@ -3832,6 +4214,12 @@ impl Host {
                 &security,
             )?));
         }
+        if let Some(keeper) = &keeper {
+            for slot in &slots {
+                let _ = slot.keeper.set(Arc::clone(keeper));
+                slot.take_up_end();
+            }
+        }
         let rules = each
             .iter()
             .zip(&each_refusals)
@@ -3850,6 +4238,7 @@ impl Host {
         // `shutdown` lets every device go.
         let inner: &'static Inner = Box::leak(Box::new(Inner {
             board: board.board.id.clone(),
+            keeper,
             daemon_version,
             slots: RwLock::new(slots),
             rules,
@@ -3873,9 +4262,13 @@ impl Host {
         let _ = inner.routes.set(Box::leak(Box::new(Routes(inner))));
         let host = Self { inner };
         let slots = inner.all();
+        let feed = inner.options.feed_keepalive_at_start;
         for at in order {
             if !board.devices[at].disabled {
                 inner.bind(Arc::clone(&slots[at]));
+            }
+            if feed {
+                inner.feed_at_start(&slots);
             }
         }
         // After the board's own devices, which keep what they name from every rule.
@@ -4131,6 +4524,7 @@ impl Host {
     /// `NOT_FOUND` for no such device.
     pub fn usb_endpoints(&self, caller: CallerId, device: u32) -> Result<[OwnedFd; 2]> {
         let slot = self.inner.slot(device).ok_or(Status::NOT_FOUND)?;
+        self.release_orphaned(&slot);
         self.inner
             .on_lane_answer(slot, caller, "the endpoints' lend", move |instance| {
                 instance.endpoints(caller)
@@ -4146,6 +4540,7 @@ impl Host {
     /// END.
     pub fn usb_endpoints_end(&self, caller: CallerId, device: u32) -> Result<[OwnedFd; 3]> {
         let slot = self.inner.slot(device).ok_or(Status::NOT_FOUND)?;
+        self.release_orphaned(&slot);
         let [out, input] = self.inner.on_lane_answer(
             Arc::clone(&slot),
             caller,
@@ -4155,6 +4550,27 @@ impl Host {
         let end = slot.end_for(caller)?;
         *lock(&slot.lent_to) = Some(caller);
         Ok([out, input, end])
+    }
+
+    /// A hold the daemon before lent whose holder has gone (every copy of its END closed) is
+    /// given up, so the pair can be lent again.
+    fn release_orphaned(&self, slot: &Arc<Slot>) {
+        if !slot.before_orphaned() {
+            return;
+        }
+        warn(|| {
+            format!(
+                "device {} (driver {}): the holder of the hold the daemon before lent has gone: the hold ends",
+                slot.spec.id, slot.spec.driver
+            )
+        });
+        let _ = self.inner.on_lane_answer(
+            Arc::clone(slot),
+            CallerId::BEFORE,
+            "the endpoints' release",
+            move |instance| instance.release_endpoints(CallerId::BEFORE),
+        );
+        slot.end_close_for(CallerId::BEFORE);
     }
 
     /// Gives up the endpoints `caller` holds on a device. `NOT_FOUND` if it holds none.
@@ -4273,7 +4689,7 @@ impl Host {
         name: &str,
         caller: CallerId,
     ) -> core::result::Result<Lease, Status> {
-        self.inner.streams.attach(device, name, caller)
+        self.inner.streams.attach(device, name, caller, true)
     }
 
     /// As [`stream_attach`](Self::stream_attach), for a consumer that declares it holds `hold`
@@ -4295,7 +4711,93 @@ impl Host {
     ) -> core::result::Result<Lease, TicketRefused> {
         self.inner
             .streams
-            .attach_declared(device, name, caller, hold)
+            .attach_declared(device, name, caller, hold, true)
+    }
+
+    /// As [`stream_attach`](Self::stream_attach) (`hold` `None`) or
+    /// [`stream_attach_declared`](Self::stream_attach_declared), for a consumer that says whether it
+    /// takes frame starts. With `starts` false (a client that did not agree to the wire's
+    /// `FRAME_STARTS`) the producer's starts write no record on its ring and ring no bell, so it
+    /// wakes once per frame; the other two attach with starts on.
+    ///
+    /// # Errors
+    ///
+    /// As those two: [`TicketRefused`] with the status and, for a declaration, its reason.
+    pub fn stream_attach_with(
+        &self,
+        device: u32,
+        name: &str,
+        caller: CallerId,
+        hold: Option<u32>,
+        starts: bool,
+    ) -> core::result::Result<Lease, TicketRefused> {
+        match hold {
+            Some(hold) => self
+                .inner
+                .streams
+                .attach_declared(device, name, caller, hold, starts),
+            None => self
+                .inner
+                .streams
+                .attach(device, name, caller, starts)
+                .map_err(|status| TicketRefused {
+                    status,
+                    text: String::from("can't open the stream"),
+                }),
+        }
+    }
+
+    /// Gives `caller`, who has `device`'s stream `name` open as its consumer, the stream's job
+    /// doorbell (the job-bell part): the two descriptors to pass it, its eventfd and then its page,
+    /// read-only. From then on the producer sleeps on it when it finds the job ring empty, a
+    /// thread of the host's waits on it, and the consumer's next post makes the producer's tick
+    /// due at once; the producer's [`StreamEndpoint::jobs_ring`] reads `true`. The bell lasts as
+    /// long as the attachment.
+    ///
+    /// # Errors
+    ///
+    /// `NOT_FOUND` (no such stream, or `caller` is not its consumer), `BUSY` (it has a bell),
+    /// `IO` (the doorbell or its thread could not be made; nothing changed).
+    ///
+    /// [`StreamEndpoint::jobs_ring`]: lemnos_hal::StreamEndpoint::jobs_ring
+    pub fn stream_job_bell(
+        &self,
+        device: u32,
+        name: &str,
+        caller: CallerId,
+    ) -> core::result::Result<[OwnedFd; 2], Status> {
+        let bell = self.inner.streams.job_bell(device, name, caller)?;
+        let inner = self.inner;
+        let (watcher, stop) = (bell.watcher, bell.stop);
+        let spawned = std::thread::Builder::new()
+            .name("lemnos-job-bell".into())
+            .spawn(move || {
+                loop {
+                    let waited = watcher.wait(None);
+                    if stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    // Only a bad descriptor fails other than by a signal: the producer is kicked
+                    // once more, then ticks at its own deadlines.
+                    if waited
+                        .as_ref()
+                        .is_err_and(|e| e.kind() != io::ErrorKind::Interrupted)
+                    {
+                        if let Some(slot) = inner.slot(device) {
+                            inner.kick(&slot);
+                        }
+                        break;
+                    }
+                    if let Some(slot) = inner.slot(device) {
+                        inner.kick(&slot);
+                    }
+                }
+            });
+        if spawned.is_err() {
+            self.inner.streams.drop_job_bell(device, name, caller);
+            return Err(Status::IO);
+        }
+        Ok(bell.descriptors)
     }
 
     /// Gives up a stream `caller` holds. `NOT_FOUND` if it doesn't hold it.

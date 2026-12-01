@@ -21,7 +21,7 @@
 //! (which waits too) rather than let the buffer go while the kernel can still write to it.
 
 use std::io;
-use std::os::fd::{AsRawFd, BorrowedFd};
+use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd};
 use std::time::Duration;
 
 /// `IOCB_CMD_PREAD`.
@@ -61,6 +61,14 @@ struct IoEvent {
     obj: u64,
     res: i64,
     res2: i64,
+}
+
+/// `IOCB_FLAG_RESFD`: the kernel adds one to the eventfd in `resfd` as the transfer completes.
+const IOCB_FLAG_RESFD: u32 = 1;
+
+/// The block's `flags` and `resfd` for a queue that rings `bell` on each completion.
+fn resfd_of(bell: Option<&OwnedFd>) -> (u32, u32) {
+    bell.map_or((0, 0), |bell| (IOCB_FLAG_RESFD, bell.as_raw_fd() as u32))
 }
 
 fn check(ret: libc::c_long) -> io::Result<libc::c_long> {
@@ -148,6 +156,8 @@ pub struct Queue {
     /// How many bytes the transfer under way was begun with.
     submitted: usize,
     flight: Flight,
+    /// The eventfd each completion adds one to, when one is set ([`Queue::ring_on_completion`]).
+    bell: Option<OwnedFd>,
 }
 
 impl Queue {
@@ -160,6 +170,7 @@ impl Queue {
             next: 0,
             submitted: 0,
             flight: Flight::Idle,
+            bell: None,
         })
     }
 
@@ -167,6 +178,18 @@ impl Queue {
     #[must_use]
     pub fn capacity(&self) -> usize {
         self.buffer.len()
+    }
+
+    /// Has the kernel add one to the eventfd `bell` as each transfer begun from now on completes
+    /// (`IOCB_FLAG_RESFD`), so a caller can sleep until one has. A transfer already under way
+    /// rings nothing.
+    ///
+    /// # Errors
+    ///
+    /// If `bell` can't be duplicated.
+    pub fn ring_on_completion(&mut self, bell: BorrowedFd<'_>) -> io::Result<()> {
+        self.bell = Some(bell.try_clone_to_owned()?);
+        Ok(())
     }
 
     /// Whether a transfer is with the kernel.
@@ -285,12 +308,15 @@ impl Queue {
             self.id = new_context()?;
         }
         self.next = self.next.wrapping_add(1);
+        let (flags, resfd) = resfd_of(self.bell.as_ref());
         *self.iocb = Iocb {
             data: self.next,
             opcode,
             fildes: fd.as_raw_fd() as u32,
             buf: self.buffer.as_mut_ptr() as u64,
             nbytes: len as u64,
+            flags,
+            resfd,
             ..Iocb::default()
         };
         let mut list = [&raw mut *self.iocb];
@@ -412,6 +438,8 @@ pub struct Ring {
     next: u64,
     /// Whether the ring reads, once its first call has said.
     reading: Option<bool>,
+    /// The eventfd each completion adds one to, when one is set ([`Ring::ring_on_completion`]).
+    bell: Option<OwnedFd>,
 }
 
 impl Ring {
@@ -429,6 +457,7 @@ impl Ring {
             slots: [Slot::Idle; MAX_RING],
             next: 0,
             reading: None,
+            bell: None,
         })
     }
 
@@ -436,6 +465,17 @@ impl Ring {
     #[must_use]
     pub fn capacity(&self) -> usize {
         self.buffers.first().map_or(0, |buffer| buffer.len())
+    }
+
+    /// As [`Queue::ring_on_completion`]: each transfer begun from now on adds one to `bell` as it
+    /// completes.
+    ///
+    /// # Errors
+    ///
+    /// If `bell` can't be duplicated.
+    pub fn ring_on_completion(&mut self, bell: BorrowedFd<'_>) -> io::Result<()> {
+        self.bell = Some(bell.try_clone_to_owned()?);
+        Ok(())
     }
 
     /// How many transfers the ring has.
@@ -584,12 +624,15 @@ impl Ring {
             self.id = context_for(self.transfers())?;
         }
         self.next = self.next.wrapping_add(1);
+        let (flags, resfd) = resfd_of(self.bell.as_ref());
         self.blocks[at] = Iocb {
             data: self.next,
             opcode,
             fildes: fd.as_raw_fd() as u32,
             buf: self.buffers[at].as_mut_ptr() as u64,
             nbytes: len as u64,
+            flags,
+            resfd,
             ..Iocb::default()
         };
         let mut list = [&raw mut self.blocks[at]];
@@ -852,8 +895,10 @@ mod tests {
         assert_eq!((PREAD, PWRITE), (0, 1));
     }
 
-    fn temp(name: &str) -> std::path::PathBuf {
-        std::env::temp_dir().join(format!("lemnos-aio-{}-{name}", std::process::id()))
+    fn temp(name: &str) -> lemnos_scratch::Scratch {
+        lemnos_scratch::Scratch::adopt(
+            std::env::temp_dir().join(format!("lemnos-aio-{}-{name}", std::process::id())),
+        )
     }
 
     #[test]
@@ -872,7 +917,6 @@ mod tests {
         assert_eq!(aio.read(file.as_fd(), &mut data, WAIT).unwrap(), 5);
         assert_eq!(&data[..5], b"hello");
         assert_eq!(aio.read(file.as_fd(), &mut [], WAIT).unwrap(), 0);
-        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -886,7 +930,6 @@ mod tests {
         let mut data = [0u8; 3];
         assert_eq!(aio.read(file.as_fd(), &mut data, WAIT).unwrap(), 3);
         assert_eq!(&data, b"abc");
-        std::fs::remove_file(path).unwrap();
     }
 
     // No file a test can open here completes later than `io_submit` returns: regular files and
@@ -918,6 +961,41 @@ mod tests {
         assert!(more[..84].iter().all(|&b| b == 1) && more[84..134].iter().all(|&b| b == 2));
     }
 
+    /// A queue told to ring an eventfd rings it once per completed transfer, so a caller can
+    /// sleep on it instead of polling; one that is not told rings nothing. (A pipe read with
+    /// nothing in the pipe would wait in the submit itself, so the bytes are there first.)
+    #[test]
+    fn a_completed_transfer_rings_the_eventfd_it_was_given() {
+        let bell = crate::eventfd::create().unwrap();
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        let mut data = [0u8; 4];
+        let mut quiet = Queue::new(64).unwrap();
+        writer.write_all(b"c").unwrap();
+        assert_eq!(quiet.read(reader.as_fd(), &mut data, WAIT).unwrap(), 1);
+        assert_eq!(crate::eventfd::drain(bell.as_fd()), 0, "not told: no ring");
+        let mut queue = Queue::new(64).unwrap();
+        queue.ring_on_completion(bell.as_fd()).unwrap();
+        for round in 1..=3u8 {
+            writer.write_all(&[round; 2]).unwrap();
+            assert_eq!(queue.read(reader.as_fd(), &mut data, WAIT).unwrap(), 2);
+            let rung = crate::poll::poll_one(bell.as_fd(), libc::POLLIN, Some(WAIT)).unwrap();
+            assert_ne!(rung & libc::POLLIN, 0, "the completion rang");
+            assert_eq!(crate::eventfd::drain(bell.as_fd()), 1, "once per transfer");
+        }
+        let mut ring = Ring::new(1, 4).unwrap();
+        ring.ring_on_completion(bell.as_fd()).unwrap();
+        // The ring hands its transfer back to the kernel as it gives one out, so the next four
+        // bytes are there for it too: two transfers, two rings.
+        writer.write_all(b"wxyz1234").unwrap();
+        assert_eq!(ring.read(reader.as_fd(), &mut data, WAIT).unwrap(), 4);
+        assert_eq!(&data, b"wxyz");
+        assert_eq!(
+            crate::eventfd::drain(bell.as_fd()),
+            2,
+            "a ring's transfers ring too"
+        );
+    }
+
     #[test]
     fn a_destroyed_context_refuses_transfers() {
         let mut aio = Context::new().unwrap();
@@ -927,7 +1005,7 @@ mod tests {
         assert_eq!(error.raw_os_error(), Some(libc::EBADF));
     }
 
-    fn scratch_file(name: &str) -> (std::path::PathBuf, std::fs::File) {
+    fn scratch_file(name: &str) -> (lemnos_scratch::Scratch, std::fs::File) {
         let path = temp(name);
         let file = OpenOptions::new()
             .read(true)
@@ -952,7 +1030,6 @@ mod tests {
         // A queue goes one way.
         let error = queue.read(file.as_fd(), &mut [0u8; 4], WAIT).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
-        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -976,7 +1053,6 @@ mod tests {
         let error = queue.write(file.as_fd(), b"z", WAIT).unwrap_err();
         assert_eq!(error.raw_os_error(), Some(libc::EBADF));
         assert!(!queue.under_way());
-        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

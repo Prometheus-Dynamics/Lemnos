@@ -339,6 +339,7 @@ fn job_on(identity: u64, config: u32, input: u32, output: u32) -> IspJob {
         outputs: [output, NO_BUFFER, NO_BUFFER, NO_BUFFER],
         input_lent: false,
         lent_buffer: 0,
+        lent_source: 0,
     }
 }
 
@@ -1167,6 +1168,7 @@ fn lent_flight(config: u32) -> super::InFlight {
         config,
         lent: Some(super::LentJob {
             buffer: 0,
+            source: 0,
             identity: 0,
         }),
     }
@@ -1587,4 +1589,142 @@ fn a_second_or_unheld_give_back_is_refused_as_the_real_ring_refuses_it() {
         "a release of a buffer never taken is refused"
     );
     assert_eq!(hw.with(|m| m.given_back.clone()), [2]);
+}
+
+/// Two upstreams, as a host gives a block two devices link: source 0 and source 1.
+#[derive(Clone)]
+struct LendPair([LendMock; 2]);
+
+impl lemnos_hal::LendSource for LendPair {
+    type Error = lemnos_hal::ErrorKind;
+
+    fn lend(
+        &mut self,
+        buffer: u32,
+        identity: u64,
+    ) -> core::result::Result<lemnos_hal::Lend<'static>, lemnos_hal::ErrorKind> {
+        self.lend_from(0, buffer, identity)
+    }
+
+    fn unlend(
+        &mut self,
+        buffer: u32,
+        identity: u64,
+    ) -> core::result::Result<(), lemnos_hal::ErrorKind> {
+        self.unlend_from(0, buffer, identity)
+    }
+
+    fn sources(&self) -> u8 {
+        2
+    }
+
+    fn lend_from(
+        &mut self,
+        source: u8,
+        buffer: u32,
+        identity: u64,
+    ) -> core::result::Result<lemnos_hal::Lend<'static>, lemnos_hal::ErrorKind> {
+        let mock = self
+            .0
+            .get_mut(usize::from(source))
+            .ok_or(lemnos_hal::ErrorKind::InvalidInput)?;
+        lemnos_hal::LendSource::lend(mock, buffer, identity)
+    }
+
+    fn unlend_from(
+        &mut self,
+        source: u8,
+        buffer: u32,
+        identity: u64,
+    ) -> core::result::Result<(), lemnos_hal::ErrorKind> {
+        let mock = self
+            .0
+            .get_mut(usize::from(source))
+            .ok_or(lemnos_hal::ErrorKind::InvalidInput)?;
+        lemnos_hal::LendSource::unlend(mock, buffer, identity)
+    }
+}
+
+fn setup_pair(pair: &LendPair) -> (PispBe, Hw, Streams) {
+    let streams = Streams::new();
+    streams.configure(&config());
+    let mut needs = streams.needs();
+    needs.lend = Some(lemnos_core::Held::boxed(Box::new(pair.clone())));
+    let (mut be, hw) = setup_needs(needs, Options::new(4, 4).unwrap());
+    CameraIsp::start(&mut be).unwrap();
+    (be, hw, streams)
+}
+
+/// A job names its upstream: it is lent from that source only, given back to it, and counted by
+/// it. The other source's buffer of the same number and identity is never touched.
+#[test]
+fn a_lent_job_is_lent_from_the_source_it_names_and_given_back_to_it() {
+    let pair = LendPair([LendMock::new(4), LendMock::new(4)]);
+    pair.0[0].publish(2, 9, INPUT_BYTES as u32);
+    pair.0[1].publish(2, 9, INPUT_BYTES as u32);
+    let (mut be, hw, streams) = setup_pair(&pair);
+    assert_eq!(CameraIsp::info(&mut be).unwrap().lent_sources, 2);
+    streams.post(&IspJob {
+        lent_source: 1,
+        ..lent_job(9, 2)
+    });
+    let now = run_once(&mut be, 1).unwrap();
+    run_once(&mut be, now);
+    assert_eq!(hw.posted().len(), 1);
+    assert_eq!(pair.0[1].lent(2), Some(9), "lent from source 1");
+    assert_eq!(pair.0[0].lent(2), None, "source 0 untouched");
+    hw.finish(0, 9, 4096);
+    run_once(&mut be, 2);
+    assert_eq!(pair.0[1].lent(2), None, "given back to source 1");
+    assert_eq!((pair.0[0].unlends(), pair.0[1].unlends()), (0, 1));
+    let counters = CameraIsp::counters(&mut be).unwrap();
+    assert_eq!(counters.lent, 1);
+    assert_eq!(counters.lent_by_source, [0, 1, 0, 0]);
+}
+
+/// A source at or past the last the block has ends the job `bad-config`: nothing is lent from any
+/// source, and the job is never posted.
+#[test]
+fn a_lent_job_naming_a_source_past_the_last_is_refused_bad_config() {
+    let pair = LendPair([LendMock::new(4), LendMock::new(4)]);
+    pair.0[0].publish(2, 9, INPUT_BYTES as u32);
+    pair.0[1].publish(2, 9, INPUT_BYTES as u32);
+    let (mut be, hw, streams) = setup_pair(&pair);
+    streams.post(&IspJob {
+        lent_source: 2,
+        ..lent_job(9, 2)
+    });
+    run_once(&mut be, 1);
+    assert_eq!(
+        streams.output0.take_job_end(),
+        Some((9, lemnos_wire::ring::reason::BAD_CONFIG, 0))
+    );
+    assert_eq!(hw.posted().len(), 0);
+    assert_eq!((pair.0[0].lent(2), pair.0[1].lent(2)), (None, None));
+    assert_eq!(CameraIsp::counters(&mut be).unwrap().lent_by_source, [0; 4]);
+}
+
+/// A lend of one upstream (the hal's defaults) takes source 0 only: a job naming source 1 is
+/// `bad-config`, and one from before the field (source 0) is lent as before.
+#[test]
+fn a_single_upstream_lend_has_one_source() {
+    let lend = LendMock::new(4);
+    lend.publish(2, 9, INPUT_BYTES as u32);
+    let (mut be, hw, streams) = setup_lent(&lend);
+    assert_eq!(CameraIsp::info(&mut be).unwrap().lent_sources, 1);
+    streams.post(&IspJob {
+        lent_source: 1,
+        ..lent_job(9, 2)
+    });
+    run_once(&mut be, 1);
+    assert_eq!(
+        streams.output0.take_job_end(),
+        Some((9, lemnos_wire::ring::reason::BAD_CONFIG, 0))
+    );
+    assert_eq!(lend.lent(2), None);
+    streams.post(&lent_job(9, 2));
+    let now = run_once(&mut be, 2).unwrap();
+    run_once(&mut be, now);
+    assert_eq!(hw.posted().len(), 1);
+    assert_eq!(lend.lent(2), Some(9));
 }

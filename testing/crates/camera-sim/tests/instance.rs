@@ -128,14 +128,35 @@ fn frame(event: Event) -> lemnos_camera_sim::SimFrame {
     }
 }
 
+/// The next frame, within [`WAIT`], from the first event `first` gives. A stall and the resume
+/// after it are passed over: on a loaded machine the producer can fall silent past the stream's
+/// stall bound and then go on, which is not what these tests look at (the stall tests read the
+/// events themselves). The rest is read with `recv`, which grants nothing: in lock-step a second
+/// `next` would grant a second frame, and every frame after would be one ahead.
+fn frame_after(
+    consumer: &mut lemnos_camera_sim::Consumer,
+    first: impl FnOnce(&mut lemnos_camera_sim::Consumer) -> Result<Event, String>,
+) -> lemnos_camera_sim::SimFrame {
+    let until = Instant::now() + WAIT;
+    let mut event = first(consumer).unwrap();
+    loop {
+        match event {
+            Event::Stalled { .. } | Event::Resumed if Instant::now() < until => {
+                event = consumer
+                    .recv(until.saturating_duration_since(Instant::now()))
+                    .unwrap();
+            }
+            event => return frame(event),
+        }
+    }
+}
+
 fn next_frame(consumer: &mut lemnos_camera_sim::Consumer) -> lemnos_camera_sim::SimFrame {
-    let event = consumer.next(WAIT).unwrap();
-    frame(event)
+    frame_after(consumer, |c| c.next(WAIT))
 }
 
 fn recv_frame(consumer: &mut lemnos_camera_sim::Consumer) -> lemnos_camera_sim::SimFrame {
-    let event = consumer.recv(WAIT).unwrap();
-    frame(event)
+    frame_after(consumer, |c| c.recv(WAIT))
 }
 
 fn paced(clock: lemnos_camera_sim::ClockSource) -> Sim {
@@ -681,7 +702,15 @@ fn a_gone_receiver_reports_gone_for_good() {
     }
     let mut seen_not_ok = false;
     while Instant::now() < until && !seen_not_ok {
-        let list = consumer.client().list().unwrap();
+        let list = match consumer.client().list() {
+            Ok(list) => list,
+            // No answer in time under load: ask again until the bound.
+            Err(lemnos_client::Error::TimedOut) => {
+                std::thread::sleep(Duration::from_millis(10));
+                continue;
+            }
+            Err(e) => panic!("list: {e:?}"),
+        };
         let receiver = list.iter().find(|d| d.name == "cam0-receiver").unwrap();
         seen_not_ok = !format!("{:?}", receiver.health).contains("Ok");
         std::thread::sleep(Duration::from_millis(10));
@@ -717,16 +746,22 @@ fn the_frame_length_a_test_sets_moves_the_period_and_the_stamps_follow_it() {
 }
 
 #[test]
-fn a_gone_sensor_is_spent_once_the_host_has_seen_it() {
+fn a_gone_sensor_stays_gone_until_cleared_and_answers_after() {
     let sim = lockstep();
     let mut consumer = started(&sim);
-    // The fault is spent by the next transaction to the sensor: that one finds no device, and the
-    // one after it works (the host has bound the sensor again).
+    // Every transaction to the sensor finds no device until the fault is cleared, as hardware gone
+    // from its bus: the host's binds of it fail meanwhile.
     sim.sensor_fault(SensorFault::Gone("test"));
     assert!(
         consumer.set_frame_length(LINES).is_err(),
         "the transaction that meets the gone sensor fails"
     );
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(
+        consumer.set_frame_length(LINES).is_err(),
+        "still gone: the fault is not spent"
+    );
+    sim.clear_sensor_fault();
     frame_length_when_back(&mut consumer, LINES).expect("the sensor is bound again and answers");
     // Frames still come once the sensor is back.
     let f = next_frame(&mut consumer);

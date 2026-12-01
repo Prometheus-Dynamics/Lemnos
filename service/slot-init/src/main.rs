@@ -20,8 +20,13 @@ use std::time::Duration;
 
 use ops::Ops;
 
+/// The version line: the package version and the Lemnos source commit this binary was built from.
+const VERSION_LINE: &str = env!("LEMNOS_VERSION_LINE");
+
 fn main() {
     let system = sys::System::new();
+    // The first log line: which Lemnos source this initramfs was built from.
+    system.log(VERSION_LINE);
     let env = boot::Env::board();
     let why = boot::boot(&system, &env);
     // boot returns only when a restart was asked for and did not happen, or when the slot could not

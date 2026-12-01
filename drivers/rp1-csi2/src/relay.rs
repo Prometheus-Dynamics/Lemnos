@@ -20,12 +20,17 @@
 
 use lemnos_core::Result;
 use lemnos_hal::blocks::StreamFrame;
-use lemnos_hal::{ErrorKind, StreamEndpoint};
+use lemnos_hal::{ErrorKind, StartState, StreamEndpoint, StreamStart};
 
-use crate::hw::{Channel, Finished, Hardware};
+use crate::hw::{Channel, Finished, Hardware, InProgress};
 
 /// The most buffers a stream may have (`LEMNOS_STREAM_MAX_OWN_BUFFERS`).
 pub const MAX_BUFFERS: usize = 64;
+
+/// The most frames announced at their start and not yet ended. A start ends when its frame
+/// finishes, so at most two are open in a steady stream (one finishing, the next begun); a full
+/// table ends its oldest as abandoned.
+const OPEN_STARTS: usize = 4;
 
 /// The producer's end of the `frames` stream.
 pub type Frames = dyn StreamEndpoint<Error = ErrorKind> + Send;
@@ -72,6 +77,10 @@ pub struct Relay {
     /// The sequence of the last frame published on this stream. A frame published after a newer
     /// one is never published: its sequence is not above this, so it is dropped and counted.
     published: Option<u64>,
+    /// Frames announced at their start whose end is not yet said: buffer, sequence, start time.
+    open: [Option<(u32, u64, u64)>; OPEN_STARTS],
+    /// The sequence of the last start looked at, announced or not: each is announced once.
+    last_start: Option<u64>,
 }
 
 impl Relay {
@@ -90,6 +99,8 @@ impl Relay {
             sequence_base: 0,
             next_sequence: 0,
             published: None,
+            open: [None; OPEN_STARTS],
+            last_start: None,
         }
     }
 
@@ -114,6 +125,10 @@ impl Relay {
         self.no_handles = false;
         self.lost = 0;
         self.published = None;
+        // The new module stream counts its starts from zero. What was open was ended before the
+        // stop (`abandon_open`); anything left reaches no consumer that saw its start.
+        self.open = [None; OPEN_STARTS];
+        self.last_start = None;
         for slot in &mut self.slots {
             slot.matched = false;
             slot.fence = None;
@@ -271,10 +286,96 @@ impl Relay {
         }
     }
 
+    /// The block's latest frame start, read after the finished frames were moved. Announced to
+    /// the consumer once, as started, when its frame can be published to that consumer: it is not
+    /// finished already, the block has a buffer for it, and the driver holds that buffer on the
+    /// memory in place (the rule a publish keeps). Otherwise nothing is said. A stream that cannot
+    /// carry starts is not asked again for this one; nothing else changes. Allocates nothing.
+    pub fn started(&mut self, now: &InProgress, frames: &mut Frames) {
+        let Some(count) = now.count.checked_sub(1) else {
+            return;
+        };
+        let sequence = count.wrapping_add(self.sequence_base);
+        // Its frame finished already (it was moved before this read), or it was looked at.
+        if sequence < self.next_sequence || self.last_start.is_some_and(|last| sequence <= last) {
+            return;
+        }
+        self.last_start = Some(sequence);
+        let Some(buffer) = now.buffer else {
+            return;
+        };
+        let ready = self.slot(buffer).is_some_and(|s| s.held && s.matched);
+        if !ready || !matches!(frames.buffer_handle(buffer), Ok(Some(_))) {
+            return;
+        }
+        let start = StreamStart {
+            buffer,
+            sequence,
+            start_ns: now.start_ns,
+            state: StartState::Started,
+        };
+        // A full table: its oldest start is ended first, so no start is ever left without its end
+        // and a reader never has more than the table's starts open.
+        let free = match self.open.iter().position(Option::is_none) {
+            Some(free) => free,
+            None => {
+                let oldest = self.oldest_open().unwrap_or(0);
+                self.abandon(oldest, frames);
+                oldest
+            }
+        };
+        if frames.publish_start(start).is_ok() {
+            self.open[free] = Some((buffer, sequence, now.start_ns));
+        }
+    }
+
+    /// The open start with the lowest sequence.
+    fn oldest_open(&self) -> Option<usize> {
+        self.open
+            .iter()
+            .enumerate()
+            .filter_map(|(at, open)| open.map(|(_, sequence, _)| (at, sequence)))
+            .min_by_key(|&(_, sequence)| sequence)
+            .map(|(at, _)| at)
+    }
+
+    /// Ends open start `at` as abandoned: its frame will not be published.
+    fn abandon(&mut self, at: usize, frames: &mut Frames) {
+        if let Some((buffer, sequence, start_ns)) = self.open.get_mut(at).and_then(Option::take) {
+            let _ = frames.publish_start(StreamStart {
+                buffer,
+                sequence,
+                start_ns,
+                state: StartState::Abandoned,
+            });
+        }
+    }
+
+    /// Ends every open start as abandoned: the module's stream is stopping, and no frame begun on
+    /// it is published after. Before a stop or a restart.
+    pub fn abandon_open(&mut self, frames: &mut Frames) {
+        while let Some(at) = self.oldest_open() {
+            self.abandon(at, frames);
+        }
+    }
+
+    /// Ends the open starts a finished frame settles: its own start, published or abandoned with
+    /// it, and every older one, which no frame will publish now (frames go out in rising sequence).
+    fn settle_starts(&mut self, sequence: u64, published: bool, frames: &mut Frames) {
+        for at in 0..OPEN_STARTS {
+            match self.open[at] {
+                Some((_, open, _)) if open == sequence && published => self.open[at] = None,
+                Some((_, open, _)) if open <= sequence => self.abandon(at, frames),
+                _ => {}
+            }
+        }
+    }
+
     /// The block finished a frame. It is published when the driver holds its buffer, the
     /// module's memory for it is that hold's, and the hold's consumer is still there: the
     /// consumer then reads what the block wrote. Otherwise nobody may see it: the buffer is
-    /// settled again, or waits to be taken again. Whether it was published.
+    /// settled again, or waits to be taken again. Whether it was published. A start announced
+    /// for it ends with it: by the frame itself, or as abandoned.
     pub fn finished(
         &mut self,
         done: &Finished,
@@ -282,6 +383,21 @@ impl Relay {
         hw: &mut dyn Hardware,
     ) -> Result<bool> {
         let sequence = done.sequence.wrapping_add(self.sequence_base);
+        let published = self.finish(sequence, done, frames, hw);
+        // An error ends the module's stream; the restart abandons what is open then.
+        if let Ok(published) = published {
+            self.settle_starts(sequence, published, frames);
+        }
+        published
+    }
+
+    fn finish(
+        &mut self,
+        sequence: u64,
+        done: &Finished,
+        frames: &mut Frames,
+        hw: &mut dyn Hardware,
+    ) -> Result<bool> {
         self.next_sequence = sequence.wrapping_add(1);
         let Some(slot) = self.slot(done.buffer) else {
             return Ok(false);

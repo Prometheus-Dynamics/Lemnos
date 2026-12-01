@@ -1005,7 +1005,7 @@ copy that is never written back. `--verify DIR --layout-of BOARD` reads the tree
 | `remove(id)` | Removes a slot. The running, default, trial and pinned slots are refused |
 | `pin(id, pinned)` | Keeps a slot from housekeeping and from `remove` |
 | `set_keep(n)` | How many slots housekeeping keeps; 0 keeps every slot |
-| `boots` | The boot history: one line per boot kept, oldest first (see [Boot history](#boot-history)) |
+| `boots` | The boot history: one line per boot kept, oldest first (see [Boot history](#boot-history)). `lemnos-ctl call DEVICE boots --json` prints it as a JSON array |
 | `reboot` (`system.reboot/1`) | Restarts the board |
 | `reboot_to(target)` (`system.reboot/1`, added) | Restarts the board into its way back, when the board declares one (see [The way back on request](#the-way-back-on-request)) |
 
@@ -1319,7 +1319,7 @@ The decisions, by caller in `system-slots` (and `service/slot-init`, which is ou
 | `Slots::install` completion (`lib.rs`) | the bays and the slot's files; no environment write | written; the install's reply says the boot loader will not start it |
 | `resolve`: confirm's switch to the running slot (`confirm_as`) | `default`, then `trial` cleared | refused before anything is written; the trial stays pending |
 | `resolve`: confirm's trial-only branch | clears `trial` | allowed: removing a trial starts nothing |
-| `resolve`: give-back of an attempt (`resolve_at_start`) | `trial_attempts` to the count given back | refused; the attempt is not counted in the record |
+| restart check: give-back of an attempt before an asked-for restart in the trial (`give_back_before_restart`) | `trial_attempts` to the count given back | refused; the attempt stays taken |
 | `resolve`: `writes_work` | `trial_attempts` rewritten to the count left | refused when a count is left; a count of 0 is written |
 | `resolve`: fallback, back-on, and the give-up | clears `trial`, or sets `trial_attempts` to 0 | allowed: they stop a trial |
 | `boot_guard::repoint` | the default moves to the previous slot | refused before the old default is marked failed; the restart is refused with the reason |
@@ -2079,7 +2079,24 @@ is written first as `attempt started <boot id> <started ms> <bound ms> <target>`
 watchdog only up to the hard bound (the overrun bound plus 15 s), then stops feeding, so the watchdog resets
 the board. The next boot finds that attempt from an earlier boot id and records `refused grow-stalled: the
 last grow did not return (boot <id>)`: it does not try again on its own. `lemnos-ctl grow-retry <data
-mount>` (run as root) removes that one refusal, so the next boot tries once more.
+mount>` (run as root) removes that one refusal, so the next boot tries once more. The rule is
+`grow::before_pass`, which slot-init and the QEMU check both call. Every state is written as the baseline
+record is (`store::replace`: synced, renamed, the directory synced), so the attempt's marker is on the media
+before the pass's first write. Written without the syncs, it was lost by every reset inside the pass in the
+QEMU check: the next boot ran a fresh pass instead of refusing. With them, every reset in the pass was
+refused as `grow-stalled` on the next boot. A power cut inside the first boot's pass therefore leaves the
+partition at its first size until `lemnos-ctl grow-retry`.
+
+**An install before the grow.** The data partition's first size holds the first slot and no second, so
+until the grow is finished a live install is refused by the reserve. The refusal names the grow's state, not
+the slots: `the data partition has N MiB free and has not grown (<why>; partition 2 is M MiB); installs need
+the slot plus the board's reserve of R MiB`. `<why>` is the refusal's words, `the grow is off in the board
+file`, `the grow is running` (or `past its bound`), `the grow is not confirmed yet: <words>`, the last
+failure, or `the grow has not run yet` (`grow::Task::ungrown_reason`). Once the grow is finished, a refusal
+says `no room for this slot: ... remove a slot first`. Tests: `system-slots` `tests.rs`
+`a_large_first_slot_leaves_no_room_until_the_grow_and_the_refusal_names_the_grow` (a 169 MiB partition
+with 9,195,520 B free and a 2048 MiB reserve, then 14,827 MiB grown) and `grow/tests.rs`
+`every_state_before_the_grow_finishes_has_its_own_words_for_a_refused_install`.
 
 The steps, in order. Each reads the state it finds, so the pass is the same whether it runs once, is cut, or
 runs again:
@@ -2229,7 +2246,38 @@ The board check is not written yet (no file in `testing/board-runs/`), and the t
 one inode per 16 KiB (`-i 16384`), `meta_bg` with `resize_inode` off (`-O meta_bg,^resize_inode`: the two cannot both be on), 256-byte inodes (`-I 256`), no reserved blocks
 (`-m 0`), a 4 MiB journal (`-J size=4`) and the label `lemnos-data`. The first boot grows it online through
 meta_bg: groups are added to a meta_bg filesystem without the reserved GDT blocks that cap the non-meta_bg
-shape. The QEMU check builds exactly this shape.
+shape. The QEMU check builds this shape by default (`--fs contract`).
+
+An image built without these options also grows. With mke2fs's own feature defaults (`resize_inode`, no
+`meta_bg`) and only the tree's inodes (`-N`), as a builder makes it when it passes no inode ratio and no
+features, the QEMU check (`--fs tree`) grows a 169 MiB partition holding 116 inodes to the disk's end. The
+inode count per group is fixed at mkfs, though: that filesystem has 64 per group, so the grown 14,827 MiB
+has 7,424 inodes in all, against 627,328 with `-i 16384`. The data partition then runs out of inodes long
+before blocks. The contract's options are what give a grown partition room for files.
+
+The ratio is per full group, not over the image as made. The grow adds whole groups, and each new group
+gets the inodes per group the superblock already has (`s_inodes_per_group`), so it is that count, over a
+full group's bytes, that the grown partition keeps. A builder that fits the data partition to its
+contents and passes `-i 16384` can still end below it: mke2fs sizes the inodes per group from the small
+filesystem it is making, whose last group is partial, and a grown partition built that way has been
+reported at one inode per about 56 KiB. What the contract asks is inodes per group equal to blocks per
+group times the block size over 16384: 8,192 for groups of 32,768 blocks of 4 KiB. The boot warning below
+fires only far under that (four times), so an image a few times under it grows and runs without a word;
+the builder's check is where this one is caught.
+
+The boot names such an image. Each pass (`grow::run_boot`, on the disk it opened) reads partition 2's
+superblock and computes its
+bytes per inode (blocks per group times the block size, over the inodes per group). Above four times the
+contract's 16384, it logs one line: `the data partition's filesystem has one inode per N bytes (I inodes per
+group of G blocks of B bytes); the image-builder contract is one per 16384 (mke2fs -i 16384), and the count
+per group is fixed when the image is made, so the grown partition runs out of inodes Kx sooner than the
+contract's: rebuild the image with the contract's options`. It is a warning, not a refusal: the grow and the
+boot go on. An unreadable superblock says nothing here, because the pass names it. The line reaches
+slot-init's log through `run_boot`'s `note`. The code is `grow::inode_warning`, and the QEMU check prints it
+as `grow-host: boot grow note:` (named for `--fs tree`, not for `--fs contract`, at 169 MiB). The tests are
+slot-store `grow/tests.rs`
+`a_data_filesystem_far_below_the_contracts_inodes_is_named_and_one_within_it_is_not` and slot-init
+`an_image_far_below_the_contracts_inodes_is_named_in_the_boot_log_and_the_boot_goes_on`.
 
 **GPT disks.** The grow reads the table as GPT when sector 1 starts `EFI PART`, and the MBR path is unchanged
 otherwise. The data partition must be entry 2 and the last used entry. The usable area ends 34 sectors before
@@ -2287,6 +2335,35 @@ it retried and the grow still finished, so that run's health reads `Failed("retr
 output for every case is kept with the run (`e2fsck-fn.txt`, `e2fsck-fy.txt`). The GPT grown end is the last
 whole MiB before the disk's usable end, so its block count is one MiB shorter than the MBR's (67087360 against
 67087616 at 256 GiB).
+
+**The check runs the boot's pass.** The tables above were measured while the daemon still ran the grow.
+Since the pass moved into slot-init, the harness (`testing/crates/grow-host`) runs that boot pass first,
+through the same `grow::before_pass` and `grow::run_boot`, and writes `board/slots/grow-state` as slot-init
+does. Then it starts the host, whose slots driver reports the state. Before this, the harness never ran the
+pass, so every case ended `pending` with nothing grown. A reset case now passes when the next boot refuses
+the grow as `grow-stalled`, the replayed e2fsck is clean, the slot file reads back whole, and the block count
+lies between the first size and the full partition. A reset after the pass ended passes as a full run.
+
+**Measured in QEMU at a large first slot (NVMe-backed, not on a board), kernel 7.3.5.** MBR, a 14,910 MiB
+disk (15,634,268,160 B), partition 2 first 169 MiB (177,209,344 B), one 160,000,000 B file standing for the
+installed slot (`--fill`), wd15. `tree` is `--fs tree --inodes 116`; `contract` is `--fs contract`.
+
+| Case | Shape | Result | e2fsck -fn / -fy | Blocks | Inodes | Slot file |
+|---|---|---|---|---|---|---|
+| full | tree | `grown` at 0.235 s | 0 / 0 | 3795712 | 7424 | whole |
+| full | contract | `grown` at 0.320 s | 0 / 0 | 3795712 | 627328 | whole |
+| reset at 0.125 s | tree | second boot `grow-stalled`, nothing written | 0 / 0 | 43264 | 128 | whole |
+| reset at 0.16 s | tree | second boot `grow-stalled`, nothing written | 0 / 0 | 43264 | 128 | whole |
+| reset at 0.049 s | contract | second boot `grow-stalled`, nothing written | 0 / 0 | 43264 | 10816 | whole |
+| reset at 0.17 s | contract | second boot `grow-stalled`, nothing written | 0 / 0 | 3795712 | 627328 | whole |
+| full, stock shape | contract, 38 MiB, no fill | `grown` at 0.423 s on a 64 GiB disk | 0 / 0 | 16755968 | 1245184 | none |
+
+The reset rows' block count is what the cut left: 43264 when it came before the filesystem's resize, the
+full count when it came after. Before the state writes were synced, five reset runs (0.03 to 0.24 s, both
+shapes) all lost the attempt's marker, and each second boot ran a fresh pass. One of those passes, the tree
+shape cut at 0.157 s, then needed `e2fsck -fy` to correct the superblock's free block and free inode totals,
+which still held the first size's values. The group descriptors, bitmaps and directories checked clean. That
+was the only such run, and it has not been reproduced. Each row is one sample on a shared host.
 
 **Finding for the kernel (parked, not fixed here).** A reset in the middle of an online resize at 2 TiB, on the
 pinned kernel 7.3.3, leaves a journal that replays into an inconsistent filesystem: after replay `e2fsck -fy`
@@ -2350,7 +2427,7 @@ in the order a boot passes them:
 | 2 | Kernel probe to the first open | the kernel, with `CONFIG_WATCHDOG_HANDLE_BOOT_ENABLED` | `CONFIG_WATCHDOG_OPEN_TIMEOUT`, 30 s from the driver's probe. After it the kernel stops feeding | reset at the device's period after the last kernel feed |
 | 3 | Slot-init from its open to `switch_root` | slot-init, at each log line and each wait (`service/slot-init/src/sys.rs`) | the applied period, read back from the device: 15 s asked, at most 30 s allowed (`service/slot-init/src/dog.rs`). A feed every min(5 s, half the applied period) | reset at the applied period after the last feed; the boot counters decide the next slot |
 | 4 | Unfed hand-over: from slot-init's last feed before the exec to lemnosd's root-phase feed | nobody. The exec closes slot-init's descriptor without the magic close, so the device keeps running with no feeder. The gap holds systemd's start up to lemnosd's exec and lemnosd's root phase | the applied period. The gap must be well under it (below) | reset; the restart starts the default or the previous slot |
-| 5 | lemnosd's root-phase feed to its first healthy tick | nobody. The root phase opens the keep-alive watchdog as root and feeds it once; the host then binds the board (the watchdog's bind takes the root phase's descriptor) and the first tick waits until the daemon is healthy | the same applied period, from the root-phase feed; the daemon's healthy test (`service/lemnosd/src/liveness.rs`) | reset at the applied period after the root-phase feed, if lemnosd never becomes healthy |
+| 5 | lemnosd's root-phase feed to its first healthy tick | the start feeds it, after each bind, while the root phase permits it (a first start, or a restart that took back a descriptor from a healthy daemon). The root phase opens the keep-alive watchdog as root and feeds it once; the host binds the keep-alive devices first, and after each bind ticks a keep-alive device whose tick is due. Once the start is over only a healthy daemon feeds (`service/lemnosd/src/liveness.rs`) | the gap between two feeds is at most one bind's call deadline (2 s by default); a start that stops feeds nothing, and the applied period runs from its last feed | reset at the applied period after the last feed, if lemnosd never becomes healthy |
 | 6 | Steady running | lemnosd, at half its timeout, only while it is healthy | `timeout_s` on the `hw-watchdog` device (15 s by default, read back) | a daemon that stops being healthy stops feeding: reset at `timeout_s` |
 
 The first-flash chain (below) has the same windows 1, 2, 5 and 6, and an unknown window 3.
@@ -2403,7 +2480,11 @@ phase, before it was healthy, would be fed by each restart's open, for good, and
 it. So the root phase keeps the descriptor it fed in the service manager's file descriptor store
 (`FDSTORE=1`, `FDNAME=lemnos-watchdog`, `service/lemnosd/src/privilege.rs`, `keep_in_store`), and the next start
 takes it back from `LISTEN_FDS` and feeds nothing (`lemnos_linux_sys::listen::take`,
-`LinuxBoard::hold_before_drop`). The root phase logs `adopted, not fed` for that start. The store is the only
+`LinuxBoard::hold_before_drop`). The root phase logs `adopted, not fed` for that start. A descriptor kept while the daemon was not yet healthy is
+stored as `lemnos-watchdog`; once the daemon is healthy it is stored again as `lemnos-watchdog-healthy` (the new name
+first, then the plain one is let go: `privilege::mark_healthy`). A restart that takes back the healthy name feeds
+during its start, as the daemon before it did, and re-marks the descriptor plain first thing (`keep_in_store`), so a
+restart that dies before it is healthy is taken back as plain and is not fed during its start. The store is the only
 marker of a restart: the runtime directory does not tell a restart from a first start (the unit keeps it across
 restarts only for the boot-good mark, which names the boot, not the start; see "Boot good once a boot"), and nothing
 else does.
@@ -2411,7 +2492,9 @@ else does.
 The store's rules, each tested on the lifecycle the service manager gives it:
 
 - **A crash and a restart** keep the descriptor. The restart adopts it; a restart that dies before healthy is fed
-  by nothing, and the watchdog resets the board one period after the last feed (QEMU `daemon-loop-bind`).
+  by nothing, and the watchdog resets the board one period after the last feed (QEMU `daemon-loop-bind`). A restart
+  that adopts a healthy descriptor feeds during its start, and is re-marked plain before it binds; a restart that
+  adopts a plain one does not feed during its start (`privilege::feeding_permitted`).
 - **A failed unit** drops the store, as systemd does for a unit that ends in `failed`. Nothing feeds the watchdog
   after that, and the board resets one period after the last feed. The next start of the board is a boot's first
   start, and the reset is what the operator sees.
@@ -2453,13 +2536,16 @@ right after that device's `bind <id> ok` or `bind <id> failed` line. The check w
 stopped process's stderr: every line up to the stop point, and nothing after it (a line after the stop point fails
 the check). It is honoured only with `LEMNOSD_START_TRACE` set, and is a test seam: no unit sets it.
 
-**Window 5.** A keep-alive device is not ticked while the daemon is not healthy (`engine/host/src/host.rs`,
-`may_tick`). Healthy means the daemon's main loop turns and its socket answers; neither starts before the host has
-made or cut every bind of the board. So the first tick comes at the first healthy turn after the start, and the
-root-phase feed is what covers the start: one applied period from it. There is no feeder in between on purpose. A
-feeder that ran while the daemon is not healthy would feed a lemnosd that hangs, which is the hang the watchdog is
-for. A bind that does not return is cut at the host's call deadline (2 s by default, `call_deadline_ms` in the
-board), and the next bind begins. The QEMU check proves both ends: a bind hung ahead of the watchdog is cut and the
+**Window 5.** A keep-alive device is ticked while the daemon is not yet healthy only by the host's start, and only
+while the root phase permits it (`engine/host/src/host.rs`, `feed_at_start` and `may_tick`; `Options::feed_keepalive_at_start`,
+set by lemnosd from `privilege::feeding_permitted`). The start's feed runs after each bind: the keep-alive devices bind
+first (`board::bind_order`), and each bind is either finished or cut at the host's call deadline (2 s by default,
+`call_deadline_ms` in the board) before the feed. So a board whose binds together take longer than the watchdog's
+timeout stays fed throughout the start, and the gap between two feeds is at most one bind's deadline. The start's
+feed is the start loop's: it stops when the start does, and a start that is stuck feeds nothing. After the start, a
+keep-alive device is ticked only while the daemon is healthy, as before. Healthy means the daemon's main loop turns
+and its socket answers. A feeder that ran while the daemon is not healthy, after its start, would feed a lemnosd that
+hangs, which is the hang the watchdog is for. The QEMU check proves both ends: a bind hung ahead of the watchdog is cut and the
 watchdog is fed after it (`daemon-hang`: the watchdog's bind began 2.46 s and its first tick 2.55 s after the hook's
 last feed), a lemnosd stopped right after its root-phase feed is reset one period later (`daemon-stop`: 15.1 s),
 and a lemnosd killed at the end of its root phase on every start and restarted is fed only by the first start
@@ -2768,10 +2854,23 @@ a robot updates, reboots and runs with nobody connected, so a trial confirms its
 
 **Attempts.** The record holds `trial_attempts`, 3 by default: the boots that may still start the
 trial. Before each trial boot the loader takes one. The script does that for `uboot` and `ubi`,
-`lemnos-slot-init` for `tryboot` and `file`. A boot that never reaches the daemon has used its
-attempt, and three in a row fall back. When the daemon starts in the trial slot, the driver gives
-the attempt back, once per boot. So a trial survives power cuts while its daemon has come up, and
-keeps its attempts until it confirms or runs out.
+`lemnos-slot-init` for `tryboot` and `file`. Every trial boot that ends without a confirm has used
+its attempt, whether it reached the daemon or not: a daemon that starts is not a healthy slot, and a
+trial that starts its daemon and then hangs (the watchdog resets it) or loses power is a boot that
+failed. So `trial_attempts` boots in a row end in the default, the trial marked failed, and no further
+trial boot. Only the confirm ends a trial well.
+
+The one boot that gives its attempt back is one that restarts because it asked to: a restart through
+the driver (`reboot`, `system.slots`' own restarts, an install's) in the trial slot, after the daemon
+started, gives the attempt back just before it restarts, from the restart check, so an operator's
+or an install's restart during a trial does not use an attempt up. A reset never goes through that
+check. One boot gives back at most once, and a trial gives back at most `trial_attempts` times, so
+a trial that keeps restarting itself still ends. A restart of the board from outside the daemon
+(`systemctl reboot`) gives nothing back.
+
+Before this rule the daemon gave the attempt back as soon as it started: a trial that reached the
+daemon and then hung restarted into itself forever (each default boot took the attempt, each trial
+boot gave it back).
 
 **Confirmation.** After a trial boot, the driver confirms on its own once every condition holds:
 
@@ -2834,7 +2933,9 @@ the failure as `trial.record_error`, and it is null once the reason is kept.
 
 **Fallen back.** A trial that is out of attempts is resolved on the first boot of the default: its
 state is `rolled-back`, the slot is marked failed with a reason (the trial slot's own `FAIL_REASON`
-when it has one, else "did not reach a running daemon in N boots"), and `resolved` says so.
+when it has one, else "did not reach a running daemon in N boots", or, when the trial's boots reached
+the daemon, "was not confirmed in N boots: the last reached the daemon and then restarted without
+asking"), and `resolved` says so.
 
 **Paging `list`.** `list` is one reply, so a board whose slots do not fit one reply (about 170 slots
 in the bridge's 60 KiB; a slot is about 350 bytes of JSON) uses `list_page`. Its page is the slots
@@ -2870,10 +2971,10 @@ The history is `lemnos/boots`: one line per boot, kept with the slot records in
 history is kept on the boot partition as `boot-history`, beside `reason.rec`; the reader takes
 the copy with the later boot. The loader never reads it.
 
-Each line is seven space-separated fields, a value's whitespace replaced by `_`:
+Each line is nine space-separated fields, a value's whitespace replaced by `_`:
 
 ```text
-<n> <utc> <slot> <outcome> <reset> <requested> <boot>
+<n> <utc> <slot> <outcome> <reset> <requested> <boot> <reason> <utc-unknown>
 ```
 
 - `n`: a monotonic boot number, starting at 1.
@@ -2885,8 +2986,44 @@ Each line is seven space-separated fields, a value's whitespace replaced by `_`:
 - `requested`: `by:<caller>` when the previous run restarted through `system.reboot`, else `-`.
 - `boot`: the kernel's boot id. A boot writes one entry, so a driver started again within a
   boot writes none.
+- `reason`: why a trial fell back, when its entry is `fell-back`: the resolution's reason (the
+  same text `resolved` shows), cut to 96 bytes. `-` for every other entry, and for a `fell-back`
+  reason that is empty.
+- `utc-unknown`: `yes` when the board's clock was not known to be set when the boot began, `no`
+  when it was, `-` for a line from before the field. The clock is known when an RTC had set the
+  system clock (`/sys/class/rtc/*/hctosys` reads 1) or time sync had already synchronised
+  (`/run/systemd/timesync/synchronized` exists). A board with no RTC reads its
+  clock as the last value it was given until time sync runs, so its boots before that are `yes`:
+  the `utc` of such an entry is not the wall time. The flag is read when the entry is written,
+  at the driver's start, so a clock set later in the boot still reads `yes` for that boot.
 
-The history keeps the newest `boots_keep` boots (16 by default). It is written at the driver's
+A line of the first seven fields, written before `reason` and `utc-unknown`, still reads: its
+reason is `-` and its flag is not recorded. The reader never rejects a line for lacking the
+two fields, and the next write rewrites the line with them.
+
+**The JSON form.** `lemnos-ctl call DEVICE boots --json` (the system-slots device, `slots` on a
+board) prints the same entries as one JSON array, oldest first, in the order the lines are kept:
+
+```json
+[{"n":1,"utc":"2026-11-27T09:00:00Z","slot":"a","outcome":"confirmed","reset":"none","requested":"","boot":"8f2c","reason":"","utc_unknown":false},
+ {"n":2,"utc":"2026-09-04T00:00:12Z","slot":"b","outcome":"fell-back","reset":"wdt_32","requested":"","boot":"c31d","reason":"slot_b_did_not_reach_a_running_daemon_in_3_boots","utc_unknown":true}]
+```
+
+A missing value is `""` (the file's `-`), and `utc_unknown` is `true`, `false`, or `null` for a
+line from before the flag. The `reason` keeps the file's form, so its spaces read as `_`; the
+`resolved` field of `list` has the text as written. The method's own reply stays the text
+lines (the form `lemnos/boots` serves); the JSON is that text read back, not a second store.
+
+**The size bound.** `lemnos/boots` is served within 16 KiB (`lemnos_slot_store::boots::FILE_BOUND`), so
+the history is bounded per entry, not only by count. Each free-text field (`slot`, `outcome`, `reset`,
+`requested`, `boot`, `reason`) is cut to 96 bytes (`MAX_FIELD`), the timestamp is its fixed 20 bytes, and
+the number at most 20 digits. A line is then at most 628 bytes (`MAX_LINE`), so the most boots the
+history keeps is 26 (`MAX_KEEP` = 16384 / 628). The board file's `boots_keep` above 26 is refused at
+check and start, and the refusal reads `must be at most 26: lemnos/boots is 16384 bytes and a boot is at
+most 628 bytes`. The cut is the same whichever form is read: the text the file and the `boots` method
+serve, and the JSON `lemnos-ctl call DEVICE boots --json` builds from it.
+
+The history keeps the newest `boots_keep` boots (16 by default, at most 26). It is written at the driver's
 start, once per boot, after the trial's accounting. It is a record like the slot records: the
 rule that drivers keep no state across restarts is about run-time state, not this.
 
@@ -2897,31 +3034,55 @@ keeps the previous boot's crash record. The kernel writes it to pstore while it 
 the board reserves (ramoops, [Boards: crash-log regions](boards.md#crash-log-regions)). The record survives the
 reset that follows, so the next boot can read it.
 
-Each boot, once, at its start, `system-slots` does this in order:
+pstore is root's (mode 0750), and the daemon has dropped to its own user before the record step runs. So the two
+root-only steps run in the root phase, before the drop (`crash::hold`, `system-slots`' `root_phase`, [Daemon: the root
+phase](daemon.md#the-root-phase)):
 
-1. It reads the records in the pstore directory before anything is written. The record it stores is the newest
-   `dmesg-*` record (else the newest `console-*`).
-2. It appends the boot's history entry (`lemnos/boots`, unchanged: seven fields).
-3. It writes the record's text to `lemnos/crash/<n>`, where `<n>` is the boot's number, and its index row to
-   `lemnos/crashes`. Both are written by replacing the file and fsyncing it. The text is the record's tail, at
-   most `crash_bytes` bytes (8192 by default, at most 65536). When bytes were cut, the text's first line says so:
-   `cut: N bytes before this not kept`.
-4. Only then it removes the records it read. A failure before this step keeps every record on pstore.
+- **Before the drop, as root.** It lists the pstore directory. When the index already holds the newest `dmesg-*`
+  record (else the newest `console-*`), it clears pstore of every record: that record was stored by an earlier boot.
+  Otherwise it opens the newest record and leaves every record on pstore. The root phase's line in the daemon's log
+  says which of the two it did.
+- **After the drop, the record step, once per boot.** It reads the listing and the opened record the root phase held
+  (`crash::FsPstore` reads the held copies, not the directory), and:
+  1. It reads the record's tail before anything is written. The record it stores is the newest `dmesg-*` record
+     (else the newest `console-*`).
+  2. It appends the boot's history entry (`lemnos/boots`, unchanged: seven fields).
+  3. It writes the record's text to `lemnos/crash/<n>`, where `<n>` is the boot's number, and its index row to
+     `lemnos/crashes`. Both are written by replacing the file and fsyncing it. The text is the record's tail, at
+     most `crash_bytes` bytes (8192 by default, at most 65536). When bytes were cut, the text's first line says so:
+     `cut: N bytes before this not kept`.
+  4. It removes nothing. The record stays on pstore until the next start's root phase finds it in the index and clears
+     pstore. A failure before the index row keeps every record on pstore, and the record is stored again on the next boot
+     (the index key keeps it from being stored twice).
 
 The index row is `<n> <boot> <record> <size> <mtime> <kept> stored`: the boot number and the boot id of the boot
 that follows the crash, the record's name, size and modification time (its key), the bytes of tail kept, and the
-word `stored`. The crash is linked to its boot by both the number and the id. A record already in the index (an
-earlier run stored it and could not clear pstore) is cleared without a second copy. The index and the texts keep
-the boots the history keeps (`boots_keep`); the rest are removed.
+word `stored`. The crash is linked to its boot by both the number and the id. A record already in the index is
+cleared by the next root phase without a second copy. The index and the texts keep the boots the history keeps
+(`boots_keep`); the rest are removed.
 
-The driver never mounts pstore. Where the mount is missing, the boot goes on and `info` says so in words:
-`crash log: /sys/fs/pstore is not mounted`. `info` carries a `crash_log` field for a board that declares the log,
-with what the record step did (stored, kept, not cleared, no record). A board with no `crash_log` is not changed
-at all: no file, no index row, and no field in `info`.
+The driver never mounts pstore, and the root phase never clears a directory that is not a mount. Where the mount is
+missing, the boot goes on and `info` says so in words: `crash log: /sys/fs/pstore is not mounted`.
+
+`info` carries a `crash_log` field for a board that declares the log. It says one of four things, and never a
+silent "no record" for a record it could not read:
+
+- **present:** `crash log: stored <record> (<size> bytes, kept <n>, cut <n>) as boot <n>; pstore is cleared at the
+  next start`, or `… was stored by an earlier run; pstore kept until the next start`.
+- **empty:** `crash log: no record from the last boot` (pstore has no record at all).
+- **unreadable:** `crash log: unreadable: permission denied on <dir>: the record is not stored`, or
+  `crash log: unreadable: <dir>: <error>: the record is not stored`. The record step could not read the directory or
+  the record, and nothing was stored.
+- **not cleared:** a root-phase note such as `… pstore cleared; clearing pstore failed: <error>`, when the root phase
+  could not remove a record it had found in the index.
+
+A board with no `crash_log` is not changed at all: no file, no index row, and no field in `info`.
 
 The kernel must build `CONFIG_PSTORE`, `CONFIG_PSTORE_RAM` and `CONFIG_PSTORE_CONSOLE` in (`docs/kernel-config.md`,
 "Crash log: built in"). The QEMU proof is `testing/qemu/run-crash.sh`: a guest panics with sysrq-c, reboots,
-and the next boot stores the record for its own boot number and clears pstore. Untested on board.
+and the next boot stores the record for its own boot number, and the boot after that clears pstore. Untested on board.
+The behaviour that needs a real board is the one where the record survives the warm reset and pstore is root's
+(mode 0750) under the daemon's user: the root phase reads it, the record step stores it. Untested on board.
 
 ## The boot source
 
@@ -3374,6 +3535,11 @@ gives no `raw_bytes`, and `verify` is refused: nothing reports a write that did 
 A cancel ends the job at once; the writer stops after the piece it is on, and the pieces still queued for it
 are dropped unwritten. `write` is refused with `BUSY` ("the last write's writer is still ending its piece")
 until it has, so a new write never shares the target with an old one. The job's end is read at the host's tick, not inside a call.
+
+`manifest` is refused with `BUSY` while a write or a verify runs, except for the job's own manifest: the same
+manifest (the same bytes and record, by digest) pushed again while its job runs is answered `OK` and changes
+nothing, and the job goes on to its own result. A different manifest is `BUSY` until the job ends. After the job
+ends `manifest` is as it was: it takes any manifest.
 
 ### Safety
 

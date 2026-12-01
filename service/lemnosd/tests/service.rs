@@ -16,11 +16,23 @@ use lemnos_wire::{Frame, VERSION, append, decode};
 const GET: u16 = 1;
 const PEEK: u16 = 7;
 
+/// Waits for `done`. The bound allows a loaded machine: a driver's retry 1 s after a panic was not
+/// seen within 8 s in a run alongside other gates.
 fn eventually(mut done: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(8);
+    let deadline = Instant::now() + Duration::from_secs(30);
     while !done() {
         assert!(Instant::now() < deadline, "timed out");
         std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// The first device's state, or `None` when the list call timed out: under load the daemon can
+/// answer past the call's bound, which is "not yet" to a wait. Any other error fails the test.
+fn state_of(client: &Client) -> Option<DeviceState> {
+    match client.list() {
+        Ok(list) => Some(list[0].state),
+        Err(Error::TimedOut) => None,
+        Err(e) => panic!("list: {e:?}"),
     }
 }
 
@@ -165,7 +177,7 @@ fn a_panicking_driver_is_reported_and_the_service_carries_on() {
     assert_eq!(good.get().unwrap(), 101);
     assert_eq!(client.list().unwrap()[0].state, DeviceState::BackingOff);
     // It comes back by itself.
-    eventually(|| client.list().unwrap()[0].state == DeviceState::Running);
+    eventually(|| state_of(&client) == Some(DeviceState::Running));
     bad.get().unwrap();
 }
 
@@ -599,7 +611,7 @@ fn a_second_service_cannot_take_a_live_socket() {
         board: lemnos_host::board::parse(text).unwrap(),
         drivers: Vec::new(),
         backend: Box::new(lemnos_sim::SimBoard::new()),
-        options: lemnos_host::Options::default(),
+        options: lemnos_test_options::options(),
     });
     assert!(second.is_err());
     Client::connect(&running.socket, "t")
@@ -630,7 +642,7 @@ fn the_board_files_host_settings_reach_the_service_and_the_rest_keep_its_own() {
     assert_eq!(options.retry_first, Duration::from_millis(300));
     assert_eq!(options.retry_cap, Duration::from_secs(5));
     // Not set in the board file: what the service was started with.
-    assert_eq!(options.call_deadline, Duration::from_millis(200));
+    assert_eq!(options.call_deadline, Duration::from_millis(500));
 }
 
 #[test]

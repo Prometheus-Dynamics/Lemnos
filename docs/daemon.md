@@ -7,10 +7,20 @@ It has no code for any device: everything it shows comes from the device's own d
 ## lemnosd
 
 ```text
-lemnosd [--sim] [--board PATH] [--socket PATH] [--check]
+lemnosd [--version] [--sim] [--board PATH] [--socket PATH] [--check]
         [--packages DIR] [--package-keys FILE] [--package-mode signed|open]
         [--user USER] [--group GROUP]
 ```
+
+`--version` prints `lemnosd <version> (<commit>)` and exits. The commit is the source the binary was built
+from ([the source revision](building.md#the-source-revision)); each start writes the same line first.
+
+Each line lemnosd writes to standard error starts with the time on `CLOCK_MONOTONIC`, in the form the
+journal shows it (`[    5.123456] lemnosd: ...`), so a console, a terminal or a log file times every line,
+the first ones included. A line that goes to the journal carries no stamp, since the journal times each line
+itself: standard error is the journal when systemd's `JOURNAL_STREAM` names its device and inode. lemnosd
+decides this once, at start. A reader that matches a line's text strips the stamp first
+(`lemnos_linux_sys::stderr::unstamped`).
 
 | Flag | Environment | Default | Meaning |
 |---|---|---|---|
@@ -94,7 +104,7 @@ four fake drivers the simulated board uses.
 The shipped form is a small static binary:
 
 ```sh slow
-cargo build -p lemnosd -p lemnos-ctl --profile service
+scripts/service-build.sh -p lemnosd -p lemnos-ctl
 ```
 
 For a board, add `--target aarch64-unknown-linux-musl` (after `rustup target add` for it). A
@@ -154,7 +164,9 @@ socket's directory. After the gadget helper is forked, the drivers' root phases 
 read-only, read whose records are on it, and open it read-write only when they are this system's; the
 descriptor is kept for the driver after the drop (`lemnos_slot_store::boot_node::hand_over`), so the node
 stays root's. `system-flash` opens its first-flash target read-write and hands it over the same way
-(`target::hand_over`; see [the target under the daemon's user](slots.md#the-target-under-the-daemons-user)). Each prints one line, `lemnosd: root phase: <driver>: <what it did>`. The U-Boot
+(`target::hand_over`; see [the target under the daemon's user](slots.md#the-target-under-the-daemons-user)). The `system-slots` root phase also reads a declared crash log (`crash_log`): it lists pstore, opens the record the
+log keeps, or clears the records its index already holds, as root, because pstore is root's (`docs/slots.md`, "The
+crash log"). Each prints one line, `lemnosd: root phase: <driver>: <what it did>`. The U-Boot
 environment is handed over too, by its own node: the `uboot` record's root phase (`uboot::root_phase`) hands the boot
 partition over read only, and the U-Boot environment's partition (the GPT form: the node the kernel names for the partition
 the environment's type GUID is on, found through sysfs; or the device a `uboot_env_device` names) read-write, or read only
@@ -214,17 +226,76 @@ and the held copies fail from then on. With the 8 s cap on retries, the link is 
 hand-over. The gadget check runs the daemon under `lemnos-unit-check exec`, and its hub moves into the
 daemon's namespace (`ns PID`) for the mounts it makes and removes.
 
-**A rebind the host can see.** A gadget the host may still hold configured is never bound again at
-once. Every enable unbinds and then binds, and on a tree that was still bound that is a clear and a
-set of `UDC` a few milliseconds apart: a host may not register it, keeps the configuration it had
-against endpoints that are fresh and unconfigured, and every function of the link goes silent with
-the device still enumerated. So the bind waits until `UDC` has been clear for
-`lemnos_linux::REBIND_GAP` (500 ms) since the gadget was let go: unbound while it was bound, or
-found there by a setup (adopted, remade or taken over). A tree made fresh has no host to tell and
-is bound at once. The wait is the daemon's, before it asks for the bind: the helper's system-call
-filter has no sleep and gets none for this. The helper says each such bind in one line: `gadget
-<udc>: bound again after it was <adopted | taken over | remade | unbound>: UDC was clear for N ms
-first`. A daemon with no helper keeps the same gap around its own unbind and bind.
+**The gadget is not polled.** The Linux backend gives each USB function one blocking eventfd, its
+`UsbFunction::wait_handle`, and the usb-gadget driver makes it its `wait_fd`, so the host ticks the
+driver when it is rung. Three things ring it. Every transfer on an endpoint is submitted with it as its
+completion eventfd (`IOCB_FLAG_RESFD`, `lemnos_linux_sys::aio`). The data-stage thread rings it as a
+stage ends. A watch thread (`gadget-ep0-watch`) polls `ep0`, the one FunctionFS file that can be
+polled, and rings it when an event is there to read. It rings once and then waits until the driver's
+read finds nothing left, so an event the driver has not read yet, or a request it has not answered
+(which `ep0` also reads as ready), rings once and not over and over. The watch polls an open of `ep0` of
+its own made without `O_NONBLOCK` (by `/proc/self/fd`): `ffs_ep0_poll` takes the function's lock and, on
+a non-blocking file, says nothing is ready when another thread holds it, so an event that came during
+the driver's own read would wait. On the blocking file the poll waits for the lock. The driver ticks on
+its own only when something is due (a data stage reaching the control timeout) or at
+`BACKSTOP_NS` (1 s), which catches a wake that was lost. While a consumer has the data stream open it is
+still served every millisecond, because nothing tells the host that a consumer has posted a job.
+
+The QEMU gadget check prints, as `measure:` lines, the daemon's wakes per second (all its threads'
+context switches) and round trips, with the consumer serving and with a holder on the bulk pair. Three
+runs of each, before and after (medians, ranges in brackets):
+
+| Measure | Before | After |
+|---|---|---|
+| Holder has the pair: wakes per second, idle | 218 (206 to 236) | 11 (11 to 12) |
+| Holder has the pair: an unanswered request's round trip (it is stalled as read) | 20.4 ms (20.3 to 20.4) | 1.7 ms (1.1 to 2.5) |
+| Consumer serving: wakes per second, idle | 2552 (2139 to 2906) | 2660 (2454 to 2812) |
+| Consumer serving: a vendor request's round trip | 9.95 ms (5.8 to 15.1) | 8.06 ms (5.9 to 10.5) |
+| Consumer serving: a 100-byte bulk echo's round trip | 9.2 ms (6.0 to 9.5) | 4.6 ms (4.5 to 8.5) |
+
+QEMU's timing is the host's, so these say what changed, not what a board does. With the consumer
+serving, the daemon wakes about two more times per echo than before (a transfer's completion wakes the
+host's wait thread and then the lane), and echoes go faster. The tests are the driver's
+`a_function_that_wakes_the_driver_is_read_on_each_wake_and_otherwise_ticks_at_the_backstop`,
+`a_lost_wake_is_caught_by_the_backstop` and
+`events_left_unread_by_a_tick_are_read_at_once_when_the_function_wakes_the_driver`, the backend's
+`the_ep0_watch_rings_once_per_arming_and_lets_go_when_dropped` and `a_stage_that_ends_rings_the_bell`,
+and linux-sys's `a_completed_transfer_rings_the_eventfd_it_was_given`.
+
+**A rebind the host can see.** A gadget the host may still hold configured is never bound again
+without the host seeing the device go. Every enable unbinds and then binds, and on a tree that was
+still bound that is a clear and a set of `UDC` a few milliseconds apart: a host may not register it,
+keeps the configuration it had against endpoints that are fresh and unconfigured, and every function
+of the link goes silent with the device still enumerated. A clear `UDC` is not always enough either:
+the core's disconnect is skipped while the gadget is deactivated or its controller stopped, and dwc2
+ignores a pullup change outside its peripheral state, so `D+` can stay up across an unbind with every
+endpoint stopped (the case a daemon finds when the UDC reads bound, or clear, with its functions
+dead). So when the gadget was let go since its last bind (unbound while bound, or found there by a
+setup: adopted, remade or taken over), the daemon binds it and then takes the controller's pullup off
+for `lemnos_linux::REBIND_GAP` (500 ms) and puts it back, through `/sys/class/udc/<udc>/soft_connect`
+(`disconnect`, then `connect`). With a driver bound that goes through `usb_gadget_disconnect` to the
+pullup, so the host sees the device go. `disconnect` also stops the controller (`udc_stop`), and
+`connect` starts it again without the rest of a bind: a controller whose stop turns its event
+callbacks off keeps them off (dummy_hcd does; every transfer of the host's next enumeration then
+fails with `EPROTO` and the hub gives up). So the gadget is then unbound and bound once more, which
+runs the whole start, while the host is still settling the connect (its debounce is 100 ms or more):
+it enumerates the device again, once. The daemon says each one: `gadget <udc>: bound, then off the
+bus for 500 ms (soft_connect), then bound again, so a host that held the gadget enumerates it
+again`, and the helper's line for that last bind reads `bound again after it was unbound (UDC clear
+for N ms)` with N a few milliseconds. Where the pullup cannot be taken off (the write is refused), it says so, clears
+`UDC` and keeps it clear for the gap before binding again. A pullup taken off that cannot be put back
+fails the bind, and the next attempt makes it again. A tree made fresh has no host to tell and is
+bound at once; a gadget taken up from the store is not touched. The wait is the daemon's: the helper's
+system-call filter has no sleep and gets none for this. The helper's verbs `disconnect` and `connect`
+write the attribute, and it finds the controller's directory by reading the class entry's link, never
+following it: only a link that climbs out of `/sys/class/udc` and then names plain entries down to
+the controller's own name is taken. The helper says each bind after a let-go in one line: `gadget
+<udc>: bound again after it was <adopted | taken over | remade | unbound> (UDC clear for N ms)`. A
+daemon with no helper writes `soft_connect` itself, which needs the attribute granted to its user;
+without it the write is refused and the daemon keeps the gap with `UDC` clear. On dwc2 the pulse
+needs the controller in its peripheral state: a `dr_mode` of `peripheral` puts it there at the
+gadget's init (`drivers/usb/dwc2/gadget.c`, rpi-6.12); with `otg` it follows the OTG state machine.
+The board check reads it after the pulse (`testing/board-runs/GADGET-KEEP.md`).
 
 **Every file it touches is an entry of a directory it opened once.** It opens configfs
 (`/sys/kernel/config`, which must be a mounted configfs: the directory of an unmounted configfs is "not
@@ -261,9 +332,9 @@ it.
 
 **Their lifetime.** The parent and the helper end when the daemon stops or dies: the helper when the
 daemon's end of its socket closes, the parent when its own parent dies (`PR_SET_PDEATHSIG`) or when the
-helper ends with status 0. When the daemon stops it takes every gadget down first: unbound, the tree
-removed, the mount unmounted (`teardown`); a daemon that crashes takes nothing down, so the tree stays
-and the helper of the next daemon adopts it.
+helper ends with status 0. A daemon that stops or dies takes no gadget down: the tree stays, and a bound
+gadget stays on the bus while the service manager keeps its files ([The USB gadget across a
+restart](#the-usb-gadget-across-a-restart)). The helper of the next daemon adopts the tree.
 
 **When the helper dies.** The parent says so on the error output (`lemnosd: the gadget helper (pid N) was
 killed by signal 31; starting it again in 1000 ms (restart 1)`), throws away the requests the dead helper
@@ -271,20 +342,28 @@ never read, waits 1, 2, 4 and then 8 seconds (the failure rule's cap; the wait s
 has run for 30 s), and forks a new helper, for as long as the daemon runs. The parent never gives up and
 never turns anything off. The new helper adopts the tree the old one left (below). The daemon keeps its end
 of the socket for life, and the parent keeps the helper's end across forks, so nothing about the socket
-changes: a call that was in flight fails after its 10 s wait, or at once if the helper's end closed, and the
-gadget's driver retries it on its backoff. A call that failed is not latched: the next one is served by the
-new helper. Only a socket whose other end is gone for good (the parent was killed from outside) fails every
+changes. A request the dead helper had taken (below) fails when the new helper says it started, and the
+gadget's driver retries it on its backoff; one it had not read yet is still in the socket and is answered by
+the new helper. A call that failed is not latched: the next one is served by the new helper. Only a socket whose other end is gone for good (the parent was killed from outside) fails every
 call after it, with the reason, until the daemon restarts.
 
 **The vocabulary.** A request is one line, `VERB INDEX SEQ`. `VERB` is `setup` (read the board serial, make
 the gadget's tree and mount, or adopt the one that is there), `bind` (write the controller's name to `UDC`),
-`unbind` (write an empty line to it), or `teardown` (unbind, remove the tree, unmount). `INDEX` is the
+`unbind` (write an empty line to it), or `teardown` (unbind, remove the tree, unmount; the daemon does not
+send it when it stops, as the gadget is kept for the next one). `INDEX` is the
 gadget's index in the fixed list and `SEQ` the daemon's count of its requests, each as canonical decimal: no
 sign and no leading zero, a line of at most 32 bytes. Any other line is answered `0 refused ...` and runs
 nothing; a fuzz test checks this against the canonical spelling of every line it accepts. The reply starts
 with the request's `SEQ`: `SEQ ok`, `SEQ fail ERRNO REASON` (the errno is the step's and the reason is one
-line of text the daemon writes to its error output) or `SEQ refused REASON`. The daemon reads until it finds
-its own number, so a late answer to a request it gave up on is dropped. No file descriptor passes: the
+line of text the daemon writes to its error output) or `SEQ refused REASON`. Two lines answer nothing: a
+helper says `0 started` when it starts, and `SEQ taken` just before it acts on a request (a refused request
+gets only its refusal). The daemon waits for its answer however long the helper takes, with one line on its
+error output every 10 s it waits (`gadget NAME: the gadget helper has not answered setup for 20 s: still waiting (it may
+still carry it out, so it is not asked again)`): a request sent again while the first may still run would be a second setup or bind
+behind it. It gives a request up only when a helper says `started` after one said `taken` for it, as the
+request went with the helper that ended. The call runs on the gadget's own thread (below), never on a
+driver's tick, so the wait holds nobody else. The daemon reads until it finds its own number, so a late
+answer to a request it gave up on is dropped. No file descriptor passes: the
 daemon opens `ep0` and the endpoint files itself, through the mount it owns, as before.
 
 **The board serial.** A gadget that derives its NCM addresses from the board serial names an `identity`
@@ -329,6 +408,87 @@ then device-role, configfs not mounted at start) is untested on board: [`testing
 The QEMU check (`testing/crates/gadget-check`) takes `dummy_udc.0` away before the daemon starts, shows the
 gadget retrying while the daemon serves its other devices, and gives the controller back.
 
+## The USB gadget across a restart
+
+FunctionFS takes a gadget off its controller when the last open file of its instance closes
+(`ffs_data_closed` → `ffs_closed` → `unregister_gadget_item`). The `no_disconnect` mount option does not
+save it: the next open of `ep0` finds the instance deactivated and resets it the same way. The mount goes
+with the unit's mount namespace, and its superblock's end resets the instance too. So a daemon that closes
+its files, by stopping or by dying, takes every function of the gadget off the bus, the board's network
+link with it.
+
+**What is kept.** Each bound gadget gives the service manager's file descriptor store (`FDSTORE=1`) copies of
+its FunctionFS files under `lemnos-ffs.CONTROLLER.PART`: a `record` (a memfd with the descriptor set, what
+the setup said, the endpoints and the lent pair, and the host's state as the daemon last saw it), `ep0` and
+each `epN`. The store keeps them across a restart and across a crash of the main process
+(`FileDescriptorStorePreserve=restart`, the default), so the instance never closes: the gadget stays bound,
+the host keeps its configuration, and the network function carries traffic all through. The next daemon
+gets them back (`LISTEN_FDS`, `LISTEN_FDNAMES`) and takes the gadget up by them: it mounts nothing, writes no
+descriptors and does not touch `UDC`, and the host's state is told again from the record. It logs one line
+per gadget: `lemnosd: gadget NAME: network usb0 ifindex 4 → usb0 ifindex 4 (taken up as it was)`. A set of
+files that is not whole, or not the board's, is let go and the gadget is set up again. A stop empties the
+store: the gadget goes off the bus, as a stop is for shutdown only.
+
+**The restart window.** Between the old daemon's exit and the new one's take-up (the unit's `RestartSec=1s`
+and the start) the store holds the files open, but nothing reads them. The kernel's own functions and the
+gadget's own requests go on: the host's descriptor reads and its configuration are answered by the
+composite layer, and the network function (`f_ncm`, in the kernel) carries traffic all through. A
+FunctionFS function's bulk endpoints lent to a holder go on too: the Orion bridge keeps its copies, and the
+lend's `END` stays open, as the store keeps its write end (`lemnos-end.<device>`) with the gadget's files.
+The bridge's hold is not ended, it offers nothing again, and an Orion session's round trips go on (QEMU: the
+longest gap between round trips paced 100 ms apart was 137 ms across a restart). The new daemon takes the
+hold up before any bind, says `the hold the daemon before lent is taken up: the holder's link goes on`, and
+lends to that holder as before. A hold whose holder went (its `END` has no reader left) is ended when the
+endpoints are next asked for, so the next caller gets them, with no polling in between; a hold kept for a device the board no longer has is let go at the
+start, in one line. A control request to a FunctionFS interface stays pending, as FunctionFS queues it on
+`ep0` as a setup event for the daemon. Other events
+(the host configuring, suspending, resuming) queue the same way. The new daemon drains `ep0` as it takes the
+gadget up, before it serves anything: a request the daemon before had read and not answered (the record
+notes it) is stalled; a request pending that it never recorded has its data stage ended on the gadget's own
+thread (the read can wait on the kernel); then every queued event is read, the host's state taken from them,
+and each queued request stalled. The host gets a stall for each request it made in the window, never its
+own timeout. Each is one line, `the request 0xc1 0x4c value 0x0000 index 0 length 8 the host made while no
+daemon ran was refused (stalled)`, and the events one line, `N event(s) of the host's from
+while no daemon ran taken (host configured)`.
+
+**Without a service manager.** A BusyBox init (the flasher image's `S50lemnosd`) gives no `NOTIFY_SOCKET`,
+so there is no store: the daemon makes no parking, keeps nothing, and its stop takes the gadget off its
+controller as before. A restart there is a first start: the gadget is set up and bound again, and the host
+sees the device leave and come back. That image is never restarted in normal use. A `NOTIFY_SOCKET` that
+can't be reached is the same as none.
+
+**Taken down on purpose.** A gadget the daemon takes down (its device let go, a set that changed) is taken
+out of the store first (`FDSTOREREMOVE=1`), and the next enable on that controller waits for the store's
+barrier (`BARRIER=1`) before it describes a fresh instance, so the old one is never still open somewhere.
+While it waits the gadget's state reads `waiting for the service manager to close the files it kept for the
+gadget before`.
+
+**The network function.** A remake of the tree keeps the board's NCM function when it is already what the
+board file asks for (the same addresses and interface name): the kernel registers its network device at the
+first bind and keeps it until the function's directory is removed, so the interface keeps its name and
+index through any remake that keeps the directory. A bind waits while another network device has the name
+the interface is meant to have, with the state `the network interface's name is held by another network
+device: not binding until it is free` and one line (`not binding: usb0, the network interface's name, is
+held by another network device`). A gadget whose interface comes up under another name runs degraded with
+`the network interface came up under another name than the board's`, and one line names both. Each change
+of the interface is one line: `network usb0 ifindex 4 → usb0 ifindex 7 (remade)`.
+
+**Off the tick.** Setting a gadget up and taking it down (the helper's answers, the bind, the rebind gap, the
+close of a session's files, which can wait on the kernel) run on the gadget's own thread. An enable that is
+under way answers `Busy` and says so (`UsbFunction::enable_pending`), and the driver asks again every 100 ms
+with its state `being set up and bound, off the caller's thread`, and after 10 s `still being set up: the
+gadget helper or the kernel has not finished for over 10 s; waiting for it, not asking again`. Neither is a
+failure: nothing is taken down and the backoff does not start.
+
+**Not on the board.** QEMU (`testing/qemu`, the `orion-link` check) restarts the daemon with traffic on the
+link, under a stand-in service manager, and checks the interface index and the connections, a control
+request sent while no daemon runs, one Orion session held through every restart and SIGKILL (never
+lost), and a SIGKILL at each step of the
+start. `testing/qemu/run-gadget-keep.sh` checks the store under a real systemd, with the packaged unit and
+gadget drop-in: `systemctl restart`, a SIGKILL, a stop and a start, the store read by `systemd-analyze
+fdstore`. On a board: untested,
+[`testing/board-runs/GADGET-KEEP.md`](../testing/board-runs/GADGET-KEEP.md).
+
 ## Running under systemd
 
 `packaging/systemd/lemnosd.service` starts the daemon as root and runs it with `--user lemnos --group
@@ -366,10 +526,12 @@ watchdog resets the board.
   15 s and feeds it until it hands over (`docs/slots.md`, "The watchdog chain"). The device is never
   unarmed between slot-init and lemnosd: on the boot's first start, lemnosd's root phase opens the
   keep-alive watchdog as root and feeds it once, which ends the unfed hand-over, and the bind takes
-  that descriptor; the next feed is the first healthy tick, within one period. A restart takes back the
-  descriptor the service manager kept for it, and feeds nothing: opening a running watchdog feeds it, so a
-  daemon that dies after its root phase must not be fed again by its next start (`docs/slots.md`, "The
-  watchdog chain", and `packaging/README.md`, "The hardware watchdog").
+  that descriptor. The start then feeds the keep-alive devices after each bind, so a slow board stays fed
+  through its start; once the start is over only a healthy daemon feeds. A restart takes back the
+  descriptor the service manager kept for it. If that descriptor came from a daemon that was healthy, the
+  start feeds too. If it came from a daemon that died before it was healthy, the start feeds nothing: opening
+  a running watchdog feeds it, so a daemon that dies before it is healthy must not be fed by each restart
+  (`docs/slots.md`, "The watchdog chain", and `packaging/README.md`, "The hardware watchdog").
 - **Healthy** means both of these hold. The main loop finished a pass within 10 s. The control
   socket answered a handshake within 5 s; a probe asks it every second, and an answer comes from
   the serving thread, so a wedged socket counts. A driver that panics or hangs does not make the
@@ -632,7 +794,13 @@ lemnos-ctl validate docs/examples/full-board.toml
 
 **When a client gets `BUSY`, and when it cannot.** Every call to one device, and its tick, runs on the device's lane one at a time. A client that finds the driver in a tick or in another call waits its turn, for at most the call deadline, and is not refused for it. That holds for `describe` (and so for opening a device, which describes it), for a method call, a value read, and starting a job. `BUSY` is never the answer to "the driver is busy right now". It is the answer only to a deliberate rule: a second consumer or producer of a stream (one at a time), a second caller's hold on a USB function's endpoints, an intrusive test while another caller uses the device (see [Drivers](drivers.md)), and a job started while the daemon's job table is full. A long job does not change this and holds nothing: starting one is a short call that returns its number, and the driver does the work a step at a time from its tick, each step short (`Lifecycle::job` and `tick` "must not block"). Between steps the device is free, so a describe, an open, a value read, a second call and `list` all answer at once while an install or a flash runs; only a step in progress is waited for, like any tick. `list` does not enter drivers at all. That a job is open, with its number and progress, is in `describe` and `list` too (see the `job` record), from the host's table, so an app in another session can show "installing, 40%" without a call to the driver. A driver that does not come back within the call deadline gives `TIMED_OUT` and is contained (dropped and bound again); a device with no running driver gives `NO_DEVICE`, and its description is then made from its manifest.
 
+**A deadline on a loaded machine.** A call is hung when it has had the call deadline of time in which it could have run and has not returned. When the wall deadline passes, lemnosd looks at how long the call's lane thread has been runnable but waiting for a CPU (the kernel's run-queue wait, `/proc/thread-self/schedstat`), over one short window (an eighth of the deadline, 250 ms at the default). While that wait grows, the deadline is extended by the growth. The kernel adds a wait to that count only when the thread next gets a CPU, so a thread starved for the whole window shows none yet: one that is runnable (state `R` in `/proc/thread-self/stat`) and had no time on a CPU in the window has waited the whole window, and the deadline is extended by it. A lane thread in a call on another lane (a driver calling a device it uses) is asleep waiting for that lane, so the counts of the lanes it is in a call on are taken with its own, and finishing one such call and beginning another counts as getting on. lemnosd's own judging thread is starved with the rest: when it looks later than it asked to, the deadline is extended by that lateness, since a call is not judged over time the judge itself could not run (a lane thread asleep on a lock that a starved thread holds shows nothing else). On a machine with room it looks on time and this adds nothing. A thread asleep in its driver (a syscall that never returns, a lock, a device that never answers), or one that runs and doesn't return, accrues none and is `TIMED_OUT` one window after the deadline. Past 8 times the deadline of wall time (16 s at the default) the call is `TIMED_OUT` however long it waited, so a machine starved to a standstill still reports. Nothing is read while a call is inside its deadline. A call queued behind another on the same lane waits by the same rule: while the lane's thread waits for a CPU, the queued call's deadline is extended too, and it is refused (`TIMED_OUT`, never started) only once the lane's thread has had the deadline of time it could have run, or at the cap. Where the wait can't be read (a kernel without `CONFIG_SCHED_INFO`), the wall deadline holds as it is, and lemnosd says so once.
+
 **The line a deadline leaves.** Work that runs past the call deadline leaves one warning, and it names what ran: `device gadget (driver usb-gadget): the call usb.function.control_in from caller 7 (lemnos-orion-link) ran past its 2000 ms deadline; …`. A call is named by its contract and method and by its caller: the client's number and the name it gave in Hello, or `the daemon` for lemnosd's own calls (a subscription's samples, a value read). A tick is `its tick`. The host's own work for a caller is named as such: `caller_gone`, `job_cancel`, `describe`, `the endpoints' lend`, `the endpoints' release`. A call, `caller_gone` and `job_cancel` run the driver's tick after their own work when it is due, and a deadline that passes in that tick says so: `the call fan.set_duty from caller 9 (app), in the tick after it, ran past …`. Once a device is hung (its abandoned call has not returned), nothing more is sent to it: a call, a describe, the endpoints' lend or release are `NO_DEVICE` at once, and `caller_gone` and `job_cancel` are skipped (the rebind after the stuck call returns starts an instance that holds nothing for anyone, and the jobs ended with the deadline). So an abandoned instance leaves one line, however many callers come and go while it is stuck, and none of them waits on it.
+
+**A device restarted again and again.** A running driver the host lets go and binds again (a call past its deadline, a panic, a device that stopped answering, a driver that says what it was bound with is gone) is a restart. One restart is the failure rule at work, and the device reads `running ok` again once it is back. More than `restart_warn` restarts of one device within `restart_window_s` (5 in 60 s unless the board's `[host]` says otherwise) are a loop: while it runs the device reads degraded, with the last cause and its figures, `restarted again and again: a call ran past its deadline (restarts 6, window_s 60, deadline_ms 2000)`, whatever the driver says of itself, and a device that uses it is degraded with it. The journal has one warning as the count crosses, `device fan (driver hwmon-fan): restarted 6 times in 60 s, the last because a call ran past its 2000 ms deadline; it reads as degraded until 60 s pass without a restart`, and one as it clears, `no restart in 60 s; the restart warning clears`, and none for the restarts in between. A bind that fails is not a restart: the device already reads failed, retrying, with the bind's reason. Pinned by `engine/host/tests/restart_loop.rs`.
+
+**The call deadline's margin on a board.** The deadline must be at least 4 times the longest read or write a driver makes of its hardware, or a slow moment of a bus is taken as a hung driver and restarted. The board's fan and power monitor reads and writes over I2C, idle and under load, are timed by `testing/board-runs/RESTART-LOOP.md`. Untested on board: the numbers and the margin go here when it runs.
 
 **What a session that did not start a job can do with its id.** It can read it: the id, the state and the progress are in `list` and `describe` for every session. It cannot do anything else with it. Progress and the end of a job (`JobProgress`, `JobDone`) go to the connection that started it and to no other, so `wait_job` and `take_job_updates` of another session never see the job: `wait_job` answers `NOT_FOUND` at once, and its progress callback is never called. `cancel_job` from another session is refused with `NOT_PERMITTED` (only the starter, or the host's own local caller, may cancel); the job is not touched by either. The job belongs to its starter's connection: when that connection ends the host cancels the job (the driver is told with `job_cancel`), and a service restart ends every job as `INTERRUPTED`; a job is never kept running for a session that has gone, and the id of a job that ended is gone from every table. `lemnosd` has no detached or re-attachable job: pinned by `a_session_that_did_not_start_a_job_can_see_it_but_not_wait_for_it_or_cancel_it`, `only_the_starter_cancels_a_job` and `a_starter_that_goes_away_has_its_jobs_cancelled` in `service/lemnosd/tests/jobs.rs`. Through the Orion bridge a job is the bridge's own connection's: each Orion caller has a connection of its own, and a run that is a long job is started on it and ends as the job does. A reconnected app therefore cannot re-attach to an install by the job id. Re-attaching through Orion's run is not something this repository's code does either: the bridge keys a run by Orion's session and call, drops an answer for a session that has ended, and has no code that hands a run to a new session; a detached run is not cancelled when its session ends, so the job goes on and the bridge keeps its caller's holds until it ends (see the lease above), and a session connected after the starter's end re-attaches to it through Orion's `Actions::attach` (Orion's code; the bridge does nothing for it): it sees the run's progress, and its cancel ends the run as `Cancelled` to that session. Pinned by `a_detached_run_is_re_attached_from_a_session_connected_after_its_starter_ended` in `service/orion/tests/orion_bridge.rs`. What an app can do today from a new session is show that an install is running and how far it is, from `describe` or `list`, and, once the install has ended, how it ended from `system-slots`' `info` (`last_attempt`: `installed`, `refused`, `cancelled`, `interrupted` or `failed`, with the reason the starter was given, `lemnos-ctl call slots info`; `docs/slots.md`, "The last install attempt").
 
@@ -649,7 +817,7 @@ error numbers, and Lemnos's own codes below -4095:
 | -19 | `NO_DEVICE` | The device is not running |
 | -22 | `INVALID_ARGUMENT` | A bad setting or argument |
 | -95 | `NOT_SUPPORTED` | The driver or the hardware does not do this |
-| -110 | `TIMED_OUT` | The call ran past its deadline: 2 s, or the board file's `call_deadline_ms` |
+| -110 | `TIMED_OUT` | The call ran past its deadline: 2 s, or the board file's `call_deadline_ms`, not counting time it waited for a CPU, up to 8 times that |
 | -4099 | `PANIC` | The driver panicked in the call. It has been dropped and will be bound again |
 | -4100 | `LAYOUT_MISMATCH` | A frame stream's shared memory (its ring header or its marks page) is of another layout than this build reads. The message names the structure and both values; the C surface reports them with `lemnos_layout_refusal` |
 | -4101 | `TORN` | A frame's buffer was reused while the frame was being read, so the bytes read were dropped and nothing was returned as the frame. Only a reader the producer cut off can see it; its next call on the stream says so. Comes from a frame stream's read, never from an action: no action ending carries it |
@@ -722,8 +890,10 @@ serves each file asked for from a snapshot. A name outside `lemnos/` is refused 
 A name the node refuses, or a node that cannot be reached before the file begins, is refused to the client
 with its reason. A file that is given is digested first and then given from the client's offset. If the
 node fails once the gift has begun, the read returns an error, Orion aborts the gift and the client's
-fetch ends at once as `Aborted`, with the reason (the pinned revision 172054f4; 927f704a at I43). The bridge logs it. Only a
-broken connection is left to the client's own silence limit, since it cannot be told. A failed or ended offer is taken
+fetch ends at once as `Aborted`, with the reason (the pinned revision 172054f4; 927f704a at I43, unchanged at
+4bf2ccbf). The bridge logs it. A broken connection to the offering program reaches the client as `Rejected`
+("the program that offers it went"). A client that goes silent is not told anything: Orion's own silence limit ends
+the gift as an error. A failed or ended offer is taken
 again on the bridge's backoff (1 s, doubling, capped at 8 s); nothing gives up, and the state and the log
 keep the reason.
 
@@ -731,7 +901,7 @@ keep the reason.
 |---|---|
 | a device | the resource `lemnos.<device>`, of the kind `lemnos.device`, with the labels `lemnos.driver`, `lemnos.tag` (one per tag) and `lemnos.control.<item>` (the shapes a control or action item takes) |
 | its state and health | the resource's state: `Ready` while it runs, `Failed` while it retries or reports failed health, `Pending` while it is off |
-| its value items | the topic `lemnos.<device>.values`: a field per item that is a number (a float in the item's unit, scaled by its exponent) or a flag (a bool), published as it changes |
+| its value items | the topic `lemnos.<device>.values`: a field per item that is a number (a float in the item's unit, scaled by its exponent) or a flag (a bool), published as it changes. An optional number (`Option` of a number) is a float field and a sibling bool field `<item>.present`: `true` with the number when it is `Some`; `false` when it is `None`, and then the number field holds a placeholder, NaN for a float and 0 for an integer, never the last real value. Every values topic also has a bool field `live` (its last field), read it first: `true` only once a real reading has been published, and `false` at the bridge's start, when the device is removed or said gone, and when the bridge stops. Each of those says every value at its placeholder (NaN for a float, 0 for an integer, `false` for a flag, and `.present` false for an optional number), so a held subscriber never reads a last real value as live. A reader reads `live`, then `.present`. A value the bridge cannot publish is not declared in the topic: its resource is labelled `lemnos.unpublished.<item>` with the reason, so it is never listed as live. Reasons include a method no contract method answers. A driver's value item that names such a method is refused at bind, by name |
 | its events | the topic `lemnos.<device>.status`: `state`, `health`, `reason` and `refusal` as text, as `lemnos-ctl list` names them, and the bridge's own `pushes` |
 | `lemnos-ctl set`, `call`, `on`/`off` | the actions `lemnos.<device>.set` (`ITEM VALUE...`), `.call` (`METHOD ARG...`, the reply is the output, as text) and `.power` (`on` or `off`), with the arguments as text, the words `lemnos-ctl` takes. `.call describe` with no arguments gives the device's description (below). Programs on the board and operators granted them may run them |
 

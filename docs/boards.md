@@ -85,7 +85,7 @@ In a device:
 | `bus` | The resource this device sits on, by the backend's name for it (below) |
 | `uses` | A table from one of the driver's need names to a device `id` or a resource name. A key the driver does not take, or a device id the board does not have or that does not serve the need's contract, is refused by name (above) |
 | `link` | The `id` of another device this one is wired to. The host only hands it over, and `lemnos-ctl validate` refuses a `link` to a device the board doesn't have. `lemnos-ctl chain` follows it. A driver that needs the link takes it at bind (a `#[link]` field) and confirms it from the hardware side: see [Drivers and contracts](drivers.md#contracts) |
-| `lend` | The stream of the device whose `link` names this one, that this device reads as a lend: each job that names a buffer of it is given that buffer, lent, with no copy. Left out, this device gets no lend. The host resolves exactly that stream, on the one device linked to this one; none, or more than one, and the lend is refused at bind |
+| `lend` | The stream of the device whose `link` names this one, that this device reads as a lend: each job that names a buffer of it is given that buffer, lent, with no copy. Left out, this device gets no lend. The host resolves that stream on every device linked to this one, in board order: source 0 first, and a job names its source (camera.isp/1 `lent_source`). None, or more than 4, and the lend is refused at bind, the reason naming the devices that link to it. `validate` refuses more than 4 too, and warns when a stream of the reader has fewer than 2 job slots per upstream |
 | `config` | The driver's settings: numbers, booleans and strings. Each driver documents its own; a key it does not read is refused by name (above). A device's I2C address is one of these, as `config = { address = 0x40 }`: `address` as a device key of its own is refused, and the refusal says so |
 | `disabled` | `true` starts the device off. `lemnos-ctl on` turns it on |
 | `auto_off_after` | Opts this device in to being turned off after this many failed binds in a row, at least 1. Left out, it is retried forever. `lemnos-ctl on` brings it back |
@@ -121,10 +121,12 @@ In `[host]`, every key optional. Each one left out keeps the default:
 
 | Key | Default | Range | Meaning |
 |---|---|---|---|
-| `call_deadline_ms` | 2000 | 1 to 60000 | How long one driver call may run before it is `TIMED_OUT` and the device is retried once the call lets go |
+| `call_deadline_ms` | 2000 | 1 to 60000 | How long one driver call may run before it is `TIMED_OUT` and the device is retried once the call lets go. Time the call's thread spent waiting for a CPU does not count, up to 8 times this of wall time (see [Daemon](daemon.md#when-a-command-is-refused), "A deadline on a loaded machine") |
 | `retry_first_ms` | 1000 | 1 to the cap | The wait before a device that failed is bound again. It doubles with each failure in a row |
 | `retry_cap_ms` | 8000 | 1 to 8000 | The longest wait, and how long a driver must stay up before its wait starts again from the first |
 | `read_floor_ms` | 10 | 1 to 60000 | The shortest period at which a polled reading is read for its subscribers. A subscriber that asks for less is granted this, and is told so. Under 1 ms is refused: a subscriber could then make the service read in a loop |
+| `restart_warn` | 5 | 1 to 1000 | How many restarts of one running driver within `restart_window_s` are taken as a loop: one more degrades the device, naming the last cause, and says so once in the journal (see [Daemon](daemon.md#when-a-command-is-refused), "A device restarted again and again") |
+| `restart_window_s` | 60 | 1 to 3600 | The window restarts are counted in, in seconds. The warning clears once a whole window passes without a restart |
 | `dma_heaps` | `["linux,cma"]` | heap names | The dma-heaps the daemon's own drivers allocate from, by name under `/dev/dma_heap`: each is one file name. Each dma-buf stream's heap is added to them. Gives `lemnos-ctl tree --udev` and `--mdev` their lines, and the daemon's start check its nodes. `[]` names none |
 
 The cap can be shorter than 8 s but never longer: that is [the failure rule](concepts.md#the-failure-rule),
@@ -154,7 +156,10 @@ Unsupported: a scsi or UFS boot device on a U-Boot board is refused by name (the
 name it). A raw NAND board (`record = "ubi"`) has no disk and no `boot_sources`.
 
 **Board facts from PC-side repo and Gaia (BB-FACTS, read only, nothing run on a board).** The PC-side repo is at
-`79e0c8ff` (`origin/next`); Gaia is `Gaia-Image-Builder` at `d1993f1d` (`b8-k230d`, the K230D branch).
+`79e0c8ff`, an ancestor of its `next` (checked 2026-11-29, when that `next` was at `85bd7dc`). Gaia is `Gaia-Image-Builder`
+at `d1993f1d` (`b8-k230d`, the K230D branch). On 2026-11-29 `d1993f1d` was not found in that repository, so the K230D
+lines below are not checked against it. On Gaia's `next` (`31268fa`) the "SD card ONLY" sentence is at
+`examples/products/k230d-ai-cam/product.toml:5`.
 
 - **K230D AI-CAM (the Canaan junroc board, Gaia's `k230d-ai-cam`).** The boot source is the microSD only. Gaia's product says so
   (`examples/products/k230d-ai-cam/product.toml:4`, "an SD card ONLY"), the family gives `medium = "sd"` (`examples/boards/k230/family.toml:110-111`),
@@ -173,7 +178,9 @@ name it). A raw NAND board (`record = "ubi"`) has no disk and no `boot_sources`.
 - **The rk35xx environment rev (GPT form):** Gaia's PR #150, merge `2f3c7058`, carries `CONFIG_ENV_MMC_DEVICE_INDEX=1`, the GPT
   `uboot-env` and the two copies (`examples/boards/rk35xx/assets/u-boot.fragment:9-13` at `2f3c7058`). It is in `d1993f1d` and in
   `c0d084fa` (Gaia `next` at PR G12, as PC-side repo names it in `devices/README.md:277`). At the time read it was not an ancestor of
-  Gaia's local `next` (`b3c3b9ce`). The two RK slot boards (`testing/boards/rk3566-slots.toml`, `rk3588-slots.toml`) name this rev.
+  Gaia's local `next` (`b3c3b9ce`). Checked 2026-11-29: `2f3c7058` and `c0d084fa` are both ancestors of Gaia's `next` (`31268fa`), and
+  `examples/boards/rk35xx/assets/u-boot.fragment` lines 9-13 at `next` set `CONFIG_ENV_REDUNDANT=y`, `CONFIG_PARTITION_TYPE_GUID=y`,
+  `CONFIG_ENV_IS_IN_MMC=y` and `CONFIG_ENV_MMC_DEVICE_INDEX=1`. The two RK slot boards (`testing/boards/rk3566-slots.toml`, `rk3588-slots.toml`) name this rev.
 - **Radxa CUBIE A7A and A7Z (PC-side repo, candidate, never booted).** The A7A's board file (`devices/boards/radxa-cubie-a7a/board.toml:22-27`)
   gives one Type-C OTG/power port as the only device-capable port, with its PHY index and VBUS unknown. The A7Z's
   (`devices/boards/radxa-cubie-a7z/board.toml:16-18`) says no dts and no U-Boot defconfig exist in any public source it read. PC-side repo's
@@ -196,7 +203,7 @@ optional and keeps its default when left out:
 | `confirm_uptime_s` | `30` | 0 up | How long the daemon must have run in the trial before it may confirm |
 | `confirm_deadline_s` | `600` | at least `confirm_uptime_s` | The time, from the daemon's start, by which every condition must hold |
 | `reboot_at_deadline` | `true` | `true`, `false` | At the deadline with a condition unmet: record why, and restart into the default. Ignored with `auto_confirm = false` |
-| `trial_attempts` | `3` | 1 to 3 | Boots in a row that may fail to reach a running daemon before a trial falls back. A boot that reaches the daemon gives its attempt back |
+| `trial_attempts` | `3` | 1 to 3 | Trial boots that may end without a confirm before a trial falls back, whether they reached the daemon or not (a hang or a power cut uses one). A restart the trial asks for through the daemon gives its attempt back, at most this many times |
 | `health` | `[]` | a list of strings | Extra conditions for a trial to confirm. Each is `device:<id>` (that device's health is Ok), `file:<path>` (the file exists and was modified since this boot began) `socket:<path>` (the Unix socket accepts a connection, checked without waiting: a full backlog is busy, and busy for 2 s is not good) or `tcp:<address>:<port>` (the TCP port accepts a connection, checked the same way; see below). A checked path must be absolute |
 
 `health` is an array of strings in the device's `config` (`health = ["device:x", "file:/run/y"]`).
@@ -224,10 +231,10 @@ These keys are optional. [Slots](slots.md#boot-history) says what the history ho
 
 | Driver | Key | Default | Range | Meaning |
 |---|---|---|---|---|
-| `system-slots` | `boots_keep` | `16` | at least 1 | How many boots the boot history keeps (`lemnos/boots`), newest kept |
+| `system-slots` | `boots_keep` | `16` | 1 to 26 | How many boots the boot history keeps (`lemnos/boots`), newest kept. 26 is the most a board may set: `lemnos/boots` is served within 16 KiB, and a boot entry at its largest is 628 bytes (`docs/slots.md`, "Boot history"). A larger value is refused by the driver's settings check, before any device is made, and the refusal names both limits |
 | `system-slots` | `reset_reason` | unset | an absolute path | A file the board writes its reset reason to. Read at each boot for the history; unset, the first watchdog's `bootstatus` is read |
 | `system-reboot` | `data` | `/data` | an absolute path | The data partition: where a restart through `system.reboot` leaves the request the next boot's history names as `requested` |
-| `system-slots` | `crash_log` | unset | an absolute path | The pstore mount the board's crash-log region is read from (`/sys/fs/pstore`). Set, the previous boot's crash record is stored in the crash index and pstore is cleared ([Slots: the crash log](slots.md#the-crash-log)). Unset, there is no crash log. Requires the board's kernel to build `CONFIG_PSTORE`, `CONFIG_PSTORE_RAM` and `CONFIG_PSTORE_CONSOLE` in (`docs/kernel-config.md`, "Crash log: built in") |
+| `system-slots` | `crash_log` | unset | an absolute path | The pstore mount the board's crash-log region is read from (`/sys/fs/pstore`). Set, the previous boot's crash record is stored in the crash index, and pstore is cleared by the next start's root phase once the index holds the record. The root phase reads pstore before the daemon drops to its user ([Slots: the crash log](slots.md#the-crash-log)). Unset, there is no crash log. Requires the board's kernel to build `CONFIG_PSTORE`, `CONFIG_PSTORE_RAM` and `CONFIG_PSTORE_CONSOLE` in (`docs/kernel-config.md`, "Crash log: built in") |
 | `system-slots` | `crash_bytes` | `8192` | 1 to 65536 | The tail of the crash record kept per boot, in bytes. The text's first line says how many bytes before it were cut |
 
 ## Crash-log regions
@@ -518,6 +525,11 @@ kernel enforces. Without the module the same names go through the stock interfac
 its USB controllers. A name the map does not have is refused by name, with what the SoC has. A board
 that names one of these and a `soc` needs that map; the other forms are checked at bind.
 
+The board's `[[hardware]]` is checked against the same map: an entry whose `controller` the map
+does not have is refused by name. A device's `i2c-N`, `spidevB.C` or `udc:` name must be the `name`
+of a `[[hardware]]` entry, since the device tree wires only what `[[hardware]]` lists; a device
+left on a bus no entry declares (after a rename, say) is refused, with the names the board has.
+
 A block's own resources (`dma:`, `regs:`, `irq:`, `clocks:`, `resets:`) exist only with the module:
 there is no other source of them, and nothing stands in. Each is refused with `NOT_SUPPORTED`
 without the module and `NO_DEVICE` when the module has no block of that name bound. Register
@@ -669,6 +681,8 @@ call_deadline_ms = 2000        # how long one driver call may run: 1 to 60000
 retry_first_ms = 1000          # the first wait before a failed device is bound again
 retry_cap_ms = 8000            # the longest wait: at most 8000, the failure rule's cap
 read_floor_ms = 10             # the fastest a subscribed reading is read: 1 to 60000
+restart_warn = 5               # restarts of a running driver in the window before it reads degraded
+restart_window_s = 60          # the window restarts are counted in: 1 to 3600
 dma_heaps = ["linux,cma"]       # the dma-heaps the drivers allocate from, by name: [] for none
 
 # `[boot]`: the payload bays on the boot partition, for `lemnos-ctl boot-partition`. One size per role
@@ -824,8 +838,8 @@ driver = "hwmon-fan"
 owner = "host"
 config = { name = "pwmfan", max_rpm = 3000, warn_below_rpm = 200 }
 
-# The daemon's keep-alive: a hardware watchdog, set to 15 s. The daemon feeds it only while it is
-# healthy; see docs/daemon.md, "If the daemon dies".
+# The daemon's keep-alive: a hardware watchdog, set to 15 s. The daemon feeds it through its
+# start, and after the start only while it is healthy; see docs/daemon.md, "If the daemon dies".
 [[devices]]
 id = "watchdog"
 driver = "hw-watchdog"

@@ -58,6 +58,14 @@
 //! stopped or recovering are dropped and never kept (limits clamp, they do not drop), and a `start` drops
 //! whatever was posted before it. The driver keeps no value across a restart.
 //!
+//! Frame-addressed posts. `post_values_for` holds values for a frame (up to `MAX_HELD_POSTS`) and
+//! the driver writes each in frame `frame - 2` itself, as `contracts/camera-sensor` states: while it
+//! holds one, each tick reads the receiver's frame-start count, writes what is due, and comes back a
+//! quarter of a frame period later (the period at the frame length in force, never under
+//! [`HELD_POLL_MIN_NS`]). The write is a post as `post_values` makes it, so its landing is read and
+//! kept for `applied_landing`. A stop, a start, a mode change, a lost receiver and a recovery drop
+//! what is held. Holding and writing allocate nothing.
+//!
 //! Gain. Analogue gain codes are sixteenths: `0x10` is a gain of one and the law is linear
 //! (`GainLaw::Linear`). The sensor has no digital gain the contract can reach.
 //!
@@ -149,8 +157,8 @@ use chip::{
 use lemnos_contract_camera_receiver::{CameraReceiver, FrameStarts, MAX_FEED_NAME};
 use lemnos_contract_camera_sensor::{
     AppliedLanding, BayerOrder, CLAMP_ANALOGUE_GAIN, CLAMP_EXPOSURE, CLAMP_FRAME_LENGTH,
-    CameraSensor, Controls, FrameValues, InForce, Landing, LinkCheck, Mode, SensorInfo, check_link,
-    landing_of, launch_frame,
+    CameraSensor, Controls, FrameValues, HeldPost, HeldPosts, InForce, Landing, LinkCheck, Mode,
+    SensorInfo, check_link, landing_of, launch_frame, write_frame,
 };
 use lemnos_core::{
     CallerId, Config, ConfigError, ConfigValue, Decode, Description, Dev, ErrorKind, Figures,
@@ -209,6 +217,10 @@ pub const VALUES_POLL_NS: u64 = 1_000_000;
 /// A receiver that has gone (unbound, or its handle stale) takes the stream with it: see
 /// [`Ov9782::lost_receiver`].
 pub const RECEIVER_WATCH_NS: u64 = 100_000_000;
+
+/// The shortest time between two looks for a held post's frame (a quarter of a frame period
+/// otherwise), so a mode with very short frames is not read in a busy loop.
+pub const HELD_POLL_MIN_NS: u64 = 250_000;
 /// How many frame periods, at the frame length in force, the frame-start count may stand still
 /// before the sensor is judged silent. See [`silence_bound_ns`].
 pub const SILENCE_FRAMES: u64 = 4;
@@ -518,6 +530,8 @@ pub struct Ov9782 {
     applied: Option<FrameValues>,
     /// The last post accepted, with where it landed.
     last: Option<(FrameValues, Outcome)>,
+    /// Posts held for a frame (`post_values_for`), each written by a tick in its write frame.
+    held: HeldPosts,
     /// Set once the chip-ID read has answered. Until then a start goes through `PowerUp`.
     powered: bool,
     /// The caller of the call in progress, told by the host (`Lifecycle::caller`).
@@ -712,6 +726,7 @@ impl Lifecycle for Ov9782 {
             test_pattern: 0,
             applied: None,
             last: None,
+            held: HeldPosts::new(),
             powered: false,
             caller: None,
             owner: None,
@@ -873,10 +888,17 @@ impl Lifecycle for Ov9782 {
                     return self.tick(now_ns);
                 }
                 self.take_values();
+                self.write_held();
                 let poll = self
                     .values
                     .as_ref()
                     .map(|_| now_ns.saturating_add(VALUES_POLL_NS));
+                let held = (!self.held.is_empty() && self.state == State::Streaming)
+                    .then(|| now_ns.saturating_add(self.held_poll_ns()));
+                let poll = match (poll, held) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
+                };
                 if self._receiver.is_some() {
                     let watch = now_ns.saturating_add(RECEIVER_WATCH_NS);
                     Some(poll.map_or(watch, |at| at.min(watch)))
@@ -886,6 +908,7 @@ impl Lifecycle for Ov9782 {
             }
             State::Recovering { attempt, due } => {
                 self.discard_values();
+                self.held.clear();
                 let next = self.recover(now_ns, attempt, due);
                 if self.values.is_some() {
                     let poll = now_ns.saturating_add(VALUES_POLL_NS);
@@ -965,6 +988,43 @@ impl Ov9782 {
                 break;
             }
         }
+    }
+
+    /// Writes every held post whose write frame has begun, soonest first, each as its own group.
+    /// The frame in progress is read once, from the receiver's count; with no count nothing is
+    /// written now and the post stays held. A post the driver reaches only after its write frame
+    /// (this thread held off past it) is written at once and lands later, as `applied_landing`
+    /// then says.
+    fn write_held(&mut self) {
+        if self.held.is_empty() {
+            return;
+        }
+        let Probe::Count(starts) = self.probe() else {
+            return;
+        };
+        let Some(current) = starts.count.checked_sub(1) else {
+            return;
+        };
+        while self.state == State::Streaming {
+            let Some(post) = self.held.take_due(current) else {
+                break;
+            };
+            let _ = self.post(post.values, false);
+        }
+    }
+
+    /// A quarter of a frame period at the frame length in force, never under [`HELD_POLL_MIN_NS`].
+    fn held_poll_ns(&self) -> u64 {
+        let Ok((entry, current)) = self.mode_entry() else {
+            return HELD_POLL_MIN_NS;
+        };
+        let period_ns = entry
+            .describe(self.continuous_clock)
+            .period_ps(current.frame_length)
+            / 1000;
+        u64::try_from(period_ns / 4)
+            .unwrap_or(u64::MAX)
+            .max(HELD_POLL_MIN_NS)
     }
 
     /// Writes `values` under group hold, checked against the limits first. A bus error while
@@ -1157,6 +1217,7 @@ impl Ov9782 {
         let _ = self.reg(MODE_SELECT, STANDBY);
         self.state = State::Stopped;
         self.watch = Watch::default();
+        self.held.clear();
     }
 
     /// Whether a method may write to the sensor now.
@@ -1171,6 +1232,7 @@ impl Ov9782 {
     /// Records a failed write. While streaming, this starts recovery.
     fn fail(&mut self, status: Status) -> Status {
         if self.state == State::Streaming {
+            self.held.clear();
             self.cause = Cause::Bus;
             self.state = State::Recovering {
                 attempt: 0,
@@ -1331,6 +1393,7 @@ impl CameraSensor for Ov9782 {
         }
         let entry = MODES.get(usize::from(index)).ok_or(Status::NOT_FOUND)?;
         self.selected = Some((index, Current::defaults(entry)));
+        self.held.clear();
         Ok(())
     }
 
@@ -1352,6 +1415,7 @@ impl CameraSensor for Ov9782 {
         }
         self.check_not_recovering()?;
         self.discard_values();
+        self.held.clear();
         if !self.powered {
             // The first start: the chip gets its power-up time before it is read (`POWER_UP_NS`).
             self.state = State::PowerUp { due: None };
@@ -1364,6 +1428,7 @@ impl CameraSensor for Ov9782 {
 
     fn stop(&mut self) -> Result<()> {
         self.owner = None;
+        self.held.clear();
         if self.state == State::Stopped {
             return Ok(());
         }
@@ -1466,6 +1531,45 @@ impl CameraSensor for Ov9782 {
             identity: 0,
             controls,
         })
+    }
+
+    fn post_values_for(&mut self, frame: u64, values: FrameValues) -> Result<Landing> {
+        let (entry, current) = self.mode_entry()?;
+        self.check_not_recovering()?;
+        if self.state != State::Streaming {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+        // Checked as a post is (a control the sensor lacks is refused), before anything is held.
+        current.merged(&values.controls, entry)?;
+        let mode = entry.describe(self.continuous_clock);
+        let delays = [
+            mode.exposure_delay,
+            mode.gain_delay,
+            mode.frame_length_delay,
+        ];
+        let write_in = write_frame(frame, delays, &values.controls)?;
+        let in_progress = match self.probe() {
+            Probe::Count(starts) => starts.count.checked_sub(1).ok_or(Status::BUSY)?,
+            Probe::Unknown => return Err(Status::BUSY),
+            Probe::Unsupported => return Err(Status::NOT_SUPPORTED),
+        };
+        if in_progress > write_in {
+            // Its write frame has ended: no write lands it on `frame`.
+            return Err(Status::INVALID_ARGUMENT);
+        }
+        if in_progress == write_in {
+            return match self.post(values, true)? {
+                Outcome::Known(landing) => Ok(landing),
+                Outcome::Unknown => Err(Status::BUSY),
+                Outcome::Unsupported => Err(Status::NOT_SUPPORTED),
+            };
+        }
+        self.held.hold(HeldPost {
+            frame,
+            write_in,
+            values,
+        })?;
+        Ok(landing_of(write_in, delays, &values.controls))
     }
 
     fn applied_landing(&mut self) -> Result<Option<AppliedLanding>> {

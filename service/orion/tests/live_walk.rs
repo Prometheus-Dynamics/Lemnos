@@ -20,7 +20,7 @@ use lemnos_driver_usb_gadget::UsbGadget;
 use lemnos_driver_ws2812::Ws2812;
 use lemnos_fake_devices::{FakeAccelerometer, FakeGyroscope};
 use lemnos_host::board::parse;
-use lemnos_host::{Options as HostOptions, entry};
+use lemnos_host::entry;
 use lemnos_orion::config::Config;
 use lemnos_orion::{Shared, calls, publish, source};
 use lemnos_sim::{Layout, SimBoard};
@@ -202,20 +202,34 @@ fn resource(dashboard: &Orion, name: &str) -> Option<Found> {
 fn run_once_said(dashboard: &Orion, action: &str, resource: &str, args: &str) -> Finished {
     let deadline = Instant::now() + WAIT;
     loop {
-        let mut run = dashboard
-            .run(&ActionCall {
-                name: action,
-                target: Target::Resource(resource.parse().expect("name")),
-                args: args.as_bytes(),
-                deadline_ms: 0,
-                detached: false,
-            })
-            .expect("run");
+        let mut run = match dashboard.run(&ActionCall {
+            name: action,
+            target: Target::Resource(resource.parse().expect("name")),
+            args: args.as_bytes(),
+            deadline_ms: 0,
+            detached: false,
+        }) {
+            Ok(run) => run,
+            // No reply in time under load: asked again within the same bound.
+            Err(orion::Error::Client(ClientError::Io(error)))
+                if error.kind() == std::io::ErrorKind::TimedOut && Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(20));
+                continue;
+            }
+            Err(e) => panic!("run {action}: {e:?}"),
+        };
         match run.finish(WAIT) {
             Err(ClientError::Refused {
                 error: Refusal::NotFound,
                 ..
             }) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            // No reply in time under load: asked again within the same bound.
+            Err(ClientError::Io(error))
+                if error.kind() == std::io::ErrorKind::TimedOut && Instant::now() < deadline =>
+            {
                 std::thread::sleep(Duration::from_millis(20));
             }
             // The device is not running (-19): it was refused before the call ran, so it is asked
@@ -310,7 +324,7 @@ fn start_walk(dir: &Path, sim: SimBoard) -> Walk {
             entry::<Indicator>(),
         ],
         backend: Box::new(sim),
-        options: HostOptions::default(),
+        options: lemnos_test_options::options(),
     })
     .expect("lemnosd");
     let bridge = start_bridge(&lemnosd, board.socket(), None);
@@ -675,7 +689,7 @@ fn the_description_of_each_device_on_the_walk_board_is_measured_against_the_boun
         &drivers,
         Box::new(sim),
         Arc::new(Elapsed(Instant::now())),
-        HostOptions::default(),
+        lemnos_test_options::options(),
     )
     .expect("host");
     let mut largest = (0usize, String::new());

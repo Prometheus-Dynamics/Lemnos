@@ -203,6 +203,29 @@ pub struct StreamFrame {
     pub end_ns: u64,
 }
 
+/// What became of a frame a producer announced at its start: see
+/// [`StreamEndpoint::publish_start`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartState {
+    /// The frame began: the producer is writing it into the buffer now, and it is published in
+    /// that buffer with that sequence when it is whole.
+    Started,
+    /// The frame that began will not be published: it was cut short, lost, or the producer
+    /// stopped. Nothing more comes of that start.
+    Abandoned,
+}
+
+/// A frame in progress: the buffer it is being written into, the sequence it will be published
+/// with, and when it began (`CLOCK_MONOTONIC` ns on Linux, the frame's own start, not the time of
+/// publishing).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamStart {
+    pub buffer: u32,
+    pub sequence: u64,
+    pub start_ns: u64,
+    pub state: StartState,
+}
+
 #[cfg(all(feature = "std", unix))]
 extern crate std;
 
@@ -251,7 +274,38 @@ pub trait LendSource {
 
     /// Gives `buffer` back, lent for `identity`. Refused (`InvalidInput`) for a buffer not lent.
     fn unlend(&mut self, buffer: u32, identity: u64) -> Result<(), Self::Error>;
+
+    /// How many upstreams lend: every device whose link names the block, in board order, source 0
+    /// first. At most [`MAX_LEND_SOURCES`]. A source with no stream yet still counts.
+    fn sources(&self) -> u8 {
+        1
+    }
+
+    /// As [`lend`](Self::lend), from upstream `source`. The default is the one upstream: source 0
+    /// is [`lend`](Self::lend), and any other is refused (`InvalidInput`).
+    fn lend_from(
+        &mut self,
+        source: u8,
+        buffer: u32,
+        identity: u64,
+    ) -> Result<Lend<'static>, Self::Error> {
+        if source != 0 {
+            return Err(crate::ErrorKind::InvalidInput.into());
+        }
+        self.lend(buffer, identity)
+    }
+
+    /// As [`unlend`](Self::unlend), to upstream `source`, as [`lend_from`](Self::lend_from) took it.
+    fn unlend_from(&mut self, source: u8, buffer: u32, identity: u64) -> Result<(), Self::Error> {
+        if source != 0 {
+            return Err(crate::ErrorKind::InvalidInput.into());
+        }
+        self.unlend(buffer, identity)
+    }
 }
+
+/// The most upstreams one block's lend reads: a board linking more devices to one block is refused.
+pub const MAX_LEND_SOURCES: u8 = 4;
 
 /// What names a buffer on a host that has file descriptors.
 #[cfg(all(feature = "std", unix))]
@@ -340,6 +394,10 @@ pub enum BufferKind {
 
 /// The producer's end of a stream of buffers. Whoever opened the stream reads
 /// the other end.
+///
+/// A producer that fails stalls its streams through its driver's health, which the host reads
+/// after the driver's ticks only (see `Lifecycle::health` in `lemnos-core`): a producer must keep
+/// ticking while it streams to have a failure between calls seen.
 pub trait StreamEndpoint {
     /// Every stream's errors have the kinds' meaning, so a default here can refuse.
     type Error: HalError + From<crate::ErrorKind>;
@@ -383,6 +441,16 @@ pub trait StreamEndpoint {
         let _ = (identity, reason, end_ns);
         Err(crate::ErrorKind::Unsupported.into())
     }
+    /// Says, ahead of the frame, that a frame began or that one that began will not come (see
+    /// [`StreamStart`]): for a consumer that reads a frame while it is still being written. The
+    /// buffer is one the producer holds. It never changes what `publish` does: the frame, when
+    /// whole, is published as any other. Nothing is said when no consumer is attached, and that is
+    /// not an error. Allocates nothing. A stream that cannot say so refuses with `Unsupported`,
+    /// and a producer goes on without it.
+    fn publish_start(&mut self, start: StreamStart) -> Result<(), Self::Error> {
+        let _ = start;
+        Err(crate::ErrorKind::Unsupported.into())
+    }
     /// The next buffer the consumer has returned, if any. This is collection: finding none is
     /// nothing, and is not counted as a refusal.
     fn next_buffer(&mut self) -> Result<Option<u32>, Self::Error>;
@@ -396,6 +464,13 @@ pub trait StreamEndpoint {
     /// Copies the consumer's next job into `out` and returns its length. What
     /// the bytes mean is between the driver and the consumer.
     fn next_job(&mut self, out: &mut [u8]) -> Result<Option<usize>, Self::Error>;
+    /// Whether the attached consumer rings when it posts a job: then a [`next_job`](Self::next_job)
+    /// that finds none leaves the producer asleep on the job doorbell, and the consumer's next post
+    /// wakes its tick. A producer that serves jobs need not look on a timer while this is true. The
+    /// default is `false`: no consumer, or one that never rings.
+    fn jobs_ring(&self) -> bool {
+        false
+    }
     /// Copies `data` into `buffer` at `offset`, for a producer whose hardware doesn't fill the
     /// buffer itself. `false` when no consumer is attached, so there was nowhere for it to land.
     /// Refused for a buffer the producer doesn't hold (taken with `next_buffer` and not yet
@@ -730,6 +805,23 @@ pub enum UsbFunctionEvent {
     },
 }
 
+/// The traffic counts of a USB function's network interface, as the kernel keeps them: what a
+/// stall watch sets against each other. A transmit count that stands still while the interface
+/// has carrier and has something to send is an IN path that no longer moves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct NetCounters {
+    /// The host has the network function's data interface selected (the link is up).
+    pub carrier: bool,
+    /// Packets the host took from the board, counted as each transfer completed.
+    pub tx_packets: u64,
+    /// Packets the board took from the host.
+    pub rx_packets: u64,
+    /// Packets the interface failed to send.
+    pub tx_errors: u64,
+    /// Packets the interface dropped before sending.
+    pub tx_dropped: u64,
+}
+
 /// This board appearing as a USB device.
 ///
 /// # States
@@ -842,12 +934,44 @@ pub trait UsbFunction {
     fn serial_string_set(&mut self) -> Result<Option<bool>, Self::Error> {
         Ok(None)
     }
+    /// The traffic counts of the function's network interface (its NCM function), read now: `None`
+    /// when the function has no network interface, is not enabled, or the backend cannot read
+    /// them. Never waits. The default says nothing.
+    fn net_counters(&mut self) -> Result<Option<NetCounters>, Self::Error> {
+        Ok(None)
+    }
+    /// Sends one small datagram out of the function's network interface, so that a working IN path
+    /// moves the transmit count ([`net_counters`](Self::net_counters)). It goes to the link's
+    /// all-nodes address and a port nothing serves, so it asks nothing of the host. `Ok(true)` when
+    /// it was handed to the interface, `Ok(false)` when the interface cannot send one (no network
+    /// interface, or no address family to send it with). Never waits. The default sends nothing.
+    fn net_probe(&mut self) -> Result<bool, Self::Error> {
+        Ok(false)
+    }
+    /// How many interrupts the controller has raised since the system started, read now, for
+    /// the record of a stall: an IN endpoint the host polls and the controller never answers
+    /// shows as interrupts that keep coming while nothing moves, or none at all. `None` when the
+    /// backend cannot say. Never waits. The default says nothing.
+    fn controller_interrupts(&mut self) -> Result<Option<u64>, Self::Error> {
+        Ok(None)
+    }
     /// What the last [`enable`](Self::enable) met, in words: why it failed, when its error kind
     /// does not say it, or what the function it enabled lacks (a part of it the system refused,
     /// the rest up): a state of the system the function runs on that no retry clears (the
     /// backend's own text). `None` by default, and after an enable that met nothing.
     fn enable_note(&self) -> Option<&'static str> {
         None
+    }
+    /// Whether the last [`enable`](Self::enable) began work the backend finishes off the caller's
+    /// thread (a privileged helper's answer, a bind the kernel takes its time over, a close that
+    /// waits for the kernel) and said `Busy` for it: the caller asks again later with the same
+    /// descriptors, and the call that finds the work done says how it went. Nothing is left
+    /// behind that the caller must undo, and the caller must not take a pending enable as a
+    /// failure: no [`disable`](Self::disable) in between (a `disable` undoes the work when it
+    /// ends). [`enable_note`](Self::enable_note) says what it waits on. `false` by default: a
+    /// backend whose enable never waits needs no change.
+    fn enable_pending(&self) -> bool {
+        false
     }
     /// Parks the live session (the bound gadget, its `ep0` and endpoint files) for the next
     /// function opened on the same controller, and lets go of the controller, so that function
@@ -869,6 +993,19 @@ pub trait UsbFunction {
     /// reads on has not answered. An error of kind `Unavailable` means the controller let go
     /// of the function, as the trait's docs say.
     fn next_event(&mut self) -> Result<Option<UsbFunctionEvent>, Self::Error>;
+    /// A descriptor that becomes readable when there may be something new for the caller: an
+    /// event for [`next_event`](Self::next_event), the end of a data stage begun by
+    /// [`control_in`](Self::control_in) or [`control_out`](Self::control_out), or a transfer of
+    /// [`read`](Self::read) or [`write`](Self::write) that completed. A caller that waits on it
+    /// in place of polling reads it (8 bytes, an eventfd's count) to clear each wake, then calls
+    /// on as it would after a poll; a wake may find nothing. It is the same descriptor for the
+    /// function's whole life, across `enable` and `disable`.
+    ///
+    /// A wake is never owed for what was there before the caller's last look: a caller looks
+    /// once after it starts waiting. `None` by default: the caller polls.
+    fn wait_handle(&self) -> Option<BufferHandle<'_>> {
+        None
+    }
     /// Answers the pending control request, which must be one whose data goes to the host
     /// ([`ControlSetup::is_in`]), with `data` as its data stage. At most the request's
     /// `length` bytes are sent, and fewer end the stage short. Returns how many were sent.

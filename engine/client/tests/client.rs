@@ -1035,31 +1035,55 @@ fn an_old_client_works_with_a_driver_that_gained_a_method_and_a_field() {
 }
 
 #[test]
-fn a_new_client_is_refused_by_an_old_driver_that_lacks_the_added_method() {
+fn a_new_client_opens_an_old_driver_and_only_the_methods_it_lacks_are_refused() {
     let host = FakeHost::start();
     *host.control.provides.lock().unwrap() = Some(&[OLD]);
     let client = Client::connect(&host.path, "t").unwrap();
-    let Err(error) = client.open::<dyn NewCounter>("") else {
-        panic!("a client needing a method the driver lacks must not open");
+    // The base is the same, so the open goes ahead. The old driver has no method 2, and its
+    // method 1 has no `scale`: both are refused at their call, with the reason named.
+    let mut counter = client.open::<dyn NewCounter>("").unwrap();
+    let missing = Error::MethodMissing {
+        contract: TAG.to_string(),
+        method: 2,
+        name: "twice".to_string(),
     };
     assert_eq!(
-        error,
-        Error::MethodMissing {
-            contract: TAG.to_string(),
-            method: 2,
-            name: "twice".to_string(),
-        }
-    );
-    assert_eq!(
-        error.to_string(),
+        missing.to_string(),
         "contract example.counter/1: this client needs method 2 `twice`; the device's driver does not provide it"
     );
-    assert_eq!(lemnos_core::Status::from(error), Status::NOT_SUPPORTED);
+    assert_eq!(
+        counter.caller.refused(),
+        &[
+            (
+                1,
+                Error::FieldMissing {
+                    contract: TAG.to_string(),
+                    method: 1,
+                    name: "add".to_string(),
+                    field: "scale".to_string(),
+                }
+            ),
+            (2, missing.clone()),
+        ]
+    );
+    let calls = host.control.calls.load(Ordering::SeqCst);
+    assert_eq!(counter.twice(Sum0 { value: 3 }), Err(Status::NOT_SUPPORTED));
+    assert_eq!(
+        counter.add(Sum { value: 3, scale: 2 }),
+        Err(Status::NOT_SUPPORTED)
+    );
+    assert_eq!(
+        host.control.calls.load(Ordering::SeqCst),
+        calls,
+        "a refused method is not sent"
+    );
+    assert_eq!(lemnos_core::Status::from(missing), Status::NOT_SUPPORTED);
 }
 
 #[test]
-fn a_device_missing_an_added_field_refuses_the_method_that_uses_it() {
+fn a_device_missing_an_added_field_refuses_the_method_that_uses_it_and_serves_the_rest() {
     // The device's method 1 takes `Sum0`, with no `scale`; the client's method 1 takes `Sum`.
+    // Its method 2 is the client's.
     const OLD_METHOD_ONLY: ContractInfo = ContractInfo {
         tag: Tag::new(TAG),
         kind: "other",
@@ -1068,22 +1092,26 @@ fn a_device_missing_an_added_field_refuses_the_method_that_uses_it() {
     let host = FakeHost::start();
     *host.control.provides.lock().unwrap() = Some(&[OLD_METHOD_ONLY]);
     let client = Client::connect(&host.path, "t").unwrap();
-    let Err(error) = client.open::<dyn NewCounter>("") else {
-        panic!("a field the device lacks must refuse the open");
+    let mut counter = client.open::<dyn NewCounter>("").unwrap();
+    let field = Error::FieldMissing {
+        contract: TAG.to_string(),
+        method: 1,
+        name: "add".to_string(),
+        field: "scale".to_string(),
     };
     assert_eq!(
-        error,
-        Error::FieldMissing {
-            contract: TAG.to_string(),
-            method: 1,
-            name: "add".to_string(),
-            field: "scale".to_string(),
-        }
-    );
-    assert_eq!(
-        error.to_string(),
+        field.to_string(),
         "contract example.counter/1: this client needs field `scale` of method 1 `add`; the device's driver does not provide it"
     );
+    assert_eq!(counter.caller.refused(), &[(1, field)]);
+    assert_eq!(
+        counter.add(Sum { value: 3, scale: 2 }),
+        Err(Status::NOT_SUPPORTED)
+    );
+    // The method both have is called as usual.
+    let calls = host.control.calls.load(Ordering::SeqCst);
+    assert_eq!(counter.twice(Sum0 { value: 4 }).unwrap(), Sum0 { value: 4 });
+    assert_eq!(host.control.calls.load(Ordering::SeqCst), calls + 1);
 }
 
 /// The counter's added method 2 as a driver with another shape provides it: same number and name,
@@ -1098,25 +1126,30 @@ pub trait Reshaped {
 }
 
 #[test]
-fn a_method_of_another_shape_is_refused_at_bind() {
+fn a_method_of_another_shape_is_refused_at_its_call() {
     const RESHAPED: ContractInfo = <dyn Reshaped as Contract>::INFO;
     let host = FakeHost::start();
     *host.control.provides.lock().unwrap() = Some(&[RESHAPED]);
     let client = Client::connect(&host.path, "t").unwrap();
-    let Err(error) = client.open::<dyn NewCounter>("") else {
-        panic!("a method of another shape must not open");
+    let mut counter = client.open::<dyn NewCounter>("").unwrap();
+    let shape = Error::MethodShape {
+        contract: TAG.to_string(),
+        method: 2,
+        name: "twice".to_string(),
     };
     assert_eq!(
-        error,
-        Error::MethodShape {
-            contract: TAG.to_string(),
-            method: 2,
-            name: "twice".to_string(),
-        }
-    );
-    assert_eq!(
-        error.to_string(),
+        shape.to_string(),
         "contract example.counter/1: this client needs method 2 `twice`; the device's driver has another shape"
+    );
+    assert_eq!(counter.caller.refused(), &[(2, shape)]);
+    assert_eq!(
+        counter.twice(Sum0 { value: 3 }),
+        Err(Status::VERSION_MISMATCH)
+    );
+    // Method 1 is the same on both sides.
+    assert_eq!(
+        counter.add(Sum { value: 5, scale: 0 }).unwrap(),
+        Sum0 { value: 5 }
     );
 }
 
@@ -1162,9 +1195,13 @@ fn the_session_open_runs_the_same_check() {
     let host = FakeHost::start();
     *host.control.provides.lock().unwrap() = Some(&[OLD]);
     let mut session = Session::connect(&host.path, "t").unwrap();
+    let mut handle = session.open_typed::<dyn NewCounter>("").unwrap();
+    assert_eq!(handle.refused().len(), 2);
+    let mut reply = [0u8; 8];
     assert!(matches!(
-        session.open_typed::<dyn NewCounter>(""),
+        session.call(&mut handle, 2, &[3, 0, 0, 0], &mut reply),
         Err(Error::MethodMissing { method: 2, .. })
     ));
-    session.open_typed::<dyn OldCounter>("").unwrap();
+    let other = session.open_typed::<dyn OldCounter>("").unwrap();
+    assert!(other.refused().is_empty());
 }

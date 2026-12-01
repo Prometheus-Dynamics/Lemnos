@@ -132,12 +132,24 @@ struct lemnos_rp1_csi2_start {
  * receiver is streaming with a buffer armed, which is when `frames` and
  * `latest_ns` are the count since START; it is zero before START and after
  * STOP, and while no buffer is armed. A restart starts the count again at zero.
+ * While streaming, `frames` and `latest_ns` are filled whether or not a buffer
+ * is armed now; `valid` alone says whether the count can move.
+ *
+ * `start_buffer` is the frame in progress: the stream buffer the latest start's
+ * frame is written into, plus one, latched at that start (the buffer the
+ * channel took from its shadow address, the one armed before it). 0 when no
+ * buffer was armed for that start (the frame is a drop), before the first
+ * start, and when not streaming. It keeps the latest start's value after that
+ * frame ends. The frame later published from that start carries this buffer
+ * and the sequence `frames - 1`. Each start also wakes the stream (its doorbell
+ * and waiters), so a reader can see a frame begin without waiting for its end.
+ * A module from before this word answers 0 in it (it was reserved, zero).
  */
 struct lemnos_rp1_csi2_frame_starts {
 	__u64 frames;		/* frame starts since START */
 	__u64 latest_ns;	/* CLOCK_MONOTONIC of the latest start, 0 with none */
 	__u32 valid;		/* nonzero while streaming with a buffer armed */
-	__u32 reserved;		/* zero */
+	__u32 start_buffer;	/* the latest start's buffer + 1, 0 with none */
 };
 
 #define LEMNOS_RP1_CSI2_IOC_INFO	 _IOR('L', 0xc0, struct lemnos_rp1_csi2_info)

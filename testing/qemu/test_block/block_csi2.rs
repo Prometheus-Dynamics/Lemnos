@@ -588,8 +588,13 @@ unsafe extern "C" fn tcsi_tick(t: *mut bindings::hrtimer) -> bindings::hrtimer_r
         && !TCSI_ACKED.load(Ordering::Relaxed)
         && (ctrl & TCSI_IRQ_EN_FE_ACK) != 0
     {
+        // The stop's frame end ends the frame in flight: the DMA has stopped, and it writes nothing
+        // more of that frame. The driver gives the buffer back on this frame end, so a frame end fired
+        // after it must not fill the address latched at the frame's start (the real DMA would not).
         if TCSI_FORCE_LIVE.load(Ordering::Relaxed) {
             ack |= TCSI_FE_ACK;
+            TCSI_CUR_ADDR.store(0, Ordering::Relaxed);
+            TCSI_IN_FRAME.store(false, Ordering::Relaxed);
         }
         // SAFETY: the DMA window is mapped; the embedded channel's control register is in it.
         if (unsafe { rd(dma, r_emb(R_CTRL)) } & (R_FORCE | TCSI_IRQ_EN_FE_ACK))
@@ -597,6 +602,8 @@ unsafe extern "C" fn tcsi_tick(t: *mut bindings::hrtimer) -> bindings::hrtimer_r
             && TCSI_EMB_FORCE_LIVE.load(Ordering::Relaxed)
         {
             ack |= TCSI_EMB_FE_ACK;
+            TCSI_EMB_ADDR.store(0, Ordering::Relaxed);
+            TCSI_EMB_IN_FRAME.store(false, Ordering::Relaxed);
         }
         // Settled either way: a FORCE with nothing to end never gets a frame end.
         // SAFETY: the DMA window is mapped, and the lock is held.

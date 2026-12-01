@@ -41,6 +41,8 @@ lemnos-ctl [--socket PATH] COMMAND
   call DEVICE METHOD [ARG...]    any method, as NAME or TAG:NAME; a job method runs as a
                                  long job, its progress printed until it ends (interrupting
                                  the tool cancels it)
+  call DEVICE boots --json       the boot history of a system-slots device as a JSON array,
+                                 oldest first (the method's text, parsed; docs/slots.md)
   off DEVICE | on DEVICE
   security DEVICE state          the board's security switch: on or off, its generation, the view
   security DEVICE on             change the switch on (the device's `set`: its precheck first)
@@ -348,6 +350,9 @@ pub fn run_with_stderr(args: &[String], out: &mut dyn Write, err: &mut dyn Write
         ("read", [device, item]) => tool.read_one(device, item),
         ("watch", [device, item, options @ ..]) => tool.watch(device, item, options),
         ("set", [device, item, values @ ..]) => tool.set(device, item, values),
+        ("call", [device, method, flag]) if method == "boots" && flag == "--json" => {
+            tool.boots_json(device)
+        }
         ("call", [device, method, values @ ..]) => tool.call(device, method, values),
         ("off", [device]) => tool.power(device, false),
         ("on", [device]) => tool.power(device, true),
@@ -405,10 +410,16 @@ fn validate(path: &str, socs: Option<&str>, live: bool, out: &mut dyn Write) -> 
     {
         return Err(format!("{path}: {refusal}"));
     }
-    if board.board.soc.is_some() && lemnos_devtree::resources::any_checkable(&board) {
+    // The board's `[[hardware]]` is checked against the same map: each entry's controller is one the
+    // SoC has, and each bus a device names (`i2c-N`, `spidevB.C`, `udc:`) is one an entry declares by
+    // its name, so a renamed or mistyped entry is refused here, not when the device tree is made.
+    if board.board.soc.is_some()
+        && (lemnos_devtree::resources::any_checkable(&board) || !board.hardware.is_empty())
+    {
         let map = load_map(&board, socs).map_err(|e| format!("{path}: {e}"))?;
         if let Some(refusal) = lemnos_devtree::resources::refusals(&board, &map)
             .into_iter()
+            .chain(lemnos_devtree::resources::hardware_refusals(&board, &map))
             .next()
         {
             return Err(format!("{path}: {refusal}"));
@@ -442,6 +453,42 @@ fn validate(path: &str, socs: Option<&str>, live: bool, out: &mut dyn Write) -> 
                 "{path}: device {:?} is linked to {link:?}, which the board doesn't have",
                 device.id
             ));
+        }
+    }
+    // A device that reads a lend reads it from every device linked to it, at most
+    // `MAX_LEND_SOURCES` of them: more is refused here, by name, and never cut to the first few.
+    // Its streams carry jobs for each upstream, so one with fewer than 2 job slots per upstream is
+    // named as a warning.
+    for target in board.devices.iter().filter(|d| d.lend.is_some()) {
+        let linked: Vec<&str> = board
+            .devices
+            .iter()
+            .filter(|d| d.link.as_deref() == Some(target.id.as_str()))
+            .map(|d| d.id.as_str())
+            .collect();
+        let max = usize::from(lemnos_host::MAX_LEND_SOURCES);
+        if linked.len() > max {
+            return Err(format!(
+                "{path}: device {:?} reads a lend from {} devices ({}); a lend reads at most {max}",
+                target.id,
+                linked.len(),
+                linked.join(", ")
+            ));
+        }
+        if linked.len() > 1 {
+            let want = 2 * u32::try_from(linked.len()).unwrap_or(u32::MAX);
+            for (name, stream) in target.streams.iter().filter(|(_, s)| s.job_slots < want) {
+                line(
+                    out,
+                    format_args!(
+                        "warning: device {:?} reads a lend from {} devices, and its stream {name:?} \
+                         has {} job slots: give it at least {want}, 2 for each",
+                        target.id,
+                        linked.len(),
+                        stream.job_slots
+                    ),
+                )?;
+            }
         }
     }
     for device in &board.devices {
@@ -988,6 +1035,14 @@ fn validate_settings(
             options.retry_first.as_millis(),
             options.retry_cap.as_millis(),
             options.read_floor().as_millis(),
+        ),
+    )?;
+    line(
+        out,
+        format_args!(
+            "restarts: degraded past {} in {} s",
+            options.restart_warn,
+            options.restart_window.as_secs(),
         ),
     )?;
     let opted: Vec<String> = board
@@ -1553,6 +1608,22 @@ impl Tool<'_> {
         Ok(())
     }
 
+    /// The boot history (`boots`) as a JSON array: the method's text, read back into its entries.
+    fn boots_json(&mut self, name: &str) -> Outcome {
+        let (_, description) = self.description(name)?;
+        let (contract, method) = find_method(&description, "boots")?;
+        let no_values: &[String] = &[];
+        let call = encode_call(method, no_values)?;
+        let Some(reply) = self.invoke(name, &description, contract, method, &call)? else {
+            return Ok(());
+        };
+        let text = render_reply(method, &reply)?;
+        line(
+            self.out,
+            format_args!("{}", lemnos_slot_store::boots::render_json_text(&text)),
+        )
+    }
+
     fn power(&mut self, name: &str, on: bool) -> Outcome {
         let device = self.device(name)?;
         self.client.set_power(device.index, on).map_err(text)
@@ -1604,14 +1675,15 @@ mod watchdog_bound_tests {
 
     /// The example board with its keep-alive watchdog's `timeout_s` set to `seconds`, written to a
     /// temporary file. The example validates as it is (the board-files test says so).
-    fn board_with_timeout(seconds: &str, name: &str) -> std::path::PathBuf {
+    fn board_with_timeout(seconds: &str, name: &str) -> lemnos_scratch::Scratch {
         let text = include_str!("../../../docs/examples/full-board.toml");
         assert!(
             text.contains("timeout_s = 15"),
             "the example names the 15 s timeout"
         );
-        let path =
-            std::env::temp_dir().join(format!("lemnos-wdt-{}-{name}.toml", std::process::id()));
+        let path = lemnos_scratch::Scratch::adopt(
+            std::env::temp_dir().join(format!("lemnos-wdt-{}-{name}.toml", std::process::id())),
+        );
         std::fs::write(
             &path,
             text.replace("timeout_s = 15", &format!("timeout_s = {seconds}")),
@@ -1626,14 +1698,12 @@ mod watchdog_bound_tests {
     fn a_board_whose_watchdog_period_is_outside_the_bound_is_refused_by_name() {
         let path = board_with_timeout("60", "long");
         let result = validate(path.to_str().unwrap(), None, false, &mut Vec::new());
-        std::fs::remove_file(&path).unwrap();
         let error = result.expect_err("a period above the bound is refused");
         assert!(error.contains("watchdog-period-outside-bound"), "{error}");
         assert!(error.contains("timeout_s is 60 s"), "{error}");
 
         let path = board_with_timeout("0", "zero");
         let result = validate(path.to_str().unwrap(), None, false, &mut Vec::new());
-        std::fs::remove_file(&path).unwrap();
         let error = result.expect_err("a period of 0 is refused");
         assert!(error.contains("timeout_s"), "{error}");
     }
@@ -1642,7 +1712,6 @@ mod watchdog_bound_tests {
     fn a_board_whose_watchdog_period_is_inside_the_bound_passes_that_check() {
         let path = board_with_timeout("15", "inside");
         let result = validate(path.to_str().unwrap(), None, false, &mut Vec::new());
-        std::fs::remove_file(&path).unwrap();
         assert_eq!(result, Ok(()));
     }
 

@@ -207,7 +207,8 @@ fn the_boot_history_is_served_once_a_boot_has_been_recorded() {
         "no boot yet"
     );
     let layout = Layout::new(fake.path("data"), fake.path("boot"));
-    lemnos_slot_store::boots::append(&layout, "boot-1", "a", "unknown", "none", "-", 16).unwrap();
+    lemnos_slot_store::boots::append(&layout, "boot-1", "a", "unknown", "none", "-", false, 16)
+        .unwrap();
     let handle = driver.open("lemnos/boots").unwrap();
     let text = String::from_utf8(read_all(&mut driver, handle, 32)).unwrap();
     assert!(text.starts_with("1 "), "{text}");

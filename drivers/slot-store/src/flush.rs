@@ -78,8 +78,10 @@ mod tests {
     use std::sync::mpsc::Receiver;
     use std::time::{Duration, Instant};
 
-    fn wait_for(barrier: &mut Barrier) -> io::Result<bool> {
-        let until = Instant::now() + Duration::from_secs(5);
+    /// Polls `barrier` until it is done or failed, or `bound` has passed (`Ok(false)`). The jobs
+    /// here that touch no disk use [`IN_PROCESS`].
+    fn wait_within(barrier: &mut Barrier, bound: Duration) -> io::Result<bool> {
+        let until = Instant::now() + bound;
         loop {
             match barrier.poll()? {
                 true => return Ok(true),
@@ -87,6 +89,53 @@ mod tests {
                 false => thread::sleep(Duration::from_millis(1)),
             }
         }
+    }
+
+    /// The bound for a job that runs in process and touches no disk.
+    const IN_PROCESS: Duration = Duration::from_secs(5);
+
+    fn wait_for(barrier: &mut Barrier) -> io::Result<bool> {
+        wait_within(barrier, IN_PROCESS)
+    }
+
+    /// The bound for a real `fdatasync`. A flush on a shared disk has no time bound of its own:
+    /// it waits behind every other writer's data and the filesystem's commit, so any short bound
+    /// measures the disk and not the code (a gate at load 61 saw one pass 5 s). The test proves
+    /// the flush on a dup returns rather than hangs, so the bound is the kernel's own line for a
+    /// hung task: `hung_task_timeout_secs` defaults to 120, the time a task blocked in the kernel
+    /// is reported hung.
+    const REAL_FLUSH: Duration = Duration::from_secs(120);
+
+    /// What a red on a real flush needs to say why: the time it waited, the load, and the device
+    /// and filesystem the file is on (from `/proc/self/mountinfo`, the longest mount point that
+    /// holds `path`).
+    fn flush_context(path: &std::path::Path, waited: Duration) -> String {
+        let load = std::fs::read_to_string("/proc/loadavg").unwrap_or_default();
+        let mounts = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+        let mut on = None::<(String, String, String)>;
+        for line in mounts.lines() {
+            let fields: Vec<&str> = line.split(' ').collect();
+            let Some(sep) = fields.iter().position(|f| *f == "-") else {
+                continue;
+            };
+            let (Some(point), Some(fstype), Some(source)) =
+                (fields.get(4), fields.get(sep + 1), fields.get(sep + 2))
+            else {
+                continue;
+            };
+            let holds = path.starts_with(point);
+            let longer = on.as_ref().is_none_or(|(p, _, _)| point.len() >= p.len());
+            if holds && longer {
+                on = Some((point.to_string(), fstype.to_string(), source.to_string()));
+            }
+        }
+        let (point, fstype, source) = on.unwrap_or_default();
+        format!(
+            "waited {:.1} s; load {}; {} on {source} ({fstype}) mounted at {point}",
+            waited.as_secs_f64(),
+            load.trim(),
+            path.display()
+        )
     }
 
     #[test]
@@ -124,8 +173,22 @@ mod tests {
     }
 
     #[test]
+    fn a_flush_red_names_the_wait_the_load_and_the_filesystem() {
+        let said = flush_context(&std::env::temp_dir(), Duration::from_millis(1500));
+        assert!(said.starts_with("waited 1.5 s; load "), "{said}");
+        let fstype = said
+            .split_once(" (")
+            .and_then(|(_, rest)| rest.split_once(')'))
+            .map(|(fstype, _)| fstype);
+        assert!(fstype.is_some_and(|f| !f.is_empty()), "{said}");
+        assert!(said.contains(" mounted at /"), "{said}");
+    }
+
+    #[test]
     fn a_real_fdatasync_on_a_dup_of_the_file_completes() {
-        let dir = std::env::temp_dir().join(format!("lemnos-flush-{}", std::process::id()));
+        let dir = lemnos_scratch::Scratch::adopt(
+            std::env::temp_dir().join(format!("lemnos-flush-{}", std::process::id())),
+        );
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("device");
         let file = std::fs::OpenOptions::new()
@@ -136,9 +199,14 @@ mod tests {
             .open(&path)
             .unwrap();
         let dup = file.try_clone().unwrap();
+        let began = Instant::now();
         let mut barrier = Barrier::start(Box::new(move || dup.sync_data())).unwrap();
-        assert!(wait_for(&mut barrier).unwrap());
+        let done = wait_within(&mut barrier, REAL_FLUSH).unwrap();
+        assert!(
+            done,
+            "the flush did not return: {}",
+            flush_context(&path, began.elapsed())
+        );
         drop(file);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

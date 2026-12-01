@@ -201,6 +201,21 @@ fallback for a wake that never came, and the rp1 receiver uses one frame period 
 the frames a deadline tick finds (`lost_wakes`). `tick` must still not block: the host waits on the descriptor,
 not the driver.
 
+A field marked `#[link]` takes the device the board's `link` names, as `Option<Dev<dyn Contract>>`:
+`None` when the board names no link. It is not a need: the manifest doesn't list it and no `uses`
+entry names it. A linked device that isn't running fails the bind, which is retried, as a needed
+device does; one with no such contract fails it too. The check a driver makes with it is the
+driver's: the camera sensors ask their receiver's `source` (see [Drivers and contracts](drivers.md#contracts)).
+
+A needed device that isn't running fails the bind too, which is retried. A driver that watches a
+device and has a safe answer when it is gone marks the need `#[needs(may_be_down)]` (with
+`optional` when it is an `Option`): the bind gets the route whether or not the device runs, and a
+call on it answers `NO_DEVICE` until it does. The fan controller's temperature inputs are such
+needs, so a sensor that is off when the controller binds is a failed input (full duty), never a
+controller that doesn't bind. A device such a need names that is off or failed degrades the
+driver at most, never fails it. The mark is not in a package's table: a packaged driver's need
+always waits for its device.
+
 ### Bring-up on the host's ticks
 
 A driver must reach its steady state from bind on its own ticks, with no caller's read. The host
@@ -601,12 +616,6 @@ the driver uses them through the same traits, so a driver crate that is built in
 becomes a package with nothing changed but the export line. `engine/package/tests/ws2812-package`
 is that: its whole source is
 
-A field marked `#[link]` takes the device the board's `link` names, as `Option<Dev<dyn Contract>>`:
-`None` when the board names no link. It is not a need: the manifest doesn't list it and no `uses`
-entry names it. A linked device that isn't running fails the bind, which is retried, as a needed
-device does; one with no such contract fails it too. The check a driver makes with it is the
-driver's: the camera sensors ask their receiver's `source` (see [Drivers and contracts](drivers.md#contracts)).
-
 ```rust
 lemnos_core::export_package!(lemnos_driver_ws2812::Ws2812);
 ```
@@ -876,8 +885,9 @@ not move the base hash, and a method whose argument struct gained a field keeps 
 A typed client binds a contract by one rule that gives the same guarantee as an additions level on
 the wire, with a precise message: the device's base hash must equal the client's base hash, and for
 every method the client has, base or added, the device must have a method with the same number, name
-and method hash, and must have every added field the client's method uses. Extra methods and fields
-on the device are ignored. The additions level (how many methods are added) is kept for diagnostics
+and method hash, and must have every added field the client's method uses. A method that fails that is refused at
+its call and the rest are served: the base hash is the only thing that refuses the open. Extra
+methods and fields on the device are ignored. The additions level (how many methods are added) is kept for diagnostics
 and the C API (`lemnos_contract_hash`), not compared at bind. [Client](client.md#the-typed-bind)
 gives the refusal texts.
 
@@ -925,6 +935,7 @@ When you add a method or field, classify it in the PR:
 | `camera.sensor` methods 13 and 14 (`post_values_at`, `applied_landing`), `camera.receiver` method 12 (`frame_starts`) | additive | appended methods and their types; an old driver answers `NOT_SUPPORTED` and an old caller never calls them |
 | `camera.receiver` methods 13 and 14 (`inputs`, `input`) and the `Input` record | additive | appended methods and a record layout a caller reads with `read_input`; an old driver answers `NOT_SUPPORTED`, and a receiver without a V4L2 node always does |
 | `camera.sensor` methods 15 to 18 (`in_force`, `set_exposure`, `set_analogue_gain`, `set_frame_length`) and `InForce` | additive | appended methods and their type; the three setters are posts, so a driver without a landing answers `NOT_SUPPORTED` as `post_values_at` does |
+| `camera.sensor` method 19 (`post_values_for`), `HeldPost`, `HeldPosts`, `write_frame` | additive (`#[added]`, the base hash does not move) | an appended method; the driver holds values addressed to a frame and writes them in frame `frame - delay` on its own tick, so a caller held off the CPU cannot move them. Every implementor must add it (the contract has no default bodies): a driver without a frame count answers `NOT_SUPPORTED` |
 | `BusKind::HostClock` (the host clock need, appended to the bus kinds as code 17) | additive | a driver that doesn't declare it is unchanged; an older host refuses a driver that does, by name (`a need of a kind this host does not know`) |
 | `Unit::Line` (`"line"`) | additive | a new unit symbol on the description's unit string; an item with it reads as unit-less to a client that does not know it |
 | `camera.isp` methods 13 and 14 (`input_layout`, `output_layout`) | additive | appended methods, marked `#[added]` in T1d (U1b added them without the mark) |

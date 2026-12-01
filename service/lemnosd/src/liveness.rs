@@ -98,6 +98,18 @@ pub(crate) fn probe(core: &Arc<Core>, liveness: &DaemonLiveness, socket: &Path) 
     }
 }
 
+/// Runs `mark` once, at the daemon's first healthy moment, and returns. It asks at the probe's rate,
+/// and gives up when the service stops.
+pub(crate) fn mark_when_healthy(core: &Arc<Core>, liveness: &DaemonLiveness, mark: impl FnOnce()) {
+    while !core.stopping() {
+        if liveness.healthy() {
+            mark();
+            return;
+        }
+        core.wait_stop(PROBE_EVERY);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

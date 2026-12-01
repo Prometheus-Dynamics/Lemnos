@@ -163,8 +163,10 @@ hash.
   (StreamOpenHandles and StreamHandles, with their limits), packages (Packages, Package and
   PackagesDone, with the package modes), jobs (CallJob, JobStarted, JobProgress, JobDone and
   JobCancel), shared rings (the shared-memory descriptors of a stream, [Streams](#streams)) and
-  endpoints (EndpointsOpen and its answers, [Endpoints](#endpoints)) and consumer-hold
-  (StreamOpenHeld, [Streams](#streams)). A part has its own hash,
+  endpoints (EndpointsOpen and its answers, [Endpoints](#endpoints)), consumer-hold
+  (StreamOpenHeld, [Streams](#streams)), frame-starts (the start records on the frame ring,
+  [Frame starts](#frame-starts)) and job-bell (StreamOpenBell, [The job bell](#the-job-bell)). A
+  part has its own hash,
   `PART_HASHES`. Hello and Welcome carry them in their tail, `parts`, as one record for each part the
   sender knows, keyed by the part's name (below). They are compared once the core agrees. A peer whose
   tail is empty has none to compare.
@@ -187,6 +189,15 @@ therefore keeps its hash. The values this build computes are:
 `endpoints part hash: 0x0360342362a7f9d9`
 
 `consumer-hold part hash: 0xcde074f06510cd51`
+
+`frame-starts part hash: 0x2fa7a806ad3bef26`
+
+`job-bell part hash: 0xd506c23f837b62d5`
+
+A part's feature bit is `1 << (number - 1)` for parts 1 to 6. Part 7, frame-starts, has bit
+`1 << 9` (512): 64, 128 and 256 were already feature bits that are not parts (`ENDPOINTS_END`,
+`BOARD_ID`, `CALL_OUTCOME`). Part 8, job-bell, has bit `1 << 10` (1024). The build refuses a part whose bit is not one bit, is another part's,
+or is one of those.
 
 The hashes do not include the Lemnos version string. Two builds with the same core interoperate
 whatever their Lemnos versions. What a client sees when the cores differ: the connection is refused
@@ -361,7 +372,7 @@ crosses the socket.
 
 | Descriptor | What it is |
 |---|---|
-| frame ring | a sealed memfd holding a `shm-ring` ring of one field. Map it read-only, with `Reader::attach_from_start` |
+| frame ring | a sealed memfd holding a `shm-ring` ring of two fields: field 0 the frames, field 1 the frame-starts records ([Frame starts](#frame-starts)). A host from before field 1 makes one field. Map it read-only, with `Reader::attach_from_start` |
 | pool page | a sealed page of `shm-ring-buffers`: the buffers' tickets and the reader cut-offs. Read-only |
 | job ring | a `shm-ring` ring the consumer writes, one field, a job per sample. Write end |
 | job acks | a 64-byte page the host writes: word 0 is how many jobs it has collected; words 1 to 5 are the producer's state ([`streams.md`](streams.md#producer-state)). A reader that knows only word 0 ignores the rest. Read-only |
@@ -372,6 +383,90 @@ crosses the socket.
 
 The frame ring, the pool and the holds are the [shm family's](ring.md) layout, word for word; the
 protocol does not restate it. Its end word says whether the stream closed (1), faulted (2) or ended because the device producing it failed (3). A value not listed is an end of unknown kind, not a running stream (an added value is not a layout change; [`streams.md`](streams.md#why-a-stream-ended)). Code 3 is declared outside the constants the core hash folds, so adding it moved no hash and a peer built before it still connects. The job-ack page also carries the producer's state (words 1 to 5, [`streams.md`](streams.md#producer-state)); its size is in no hash.
+
+### Frame starts
+
+Part 7, `frame-starts` (bit `FRAME_STARTS`, 512), says that the host may announce a frame at its
+start, before the frame is published, so that a consumer can read the rows already written while
+the rest are still arriving. The announcements are samples on **field 1** of the frame ring
+(`ring::starts::FIELD`). The frames stay on field 0. A reader of field 0 (`BufferReader`) passes
+the other field's samples over, and the ring's layout value stays the same (the field count is a
+number in the ring's header). A host from before the part makes a ring with one field, and a
+client from before it never reads field 1. The part has no frame. Its hash folds the record below
+(`ring::starts`), so a host whose record differs is refused by name and its records are not read.
+
+One record per sample, 24 bytes, little-endian. The sample's time is `start_ns`:
+
+| Bytes | Field |
+|---|---|
+| 0 to 3 | `buffer`: the stream buffer the frame is being written into (a buffer number, not a pool index) |
+| 4 to 7 | `state`: 1 started, 2 abandoned. A record with another state is skipped |
+| 8 to 15 | `sequence`: the sequence the frame will be published with |
+| 16 to 23 | `start_ns`: `CLOCK_MONOTONIC` nanoseconds of the frame's start, the timestamp the frame will carry |
+
+The rules a consumer can rely on:
+
+- **Started** comes before the frame entry with the same `buffer` and `sequence`. The host rings
+  the doorbell for it. Until that frame is published, the buffer belongs to the producer: reading
+  it (`FrameStream::read`) shows the frame as it is being written, and nothing holds it.
+- A start ends in exactly one of these ways:
+  - its frame is published with the same buffer and sequence. That frame can carry a failure
+    reason with 0 bytes: a frame the block flagged as bad;
+  - an **abandoned** record with the same buffer and sequence arrives: the frame will never be
+    published (cut short, lost, the consumer went away, or the producer stopped or restarted);
+  - as a backstop, a frame entry or a start with a higher sequence arrives, or the stream reports a
+    stall or ends. Frames are published in rising sequence, so a lower sequence still pending will
+    not be published.
+- Not every frame gets a start. A start the producer could not see in time (two starts between its
+  reads), a start with no buffer to write into, and every frame of a producer that doesn't announce
+  starts come only as frames. A consumer treats a frame that had no start as a plain frame.
+- Records the ring wrote over before they were read are counted and passed over
+  (`StartReader::missed`). The backstop above ends any start whose end record was lost that way.
+- Only a client whose Hello agreed to `frame-starts` is sent them. A stream opened by a client
+  that did not agree gets no start records and no doorbell for a start, so it wakes once per
+  frame, as before the part (`engine/host/tests/stream_starts_agreed.rs`).
+
+On Linux the `rp1-csi2` receiver announces starts. It takes the buffer from the kernel module's
+frame-start word (`LEMNOS_RP1_CSI2_IOC_FRAME_STARTS`, `start_buffer`; see
+[`streams.md`](streams.md#frames-in-progress)). A driver package cannot announce starts: the
+package interface has no call for it.
+
+### The job bell
+
+Part 8, `job-bell` (bit `JOB_BELL`, 1024), lets a consumer's job post wake the producer, so a
+producer that serves jobs need not look at the job ring on a timer. A client that wants it opens the
+stream with StreamOpenBell (StreamOpenHeld's fields; `hold` 0 declares nothing). The answer is
+StreamRings or StreamRingHandles with two more descriptors at the end, counted in `descriptors`: the
+job doorbell's eventfd, and its page, read-only. The client sends StreamOpenBell only to a host
+whose Welcome set the bit; to any other it sends the frames it sent before, and gets no bell.
+
+The job doorbell is an `shm-ring-doorbell` doorbell with the roles of the frame doorbell turned
+round: the host is the subscriber, the consumer the publisher. Two words decide every wake:
+
+- the page's word 0, `sleeps << 1 | asleep`, written only by the host;
+- the job ring's head, written only by the consumer's ring writer.
+
+Each side writes its own word, then a sequentially consistent fence, then reads the other's:
+
+- **Host**, when the producer asks for a job and the ring is empty: store "asleep" for a new sleep
+  (SeqCst), fence (SeqCst), read the job ring once more. A job found is returned and the page set
+  awake. Every empty look is a new sleep, even when the page already says asleep: the ring for the
+  sleep before may have been spent by a post whose job an earlier look took, and a host that stayed
+  in that sleep would not be rung for the next post.
+- **Consumer**, after a post (the head stored with Release): fence (SeqCst), read the page
+  (Acquire). Asleep, and not yet rung for this sleep: one `write` to the eventfd.
+
+The two fences are in one total order. If the host's is first, the consumer reads "asleep" and
+rings. If the consumer's is first, the host's look finds the job and does not sleep. A post cannot
+pass both. A ring wakes the host, which runs the producer's next tick; the producer drains the ring,
+and finds it empty again before the host sleeps again: one wake per drain, however many posts. A
+consumer that never rings (one without the part) is served as before, on the producer's own timer.
+A producer asks `StreamEndpoint::jobs_ring` whether its consumer rings; a driver loaded as a package
+reads it as `false` (the C ABI does not carry it) and keeps its own schedule. The host takes each
+ring on a thread of its own that makes the producer's tick due; a ring that comes
+while the tick runs is not lost (the tick is due again at once). Two loom models check this shape
+(`shm/ring-doorbell/tests/job_model.rs`), with tests that fail without the second look and without
+the new sleep.
 
 ### Streams whose buffers are dma-bufs
 
@@ -882,20 +977,20 @@ Each vector is one complete frame.
 
 ### hello
 
-`Hello { core: 0x40b5b5290df32c80, lemnos: "1.0.0", version: 1, name: "tool", events: true, parts: the six part records }`
+`Hello { core: 0x40b5b5290df32c80, lemnos: "1.0.0", version: 1, name: "tool", events: true, parts: the eight part records }`
 
 <!-- vector: hello -->
 ```hex
-ab 00 00 00 01 00 80 2c f3 0d 29 b5 b5 40 31 2e 30 2e 30 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 01 00 04 00 00 00 74 6f 6f 6c 01 72 00 00 00 0e 73 74 72 65 61 6d 2d 68 61 6e 64 6c 65 73 ed a5 df c8 2e fb 32 5b 08 70 61 63 6b 61 67 65 73 68 f9 b4 04 c4 26 8f 81 04 6a 6f 62 73 f5 89 af 6f 86 35 30 35 0c 73 68 61 72 65 64 2d 72 69 6e 67 73 91 0a 33 e8 33 68 1c 98 09 65 6e 64 70 6f 69 6e 74 73 d9 f9 a7 62 23 34 60 03 0d 63 6f 6e 73 75 6d 65 72 2d 68 6f 6c 64 51 cd 10 65 f0 74 e0 cd
+d1 00 00 00 01 00 80 2c f3 0d 29 b5 b5 40 31 2e 30 2e 30 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 01 00 04 00 00 00 74 6f 6f 6c 01 98 00 00 00 0e 73 74 72 65 61 6d 2d 68 61 6e 64 6c 65 73 ed a5 df c8 2e fb 32 5b 08 70 61 63 6b 61 67 65 73 68 f9 b4 04 c4 26 8f 81 04 6a 6f 62 73 f5 89 af 6f 86 35 30 35 0c 73 68 61 72 65 64 2d 72 69 6e 67 73 91 0a 33 e8 33 68 1c 98 09 65 6e 64 70 6f 69 6e 74 73 d9 f9 a7 62 23 34 60 03 0d 63 6f 6e 73 75 6d 65 72 2d 68 6f 6c 64 51 cd 10 65 f0 74 e0 cd 0c 66 72 61 6d 65 2d 73 74 61 72 74 73 26 ef 3b ad 06 a8 a7 2f 08 6a 6f 62 2d 62 65 6c 6c d5 62 7b 83 3f c2 06 d5
 ```
 
 ### welcome
 
-`Welcome { core: 0x40b5b5290df32c80, lemnos: "1.0.0", version: 1, features: 0, host: "h", parts: the six part records }`
+`Welcome { core: 0x40b5b5290df32c80, lemnos: "1.0.0", version: 1, features: 0, host: "h", parts: the eight part records }`
 
 <!-- vector: welcome -->
 ```hex
-af 00 00 00 02 00 80 2c f3 0d 29 b5 b5 40 31 2e 30 2e 30 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 01 00 00 00 00 00 00 00 00 00 01 00 00 00 68 72 00 00 00 0e 73 74 72 65 61 6d 2d 68 61 6e 64 6c 65 73 ed a5 df c8 2e fb 32 5b 08 70 61 63 6b 61 67 65 73 68 f9 b4 04 c4 26 8f 81 04 6a 6f 62 73 f5 89 af 6f 86 35 30 35 0c 73 68 61 72 65 64 2d 72 69 6e 67 73 91 0a 33 e8 33 68 1c 98 09 65 6e 64 70 6f 69 6e 74 73 d9 f9 a7 62 23 34 60 03 0d 63 6f 6e 73 75 6d 65 72 2d 68 6f 6c 64 51 cd 10 65 f0 74 e0 cd
+d5 00 00 00 02 00 80 2c f3 0d 29 b5 b5 40 31 2e 30 2e 30 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 01 00 00 00 00 00 00 00 00 00 01 00 00 00 68 98 00 00 00 0e 73 74 72 65 61 6d 2d 68 61 6e 64 6c 65 73 ed a5 df c8 2e fb 32 5b 08 70 61 63 6b 61 67 65 73 68 f9 b4 04 c4 26 8f 81 04 6a 6f 62 73 f5 89 af 6f 86 35 30 35 0c 73 68 61 72 65 64 2d 72 69 6e 67 73 91 0a 33 e8 33 68 1c 98 09 65 6e 64 70 6f 69 6e 74 73 d9 f9 a7 62 23 34 60 03 0d 63 6f 6e 73 75 6d 65 72 2d 68 6f 6c 64 51 cd 10 65 f0 74 e0 cd 0c 66 72 61 6d 65 2d 73 74 61 72 74 73 26 ef 3b ad 06 a8 a7 2f 08 6a 6f 62 2d 62 65 6c 6c d5 62 7b 83 3f c2 06 d5
 ```
 
 ### list
@@ -1063,6 +1158,15 @@ last 22 bytes, and a reader takes that as no stall.
 <!-- vector: stream-open-handles -->
 ```hex
 0f 00 00 00 16 00 0d 00 00 00 03 00 00 00 01 00 00 00 73
+```
+
+### stream-open-bell
+
+`StreamOpenBell { id: 14, device: 3, name: "s", hold: 2, handles: true }` (the job-bell part)
+
+<!-- vector: stream-open-bell -->
+```hex
+14 00 00 00 2e 00 0e 00 00 00 03 00 00 00 01 00 00 00 73 02 00 00 00 01
 ```
 
 ### stream-handles

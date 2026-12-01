@@ -29,11 +29,13 @@ Report CM5 timings only.
    `starting slot B (on trial)`, and no call to `confirm`. Within about 30 s of the daemon's start
    `list` must show `state: confirmed`, `slot_default: B`, `trial: null` and
    `resolved: {"outcome":"confirmed","by":"auto",...}`. `trial-attempts` must be gone.
-2. **Power cut before the uptime.** `trial B`, then cut power 10 s after the daemon starts, on three
-   boots in a row. Expect each boot to start `B` again (`trial.txt`
-   names it), `list` to show `trial.attempts` with three entries, `last` of
-   `daemon-reached-not-yet-confirmed`, and `attempts_left` of 3 after each. The fourth clean boot
-   must confirm `B` by itself.
+2. **A reset after the daemon starts** (`TRIAL-GIVE-BACK`). `trial B`, then cut power (or let a
+   held watchdog reset the board) 10 s after the daemon starts, on three boots in a row. Expect
+   each of the three to start `B`, `attempts_left` going 2, 1, 0 (nothing given back at start), and
+   the fourth boot to start `A` by itself: `B` marked failed, `resolved` `fell-back` with "was not
+   confirmed in 3 boots", `trial-attempts` gone, and no `tryboot` restart in its console. Then
+   `trial B` again and, 10 s after its daemon starts, `lemnos-ctl call reboot reboot`: the trial's
+   `attempts_left` is back to 3 before the restart (`trial.env` `GIVEN=1`), and `B` starts again.
 3. **Power cut before the daemon.** Make the trial's boot fail before `lemnosd` starts (for
    example a bad root hash in its command line). Expect the default's kernel to take an attempt on
    each boot (`trial-attempts` going 3, 2, 1, 0 across boots), the trial to be tried each time, and

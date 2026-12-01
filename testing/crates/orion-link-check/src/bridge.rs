@@ -16,6 +16,11 @@ pub struct Bridge {
 }
 
 impl Bridge {
+    /// Its lines, shared: read when the host's session is lost.
+    pub fn shared_lines(&self) -> Arc<Mutex<Vec<String>>> {
+        Arc::clone(&self.lines)
+    }
+
     /// Starts `program` with the daemon's socket, the comm core's socket and, when given, the
     /// `LEMNOS_ORION_LINKS` line (the `NAME=value` text `tree --bridge-env` wrote).
     pub fn start(
@@ -44,10 +49,12 @@ impl Bridge {
         let kept = Arc::clone(&lines);
         std::thread::spawn(move || {
             for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-                say!("     bridge: {line}");
+                let said = format!("     bridge: {line}");
                 kept.lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .push(line);
+                // Said through the relay: the bridge's output pipe never waits on the console.
+                crate::console::say(said);
             }
         });
         Ok(Self {

@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use lemnos_linux_sys::usbfs::UsbfsFile;
+use lemnos_linux_sys::usbfs::{ControlSetup, UsbfsFile};
 use orion_connect::{Options, Roles, Session};
 use orion_msg_session::{Ping, Pong};
 use orion_wire::{Decode, StreamDecoder, kind};
@@ -24,6 +24,9 @@ use crate::{EP_IN, EP_OUT, LINK_INTERFACE};
 const TRANSFER: usize = 16 * 1024;
 /// What a paced session says after each round trip, before its number.
 pub const ROUND: &str = "host: round trip ";
+/// What a paced session says when it sends a ping, before its number (USB-LINK-WEDGE's watch
+/// reads the last one for the outgoing age).
+pub const PING_SENT: &str = "host: ping sent: ";
 /// The first number the pings carry.
 const BASE: u64 = 7_000_000;
 
@@ -33,12 +36,60 @@ struct Pongs {
     seen: Mutex<Vec<u64>>,
 }
 
+/// When bytes last crossed the link each way, in milliseconds since the session's start (0: not
+/// yet): said with a loss, so it tells whether the whole link went quiet or only the node did.
+struct Traffic {
+    start: Instant,
+    last_in_ms: std::sync::atomic::AtomicU64,
+    last_out_ms: std::sync::atomic::AtomicU64,
+}
+
+impl Traffic {
+    fn now_ms(&self) -> u64 {
+        u64::try_from(self.start.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    /// How long ago, in milliseconds, a last-crossed time was, or `None` when nothing crossed.
+    fn ago(&self, at: &std::sync::atomic::AtomicU64) -> Option<u64> {
+        match at.load(std::sync::atomic::Ordering::Relaxed) {
+            0 => None,
+            at => Some(self.now_ms().saturating_sub(at)),
+        }
+    }
+}
+
+/// The controller's state as the kernel shows it: each UDC's `state`, for a loss's line.
+fn udc_states() -> String {
+    let Ok(dir) = std::fs::read_dir("/sys/class/udc") else {
+        return "no /sys/class/udc".to_string();
+    };
+    let mut said = Vec::new();
+    for entry in dir.flatten() {
+        let state = std::fs::read_to_string(entry.path().join("state"))
+            .map(|s| s.trim().to_string())
+            .unwrap_or_else(|error| format!("<{error}>"));
+        said.push(format!("{}={state}", entry.file_name().to_string_lossy()));
+    }
+    said.join(" ")
+}
+
 /// The host side. `true` when the session came up and every round trip came back.
 /// `hello_after` is the time between claiming the link's interface and sending the first HELLO: the
 /// test-only knob for the order of the host's hello and the bridge's re-offer after a bounce.
 /// `pace`, when not zero, is the time between round trips, each of which is said as `ROUND` and
 /// its number: a session that lasts, so the check can stop the daemon's driver while it runs.
+/// `rounds` of 0 runs until stdin ends: a session as long as the check needs, ended by it.
 pub fn run(rounds: u64, hello_after: Duration, pace: Duration) -> bool {
+    let open_ended = rounds == 0;
+    let ended = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    if open_ended {
+        let ended = Arc::clone(&ended);
+        std::thread::spawn(move || {
+            let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink());
+            ended.store(true, std::sync::atomic::Ordering::Relaxed);
+        });
+    }
+    let rounds = if open_ended { u64::MAX } else { rounds };
     let (usb, path) = match open_and_claim(Duration::from_secs(60)) {
         Ok(claimed) => claimed,
         Err(error) => {
@@ -60,10 +111,16 @@ pub fn run(rounds: u64, hello_after: Duration, pace: Duration) -> bool {
         }
     };
     let pongs = Arc::new(Pongs::default());
+    let traffic = Arc::new(Traffic {
+        start: Instant::now(),
+        last_in_ms: std::sync::atomic::AtomicU64::new(0),
+        last_out_ms: std::sync::atomic::AtomicU64::new(0),
+    });
     // The device to the session, through the tap.
     {
         let usb = Arc::clone(&usb);
         let pongs = Arc::clone(&pongs);
+        let traffic = Arc::clone(&traffic);
         let mut to_session = match shim.try_clone() {
             Ok(stream) => stream,
             Err(error) => {
@@ -75,6 +132,10 @@ pub fn run(rounds: u64, hello_after: Duration, pace: Duration) -> bool {
             let mut tap = Tap::new();
             let mut buffer = vec![0u8; TRANSFER];
             while let Ok(len) = usb.bulk_in(EP_IN, &mut buffer, 0) {
+                traffic.last_in_ms.store(
+                    traffic.now_ms().max(1),
+                    std::sync::atomic::Ordering::Relaxed,
+                );
                 tap.watch(&buffer[..len], &pongs);
                 if std::io::Write::write_all(&mut to_session, &buffer[..len]).is_err() {
                     break;
@@ -85,6 +146,7 @@ pub fn run(rounds: u64, hello_after: Duration, pace: Duration) -> bool {
     // The session to the device.
     {
         let usb = Arc::clone(&usb);
+        let traffic = Arc::clone(&traffic);
         let mut from_session = shim;
         std::thread::spawn(move || {
             let mut buffer = vec![0u8; TRANSFER];
@@ -92,6 +154,10 @@ pub fn run(rounds: u64, hello_after: Duration, pace: Duration) -> bool {
                 if len == 0 || usb.bulk_out(EP_OUT, &buffer[..len], 30_000).is_err() {
                     break;
                 }
+                traffic.last_out_ms.store(
+                    traffic.now_ms().max(1),
+                    std::sync::atomic::Ordering::Relaxed,
+                );
             }
         });
     }
@@ -117,17 +183,49 @@ pub fn run(rounds: u64, hello_after: Duration, pace: Duration) -> bool {
         welcomed.heartbeat
     );
 
+    let mut done = 0;
+    // When the last pong came and the last ping went: said with any failure of the session, so
+    // a loss tells whether the node went silent or the link refused a write.
+    let mut last_pong = Instant::now();
+    let mut last_ping = Instant::now();
+    // Each round's ping-to-pong time in milliseconds, the last few said with a loss.
+    let mut took_ms: Vec<u128> = Vec::new();
+    let at_loss = |last_pong: Instant, last_ping: Instant, took_ms: &[u128]| {
+        say!(
+            "     host: at the loss: the last pong came {} ms before, the last ping went {} ms before, heartbeat {:?}",
+            last_pong.elapsed().as_millis(),
+            last_ping.elapsed().as_millis(),
+            welcomed.heartbeat
+        );
+        say!(
+            "     host: at the loss: bytes last came in {:?} ms before and went out {:?} ms before; the last rounds took {:?} ms; UDC {}",
+            traffic.ago(&traffic.last_in_ms),
+            traffic.ago(&traffic.last_out_ms),
+            &took_ms[took_ms.len().saturating_sub(8)..],
+            udc_states()
+        );
+    };
     for round in 0..rounds {
+        if ended.load(std::sync::atomic::Ordering::Relaxed) {
+            break;
+        }
+        done = round + 1;
         let now_ms = BASE + round;
         if let Err(error) = session.send(&Ping { now_ms }) {
             say!("FAIL host: ping {round} not sent: {error:?}");
+            at_loss(last_pong, last_ping, &took_ms);
             return false;
+        }
+        last_ping = Instant::now();
+        if !pace.is_zero() {
+            say!("     {PING_SENT}{round}");
         }
         let until = Instant::now() + Duration::from_secs(10);
         loop {
             // The session reads the link too: it answers the node's pings and keeps the heartbeat.
             if let Err(error) = session.next(Duration::from_millis(10)) {
                 say!("FAIL host: the session failed at round {round}: {error:?}");
+                at_loss(last_pong, last_ping, &took_ms);
                 return false;
             }
             if pongs
@@ -136,26 +234,53 @@ pub fn run(rounds: u64, hello_after: Duration, pace: Duration) -> bool {
                 .unwrap_or_else(PoisonError::into_inner)
                 .contains(&now_ms)
             {
+                last_pong = Instant::now();
+                took_ms.push(last_pong.duration_since(last_ping).as_millis());
                 break;
             }
             if Instant::now() >= until {
                 say!("FAIL host: no pong for ping {round}");
+                at_loss(last_pong, last_ping, &took_ms);
                 return false;
             }
         }
         if !pace.is_zero() {
-            say!("     {ROUND}{round}");
+            say!(
+                "     {ROUND}{round} (pong after {} ms)",
+                took_ms.last().copied().unwrap_or_default()
+            );
             let next = Instant::now() + pace;
             while Instant::now() < next {
                 if let Err(error) = session.next(Duration::from_millis(10)) {
                     say!("FAIL host: the session failed after round {round}: {error:?}");
+                    at_loss(last_pong, last_ping, &took_ms);
                     return false;
                 }
             }
         }
     }
-    say!("ok   host: {rounds} ping and pong round trips with the node");
+    say!("ok   host: {done} ping and pong round trips with the node");
     true
+}
+
+/// A vendor control request, IN, to the link's interface (which the function behind it,
+/// FunctionFS, hands its daemon as a setup event), sent once: how long the host waited for its
+/// end, and what that end was. The interface must not be claimed by another file of the host's.
+pub fn control_request(timeout_ms: u32) -> Result<(Duration, std::io::Result<usize>), String> {
+    let path = find_device(Duration::from_secs(10)).ok_or("the host sees the gadget on the bus")?;
+    let usb =
+        UsbfsFile::open(&path).map_err(|error| format!("open {}: {error}", path.display()))?;
+    let setup = ControlSetup {
+        // IN, vendor, interface.
+        request_type: 0xc1,
+        request: 0x4c,
+        value: 0,
+        index: u16::from(LINK_INTERFACE),
+    };
+    let mut answer = [0u8; 8];
+    let sent = Instant::now();
+    let got = usb.control_in(setup, &mut answer, timeout_ms);
+    Ok((sent.elapsed(), got))
 }
 
 /// Decodes the frames of the IN direction as they pass, and notes the pongs.

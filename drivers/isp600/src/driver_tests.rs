@@ -338,6 +338,7 @@ fn job(identity: u64, config_buffer: u32, output0: u32) -> IspJob {
         outputs: [output0, NO_BUFFER, NO_BUFFER, NO_BUFFER],
         input_lent: false,
         lent_buffer: 0,
+        lent_source: 0,
     }
 }
 
@@ -639,6 +640,7 @@ fn a_job_carries_its_image_in_and_its_statistics_and_image_out() {
             errors: 0,
             lent: 0,
             last_lent_inode: 0,
+            lent_by_source: [0; 4],
         }
     );
     // Every image went back to the node.
@@ -813,6 +815,7 @@ fn a_buffer_given_back_and_named_by_a_later_job_in_the_same_tick_is_held() {
             errors: 0,
             lent: 0,
             last_lent_inode: 0,
+            lent_by_source: [0; 4],
         }
     );
     // And its frame comes out on the buffer the consumer gave back.
@@ -832,6 +835,7 @@ fn a_buffer_given_back_and_named_by_a_later_job_in_the_same_tick_is_held() {
             errors: 0,
             lent: 0,
             last_lent_inode: 0,
+            lent_by_source: [0; 4],
         }
     );
 }
@@ -967,6 +971,7 @@ fn a_bad_image_or_one_too_big_counts_as_an_error() {
             errors: 1,
             lent: 0,
             last_lent_inode: 0,
+            lent_by_source: [0; 4],
         }
     );
 
@@ -1107,6 +1112,7 @@ fn stop_releases_every_config_buffer_and_a_restart_runs_jobs_with_rewritten_cont
             errors: 0,
             lent: 0,
             last_lent_inode: 0,
+            lent_by_source: [0; 4],
         }
     );
 }

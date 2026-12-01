@@ -51,6 +51,8 @@ pub struct Control {
     pub answers: AtomicU32,
     pub unsubscribed: AtomicU32,
     pub power_calls: AtomicU32,
+    /// Every Call frame the service was sent.
+    pub calls: AtomicU32,
     pub values_before_reply: AtomicU32,
     pub names: Mutex<Vec<String>>,
     pub stream: Mutex<Option<StreamScript>>,
@@ -189,7 +191,9 @@ fn serve_connection(mut stream: UnixStream, control: Arc<Control>, session: u32)
             let send = |frame: Frame<'_>, out: &mut Vec<u8>| append(&frame, out).unwrap();
             if matches!(
                 frame,
-                Frame::StreamOpen { .. } | Frame::StreamOpenHandles { .. }
+                Frame::StreamOpen { .. }
+                    | Frame::StreamOpenHandles { .. }
+                    | Frame::StreamOpenBell { .. }
             ) {
                 control.opens.lock().unwrap().push(frame.kind());
             }
@@ -358,6 +362,7 @@ fn serve_connection(mut stream: UnixStream, control: Arc<Control>, session: u32)
                     args,
                     ..
                 } => {
+                    control.calls.fetch_add(1, Ordering::SeqCst);
                     if target != device {
                         send(
                             Frame::Refusal {
@@ -426,66 +431,66 @@ fn serve_connection(mut stream: UnixStream, control: Arc<Control>, session: u32)
                     control.stream_closes.fetch_add(1, Ordering::SeqCst);
                     send(Frame::Reply { id, bytes: &[] }, &mut out);
                 }
-                Frame::StreamOpen { id, .. } | Frame::StreamOpenHandles { id, .. } => {
-                    match control.stream.lock().unwrap().take() {
-                        None => send(
-                            Frame::Refusal {
+                Frame::StreamOpen { id, .. }
+                | Frame::StreamOpenHandles { id, .. }
+                | Frame::StreamOpenBell { id, .. } => match control.stream.lock().unwrap().take() {
+                    None => send(
+                        Frame::Refusal {
+                            id,
+                            status: -2,
+                            text: "no stream",
+                        },
+                        &mut out,
+                    ),
+                    Some(script) => {
+                        stream.write_all(&out).unwrap();
+                        out.clear();
+                        let mut ready = Vec::new();
+                        let Layout {
+                            buffers,
+                            buffer_bytes,
+                            frame_slots,
+                            job_slots,
+                            job_bytes,
+                        } = script.layout;
+                        let descriptors = script.claimed;
+                        let plane_bytes = control.plane_bytes.lock().unwrap().clone();
+                        let answer = if control.answer_handles.load(Ordering::SeqCst) {
+                            Frame::StreamRingHandles {
                                 id,
-                                status: -2,
-                                text: "no stream",
-                            },
-                            &mut out,
-                        ),
-                        Some(script) => {
-                            stream.write_all(&out).unwrap();
-                            out.clear();
-                            let mut ready = Vec::new();
-                            let Layout {
                                 buffers,
+                                descriptors,
                                 buffer_bytes,
                                 frame_slots,
                                 job_slots,
                                 job_bytes,
-                            } = script.layout;
-                            let descriptors = script.claimed;
-                            let plane_bytes = control.plane_bytes.lock().unwrap().clone();
-                            let answer = if control.answer_handles.load(Ordering::SeqCst) {
-                                Frame::StreamRingHandles {
-                                    id,
-                                    buffers,
-                                    descriptors,
-                                    buffer_bytes,
-                                    frame_slots,
-                                    job_slots,
-                                    job_bytes,
-                                    plane_bytes: &plane_bytes,
-                                    working: lemnos_wire::Tail(1),
-                                    kind: lemnos_wire::Tail(0),
-                                }
-                            } else {
-                                Frame::StreamRings {
-                                    id,
-                                    buffers,
-                                    descriptors,
-                                    buffer_bytes,
-                                    frame_slots,
-                                    job_slots,
-                                    job_bytes,
-                                    working: lemnos_wire::Tail(1),
-                                    kind: lemnos_wire::Tail(0),
-                                }
-                            };
-                            append(&answer, &mut ready).unwrap();
-                            let borrowed: Vec<_> = script.fds.iter().map(AsFd::as_fd).collect();
-                            if borrowed.is_empty() {
-                                stream.write_all(&ready).unwrap();
-                            } else {
-                                let n = send_with_fds(stream.as_fd(), &ready, &borrowed).unwrap();
-                                assert_eq!(n, ready.len());
+                                plane_bytes: &plane_bytes,
+                                working: lemnos_wire::Tail(1),
+                                kind: lemnos_wire::Tail(0),
                             }
+                        } else {
+                            Frame::StreamRings {
+                                id,
+                                buffers,
+                                descriptors,
+                                buffer_bytes,
+                                frame_slots,
+                                job_slots,
+                                job_bytes,
+                                working: lemnos_wire::Tail(1),
+                                kind: lemnos_wire::Tail(0),
+                            }
+                        };
+                        append(&answer, &mut ready).unwrap();
+                        let borrowed: Vec<_> = script.fds.iter().map(AsFd::as_fd).collect();
+                        if borrowed.is_empty() {
+                            stream.write_all(&ready).unwrap();
+                        } else {
+                            let n = send_with_fds(stream.as_fd(), &ready, &borrowed).unwrap();
+                            assert_eq!(n, ready.len());
                         }
                     }
-                }
+                },
                 // A job's first argument byte says how it runs: 0 ends at once with its
                 // arguments as the result, after one step of progress; 1 does the same but sends
                 // it all before JobStarted, as the service may; 2 runs until cancelled.
@@ -776,6 +781,27 @@ impl StreamHost {
             )
             .ok()?;
         Some(buffer)
+    }
+
+    /// Announces a frame start in the frame ring's frame-starts field (field 1), as the host does
+    /// for a producer's `publish_start`, and rings the consumer's bell. `false` if refused.
+    pub fn push_start(&mut self, buffer: u32, sequence: u64, start_ns: u64, state: u32) -> bool {
+        let record = lemnos_wire::ring::StartRecord {
+            buffer,
+            state,
+            sequence,
+            start_ns,
+        };
+        let published = self
+            .publisher
+            .publish_other(
+                FieldId(lemnos_wire::ring::starts::FIELD),
+                SampleTime::from_nanos(start_ns),
+                &record.encode(),
+            )
+            .is_ok();
+        self.bell.ring();
+        published
     }
 
     /// Rings the consumer's bell, as the host does after each frame it publishes: a sleeping

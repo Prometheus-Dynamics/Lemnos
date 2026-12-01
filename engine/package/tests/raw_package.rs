@@ -11,7 +11,7 @@ use common::{
     trusted,
 };
 use lemnos_core::Status;
-use lemnos_host::{DeviceState, Options};
+use lemnos_host::DeviceState;
 use lemnos_package::{Loader, MAX_PACKAGE_BYTES, Mode, Refusal};
 use lemnos_sim::SimBoard;
 
@@ -42,7 +42,12 @@ driver = "raw-package"
 uses = { line = "gpio7" }
 config = { base = 40 }
 "#;
-    let (host, _) = host_on(sim, devices, &loader.entries(), Options::default());
+    let (host, _) = host_on(
+        sim,
+        devices,
+        &loader.entries(),
+        lemnos_test_options::options(),
+    );
     let thing = index(&host, "thing");
     assert_eq!(host.device("thing").unwrap().state, DeviceState::Running);
     assert_eq!(
@@ -119,7 +124,6 @@ fn what_a_package_registers_is_checked_before_it_is_used() {
             .map(|p| p.name()),
         Ok("raw-package")
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -157,7 +161,6 @@ fn a_package_the_dynamic_loader_cannot_load_is_refused_in_its_words() {
     };
     assert!(why.contains("libgone.so"), "{why}");
     assert!(loader.entries().is_empty());
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -217,8 +220,6 @@ fn files_too_large_or_unreadable_are_refused_without_being_looked_at() {
     assert_eq!(loader.packages().len(), 1);
     assert_eq!(loader.refused().len(), 1, "{:?}", loader.refused());
     assert_eq!(loader.refused()[0].why, Refusal::TooLarge);
-    let _ = std::fs::remove_dir_all(dir);
-    let _ = std::fs::remove_dir_all(scanned);
 }
 
 #[test]
@@ -243,7 +244,12 @@ driver = "raw-package"
 uses = { line = "gpio7" }
 config = { base = 40 }
 "#;
-    let (host, _) = host_on(sim, devices, &loader.entries(), Options::default());
+    let (host, _) = host_on(
+        sim,
+        devices,
+        &loader.entries(),
+        lemnos_test_options::options(),
+    );
     let description = host.describe(index(&host, "thing")).unwrap();
     let level = description
         .find("level")
@@ -300,7 +306,12 @@ driver = "raw-package"
 uses = { line = "gpio7" }
 config = { base = 40 }
 "#;
-    let (host, _) = host_on(sim, devices, &loader.entries(), Options::default());
+    let (host, _) = host_on(
+        sim,
+        devices,
+        &loader.entries(),
+        lemnos_test_options::options(),
+    );
     let description = host.describe(index(&host, "thing")).unwrap();
     let level = description.find("level").unwrap();
     // Its own record gives the limits; the reading, step, warning limits and group are unknown.
@@ -331,5 +342,4 @@ fn a_package_with_a_boundary_this_host_does_not_know_is_refused() {
     let file = raw_package(&dir, "future.so", &["future_layout"]);
     let mut loader = Loader::new(Mode::Open);
     assert!(matches!(loader.load(&file), Err(Refusal::LayoutMismatch)));
-    let _ = std::fs::remove_dir_all(dir);
 }

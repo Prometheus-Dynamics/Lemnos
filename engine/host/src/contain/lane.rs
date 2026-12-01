@@ -2,8 +2,30 @@
 //! because a bus runs one transaction at a time anyway, so a slow bus can't
 //! delay another. The caller waits with a deadline: if a driver hangs, the
 //! caller gets its answer on time and the lane is abandoned and replaced.
+//!
+//! A call is hung when it has had its deadline of time in which it could have run and has not
+//! returned. Time the lane's thread spent runnable but waiting for a CPU does not count: when the
+//! wall deadline passes, the caller samples that thread's run-queue wait (the kernel's schedstat)
+//! over one short window, and while it grows the deadline is extended by the growth. The kernel
+//! adds a wait to that count only when the thread next gets a CPU, so a thread that waited the
+//! whole window shows none yet: one that is runnable (its state `R`) and got no CPU time in the
+//! window is taken as waiting for the whole window. A thread asleep in its driver (a syscall that
+//! never returns, a lock, a device that never answers) and a thread that runs and doesn't return
+//! accrue none, and are hung one window after the deadline. Past [`CAP_FACTOR`] times the deadline
+//! the call is hung whatever the wait says. Nothing is read while a call is inside its deadline.
+//! A caller queued behind another's work on the lane waits by the same rule: the lane's thread
+//! waiting for a CPU does not use up the queued caller's deadline either. A lane thread in a call
+//! on another lane (a driver calling a device it uses) is asleep waiting for that lane, so the
+//! counts of the lanes it is in a call on are taken with its own. And the caller is starved too:
+//! when it looks later than it asked to, the time it could not run is time this process was not
+//! let run (a lane thread asleep on a lock held by a starved thread, say), and the deadline is
+//! extended by that lateness. On time, as on a machine with room, it adds nothing.
 
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::cell::RefCell;
+use std::fs::File;
+use std::os::unix::fs::FileExt;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -52,6 +74,66 @@ struct State {
 struct Shared {
     state: Mutex<State>,
     changed: Condvar,
+    /// The lane thread's own counts, once it has opened them.
+    counts: Mutex<Option<Arc<dyn RunWait>>>,
+    /// The lane this lane's thread is in a call on, while it is.
+    inner: Mutex<Option<Arc<Shared>>>,
+}
+
+fn held<T: ?Sized>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+thread_local! {
+    /// The lane whose thread this is: none on any other thread.
+    static ON_LANE: RefCell<Option<Arc<Shared>>> = const { RefCell::new(None) };
+}
+
+/// While a lane's thread is in a call on another lane, that lane is its `inner`.
+struct Within {
+    outer: Option<Arc<Shared>>,
+    before: Option<Arc<Shared>>,
+}
+
+impl Within {
+    fn enter(lane: &Arc<Shared>) -> Self {
+        let outer = ON_LANE.with(|on| on.borrow().clone());
+        let before = outer
+            .as_ref()
+            .and_then(|outer| held(&outer.inner).replace(Arc::clone(lane)));
+        Self { outer, before }
+    }
+}
+
+impl Drop for Within {
+    fn drop(&mut self) {
+        if let Some(outer) = &self.outer {
+            *held(&outer.inner) = self.before.take();
+        }
+    }
+}
+
+/// How many lanes deep a chain of calls is followed.
+const CHAIN: usize = 4;
+
+/// The counts of `shared`'s thread and of the lanes it is in a call on, summed, and the lane it
+/// is in a call on now (its address, 0 for none). `None` when its own counts can't be read.
+fn chain(shared: &Shared) -> Option<(Count, usize)> {
+    let mut sum = held(&shared.counts).clone()?.count()?;
+    let mut next = held(&shared.inner).clone();
+    let id = next.as_ref().map_or(0, |lane| Arc::as_ptr(lane) as usize);
+    for _ in 0..CHAIN {
+        let Some(lane) = next else {
+            break;
+        };
+        if let Some(count) = held(&lane.counts).clone().and_then(|counts| counts.count()) {
+            sum.ran_ns = sum.ran_ns.saturating_add(count.ran_ns);
+            sum.waited_ns = sum.waited_ns.saturating_add(count.waited_ns);
+            sum.runnable |= count.runnable;
+        }
+        next = held(&lane.inner).clone();
+    }
+    Some((sum, id))
 }
 
 impl Shared {
@@ -60,8 +142,108 @@ impl Shared {
     }
 }
 
+/// A call is hung past this many times its deadline of wall time, however long its thread waited
+/// for a CPU: a machine starved to a standstill still reports. 16 s at the default 2 s.
+pub(crate) const CAP_FACTOR: u32 = 8;
+
+/// The window a starved call's run-queue wait is sampled over, as a fraction of its deadline: the
+/// most a hang is reported after its deadline (250 ms at the default 2 s).
+const SAMPLE_DIVISOR: u32 = 8;
+
+/// The least a starved call is extended by, so a thread waiting a little at a time is not sampled
+/// in a busy loop.
+const LEAST_EXTENSION: Duration = Duration::from_millis(1);
+
+/// A lane thread's counts at one moment, as the kernel keeps them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Count {
+    /// Time on a CPU, in nanoseconds.
+    pub(crate) ran_ns: u64,
+    /// Time runnable and waiting for a CPU, in nanoseconds, up to its last time on a CPU.
+    pub(crate) waited_ns: u64,
+    /// Whether it is runnable now (state `R`: on a CPU or waiting for one). `false` when the state
+    /// can't be read, so an unread state never gives more time.
+    pub(crate) runnable: bool,
+}
+
+/// A lane thread's counts: `None` when they can't be read.
+pub(crate) trait RunWait: Send + Sync {
+    fn count(&self) -> Option<Count>;
+}
+
+/// The lane thread's own `/proc/thread-self/schedstat` and `/proc/thread-self/stat`, opened by
+/// that thread when it starts (an open file stays its, whichever thread reads it). Schedstat's
+/// fields 1 and 2 are its time on a CPU and its time waiting for one; stat's third field is its
+/// state. Each is read with one pread into a fixed buffer: no path built, nothing allocated.
+struct Schedstat {
+    schedstat: File,
+    stat: Option<File>,
+}
+
+impl Schedstat {
+    fn open_own() -> Option<Self> {
+        let schedstat = File::open("/proc/thread-self/schedstat").ok()?;
+        let stat = File::open("/proc/thread-self/stat").ok();
+        Some(Self { schedstat, stat })
+    }
+}
+
+/// Whether a `stat` line's state is `R`. The state follows the name, which is in parentheses and
+/// may itself hold `)`: it is the first field after the last `)`.
+fn runnable_in(stat: &[u8]) -> bool {
+    let Some(end) = stat.iter().rposition(|&b| b == b')') else {
+        return false;
+    };
+    stat.get(end + 1..)
+        .and_then(|rest| rest.iter().find(|b| !b.is_ascii_whitespace()))
+        == Some(&b'R')
+}
+
+impl RunWait for Schedstat {
+    fn count(&self) -> Option<Count> {
+        let mut buf = [0u8; 96];
+        let n = self.schedstat.read_at(&mut buf, 0).ok()?;
+        let text = core::str::from_utf8(buf.get(..n)?).ok()?;
+        let mut fields = text.split_ascii_whitespace();
+        let ran_ns = fields.next()?.parse().ok()?;
+        let waited_ns = fields.next()?.parse().ok()?;
+        // The pid, a name of at most 15 bytes in parentheses, and the state: well inside 64 bytes.
+        let mut line = [0u8; 64];
+        let runnable = self
+            .stat
+            .as_ref()
+            .and_then(|stat| stat.read_at(&mut line, 0).ok())
+            .and_then(|n| line.get(..n))
+            .is_some_and(runnable_in);
+        Some(Count {
+            ran_ns,
+            waited_ns,
+            runnable,
+        })
+    }
+}
+
+/// Whether the host has said that a lane's run-queue wait can't be read (said once).
+static UNREADABLE_SAID: AtomicBool = AtomicBool::new(false);
+
+fn say_unreadable() {
+    if !UNREADABLE_SAID.swap(true, Ordering::Relaxed) {
+        crate::host::warn(|| {
+            "a lane thread's run-queue wait (/proc/thread-self/schedstat) can't be read: a call is hung at its wall deadline, however long it waited for a CPU".to_string()
+        });
+    }
+}
+
 pub(crate) struct Lane {
     shared: Arc<Shared>,
+}
+
+/// Where a call past its wall deadline stands.
+enum Past {
+    /// Its thread waited for a CPU: wait on, until this.
+    Extended(Instant),
+    /// It is hung.
+    Hung,
 }
 
 fn serve(shared: &Shared) {
@@ -104,12 +286,70 @@ impl Lane {
     pub(crate) fn spawn(name: String, stack: usize) -> core::result::Result<Self, LaneError> {
         let shared = Arc::new(Shared::default());
         let worker = Arc::clone(&shared);
+        let (opened, own) = mpsc::sync_channel(1);
         thread::Builder::new()
             .name(name)
             .stack_size(stack)
-            .spawn(move || serve(&worker))
+            .spawn(move || {
+                ON_LANE.with(|on| *on.borrow_mut() = Some(Arc::clone(&worker)));
+                let _ = opened.send(Schedstat::open_own());
+                serve(&worker);
+            })
             .map_err(|_| LaneError::Spawn)?;
+        let counts = own.recv().ok().flatten();
+        if counts.is_none() {
+            say_unreadable();
+        }
+        *held(&shared.counts) = counts.map(|c| Arc::new(c) as Arc<dyn RunWait>);
         Ok(Self { shared })
+    }
+
+    /// The wait is past its wall deadline at `now`. `sample` is the counts read at the last check,
+    /// when, and the lane the thread was in a call on (`None` at the first). Hung when the counts
+    /// can't be read, the call is past `cap`, or the thread (with the lanes it is in a call on)
+    /// neither waited for a CPU over the last window, nor sat runnable through it without a turn,
+    /// nor moved on to another lane's call; else extended by the time it waited.
+    fn past(
+        &self,
+        sample: &mut Option<(Instant, Count, usize)>,
+        now: Instant,
+        asked: Instant,
+        cap: Instant,
+        deadline: Duration,
+    ) -> Past {
+        if now >= cap {
+            return Past::Hung;
+        }
+        // How much later than `asked` the caller got to look: time it was not let run.
+        let late = now.saturating_duration_since(asked);
+        let Some((count, on)) = chain(&self.shared) else {
+            // A lane given up has no thread to read once its call returns: that is no news of
+            // the kernel's counts.
+            if held(&self.shared.counts).is_some() && !self.shared.lock().stop {
+                say_unreadable();
+            }
+            return Past::Hung;
+        };
+        let waited = match sample.replace((now, count, on)) {
+            // The first check: one window to see whether the thread is waiting for a CPU.
+            None => deadline / SAMPLE_DIVISOR,
+            // It finished a call on another lane, or began one: it is getting on.
+            Some((at, _, was)) if was != on => now.saturating_duration_since(at),
+            Some((_, before, _)) if count.waited_ns > before.waited_ns => {
+                Duration::from_nanos(count.waited_ns - before.waited_ns)
+            }
+            // No turn on a CPU all window and runnable now: it waited the whole window, which
+            // the kernel counts only at its next turn.
+            Some((at, before, _)) if count.runnable && count.ran_ns == before.ran_ns => {
+                now.saturating_duration_since(at)
+            }
+            Some(_) => Duration::ZERO,
+        };
+        let more = waited.max(late);
+        if more < LEAST_EXTENSION {
+            return Past::Hung;
+        }
+        Past::Extended(now.checked_add(more).map_or(cap, |to| to.min(cap)))
     }
 
     /// Runs `work` on the lane and copies its reply into `reply`.
@@ -120,14 +360,41 @@ impl Lane {
         deadline: Duration,
         work: Work,
     ) -> core::result::Result<Result<usize>, LaneError> {
-        let until = Instant::now() + deadline;
+        let _within = Within::enter(&self.shared);
+        let start = Instant::now();
+        let mut until = start + deadline;
+        let cap = start + deadline.saturating_mul(CAP_FACTOR);
+        let mut sample = None;
         let shared = &*self.shared;
         let mut state = shared.lock();
 
+        // Queued behind other work: the lane's thread waiting for a CPU does not use this deadline
+        // up either. Past it, by the same rule, this work never starts. A lane given up (its call
+        // judged hung) never serves again: queued work is refused at once, and never judged by
+        // that lane's thread, which ends when its call returns.
         while state.busy {
-            let left = until.saturating_duration_since(Instant::now());
-            if left.is_zero() {
+            if state.stop {
                 return Err(LaneError::Busy);
+            }
+            let now = Instant::now();
+            let mut left = until.saturating_duration_since(now);
+            if left.is_zero() {
+                drop(state);
+                let past = self.past(&mut sample, now, until, cap, deadline);
+                state = shared.lock();
+                if !state.busy {
+                    break;
+                }
+                match past {
+                    Past::Extended(to) => {
+                        until = to;
+                        left = until.saturating_duration_since(Instant::now());
+                    }
+                    Past::Hung => return Err(LaneError::Busy),
+                }
+                if left.is_zero() {
+                    continue;
+                }
             }
             state = shared
                 .changed
@@ -145,11 +412,32 @@ impl Lane {
         shared.changed.notify_all();
 
         while state.done.is_none() {
-            let left = until.saturating_duration_since(Instant::now());
+            let now = Instant::now();
+            let mut left = until.saturating_duration_since(now);
             if left.is_zero() {
-                // Whatever the driver is doing, this lane never serves again.
-                state.stop = true;
-                return Err(LaneError::Deadline);
+                // The read runs with the lane's mutex released (only bookkeeping runs under it).
+                drop(state);
+                let past = self.past(&mut sample, now, until, cap, deadline);
+                state = shared.lock();
+                if state.done.is_some() {
+                    break;
+                }
+                match past {
+                    Past::Extended(to) => {
+                        until = to;
+                        left = until.saturating_duration_since(Instant::now());
+                    }
+                    Past::Hung => {
+                        // Whatever the driver is doing, this lane never serves again, and the
+                        // work queued behind it is told so now.
+                        state.stop = true;
+                        shared.changed.notify_all();
+                        return Err(LaneError::Deadline);
+                    }
+                }
+                if left.is_zero() {
+                    continue;
+                }
             }
             state = shared
                 .changed
@@ -181,7 +469,450 @@ impl Drop for Lane {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::mpsc;
+    use std::sync::atomic::AtomicU64;
+
+    /// A stand-in for the kernel's counts: each read adds `step` ns to the wait (0: a thread that
+    /// never waits for a CPU) and `ran_step` ns to the time on a CPU, reports `runnable` as the
+    /// state, and counts the reads. `None` when unreadable.
+    struct Fake {
+        n: AtomicU64,
+        step: u64,
+        ran_step: u64,
+        runnable: bool,
+        readable: bool,
+        reads: Arc<AtomicU64>,
+    }
+
+    impl RunWait for Fake {
+        fn count(&self) -> Option<Count> {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            let n = self.n.fetch_add(1, Ordering::Relaxed) + 1;
+            self.readable.then(|| Count {
+                ran_ns: n * self.ran_step,
+                waited_ns: n * self.step,
+                runnable: self.runnable,
+            })
+        }
+    }
+
+    fn lane_fake(
+        step: u64,
+        ran_step: u64,
+        runnable: bool,
+        readable: bool,
+    ) -> (Lane, Arc<AtomicU64>) {
+        let lane = Lane::spawn("lane-test".into(), 256 * 1024).unwrap();
+        let reads = Arc::new(AtomicU64::new(0));
+        *held(&lane.shared.counts) = Some(Arc::new(Fake {
+            n: AtomicU64::new(0),
+            step,
+            ran_step,
+            runnable,
+            readable,
+            reads: Arc::clone(&reads),
+        }));
+        (lane, reads)
+    }
+
+    fn lane_with(step: u64, readable: bool) -> (Lane, Arc<AtomicU64>) {
+        lane_fake(step, 0, false, readable)
+    }
+
+    fn sleeping(d: Duration) -> Work {
+        Work::Once(Box::new(move |_: &[u8], _: &mut [u8]| {
+            thread::sleep(d);
+            Ok(0)
+        }))
+    }
+
+    const DEADLINE: Duration = Duration::from_millis(80);
+
+    /// A thread asleep in its driver accrues no run-queue wait: hung one sample window after the
+    /// deadline, as before but for that window.
+    #[test]
+    fn a_call_asleep_past_its_deadline_is_hung_one_window_after_it() {
+        let (lane, _) = lane_with(0, true);
+        let start = Instant::now();
+        let got = lane.run(&[], &mut [], DEADLINE, sleeping(Duration::from_secs(5)));
+        let took = start.elapsed();
+        assert_eq!(got.err(), Some(LaneError::Deadline));
+        assert!(took >= DEADLINE, "{took:?}");
+        assert!(
+            took < DEADLINE + DEADLINE / SAMPLE_DIVISOR + Duration::from_millis(400),
+            "hung only after {took:?}"
+        );
+    }
+
+    /// A thread that waits for a CPU (each window's wait grows by the window) is not hung: its
+    /// call is waited for past the wall deadline, and its answer comes back.
+    #[test]
+    fn a_call_whose_thread_waits_for_a_cpu_is_waited_for() {
+        let window = (DEADLINE / SAMPLE_DIVISOR).as_nanos() as u64;
+        let (lane, _) = lane_with(window, true);
+        let got = lane.run(&[], &mut [], DEADLINE, sleeping(DEADLINE * 3));
+        assert_eq!(got, Ok(Ok(0)));
+    }
+
+    /// However long the thread waits for a CPU, the call is hung at the cap.
+    #[test]
+    fn a_starved_call_is_hung_at_the_cap() {
+        let window = (DEADLINE / SAMPLE_DIVISOR).as_nanos() as u64;
+        let (lane, _) = lane_with(window * 4, true);
+        let start = Instant::now();
+        let got = lane.run(&[], &mut [], DEADLINE, sleeping(Duration::from_secs(30)));
+        let took = start.elapsed();
+        assert_eq!(got.err(), Some(LaneError::Deadline));
+        let cap = DEADLINE * CAP_FACTOR;
+        assert!(took >= cap, "hung at {took:?}, before the cap {cap:?}");
+        assert!(took < cap + Duration::from_millis(500), "hung at {took:?}");
+    }
+
+    /// When the wait can't be read, the wall deadline holds, as before: never more time unseen.
+    #[test]
+    fn an_unreadable_wait_keeps_the_wall_deadline() {
+        let (lane, _) = lane_with(1_000_000_000, false);
+        let start = Instant::now();
+        let got = lane.run(&[], &mut [], DEADLINE, sleeping(Duration::from_secs(5)));
+        let took = start.elapsed();
+        assert_eq!(got.err(), Some(LaneError::Deadline));
+        assert!(took < DEADLINE + Duration::from_millis(400), "{took:?}");
+    }
+
+    /// Calls inside their deadline read nothing.
+    #[test]
+    fn calls_inside_their_deadline_read_nothing() {
+        let (lane, reads) = lane_with(0, true);
+        for _ in 0..200 {
+            let work = Work::Once(Box::new(|_: &[u8], _: &mut [u8]| Ok(0)));
+            assert_eq!(
+                lane.run(&[], &mut [], Duration::from_secs(5), work),
+                Ok(Ok(0))
+            );
+        }
+        assert_eq!(reads.load(Ordering::Relaxed), 0);
+    }
+
+    /// The real counts: a lane opens its own schedstat and stat when it starts. Idle, waiting for
+    /// work, its thread is asleep (not runnable); running a call that spins, it is runnable and its
+    /// time on a CPU grows. (That its wait grows under starvation is the CPU-quota proof's.)
+    #[test]
+    fn a_lane_reads_its_own_counts_and_state() {
+        let lane = Arc::new(Lane::spawn("lane-test".into(), 256 * 1024).unwrap());
+        let counts = held(&lane.shared.counts)
+            .clone()
+            .expect("the lane opened its counts");
+        // Just started, it may still be on its way to waiting for work.
+        let asleep = (0..200).any(|_| {
+            thread::sleep(Duration::from_millis(10));
+            matches!(
+                counts.count(),
+                Some(Count {
+                    runnable: false,
+                    ..
+                })
+            )
+        });
+        assert!(asleep, "an idle lane thread never read as asleep");
+
+        let spin = Arc::new(AtomicBool::new(true));
+        let caller = {
+            let (lane, spin) = (Arc::clone(&lane), Arc::clone(&spin));
+            thread::spawn(move || {
+                let work = Work::Once(Box::new(move |_: &[u8], _: &mut [u8]| {
+                    while spin.load(Ordering::Relaxed) {
+                        std::hint::spin_loop();
+                    }
+                    Ok(0)
+                }));
+                lane.run(&[], &mut [], Duration::from_secs(60), work)
+            })
+        };
+        let wait = held(&lane.shared.counts).clone().unwrap();
+        let first = wait.count().unwrap();
+        // Spinning, it is runnable at every look and its time on a CPU grows.
+        let spun = (0..200).any(|_| {
+            thread::sleep(Duration::from_millis(10));
+            let now = wait.count().unwrap();
+            now.runnable && now.ran_ns > first.ran_ns
+        });
+        spin.store(false, Ordering::Relaxed);
+        assert_eq!(caller.join().unwrap(), Ok(Ok(0)));
+        assert!(
+            spun,
+            "a spinning lane thread never read as runnable with time on a CPU"
+        );
+    }
+
+    /// The state is the first field after the last `)`: a name holding `)` doesn't hide it.
+    #[test]
+    fn the_state_is_read_after_the_name() {
+        assert!(runnable_in(b"4242 (lane-0) R 1 4242"));
+        assert!(!runnable_in(b"4242 (lane-0) S 1 4242"));
+        assert!(!runnable_in(b"4242 (a) R) S 1 4242"));
+        assert!(runnable_in(b"4242 (a) S) R 1 4242"));
+        assert!(!runnable_in(b"4242 (lane-0"));
+        assert!(!runnable_in(b""));
+    }
+
+    /// A thread runnable through the whole window without a turn has waited it all, though the
+    /// kernel adds that wait only at its next turn: it is waited for, and its answer comes back.
+    #[test]
+    fn a_thread_runnable_without_a_turn_all_window_is_waited_for() {
+        let (lane, _) = lane_fake(0, 0, true, true);
+        let got = lane.run(&[], &mut [], DEADLINE, sleeping(DEADLINE * 3));
+        assert_eq!(got, Ok(Ok(0)));
+    }
+
+    /// A thread that runs (its time on a CPU grows) and never waits is a call that runs and does
+    /// not return, runnable or not: hung one window after its deadline.
+    #[test]
+    fn a_thread_that_runs_and_never_waits_is_hung_one_window_after_its_deadline() {
+        let window = (DEADLINE / SAMPLE_DIVISOR).as_nanos() as u64;
+        let (lane, _) = lane_fake(0, window, true, true);
+        let start = Instant::now();
+        let got = lane.run(&[], &mut [], DEADLINE, sleeping(Duration::from_secs(5)));
+        let took = start.elapsed();
+        assert_eq!(got.err(), Some(LaneError::Deadline));
+        assert!(
+            took < DEADLINE + DEADLINE / SAMPLE_DIVISOR + Duration::from_millis(400),
+            "hung only after {took:?}"
+        );
+    }
+
+    /// A caller that gets to look well after it asked (starved itself) does not judge the call
+    /// over the time it could not run: the deadline is extended by its lateness, though the
+    /// thread's counts did not move. On time, the same counts are a hang.
+    #[test]
+    fn a_caller_that_looks_late_extends_by_its_lateness() {
+        let (lane, _) = lane_with(0, true);
+        let start = Instant::now();
+        let asked = start + DEADLINE;
+        let cap = start + DEADLINE * CAP_FACTOR;
+        let mut sample = None;
+        // The first look, on time: one window to see.
+        assert!(matches!(
+            lane.past(&mut sample, asked, asked, cap, DEADLINE),
+            Past::Extended(_)
+        ));
+        let window = DEADLINE / SAMPLE_DIVISOR;
+        // Unmoved counts and on time: hung.
+        let mut on_time = sample;
+        assert!(matches!(
+            lane.past(&mut on_time, asked + window, asked + window, cap, DEADLINE),
+            Past::Hung
+        ));
+        // Unmoved counts, but 200 ms late: extended by the 200 ms.
+        let late = Duration::from_millis(200);
+        let now = asked + window + late;
+        match lane.past(&mut sample, now, asked + window, cap, DEADLINE) {
+            Past::Extended(to) => assert_eq!(to, now + late),
+            Past::Hung => panic!("a late look judged the call hung"),
+        }
+        // Late past the cap: hung, however late.
+        assert!(matches!(
+            lane.past(&mut sample, cap, asked, cap, DEADLINE),
+            Past::Hung
+        ));
+    }
+
+    /// Runs `first` on `lane` from another thread and, once it holds the lane, queues a quick call
+    /// behind it: the queued call's answer and how long it took.
+    fn queued_behind(
+        lane: &Arc<Lane>,
+        first: Work,
+    ) -> (core::result::Result<Result<usize>, LaneError>, Duration) {
+        let holder = {
+            let lane = Arc::clone(lane);
+            thread::spawn(move || lane.run(&[], &mut [], Duration::from_secs(60), first))
+        };
+        while !lane.shared.lock().busy {
+            thread::yield_now();
+        }
+        let start = Instant::now();
+        let quick = Work::Once(Box::new(|_: &[u8], _: &mut [u8]| Ok(7)));
+        let got = lane.run(&[], &mut [], DEADLINE, quick);
+        let took = start.elapsed();
+        drop(holder);
+        (got, took)
+    }
+
+    /// A call whose work is a call on another lane: the inner call has its own long deadline, so
+    /// only the outer one is judged.
+    fn calling(inner: &Arc<Lane>, work: Work) -> Work {
+        let inner = Arc::clone(inner);
+        Work::Once(Box::new(move |_: &[u8], _: &mut [u8]| {
+            match inner.run(&[], &mut [], Duration::from_secs(60), work) {
+                Ok(answer) => answer,
+                Err(_) => Err(lemnos_core::Status::IO),
+            }
+        }))
+    }
+
+    /// A lane thread in a call on another lane is asleep, waiting for it: while that lane's
+    /// thread waits for a CPU, the outer call is waited for too, and its answer comes back.
+    #[test]
+    fn a_call_waiting_on_a_starved_lane_is_waited_for() {
+        let (outer, _) = lane_with(0, true);
+        let (inner, _) = lane_fake(0, 0, true, true);
+        let work = calling(&Arc::new(inner), sleeping(DEADLINE * 3));
+        assert_eq!(outer.run(&[], &mut [], DEADLINE, work), Ok(Ok(0)));
+    }
+
+    /// A lane thread in a call on another lane whose call is hung (asleep, no wait for a CPU) is
+    /// hung with it, one window after its own deadline.
+    #[test]
+    fn a_call_waiting_on_a_hung_lane_is_hung_one_window_after_its_deadline() {
+        let (outer, _) = lane_with(0, true);
+        let (inner, _) = lane_with(0, true);
+        let work = calling(&Arc::new(inner), sleeping(Duration::from_secs(5)));
+        let start = Instant::now();
+        let got = outer.run(&[], &mut [], DEADLINE, work);
+        let took = start.elapsed();
+        assert_eq!(got.err(), Some(LaneError::Deadline));
+        assert!(
+            took < DEADLINE + DEADLINE / SAMPLE_DIVISOR + Duration::from_millis(400),
+            "hung only after {took:?}"
+        );
+    }
+
+    /// Queued behind work on a lane whose thread is waiting for a CPU, a call is not refused at
+    /// its wall deadline: it waits its turn, and is served.
+    #[test]
+    fn a_call_queued_behind_a_starved_lane_is_served() {
+        let window = (DEADLINE / SAMPLE_DIVISOR).as_nanos() as u64;
+        let (lane, _) = lane_with(window, true);
+        let (got, _) = queued_behind(&Arc::new(lane), sleeping(DEADLINE * 3));
+        assert_eq!(got, Ok(Ok(7)));
+    }
+
+    /// Queued behind a call that is hung (asleep, no wait for a CPU), a call is refused one window
+    /// after its deadline: the queue never outlasts a real hang.
+    #[test]
+    fn a_call_queued_behind_a_hung_call_is_refused_one_window_after_its_deadline() {
+        let (lane, _) = lane_with(0, true);
+        let (got, took) = queued_behind(&Arc::new(lane), sleeping(Duration::from_secs(5)));
+        assert_eq!(got.err(), Some(LaneError::Busy));
+        assert!(took >= DEADLINE, "refused at {took:?}");
+        assert!(
+            took < DEADLINE + DEADLINE / SAMPLE_DIVISOR + Duration::from_millis(400),
+            "refused only after {took:?}"
+        );
+    }
+
+    /// A call queued behind a call judged hung is refused when the lane is given up, not at its own
+    /// deadline: the lane never serves again. With the real counts, the queued call is not judged
+    /// by reading the given-up lane's thread, which has exited once its call returned (train 31's
+    /// "can't be read" line came from such a read).
+    #[test]
+    fn a_call_queued_on_a_lane_given_up_is_refused_when_the_lane_is_given_up() {
+        let lane = Arc::new(Lane::spawn("lane-test".into(), 256 * 1024).unwrap());
+        let (release, gate) = mpsc::channel::<()>();
+        let stuck = {
+            let lane = Arc::clone(&lane);
+            thread::spawn(move || {
+                let work = Work::Once(Box::new(move |_: &[u8], _: &mut [u8]| {
+                    let _ = gate.recv();
+                    Ok(0)
+                }));
+                lane.run(&[], &mut [], DEADLINE, work)
+            })
+        };
+        while !lane.shared.lock().busy {
+            thread::yield_now();
+        }
+        let queued_deadline = Duration::from_secs(3);
+        let queued = {
+            let lane = Arc::clone(&lane);
+            thread::spawn(move || {
+                let quick = Work::Once(Box::new(|_: &[u8], _: &mut [u8]| Ok(7)));
+                let got = lane.run(&[], &mut [], queued_deadline, quick);
+                (got, Instant::now())
+            })
+        };
+        let hung = stuck.join().unwrap();
+        let given_up = Instant::now();
+        assert_eq!(hung.err(), Some(LaneError::Deadline));
+        // The stuck call returns and the lane's thread ends.
+        release.send(()).unwrap();
+        let (got, at) = queued.join().unwrap();
+        assert_eq!(got.err(), Some(LaneError::Busy));
+        let after = at.saturating_duration_since(given_up);
+        assert!(
+            after < queued_deadline / 2,
+            "the queued call was refused {after:?} after the lane was given up, not at once"
+        );
+    }
+
+    /// The slack a real-count test allows for the caller itself being late to look (a loaded
+    /// gate). The decision is made at the deadline or the cap; this only bounds when it is seen.
+    const LATE: Duration = Duration::from_secs(5);
+
+    /// A real hang with the kernel's own count: a call that runs and never returns is runnable
+    /// the whole time. Unstarved it accrues no run-queue wait and is hung one window after its
+    /// deadline; starved (a loaded gate) its wait grows and it is waited for, but never past the
+    /// cap. Either way it is reported within the cap.
+    #[test]
+    fn a_real_call_that_runs_and_never_returns_is_hung_within_the_cap() {
+        let lane = Lane::spawn("lane-test".into(), 256 * 1024).unwrap();
+        assert!(
+            held(&lane.shared.counts).is_some(),
+            "the lane opened its schedstat"
+        );
+        let spin = Arc::new(AtomicBool::new(true));
+        let work = {
+            let spin = Arc::clone(&spin);
+            Work::Once(Box::new(move |_: &[u8], _: &mut [u8]| {
+                while spin.load(Ordering::Relaxed) {
+                    std::hint::spin_loop();
+                }
+                Ok(0)
+            }))
+        };
+        let start = Instant::now();
+        let got = lane.run(&[], &mut [], DEADLINE, work);
+        let took = start.elapsed();
+        spin.store(false, Ordering::Relaxed);
+        assert_eq!(got.err(), Some(LaneError::Deadline));
+        assert!(took >= DEADLINE, "hung at {took:?}, before its deadline");
+        assert!(
+            took < DEADLINE * CAP_FACTOR + LATE,
+            "a runnable hang reported only after {took:?}"
+        );
+    }
+
+    /// A real hang asleep in its driver, with the kernel's own count: asleep, the thread accrues
+    /// no run-queue wait, so it is hung one window after its deadline, not at the cap.
+    #[test]
+    fn a_real_call_asleep_is_hung_one_window_after_its_deadline() {
+        let lane = Lane::spawn("lane-test".into(), 256 * 1024).unwrap();
+        assert!(
+            held(&lane.shared.counts).is_some(),
+            "the lane opened its schedstat"
+        );
+        let start = Instant::now();
+        let got = lane.run(&[], &mut [], DEADLINE, sleeping(Duration::from_secs(5)));
+        let took = start.elapsed();
+        assert_eq!(got.err(), Some(LaneError::Deadline));
+        assert!(took >= DEADLINE, "hung at {took:?}, before its deadline");
+        assert!(
+            took < DEADLINE + DEADLINE / SAMPLE_DIVISOR + LATE,
+            "a sleeping hang reported only after {took:?}"
+        );
+    }
+
+    /// The fallback when the lane could not open its schedstat (a kernel without
+    /// CONFIG_SCHED_INFO): no count at all, so the wall deadline holds, as before the rule.
+    #[test]
+    fn a_lane_without_its_schedstat_keeps_the_wall_deadline() {
+        let lane = Lane::spawn("lane-test".into(), 256 * 1024).unwrap();
+        *held(&lane.shared.counts) = None;
+        let start = Instant::now();
+        let got = lane.run(&[], &mut [], DEADLINE, sleeping(Duration::from_secs(5)));
+        let took = start.elapsed();
+        assert_eq!(got.err(), Some(LaneError::Deadline));
+        assert!(took >= DEADLINE, "hung at {took:?}, before its deadline");
+        assert!(took < DEADLINE + Duration::from_millis(400), "{took:?}");
+    }
 
     /// The caller's deadline is its timed wait on the lane's condvar, and that wait begins by
     /// taking the lane's mutex. Only the lane's own bookkeeping runs under that mutex, never a

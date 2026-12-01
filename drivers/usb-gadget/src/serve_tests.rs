@@ -1312,3 +1312,282 @@ fn a_data_stage_the_host_holds_costs_no_wait_and_is_logged_once_by_its_request()
         ]
     );
 }
+
+/// The mock host, with one thing more: the data stage under way ends as a tick, having looked at
+/// it, begins to read the events, and the host's next request comes with that end. That is the
+/// order the backend gives when its ep0 thread ends the stage between the tick's look and its read
+/// of the events (the function holds events back only while a stage runs).
+struct EndsBetween {
+    host: MockUsbFunction,
+    /// Armed: the next read of the events ends the stage first, taken (`true`) or abandoned.
+    armed: std::sync::Arc<std::sync::Mutex<Option<bool>>>,
+}
+
+impl HalFunction for EndsBetween {
+    type Error = ErrorKind;
+
+    fn endpoint_handles(&self) -> core::result::Result<[BufferHandle<'_>; 2], ErrorKind> {
+        self.host.endpoint_handles()
+    }
+
+    fn enable(&mut self, descriptors: &[u8]) -> core::result::Result<(), ErrorKind> {
+        self.host.enable(descriptors)
+    }
+
+    fn disable(&mut self) -> core::result::Result<(), ErrorKind> {
+        self.host.disable()
+    }
+
+    fn interface_name(
+        &mut self,
+        into: &mut [u8],
+    ) -> core::result::Result<Option<usize>, ErrorKind> {
+        self.host.interface_name(into)
+    }
+
+    fn serial_string_set(&mut self) -> core::result::Result<Option<bool>, ErrorKind> {
+        self.host.serial_string_set()
+    }
+
+    fn enable_note(&self) -> Option<&'static str> {
+        self.host.enable_note()
+    }
+
+    fn enable_pending(&self) -> bool {
+        self.host.enable_pending()
+    }
+
+    fn park(&mut self) -> bool {
+        self.host.park()
+    }
+
+    fn took_up(&self) -> Option<TookUp> {
+        self.host.took_up()
+    }
+
+    fn next_event(&mut self) -> core::result::Result<Option<UsbFunctionEvent>, ErrorKind> {
+        if let Some(taken) = self.armed.lock().unwrap().take() {
+            assert!(self.host.stage_under_way(), "armed with a stage under way");
+            if taken {
+                self.host.end_stage();
+            } else {
+                self.host.abandon_stage();
+            }
+            self.host.request(request(0xc1), 4, &[]);
+        }
+        self.host.next_event()
+    }
+
+    fn control_in(
+        &mut self,
+        data: &[u8],
+        timeout: Duration,
+    ) -> core::result::Result<usize, ErrorKind> {
+        self.host.control_in(data, timeout)
+    }
+
+    fn control_out(
+        &mut self,
+        data: &mut [u8],
+        timeout: Duration,
+    ) -> core::result::Result<usize, ErrorKind> {
+        self.host.control_out(data, timeout)
+    }
+
+    fn control_end(&mut self, data: &mut [u8]) -> core::result::Result<Option<usize>, ErrorKind> {
+        self.host.control_end(data)
+    }
+
+    fn control_stall(&mut self) -> core::result::Result<(), ErrorKind> {
+        self.host.control_stall()
+    }
+
+    fn set_halt(&mut self, endpoint: u8, halted: bool) -> core::result::Result<(), ErrorKind> {
+        self.host.set_halt(endpoint, halted)
+    }
+
+    fn read(
+        &mut self,
+        endpoint: u8,
+        data: &mut [u8],
+        timeout: Duration,
+    ) -> core::result::Result<usize, ErrorKind> {
+        self.host.read(endpoint, data, timeout)
+    }
+
+    fn write(
+        &mut self,
+        endpoint: u8,
+        data: &[u8],
+        timeout: Duration,
+    ) -> core::result::Result<usize, ErrorKind> {
+        self.host.write(endpoint, data, timeout)
+    }
+}
+
+/// A stage reported waiting whose end comes with the host's next request, after the tick looked at
+/// the stage and before it read that request, is still logged: abandoned, or ended late when the
+/// host took it. Before, the new request dropped the stage and nothing said how it ended.
+#[test]
+fn a_stage_that_ends_with_the_next_request_between_looks_is_logged() {
+    for taken in [false, true] {
+        let (mut rig, armed) = ends_between();
+        rig.host.hold_stages(true);
+        rig.want_event(1, 0);
+        rig.host.request(request(0xc0), 8, &[]);
+        rig.tick();
+        assert_eq!(rig.event(1).kind, EventKind::Setup);
+        assert_eq!(UsbFunction::control_in(&mut rig.driver, b"reply"), Ok(5));
+        let start = rig.now;
+        while rig.now < start + 20 * NS_PER_MS {
+            rig.tick();
+        }
+        let word = (0xc0 << 24) | (7 << 16) | 8;
+        assert_eq!(notes(&mut rig.driver), [(STAGE_WAITING, Some(word))]);
+
+        rig.consumer
+            .return_buffer(0)
+            .expect("the consumer holds this buffer");
+        rig.want_event(2, 0);
+        *armed.lock().unwrap() = Some(taken);
+        rig.tick();
+        assert!(armed.lock().unwrap().is_none(), "the stage ended between");
+        assert_eq!(rig.event(2).request.request_type, 0xc1, "the next request");
+        let ended = notes(&mut rig.driver);
+        if taken {
+            assert_eq!(ended.len(), 1, "taken: {ended:?}");
+            assert_eq!(ended[0].0, STAGE_ENDED_LATE);
+        } else {
+            assert_eq!(ended, [(STAGE_ABANDONED, Some(word))]);
+            assert_eq!(rig.counters().errors, 1);
+        }
+        assert!(!rig.host.stage_under_way());
+    }
+}
+
+/// A stage from the host reported waiting, whose caller has not taken its bytes when the host's
+/// next request comes, is logged as ended by that request, by its request word, whether or not
+/// the host had sent its bytes. Before, the new request dropped it and nothing said so.
+#[test]
+fn a_stage_from_the_host_that_the_next_request_ends_is_logged() {
+    for sent in [false, true] {
+        let (mut rig, armed) = ends_between();
+        rig.host.hold_stages(true);
+        rig.want_event(1, 0);
+        rig.host.request(request(0x40), 3, b"abc");
+        rig.tick();
+        assert_eq!(rig.event(1).request.length, 3);
+        let mut taken = [0u8; 16];
+        assert_eq!(
+            UsbFunction::control_out(&mut rig.driver, &mut taken),
+            Err(Status::AGAIN)
+        );
+        let start = rig.now;
+        while rig.now < start + 20 * NS_PER_MS {
+            rig.tick();
+        }
+        let word = (0x40 << 24) | (7 << 16) | 3;
+        assert_eq!(notes(&mut rig.driver), [(STAGE_WAITING, Some(word))]);
+
+        rig.consumer
+            .return_buffer(0)
+            .expect("the consumer holds this buffer");
+        rig.want_event(2, 0);
+        *armed.lock().unwrap() = Some(sent);
+        rig.tick();
+        assert!(armed.lock().unwrap().is_none(), "the stage ended between");
+        assert_eq!(rig.event(2).request.request_type, 0xc1, "the next request");
+        assert_eq!(
+            notes(&mut rig.driver),
+            [(STAGE_NOT_TAKEN, Some(word))],
+            "host sent its bytes: {sent}"
+        );
+        assert_eq!(rig.counters().errors, 0);
+    }
+}
+
+/// A configured rig on [`EndsBetween`], with a control timeout of 5 ms, and the switch that arms it.
+fn ends_between() -> (Rig, std::sync::Arc<std::sync::Mutex<Option<bool>>>) {
+    let host = MockUsbFunction::new();
+    let consumer = MockStream::with_bytes(BUFFERS, BYTES);
+    let armed = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let driver = bind_on(
+        Box::new(EndsBetween {
+            host: host.clone(),
+            armed: armed.clone(),
+        }),
+        Some(Box::new(consumer.clone())),
+        &[("control_timeout_ms", ConfigValue::Int(5))],
+    );
+    let mut rig = Rig {
+        driver,
+        host,
+        consumer,
+        now: 0,
+    };
+    rig.tick();
+    rig.want_event(9, 1);
+    rig.host.event(UsbFunctionEvent::Configured);
+    rig.tick();
+    assert_eq!(rig.event(9).kind, EventKind::Configured);
+    (rig, armed)
+}
+
+/// The tick a serving driver asks for once nothing is left to do, from a function that wakes the
+/// driver or not, and a consumer that rings the job bell or not. A ringing consumer on a waking
+/// function is not polled: its post wakes the driver (the host's watcher of the bell ticks it at
+/// once), and only the backstop is asked for. Every other pair keeps the 1 ms serve. In each, a job
+/// posted while the driver sleeps is served on the next tick, whichever brought it.
+#[cfg(unix)]
+#[test]
+fn a_consumer_that_rings_the_job_bell_is_served_on_its_ring_and_not_polled() {
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+    for (wakes, rings, idle) in [
+        (true, true, BACKSTOP_NS),
+        (true, false, SERVE_NS),
+        (false, true, SERVE_NS),
+        (false, false, SERVE_NS),
+    ] {
+        let (wait, _ringer) = UnixStream::pair().unwrap();
+        let host = if wakes {
+            MockUsbFunction::new().with_wait_file(OwnedFd::from(wait))
+        } else {
+            MockUsbFunction::new()
+        };
+        let consumer = MockStream::with_bytes(BUFFERS, BYTES);
+        consumer.set_jobs_ring(rings);
+        let driver = bind_on(
+            Box::new(host.clone()),
+            Some(Box::new(consumer.clone())),
+            &[],
+        );
+        let mut rig = Rig {
+            driver,
+            host,
+            consumer,
+            now: 0,
+        };
+        rig.tick();
+        rig.host.event(UsbFunctionEvent::Configured);
+        rig.tick();
+        rig.tick();
+        assert!(rig.driver.configured(), "wakes {wakes}, rings {rings}");
+        let at = rig.now;
+        let next = Driver::tick(&mut rig.driver, at).unwrap();
+        assert_eq!(next - at, idle, "idle: wakes {wakes}, rings {rings}");
+        // A post while the driver sleeps; the ring ticks it before `next`, or the serve poll at it.
+        rig.send(1, IN, 0, b"rung");
+        // A function that doesn't wake the driver is ticked only when due: an early tick does
+        // nothing (see the lib tests), so its post is served at the 1 ms serve.
+        let woken = if wakes { at + 1 } else { next };
+        let after = Driver::tick(&mut rig.driver, woken).unwrap();
+        assert_eq!(
+            rig.done(1),
+            b"",
+            "served on the wake: wakes {wakes}, rings {rings}"
+        );
+        assert_eq!(rig.host.host_received(), [(IN, b"rung".to_vec())]);
+        assert!(after <= woken + idle, "wakes {wakes}, rings {rings}");
+    }
+}

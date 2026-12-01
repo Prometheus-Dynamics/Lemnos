@@ -24,7 +24,7 @@ use lemnos_core::{CallerId, Encode, Health, Lifecycle, Result, Status, StreamHan
 use lemnos_fake_devices::FakeCounter;
 use lemnos_host::board::parse;
 use lemnos_host::stream::{Buffers, MemfdAllocator, StreamAllocator};
-use lemnos_host::{Host, Options as HostOptions, entry};
+use lemnos_host::{Host, entry};
 use lemnos_linux_sys::dma_buf::sealed_memfd;
 use lemnos_sim::SimBoard;
 use lemnos_wire::Planes;
@@ -105,7 +105,7 @@ fn host_with(memory: &str) -> Host {
         &[entry::<FakeCounter>()],
         Box::new(sim),
         Arc::new(clock),
-        HostOptions::default(),
+        lemnos_test_options::options(),
         Arc::new(Handles),
     )
     .unwrap()
@@ -497,6 +497,7 @@ impl Client {
             outputs: [NO_BUFFER, NO_BUFFER, output0, NO_BUFFER],
             input_lent: false,
             lent_buffer: 0,
+            lent_source: 0,
         };
         let mut buf = [0; 128];
         let mut w = Writer::new(&mut buf);

@@ -26,7 +26,27 @@ fn steady_state_allocates_nothing() {
                 "state.verifying",
                 ConfigValue::Str("chase #ffc000 period=1200"),
             ),
-            ("state.writing", ConfigValue::Str("bar #00c040 off=#001000")),
+            (
+                "state.writing",
+                ConfigValue::Str("bar #00c040 off=#001000 breathe=2000 fast=600"),
+            ),
+            (
+                "state.waiting",
+                ConfigValue::Str("breathe #ffb060 period=3000"),
+            ),
+            (
+                "state.connected",
+                ConfigValue::Str("fade #ffb060 period=800"),
+            ),
+            (
+                "state.erasing",
+                ConfigValue::Str("comet #ffa000 period=1200"),
+            ),
+            ("state.done", ConfigValue::Str("bloom #00ff40 period=600")),
+            (
+                "state.verify_mismatch",
+                ConfigValue::Str("halves #ff0000 #a040ff period=2000"),
+            ),
         ],
     );
     // Warm up: the first draw and every state's first change.
@@ -36,6 +56,12 @@ fn steady_state_allocates_nothing() {
             ("receiving", NO_PROGRESS),
             ("verifying", NO_PROGRESS),
             ("writing", 420),
+            ("writing", 900),
+            ("waiting", NO_PROGRESS),
+            ("connected", NO_PROGRESS),
+            ("erasing", NO_PROGRESS),
+            ("done", NO_PROGRESS),
+            ("verify_mismatch", NO_PROGRESS),
         ] {
             indicator.set(state, progress).unwrap();
             let mut now = 0;

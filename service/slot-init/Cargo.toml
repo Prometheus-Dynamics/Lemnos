@@ -27,9 +27,14 @@ lemnos-driver-hw-watchdog-sys = { path = "../../drivers/hw-watchdog-sys" }
 lemnos-identity = { path = "../../engine/identity" }
 
 [dev-dependencies]
+lemnos-scratch = { path = "../../testing/crates/scratch" }
 lemnos-slot-store = { path = "../../drivers/slot-store", features = ["linux", "fake"] }
 # The test reads the kernel requirements file; a dev-dependency, so the initramfs binary has no toml.
 toml.workspace = true
 # The end-to-end tests drive the daemon's own install path (`BootRecord` on the raw boot partition)
 # against slot-init's boot check; test code only, never in the initramfs program.
 lemnos-driver-system-slots = { path = "../../drivers/system-slots" }
+
+[build-dependencies]
+# The commit the binary's version line carries (`--version`, the first journal line).
+lemnos-source-rev = { path = "../../engine/source-rev" }

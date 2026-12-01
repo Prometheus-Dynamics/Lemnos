@@ -116,7 +116,19 @@ pub struct HostSpec {
     /// milliseconds: 1 to [`MAX_READ_FLOOR_MS`]. A subscriber that asks for less is granted this.
     #[serde(default)]
     pub read_floor_ms: Option<u64>,
+    /// How many restarts of one running driver in `restart_window_s` are taken as a loop: one
+    /// more degrades the device and says so once in the journal. 1 to [`MAX_RESTART_WARN`].
+    #[serde(default)]
+    pub restart_warn: Option<u32>,
+    /// The window restarts are counted in, in seconds: 1 to [`MAX_RESTART_WINDOW_S`].
+    #[serde(default)]
+    pub restart_window_s: Option<u64>,
 }
+
+/// The most `restart_warn` a board file may set.
+pub const MAX_RESTART_WARN: u32 = 1000;
+/// The longest `restart_window_s` a board file may set: an hour.
+pub const MAX_RESTART_WINDOW_S: u64 = 3600;
 
 /// The longest `read_floor_ms` a board file may set.
 pub const MAX_READ_FLOOR_MS: u64 = 60_000;
@@ -134,6 +146,10 @@ impl HostSpec {
             retry_first: self.retry_first_ms.map_or(options.retry_first, ms),
             retry_cap: self.retry_cap_ms.map_or(options.retry_cap, ms),
             read_floor: self.read_floor_ms.map_or(options.read_floor, ms),
+            restart_warn: self.restart_warn.unwrap_or(options.restart_warn),
+            restart_window: self
+                .restart_window_s
+                .map_or(options.restart_window, Duration::from_secs),
             ..options
         }
     }
@@ -169,6 +185,22 @@ impl HostSpec {
                     "{floor} is not from 1 to {MAX_READ_FLOOR_MS}: under 1 ms a subscriber could \
                      make the service read in a loop"
                 ),
+            );
+        }
+        if let Some(warn) = self.restart_warn
+            && !(1..=MAX_RESTART_WARN).contains(&warn)
+        {
+            return out(
+                "restart_warn",
+                &format!("{warn} is not from 1 to {MAX_RESTART_WARN}"),
+            );
+        }
+        if let Some(window) = self.restart_window_s
+            && !(1..=MAX_RESTART_WINDOW_S).contains(&window)
+        {
+            return out(
+                "restart_window_s",
+                &format!("{window} is not from 1 to {MAX_RESTART_WINDOW_S}"),
             );
         }
         let cap = self.retry_cap_ms.unwrap_or(MAX_RETRY_CAP_MS);
@@ -375,6 +407,13 @@ const fn default_job_bytes() -> u32 {
 }
 
 impl StreamSpec {
+    /// Whether the counts and sizes make a stream the host can lay out, as a board file is checked
+    /// when it is read: for a caller that changes a parsed spec (a simulator building its board).
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        self.checked_layout().is_some() && self.working < self.buffers
+    }
+
     fn checked_layout(&self) -> Option<Layout> {
         Layout::new(
             self.buffers,
@@ -1392,8 +1431,8 @@ fn mark_loops(devices: &mut [DeviceSpec]) -> Vec<BoardError> {
 }
 
 /// The order the devices bind in: each after the devices its `uses` name and the device its `link`
-/// names, with the loops of [`mark_loops`] broken at the devices it refused. Every device is in the
-/// order once.
+/// names, with the loops of [`mark_loops`] broken at the devices it refused. Keep-alive devices come
+/// first among the devices nothing else needs. Every device is in the order once.
 #[must_use]
 pub(crate) fn bind_order(devices: &[DeviceSpec]) -> Vec<usize> {
     fn visit(at: usize, devices: &[DeviceSpec], marks: &mut [u8], order: &mut Vec<usize>) {
@@ -1411,7 +1450,11 @@ pub(crate) fn bind_order(devices: &[DeviceSpec]) -> Vec<usize> {
     }
     let mut marks = vec![0; devices.len()];
     let mut order = Vec::with_capacity(devices.len());
-    for at in 0..devices.len() {
+    // Keep-alive devices start first: a watchdog's feeding during the start begins as soon as its own
+    // bind is done. Their `uses` still bind first, as always.
+    let keepalive = (0..devices.len()).filter(|&at| devices[at].keepalive);
+    let rest = (0..devices.len()).filter(|&at| !devices[at].keepalive);
+    for at in keepalive.chain(rest) {
         visit(at, devices, &mut marks, &mut order);
     }
     order
@@ -1973,6 +2016,58 @@ mod tests {
             let error = host(&format!("read_floor_ms = {bad}\n")).unwrap_err();
             assert!(
                 matches!(error, BoardError::Host("read_floor_ms", _)),
+                "{bad}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_restart_warning_keys_are_in_range_and_left_out_keep_five_in_sixty_seconds() {
+        let options = host("").unwrap().host.apply(Options::default());
+        assert_eq!(options.restart_warn, 5);
+        assert_eq!(options.restart_window, Duration::from_secs(60));
+        let set = host(
+            "restart_warn = 2
+restart_window_s = 10
+",
+        )
+        .unwrap();
+        let options = set.host.apply(Options::default());
+        assert_eq!(options.restart_warn, 2);
+        assert_eq!(options.restart_window, Duration::from_secs(10));
+        assert!(
+            host(&format!(
+                "restart_warn = {MAX_RESTART_WARN}
+"
+            ))
+            .is_ok()
+        );
+        assert!(
+            host(&format!(
+                "restart_window_s = {MAX_RESTART_WINDOW_S}
+"
+            ))
+            .is_ok()
+        );
+        for bad in [0, MAX_RESTART_WARN + 1] {
+            let error = host(&format!(
+                "restart_warn = {bad}
+"
+            ))
+            .unwrap_err();
+            assert!(
+                matches!(error, BoardError::Host("restart_warn", _)),
+                "{bad}: {error}"
+            );
+        }
+        for bad in [0, MAX_RESTART_WINDOW_S + 1] {
+            let error = host(&format!(
+                "restart_window_s = {bad}
+"
+            ))
+            .unwrap_err();
+            assert!(
+                matches!(error, BoardError::Host("restart_window_s", _)),
                 "{bad}: {error}"
             );
         }

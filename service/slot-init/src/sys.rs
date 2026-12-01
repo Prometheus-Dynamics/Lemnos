@@ -5,7 +5,10 @@ use std::fs;
 use std::io::{self, Write};
 use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+/// How long a node devtmpfs makes is waited for, by the clock (not by a count of looks).
+const NODE_WAIT: Duration = Duration::from_secs(1);
 
 use lemnos_linux_sys::rootfs::{self, Loop, MountFlags};
 use lemnos_slot_store::manifest::{BLOCK, Verity};
@@ -131,10 +134,8 @@ impl System {
     /// firmware driver is built in or loaded; it is waited for as the UBI block node's wait does.
     fn vcio(&self) -> std::path::PathBuf {
         let node = self.dev.join("vcio");
-        for _ in 0..50 {
-            if node.exists() {
-                break;
-            }
+        let until = Instant::now() + NODE_WAIT;
+        while !node.exists() && Instant::now() < until {
             std::thread::sleep(Duration::from_millis(20));
         }
         node
@@ -211,13 +212,16 @@ impl Ops for System {
             .block(name)
             .map_err(|e| e.to_string())?;
         // udev isn't running: devtmpfs makes the node, a moment after the ioctl.
-        for _ in 0..50 {
+        let until = Instant::now() + NODE_WAIT;
+        loop {
             if node.exists() {
                 return Ok(node);
             }
+            if Instant::now() >= until {
+                return Err(format!("{} didn't appear", node.display()));
+            }
             std::thread::sleep(Duration::from_millis(20));
         }
-        Err(format!("{} didn't appear", node.display()))
     }
 
     fn ubi_replace(&self, ubi: &Ubi, name: &str, bytes: &[u8]) -> Result<(), String> {
@@ -354,15 +358,15 @@ mod tests {
 
     /// A directory with `watchdog` as a plain file. The stand-in differs from a watchdog device in
     /// that it refuses the watchdog's requests (ENOTTY) and takes writes as ordinary file bytes.
-    fn stand_in() -> (PathBuf, PathBuf) {
-        let dir = std::env::temp_dir().join(format!(
+    fn stand_in() -> (lemnos_scratch::Scratch, PathBuf) {
+        let dir = lemnos_scratch::Scratch::adopt(std::env::temp_dir().join(format!(
             "slot-init-dog-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_nanos())
                 .unwrap_or(0)
-        ));
+        )));
         fs::create_dir_all(&dir).unwrap();
         let node = dir.join("watchdog");
         fs::write(&node, b"").unwrap();
@@ -397,14 +401,13 @@ mod tests {
             Some(dog::REASON_UNREADABLE)
         );
         assert_eq!(armed.feed_every, FEED_EVERY);
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn a_feed_writes_one_byte_that_is_not_the_magic_close_and_a_stopped_feed_writes_nothing() {
         let (dir, node) = stand_in();
         let system = System {
-            dev: dir.clone(),
+            dev: dir.to_path_buf(),
             loops: RefCell::new(Vec::new()),
             dog: RefCell::new(None),
             feeding: Cell::new(true),
@@ -419,14 +422,13 @@ mod tests {
             vec![FEED_BYTE],
             "a stopped feed writes nothing"
         );
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn a_long_wait_feeds_while_it_runs_and_a_stopped_one_does_not() {
         let (dir, node) = stand_in();
         let system = System {
-            dev: dir.clone(),
+            dev: dir.to_path_buf(),
             loops: RefCell::new(Vec::new()),
             dog: RefCell::new(Some(stand_in_armed(&node))),
             feeding: Cell::new(true),
@@ -440,6 +442,5 @@ mod tests {
             fs::read(&node).unwrap().is_empty(),
             "a stopped system does not feed"
         );
-        fs::remove_dir_all(&dir).unwrap();
     }
 }

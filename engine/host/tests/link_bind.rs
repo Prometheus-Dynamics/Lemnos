@@ -3,6 +3,7 @@
 //! drivers here are stand-ins for a camera sensor and its receiver, with the contracts they serve.
 
 mod common;
+mod test_options;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -224,6 +225,9 @@ impl CameraSensor for LinkedConsumer {
         Err(Status::NOT_SUPPORTED)
     }
     fn set_frame_length(&mut self, _lines: u32) -> Result<Landing> {
+        Err(Status::NOT_SUPPORTED)
+    }
+    fn post_values_for(&mut self, _frame: u64, _values: FrameValues) -> Result<Landing> {
         Err(Status::NOT_SUPPORTED)
     }
     fn info(&mut self) -> Result<SensorInfo> {

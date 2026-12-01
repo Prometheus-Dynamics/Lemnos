@@ -23,9 +23,10 @@ use crate::{LEMNOSD_NAME, Shared, log};
 const WAIT: Duration = Duration::from_millis(200);
 /// The largest reply lemnos-ctl reads. Items reply with a few bytes.
 const REPLY_MAX: usize = 64 * 1024;
-/// How long a `BUSY` description is asked again: `BUSY_TRIES` times, `BUSY_WAIT` apart.
+/// How long a `BUSY` description is asked again, `BUSY_WAIT` apart: by the clock, so a daemon
+/// slowed by a loaded machine gets the same time as an idle one.
 const BUSY_WAIT: Duration = Duration::from_millis(2);
-const BUSY_TRIES: u32 = 500;
+const BUSY_BOUND: Duration = Duration::from_secs(1);
 /// How often the identity device's facts are read again. Its slot files are read on each read,
 /// so a change of the running slot reaches Orion within this time.
 const FACTS_EVERY: Duration = Duration::from_secs(2);
@@ -235,6 +236,7 @@ fn discover(
     let mut identity = None;
     for entry in client.list()? {
         let mut items = Vec::new();
+        let mut unpublished = Vec::new();
         let mut controls = Vec::new();
         match describe(client, entry.index) {
             // Not live: lemnosd describes a device that does not run from its manifest alone, with
@@ -250,12 +252,16 @@ fn discover(
                     .iter()
                     .filter(|item| item.kind == ItemKind::Value)
                 {
-                    let Some((tag, method, plain)) = plan(&description, item) else {
-                        log(&format!(
-                            "{}: {} has no plain value; not published",
-                            entry.name, item.name
-                        ));
-                        continue;
+                    let (tag, method, plain) = match plan(&description, item) {
+                        Ok(planned) => planned,
+                        Err(reason) => {
+                            log(&format!(
+                                "{}: {} not published: {reason}",
+                                entry.name, item.name
+                            ));
+                            unpublished.push((item.name.clone(), reason));
+                            continue;
+                        }
                     };
                     match subscribe(client, &entry, tag, method, period) {
                         Ok(subscription) => {
@@ -277,10 +283,11 @@ fn discover(
                             });
                         }
                         Err(error) if transient(&error) => return Err(error),
-                        Err(error) => log(&format!(
-                            "{}: {} not subscribed: {error}",
-                            entry.name, item.name
-                        )),
+                        Err(error) => {
+                            let reason = format!("not subscribed: {error}");
+                            log(&format!("{}: {} {reason}", entry.name, item.name));
+                            unpublished.push((item.name.clone(), reason));
+                        }
                     }
                 }
             }
@@ -298,6 +305,7 @@ fn discover(
             tags: entry.tags,
             status,
             items,
+            unpublished,
             controls,
         });
     }
@@ -339,13 +347,12 @@ pub fn describe(client: &Client, device: u32) -> Result<DeviceDescription, Error
 pub fn describe_when_free(
     mut ask: impl FnMut() -> Result<DeviceDescription, Error>,
 ) -> Result<DeviceDescription, Error> {
-    let mut tries = 0;
+    let until = std::time::Instant::now() + BUSY_BOUND;
     loop {
         match ask() {
             Err(Error::Refused { status, .. })
-                if status == lemnos_core::Status::BUSY && tries < BUSY_TRIES =>
+                if status == lemnos_core::Status::BUSY && std::time::Instant::now() < until =>
             {
-                tries += 1;
                 std::thread::sleep(BUSY_WAIT);
             }
             answer => return answer,
@@ -366,18 +373,30 @@ fn facts_method(description: &DeviceDescription) -> Option<u16> {
 
 /// The contract tag and method that read a value item, and what it publishes as, when the
 /// item can be published: a reader takes no arguments, has no out-buffer, starts no job, and
-/// replies with a number or a flag.
+/// replies with a number, a flag or an optional number. Otherwise the reason it cannot be, which
+/// the resource labels with the item.
 fn plan<'a>(
     description: &'a DeviceDescription,
     item: &OwnedItem,
-) -> Option<(&'a str, &'a OwnedMethod, Plain)> {
-    let contract = description.contracts.get(usize::from(item.contract))?;
-    let method = contract.methods.iter().find(|m| m.id == item.method)?;
+) -> Result<(&'a str, &'a OwnedMethod, Plain), String> {
+    let Some(contract) = description.contracts.get(usize::from(item.contract)) else {
+        return Err(format!("no contract {} in its description", item.contract));
+    };
+    let Some(method) = contract.methods.iter().find(|m| m.id == item.method) else {
+        return Err(format!(
+            "no method answers {}/{}",
+            contract.tag, item.method
+        ));
+    };
     if !method.params.is_empty() || method.has_out_buffer || method.job {
-        return None;
+        return Err("takes arguments, has an out-buffer or is a job: not a reader".to_owned());
     }
-    let plain = plain_of(&method.returns, item.field.as_deref())?;
-    Some((contract.tag.as_str(), method, plain))
+    let Some(plain) = plain_of(&method.returns, item.field.as_deref()) else {
+        return Err(
+            "replies with no plain value (a number, a flag or an optional number)".to_owned(),
+        );
+    };
+    Ok((contract.tag.as_str(), method, plain))
 }
 
 /// The items a caller drives: controls and actions, each with what it takes. An item whose
@@ -453,6 +472,7 @@ mod tests {
                     pushes: String::new(),
                 },
                 items: Vec::new(),
+                unpublished: Vec::new(),
                 controls: Vec::new(),
             }],
             None,
@@ -551,7 +571,9 @@ mod tests {
         let description = description();
         let planned = |name: &str| {
             let item = description.items.iter().find(|i| i.name == name).unwrap();
-            plan(&description, item).map(|(tag, method, _)| (tag.to_owned(), method.id))
+            plan(&description, item)
+                .ok()
+                .map(|(tag, method, _)| (tag.to_owned(), method.id))
         };
         assert_eq!(planned("count"), Some(("example.thing/1".to_owned(), 1)));
         assert_eq!(planned("x"), Some(("example.thing/1".to_owned(), 5)));
@@ -567,6 +589,51 @@ mod tests {
             None,
             "a record with no field has no plain value"
         );
+    }
+
+    /// A value item whose method no contract method answers is not planned, and the reason says
+    /// so. Fails before the change: the reason was the same "no plain value" for every refusal.
+    #[test]
+    fn a_value_item_no_method_answers_is_not_planned_and_says_why() {
+        let mut description = description();
+        description
+            .items
+            .push(item(ItemKind::Value, "gone", 9, None));
+        let item = description.items.iter().find(|i| i.name == "gone").unwrap();
+        assert_eq!(
+            plan(&description, item).map(|(tag, method, _)| (tag.to_owned(), method.id)),
+            Err("no method answers example.thing/1/9".to_owned())
+        );
+    }
+
+    /// An optional number is planned as one, with its float kind. An optional flag is not.
+    #[test]
+    fn an_optional_number_is_planned_and_an_optional_flag_is_not() {
+        let mut description = description();
+        description.contracts[0].methods.push(method(
+            6,
+            0,
+            OwnedShape::Option(Box::new(OwnedShape::F32)),
+            false,
+        ));
+        description.contracts[0].methods.push(method(
+            7,
+            0,
+            OwnedShape::Option(Box::new(OwnedShape::Bool)),
+            false,
+        ));
+        description
+            .items
+            .push(item(ItemKind::Value, "maybe", 6, None));
+        description
+            .items
+            .push(item(ItemKind::Value, "flag", 7, None));
+        let plain = |name: &str| {
+            let item = description.items.iter().find(|i| i.name == name).unwrap();
+            plan(&description, item).map(|(_, _, plain)| plain)
+        };
+        assert_eq!(plain("maybe"), Ok(Plain::Optional { float: true }));
+        assert!(plain("flag").is_err());
     }
 
     #[test]
@@ -628,15 +695,17 @@ mod tests {
         );
 
         let asked = Cell::new(0);
+        let started = std::time::Instant::now();
         let answer = describe_when_free(|| {
             asked.set(asked.get() + 1);
             Err(busy())
         });
+        let took = started.elapsed();
         assert!(answer.is_err());
-        assert_eq!(
-            asked.get(),
-            BUSY_TRIES + 1,
-            "a BUSY that lasts is given up at the bound"
+        assert!(asked.get() > 1, "a BUSY is asked again");
+        assert!(
+            took >= BUSY_BOUND && took < BUSY_BOUND * 10,
+            "a BUSY that lasts is given up at the bound: {took:?}"
         );
     }
 }

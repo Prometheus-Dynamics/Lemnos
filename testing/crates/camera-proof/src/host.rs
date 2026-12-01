@@ -25,6 +25,11 @@ impl HostBus {
         Self { host, clock }
     }
 
+    /// The simulated clock's present.
+    pub fn now_ns(&self) -> u64 {
+        self.clock.now_ns()
+    }
+
     /// The host, for a caller that needs what the bus does not offer.
     pub fn host(&self) -> &Host {
         &self.host

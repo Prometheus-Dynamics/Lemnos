@@ -68,6 +68,18 @@ pub const BOARD_ID: u64 = 128;
 /// `added` kinds of the core, which moves no hash. A host without it refuses those kinds by name
 /// (`UnknownKind`), and a client sends them only to a host that set it.
 pub const CALL_OUTCOME: u64 = 256;
+/// The feature bits that are not parts: no part may take one.
+pub(crate) const NOT_PART_BITS: u64 = ENDPOINTS_END | BOARD_ID | CALL_OUTCOME;
+
+/// A part's feature bit: the one its declaration gives, or else `1 << (number - 1)`, the rule of
+/// the parts declared before any bit had a value of its own.
+pub(crate) const fn part_bit(part: u8, given: &[u64]) -> u64 {
+    if given.len() == 1 {
+        given[0]
+    } else {
+        1 << (part - 1)
+    }
+}
 
 /// What the service knows of a call made with a token (see [`OutcomeIs`]).
 pub mod outcome {
@@ -329,7 +341,7 @@ pub(crate) const fn kinds_are_unique(kinds: &[u16]) -> bool {
 /// out of the hash of its frame.
 macro_rules! frames {
     ($(
-        $section:literal = $part:literal $(bit $bit:ident)? $(folds $fold:path)? {
+        $section:literal = $part:literal $(bit $bit:ident $(= $value:tt)?)? $(folds $fold:path)? {
             $(
                 $(#[$doc:meta])*
                 $($added:ident)? $kind:literal $name:ident {
@@ -342,7 +354,7 @@ macro_rules! frames {
         /// part that has one, declared with `bit` in [`frames!`]. A client uses what a bit stands for
         /// only when the host set it; a host that doesn't know a bit leaves it clear.
         pub mod feature {
-            $( $( pub const $bit: u64 = 1 << ($part - 1); )? )*
+            $( $( pub const $bit: u64 = crate::protocol::part_bit($part, &[$($value)?]); )? )*
             /// Every bit this build knows.
             pub const EVERY: u64 = 0 $( $( | $bit )? )*;
         }
@@ -377,18 +389,24 @@ macro_rules! frames {
             Frame::fold_part(hash, number)
         }
 
-        // Each part is numbered from 1 in declaration order, and each one has its bit, which is
-        // `1 << (number - 1)`. Breaking either fails the build.
+        // Each part is numbered from 1 in declaration order, and each one has its bit: one bit,
+        // no other part's, and none of the feature bits that are not parts. A part declared with no
+        // value for its bit has `1 << (number - 1)`. Breaking any of it fails the build.
         const _: () = {
             let numbers = [$($part),*];
+            let mut seen = 0u64;
             let mut i = 0;
             while i < numbers.len() {
                 assert!(numbers[i] as usize == i, "sections must be numbered 0, 1, 2 ... in order");
                 if i > 0 {
+                    let bit = section_bit(i as u8);
+                    assert!(bit.count_ones() == 1, "a part's feature bit must be one bit");
+                    assert!(bit & seen == 0, "two parts share a feature bit");
                     assert!(
-                        section_bit(i as u8) == 1u64 << (i - 1),
-                        "a part's feature bit must be 1 << (its number - 1)"
+                        bit & crate::protocol::NOT_PART_BITS == 0,
+                        "a part's feature bit must not be one of the feature bits that are not parts"
                     );
+                    seen |= bit;
                 }
                 i += 1;
             }
@@ -727,7 +745,28 @@ frames! {
         /// StreamOpen is, or Refusal.
         42 StreamOpenHeld { id: u32, device: u32, name: &'a str, hold: u32, handles: bool }
     }
+    // The frame-starts part: a frame announced at its start, before it is published, as records on
+    // field 1 of the frame ring (crate::ring::starts). It has no frame: the part states the record's
+    // layout by its hash, and its bit says the host writes those records. Its bit is 1 << 9, since
+    // 1 << 6 to 1 << 8 are feature bits that are not parts (ENDPOINTS_END, BOARD_ID, CALL_OUTCOME).
+    "frame-starts" = 7 bit FRAME_STARTS = (1 << 9) folds crate::ring::fold_frame_starts {
+    }
+    // The job-bell part: a consumer's job post wakes the producer. The consumer asks for the job
+    // doorbell when it opens the stream, and rings it after a post when the host's page says the
+    // producer sleeps (`crate::ring` "The job bell"). Its bit is 1 << 10.
+    "job-bell" = 8 bit JOB_BELL = (1 << 10) {
+        /// StreamOpenHeld, and the job doorbell too. `hold` is as StreamOpenHeld's, with 0 for no
+        /// declaration (as StreamOpen). Answered with StreamRings or StreamRingHandles whose last
+        /// [`JOB_BELL_DESCRIPTORS`] descriptors are the job doorbell: its eventfd, then its page,
+        /// read-only. `descriptors` counts them. Sent only to a host whose Welcome set
+        /// [`feature::JOB_BELL`]; nobody else is ever sent those descriptors.
+        46 StreamOpenBell { id: u32, device: u32, name: &'a str, hold: u32, handles: bool }
+    }
 }
+
+/// The descriptors the job doorbell adds at the end of a StreamOpenBell's answer: the eventfd the
+/// consumer rings, and the page that says whether the producer sleeps, read-only.
+pub const JOB_BELL_DESCRIPTORS: u8 = 2;
 
 /// How many descriptors StreamRingHandles carries for a stream of `buffers` buffers of `planes`
 /// planes each, or `None` when that many can't each be a descriptor.

@@ -130,6 +130,9 @@ pub trait Hardware: Send {
 pub struct Settings {
     device: String,
     heap: String,
+    /// The board file's `[board] id` the driver was bound on: a simulated board's hook finds its
+    /// board's blocks by it. Empty where nothing says.
+    board: String,
 }
 
 impl Settings {
@@ -142,7 +145,21 @@ impl Settings {
         Ok(Self {
             device: device.to_owned(),
             heap: heap.to_owned(),
+            board: String::new(),
         })
+    }
+
+    /// The same settings, bound on the board `board` (its `[board] id`).
+    #[must_use]
+    pub fn on_board(mut self, board: &str) -> Self {
+        self.board = board.to_owned();
+        self
+    }
+
+    /// The board the driver was bound on, as its board file's `[board] id` names it.
+    #[must_use]
+    pub fn board(&self) -> &str {
+        &self.board
     }
 }
 
@@ -442,6 +459,7 @@ impl Hardware for LinuxHardware {
             errors: info.errors,
             lent: 0,
             last_lent_inode: 0,
+            lent_by_source: [0; lemnos_contract_camera_isp::MAX_LENT_SOURCES],
         })
     }
 
@@ -471,7 +489,9 @@ mod present_tests {
         // A file at the node's path that is not the module's: it opens and refuses the module's
         // ioctl (ENOTTY), so the block is there and does not answer. Not "absent": the node is
         // found by its path, as on the board where /dev/lemnos-rp1-csi2-<device> exists.
-        let dir = std::env::temp_dir().join(format!("pisp-fe-present-{}", std::process::id()));
+        let dir = lemnos_scratch::Scratch::adopt(
+            std::env::temp_dir().join(format!("pisp-fe-present-{}", std::process::id())),
+        );
         std::fs::create_dir_all(&dir).unwrap();
         let settings = Settings::new("1f00110000.csi", "linux,cma").unwrap();
         let node = settings.node_path(dir.to_str().unwrap());
@@ -479,7 +499,6 @@ mod present_tests {
         let dev: &'static str = Box::leak(dir.to_str().unwrap().to_owned().into_boxed_str());
         let mut hw = LinuxHardware::under(settings, dev);
         let found = hw.present();
-        std::fs::remove_dir_all(&dir).unwrap();
         assert!(
             matches!(found, Err(status) if status != Status::NO_DEVICE),
             "the node at its path is there, so it is not absent: {found:?}"

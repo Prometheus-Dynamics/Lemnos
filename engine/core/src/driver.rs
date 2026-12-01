@@ -122,6 +122,12 @@ impl CallerId {
     /// A caller in the same process: another driver, or the host itself. It never goes away.
     pub const LOCAL: Self = Self(0);
 
+    /// The holder of a lend the process before this one made, taken up across a restart (the
+    /// daemon kept the lend's END): it has no connection here, and its hold ends when every copy
+    /// of END has closed or the lend ends for good. In a range the daemon never numbers its
+    /// connections from, apart from the devices'.
+    pub const BEFORE: Self = Self(1 << 61);
+
     /// The caller a device is when it calls another device it uses (see [`crate::LocalCaller::by`]):
     /// its slot's index, in a range the daemon never numbers its connections from.
     pub const fn device(index: u32) -> Self {
@@ -364,6 +370,13 @@ pub trait Lifecycle: Sized {
         Ok(())
     }
     fn describe(&self, _out: &mut Description) {}
+    /// How the device is, as the driver last found it. A producer's streams stall on `Failed` or
+    /// `Gone` and resume on anything else, but the host reads this for that only after a
+    /// [`tick`](Self::tick): after the driver starts, at the time a tick returned, and after each
+    /// method call, all only with [`TICKS`](Self::TICKS) set. A producer that finds its hardware
+    /// failed between calls must therefore tick while it streams, at the interval it should be
+    /// noticed within (the board's sensor drivers watch every 100 ms); one whose tick returns
+    /// `None` while it streams, or that does not tick, never stalls its streams by its health.
     fn health(&self) -> Health {
         Health::Ok
     }

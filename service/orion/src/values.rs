@@ -1,7 +1,7 @@
 //! Reads one value item from a method's reply, from its shape alone. Nothing here knows
-//! what the value means: a value is a number (scaled by its item's exponent) or a flag.
-//! Layout follows `lemnos-ctl`: little-endian, one byte for a bool or an option tag,
-//! a `u32` length before a string or a byte run.
+//! what the value means: a value is a number (scaled by its item's exponent), a flag, or an
+//! optional number that may be absent. Layout follows `lemnos-ctl`: little-endian, one byte for
+//! a bool or an option tag, a `u32` length before a string or a byte run.
 
 use core::fmt;
 
@@ -12,13 +12,23 @@ use lemnos_wire::OwnedShape;
 pub enum Reading {
     Number(f64),
     Flag(bool),
+    /// An optional number the device does not give now (`None` in its reply).
+    Absent,
 }
 
 /// What an item publishes as, found once from its method's shape.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Plain {
-    Number,
+    /// A number. `float` is whether it is a float (its placeholder is NaN) or an integer (0).
+    Number {
+        float: bool,
+    },
     Flag,
+    /// An optional number: a number field and a `<item>.present` flag beside it. `float` is
+    /// whether the number is a float, which decides the placeholder an absent value publishes.
+    Optional {
+        float: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -29,6 +39,8 @@ pub enum ReadError {
     NoField,
     /// A bool byte that is neither 0 nor 1.
     NotBool(u8),
+    /// An option tag that is neither 0 (none) nor 1 (some).
+    NotOption(u8),
     /// The shape has no plain value (see [`plain_of`]).
     Unsupported,
 }
@@ -39,6 +51,7 @@ impl fmt::Display for ReadError {
             Self::Short => f.write_str("the reply is shorter than its shape"),
             Self::NoField => f.write_str("the reply has no such field"),
             Self::NotBool(byte) => write!(f, "{byte} isn't a bool"),
+            Self::NotOption(byte) => write!(f, "{byte} isn't an option tag"),
             Self::Unsupported => f.write_str("the shape has no plain value"),
         }
     }
@@ -50,6 +63,15 @@ pub fn plain_of(shape: &OwnedShape, field: Option<&str>) -> Option<Plain> {
     let shape = select(shape, field)?;
     match shape {
         OwnedShape::Bool => Some(Plain::Flag),
+        OwnedShape::Option(inner) => number_float(inner).map(|float| Plain::Optional { float }),
+        other => number_float(other).map(|float| Plain::Number { float }),
+    }
+}
+
+/// Whether `shape` is a number, and if so whether it is a float. `None` for anything else.
+fn number_float(shape: &OwnedShape) -> Option<bool> {
+    match shape {
+        OwnedShape::F32 | OwnedShape::F64 => Some(true),
         OwnedShape::U8
         | OwnedShape::U16
         | OwnedShape::U32
@@ -57,9 +79,7 @@ pub fn plain_of(shape: &OwnedShape, field: Option<&str>) -> Option<Plain> {
         | OwnedShape::I8
         | OwnedShape::I16
         | OwnedShape::I32
-        | OwnedShape::I64
-        | OwnedShape::F32
-        | OwnedShape::F64 => Some(Plain::Number),
+        | OwnedShape::I64 => Some(false),
         _ => None,
     }
 }
@@ -106,7 +126,21 @@ pub fn read(
         }
     };
     let scale = 10f64.powi(i32::from(exponent));
+    read_value(shape, scale, &mut cursor)
+}
+
+/// Reads one value of `shape` from the cursor, scaled by `scale`.
+fn read_value(
+    shape: &OwnedShape,
+    scale: f64,
+    cursor: &mut Cursor<'_>,
+) -> Result<Reading, ReadError> {
     Ok(match shape {
+        OwnedShape::Option(inner) => match cursor.take::<1>()?[0] {
+            0 => Reading::Absent,
+            1 => read_value(inner, scale, cursor)?,
+            other => return Err(ReadError::NotOption(other)),
+        },
         OwnedShape::Bool => match cursor.take::<1>()?[0] {
             0 => Reading::Flag(false),
             1 => Reading::Flag(true),
@@ -241,14 +275,78 @@ mod tests {
 
     #[test]
     fn only_numbers_and_flags_are_plain() {
-        assert_eq!(plain_of(&OwnedShape::F32, None), Some(Plain::Number));
+        assert_eq!(
+            plain_of(&OwnedShape::F32, None),
+            Some(Plain::Number { float: true })
+        );
         assert_eq!(plain_of(&OwnedShape::Bool, None), Some(Plain::Flag));
         assert_eq!(plain_of(&OwnedShape::Str, None), None);
         assert_eq!(plain_of(&OwnedShape::Unit, None), None);
         let shape = record(&[("x", OwnedShape::F64), ("name", OwnedShape::Str)]);
-        assert_eq!(plain_of(&shape, Some("x")), Some(Plain::Number));
+        assert_eq!(
+            plain_of(&shape, Some("x")),
+            Some(Plain::Number { float: true })
+        );
         assert_eq!(plain_of(&shape, Some("name")), None);
         assert_eq!(plain_of(&shape, None), None);
+    }
+
+    /// An optional number reads as `Some` when its tag is 1 and as absent when it is 0, and
+    /// the bytes after an absent value are not read as its number.
+    #[test]
+    fn an_optional_number_reads_some_then_none_then_some() {
+        let shape = OwnedShape::Option(Box::new(OwnedShape::F32));
+        let some = [1u8, 0, 0, 0x80, 0x3f]; // 1.0
+        assert_eq!(
+            read(&shape, None, 0, &some),
+            Ok(Reading::Number(1.0)),
+            "Some reads its number"
+        );
+        let none = [0u8];
+        assert_eq!(
+            read(&shape, None, 0, &none),
+            Ok(Reading::Absent),
+            "None is absent, not a number"
+        );
+        assert_eq!(read(&shape, None, 0, &some), Ok(Reading::Number(1.0)));
+    }
+
+    /// Both tags of an optional number read (Some and None), where before they were refused.
+    /// Fails before the change: an option was an unreadable shape.
+    #[test]
+    fn an_optional_number_is_read_at_all() {
+        let shape = OwnedShape::Option(Box::new(OwnedShape::F32));
+        assert!(read(&shape, None, 0, &[0]).is_ok(), "None reads");
+        assert!(
+            read(&shape, None, 0, &[1, 0, 0, 0x80, 0x3f]).is_ok(),
+            "Some reads"
+        );
+    }
+
+    #[test]
+    fn an_option_tag_other_than_0_or_1_is_refused() {
+        let shape = OwnedShape::Option(Box::new(OwnedShape::U8));
+        assert_eq!(read(&shape, None, 0, &[7, 1]), Err(ReadError::NotOption(7)));
+    }
+
+    #[test]
+    fn an_optional_number_is_plain_with_its_float_kind() {
+        let float = OwnedShape::Option(Box::new(OwnedShape::F64));
+        let integer = OwnedShape::Option(Box::new(OwnedShape::U16));
+        let flag = OwnedShape::Option(Box::new(OwnedShape::Bool));
+        assert_eq!(
+            plain_of(&float, None),
+            Some(Plain::Optional { float: true })
+        );
+        assert_eq!(
+            plain_of(&integer, None),
+            Some(Plain::Optional { float: false })
+        );
+        assert_eq!(
+            plain_of(&flag, None),
+            None,
+            "an optional flag is not published"
+        );
     }
 
     #[test]

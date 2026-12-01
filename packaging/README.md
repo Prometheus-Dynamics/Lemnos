@@ -6,6 +6,10 @@ image build installs them where `files.txt` says. Nothing here names a board or 
 `scripts/check-packaging.sh` checks every file, and the gate runs it. It installs nothing, enables
 nothing, and starts nothing.
 
+**Which source an image carries.** Set `LEMNOS_SOURCE_REV` to the locked commit and `LEMNOS_REQUIRE_SOURCE_REV=1`
+when building the programs; `lemnosd --version` and `lemnos-ctl --version` then print that commit. See
+[the source revision](../docs/building.md#the-source-revision).
+
 **What an image installs is listed in [`files.txt`](files.txt)**, one line per file under this directory:
 its source, the path it installs to, its mode, and when (`always`, `systemd`, `busybox`, `udev`, `orion`,
 `gadget`, `kmod`, `uboot`, `ubi`, `soc`), or `never` for the documents and the lists themselves. A packager reads that
@@ -71,7 +75,7 @@ cannot be made yet is retried by its driver, not refused. The parent keeps `CAP_
 holds no `CAP_SETGID` or `CAP_SETUID` once started, see `docs/daemon.md`); each runs under its own seccomp
 allowlist (`docs/daemon.md`, "Privileged helper"). Do not
 add an `ExecStartPre=+` for it: that would be a second privileged path.
-The gadget's three unit settings are in an optional drop-in, `packaging/systemd/lemnosd.service.d/gadget.conf`,
+The gadget's four unit settings are in an optional drop-in, `packaging/systemd/lemnosd.service.d/gadget.conf`,
 not in the base unit. Install it as `/etc/systemd/system/lemnosd.service.d/gadget.conf` on a board whose
 board file has a `usb-gadget` device, and only then (its `when` in `files.txt` is `gadget`). The board file is the
 source: a `[[devices]]` table with `driver = "usb-gadget"` (see [docs/boards.md](../docs/boards.md)). `lemnos-ctl tree`
@@ -80,7 +84,9 @@ does not write this drop-in, and does not say whether a board has a gadget. Its 
 the daemon keeps none of it; the parent's `CAP_SETPCAP` is in the base unit's
 set already), `mount umount2` in `SystemCallFilter` (not in `@system-service`; the helper and its parent
 inherit the filter, and narrow it with their own seccomp allowlists), and `ReadWritePaths=-/sys/kernel/config/usb_gadget`, which keeps the tree writable
-under `ProtectKernelTunables`. The `CapabilityBoundingSet` and `SystemCallFilter` values did not change in
+under `ProtectKernelTunables`, and `AF_INET6` in `RestrictAddressFamilies`, for the stall watch's probe (one
+datagram to `ff02::1` port 9 out of the gadget's network interface every 5 s while configured; without it the
+watch falls back to the weaker sign, packets received with none sent). The `CapabilityBoundingSet` and `SystemCallFilter` values did not change in
 V1g: the helper and its parent use what the base unit and the drop-in already give, and nothing else: an
 image installs no new file. A board with no BusyBox `S50lemnosd` change needs none either: the script starts
 `lemnosd` as root with `--user`, and the parent and helper are its children. The QEMU check (`testing/crates/gadget-check`)
@@ -264,8 +270,11 @@ lemnosd's root phase opens a keep-alive device's watchdog (the node its `uses` n
 and feeds it at once, so the node's owner does not matter to the watchdog: root 0600 from devtmpfs is enough,
 and nothing waits on udev for it (`docs/slots.md`, "The watchdog chain", window 4).
 
-The unit keeps that descriptor in systemd's file descriptor store (`FileDescriptorStoreMax=4`, and lemnosd sends
-`FDSTORE=1`). A restart takes it back and feeds nothing, since opening a running watchdog feeds it. The store is
+The unit keeps that descriptor in systemd's file descriptor store (`FileDescriptorStoreMax=64`, and lemnosd sends
+`FDSTORE=1`). A restart takes it back and feeds nothing, since opening a running watchdog feeds it. The same store
+keeps each bound USB gadget's FunctionFS files (`lemnos-ffs.*`), so a restart leaves the gadget bound and its network
+link carrying traffic (`docs/daemon.md`, "The USB gadget across a restart"); 64 holds the watchdogs and one gadget's record,
+`ep0` and the 30 endpoint files FunctionFS allows, with room to spare. The store is
 emptied by a stop, so an operator's `systemctl restart` is a first start, and it is not kept across a failed unit.
 Do not set `FileDescriptorStorePreserve=` on the unit: a store kept across a stop would hold a watchdog descriptor
 for a daemon that is down. The unit's `RuntimeDirectoryPreserve=restart` keeps `/run/lemnos` across a restart (not a

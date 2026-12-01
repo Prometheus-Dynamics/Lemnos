@@ -38,12 +38,12 @@ pub fn host_with(devices: &str, options: Options) -> (Host, SimClock) {
 }
 
 pub fn host(devices: &str) -> (Host, SimClock) {
-    host_with(devices, Options::default())
+    host_with(devices, crate::test_options::options())
 }
 
 pub fn quick() -> Options {
     Options {
-        call_deadline: Duration::from_millis(100),
+        call_deadline: Duration::from_millis(500),
         ..Options::default()
     }
 }

@@ -3,7 +3,7 @@
 mod common;
 
 use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use common::{FakeHost, StreamHost, StreamScript};
 use lemnos_client::{AsyncClient, Error, StreamPlatform};
@@ -88,7 +88,10 @@ fn the_async_form_comes_back_after_a_restart() {
         client.open("", "example.counter/1").await.unwrap();
         host.restart();
         let mut opened = false;
-        for _ in 0..200 {
+        // By the clock, not by a count of tries: a try that finds the old connection gone returns
+        // at once, so a count could be spent before the restarted host accepts.
+        let until = Instant::now() + Duration::from_secs(30);
+        while Instant::now() < until {
             if host.control.connections.load(Ordering::SeqCst) >= 2
                 && client.open("", "a/1").await.is_ok()
             {
@@ -100,7 +103,8 @@ fn the_async_form_comes_back_after_a_restart() {
                 .next_value(&mut into, Duration::from_millis(50))
                 .await
             {
-                Ok(_) | Err(Error::Disconnected) => {}
+                Ok(_) => {}
+                Err(Error::Disconnected) => std::thread::sleep(Duration::from_millis(5)),
                 Err(other) => panic!("{other}"),
             }
         }
@@ -191,12 +195,23 @@ fn the_async_typed_open_runs_the_same_bind_check() {
     *host.control.provides.lock().unwrap() = Some(&[PLAIN]);
     block_on(async {
         let mut client = AsyncClient::connect(&host.path, "t").await.unwrap();
-        let error = client.open_typed::<dyn Needs>("").await.unwrap_err();
+        // The device lacks method 2: the open goes ahead, and a call of it is refused, with the
+        // reason, and not sent. Method 1 is served.
+        let needs = client.open_typed::<dyn Needs>("").await.unwrap();
+        let mut reply = [0; 4];
+        let error = client
+            .call(&needs, 2, &[9, 0, 0, 0], &mut reply)
+            .await
+            .unwrap_err();
         assert_eq!(
             error.to_string(),
             "contract example.counter/1: this client needs method 2 `twice`; the device's driver does not provide it"
         );
-        // Nothing was called on the refused device: the typed open that passes still works.
+        let n = client
+            .call(&needs, 1, &[9, 0, 0, 0], &mut reply)
+            .await
+            .unwrap();
+        assert_eq!(&reply[..n], [9, 0, 0, 0]);
         let handle = client.open_typed::<dyn Plain>("").await.unwrap();
         let mut reply = [0; 4];
         let n = client

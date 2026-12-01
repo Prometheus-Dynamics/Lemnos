@@ -13,7 +13,7 @@ use lemnos_client::Client;
 use lemnos_driver_system_flash::SystemFlash;
 use lemnos_driver_system_slots::SystemSlots;
 use lemnos_host::board::parse;
-use lemnos_host::{Options as HostOptions, entry};
+use lemnos_host::entry;
 use lemnos_orion::config::Config;
 use lemnos_orion::{Shared, calls, files, publish, pushes, source};
 use lemnos_sim::SimBoard;
@@ -24,6 +24,9 @@ use orion::{Address, Orion};
 use orion_node_app::{Node, NodeSettings};
 use orion_stubs::Board;
 use tokio::sync::oneshot;
+
+#[path = "support/proxy.rs"]
+mod proxy;
 
 const WAIT: Duration = Duration::from_secs(60);
 /// The status topic's `pushes` field: the fifth, after `state`, `health`, `reason`, `refusal`.
@@ -119,7 +122,7 @@ fn start_lemnosd(dir: &Path, socket: &Path) -> Service {
         board: parse(&text).expect("board"),
         drivers: vec![entry::<SystemSlots>(), entry::<SystemFlash>()],
         backend: Box::new(SimBoard::new()),
-        options: HostOptions::default(),
+        options: lemnos_test_options::options(),
     })
     .expect("lemnosd")
 }
@@ -364,6 +367,95 @@ fn a_subscriber_held_across_a_bridge_restart_reads_not_ready_until_the_new_sink_
     wait_for("accepted from the third bridge", || {
         (says(&mut held)? == pushes::ACCEPTED).then_some(())
     });
+}
+
+/// PROXY-PASSES-FDS: a topic arrives through a proxy. Orion passes the descriptors a topic's samples
+/// are read from with the frames that carry them, so a proxy that drops those descriptors leaves a
+/// dashboard that reaches the node through it with nothing to read: the status topic never says
+/// `accepted` there. Through the proxy it must say so, as it does through the socket itself.
+#[test]
+fn a_topic_arrives_through_a_proxy_that_passes_descriptors() {
+    let s = setup("through-proxy", &["slots"]);
+    let through = proxy::Proxy::start(&s.dir.join("dashboard-proxy.sock"), s._board.socket());
+    let dashboard = wait_for("a dashboard session through the proxy", || {
+        Orion::connect_once(
+            &Address::Local(through.path().to_path_buf()),
+            "dashboard",
+            orion::Options::default(),
+        )
+        .ok()
+    });
+    let mut subscriber: Subscriber = wait_for("the status topic through the proxy", || {
+        dashboard.subscribe("lemnos.slots.status").ok()
+    });
+    wait_for("accepted through the proxy", || {
+        let _ = subscriber.wait(Duration::from_millis(50));
+        let bytes = subscriber.latest(FieldId(PUSHES))?.payload.to_vec();
+        (String::from_utf8(bytes).ok()? == pushes::ACCEPTED).then_some(())
+    });
+}
+
+/// What a held subscriber's `pushes` says now: `None` until the topic has a value.
+fn pushes_said(held: &mut Subscriber) -> Option<String> {
+    let _ = held.wait(Duration::from_millis(50));
+    let bytes = held.latest(FieldId(PUSHES))?.payload.to_vec();
+    String::from_utf8(bytes).ok()
+}
+
+/// PUSHES-NOT-STALE: a bridge that stops says nothing of `accepted` after it, to a subscriber held
+/// across the stop. Its withdrawal says the device is gone in every field, `pushes` included, so the
+/// topic's last value (the stopped bridge's `accepted`) is not what a held subscriber reads.
+#[test]
+fn a_subscriber_held_across_a_bridge_stop_does_not_read_its_accepted() {
+    let mut s = setup("stopped", &["slots"]);
+    let mut held: Subscriber = wait_for("the status topic", || {
+        s.dashboard.subscribe("lemnos.slots.status").ok()
+    });
+    wait_for("accepted from the bridge", || {
+        (pushes_said(&mut held)? == pushes::ACCEPTED).then_some(())
+    });
+    drop(s.bridge.take());
+    wait_for("the stopped bridge says nothing of accepted", || {
+        pushes_said(&mut held).filter(|text| text != pushes::ACCEPTED)
+    });
+}
+
+/// PUSHES-NOT-STALE: the files session is cut through a proxy while a subscriber is held. The bridge
+/// says `not ready` once its sink is lost, and `accepted` again only when the sink is accepted again:
+/// the subscriber sees `not ready` before the `accepted` that follows the cut.
+#[test]
+fn a_subscriber_held_across_a_cut_of_the_files_session_reads_not_ready_before_accepted_again() {
+    let mut s = setup("cut-files", &["slots"]);
+    let mut held: Subscriber = wait_for("the status topic", || {
+        s.dashboard.subscribe("lemnos.slots.status").ok()
+    });
+    wait_for("accepted before the cut", || {
+        (pushes_said(&mut held)? == pushes::ACCEPTED).then_some(())
+    });
+    // The bridge is run through a proxy of its own, so the cut is the bridge's session and not the
+    // dashboard's.
+    drop(s.bridge.take());
+    let through = proxy::Proxy::start(&s.dir.join("bridge-proxy.sock"), s._board.socket());
+    let files = vec![("slots".to_owned(), s.dir.join("data/slots/.incoming"))];
+    let _bridge = start_bridge(config(&s.socket, through.path(), files));
+    wait_for("accepted through the proxy", || {
+        (pushes_said(&mut held)? == pushes::ACCEPTED).then_some(())
+    });
+    // The files session's reply is held, so the sink is not accepted for a while after the cut.
+    through.hold_next(
+        lemnos_orion::files::FILES_CLIENT_NAME.as_bytes(),
+        Duration::from_secs(2),
+    );
+    through.cut();
+    let mut said_not_ready = false;
+    wait_for("accepted again once the sink is accepted", || {
+        let text = pushes_said(&mut held)?;
+        if text == pushes::NOT_READY {
+            said_not_ready = true;
+        }
+        (text == pushes::ACCEPTED && said_not_ready).then_some(())
+    });
+    assert!(said_not_ready);
 }
 
 #[test]

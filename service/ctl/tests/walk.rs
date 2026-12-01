@@ -44,7 +44,7 @@ fn start(devices: &str, board: SimBoard) -> Running {
         drivers: lemnosd::builtin::drivers(),
         backend: Box::new(board),
         options: Options {
-            call_deadline: Duration::from_millis(200),
+            call_deadline: Duration::from_millis(500),
             ..Options::default()
         },
     };
@@ -67,9 +67,13 @@ fn show(running: &Running, device: &str) -> Result<String, String> {
     loop {
         let mut out = Vec::new();
         match lemnos_ctl::run(&args, &mut out) {
-            // Busy, or not bound yet: a device retries its bind with backoff, so wait for it.
+            // Busy, not bound yet, or no answer in time under load: a device retries its bind with
+            // backoff, and a slow daemon answers the next ask.
             Err(error)
-                if (error.starts_with("refused (-16)") || error.starts_with("refused (-19)"))
+                if (error.starts_with("refused (-16)")
+                    || error.starts_with("refused (-19)")
+                    || error == "no answer in time"
+                    || error.starts_with("refused (-110)"))
                     && Instant::now() < deadline =>
             {
                 std::thread::yield_now();
@@ -91,7 +95,7 @@ fn every_built_in_driver_is_walked_or_named_with_its_reason() {
         &lemnosd::builtin::drivers(),
         Box::new(walked.board.clone()),
         std::sync::Arc::new(walked.board.clock()),
-        Options::default(),
+        lemnos_test_options::options(),
     )
     .unwrap();
     let mut built_in = host.driver_names();

@@ -17,6 +17,20 @@ A change lands when `scripts/gate.sh` passes. CI runs exactly that script.
 scripts/gate.sh
 ```
 
+Before a push, `scripts/prepush.sh [CRATE...]` runs the gate's cheap part (`GATE_PART=cheap`: every step the gate
+marks `cheap`, the ones that take seconds), then the lint and the tests of the change's crates with a temporary
+directory that must be empty afterwards. The change's crates are not chosen by hand: `scripts/prepush-crates.py`
+takes every package with a changed file (committed or not, against the merge base with `PREPUSH_BASE`, default
+`origin/next`) and every package that depends on one of those, by any kind of dependency, so a crate whose tests use
+a changed one through a dev-dependency is in. A change to the workspace's build files (the root `Cargo.toml`,
+`Cargo.lock`, the toolchain file, `.cargo/`) takes every package. Crates named are added. A step the gate adds with `cheap` is in it. What it leaves is what needs the whole gate.
+`JOBS` caps every parallel build it starts (the BusyBox builds and cargo); unset, it is half the CPUs the script
+may run on, at least 1.
+
+```sh needs:the-gate-itself
+scripts/prepush.sh lemnos-orion
+```
+
 What it runs, in order:
 
 1. `cargo metadata --locked`: `Cargo.lock` matches the manifests (docs/building.md, "The lock file").
@@ -42,6 +56,36 @@ The last two also run on their own:
 scripts/check-boundaries.sh
 scripts/check-docs.py --list
 ```
+
+### Pinned sources and the network
+
+No gate step needs an upstream host. The release tarballs the gate builds from or runs (BusyBox 1.37.0 and 1.38.0,
+dtc 1.7.2, ShellCheck v0.11.0, U-Boot v2026.10) are listed with their sha256 in `testing/pins/pins.txt`, and every
+script that needs one gets it through `scripts/pin-fetch.sh`. Its sources, in order: the file already in place,
+`LEMNOS_PINS_DIR` (a cache of the tarballs), the copy vendored in `testing/pins/` (each one under about 5 MB, the
+upstream release byte for byte), and the upstream URL last. Every copy is checked against the sha256, wherever it came
+from. With `LEMNOS_OFFLINE=1` the last source is never tried: a tarball no cache holds is refused, naming its path.
+An upstream fetch that fails is reported as an infrastructure failure, never as a check's result. `testing/pins/check.sh`
+(the gate's `pins` step) checks the list against the scripts' own pins and the vendored copies against the list, and
+runs those cases. The gate-lanes packaging case runs offline everywhere.
+
+On CI (`.github/workflows/next.yml`) each tarball has an actions cache of its own, keyed by its sha256. The pins step
+fills a cold one and is the only step that may reach an upstream host. The `Crates` step does the same for cargo's
+crates (`cargo fetch --locked`), and dtmerge is cached on its pinned commit. The gate and every step after the pins
+step run with `LEMNOS_OFFLINE=1`, and the gate also runs with `CARGO_NET_OFFLINE`.
+
+The floor: a cold cache needs its upstream host once, in the step that fills it. That is source.denx.de for U-Boot
+(35 MB, not vendored), github.com for the aarch64 ShellCheck (6.8 MB, not vendored; CI does not use it), crates.io and
+github.com for cargo's crates and the Orion git dependency, and github.com for dtmerge's source. The vendored tarballs
+need nothing. Outside the gate, and not vendored: rustup (the toolchain), apt (the packages CI installs), pip (the
+ziglang wheel), and cargo's registry. A local gate reaches the network only for a tarball none of its sources holds.
+It does not set `LEMNOS_OFFLINE` itself.
+
+One known upstream fetch is left: `testing/qemu/build-kernel.sh` (the QEMU guest kernel, `next-kernel.yml` and the
+lander's kernel builds) still fetches its tarball from cdn.kernel.org on a kernel-cache miss. It is not in the Next
+gate, and the lander supplies the tarball from its own cache. Moving it to `scripts/pin-fetch.sh` changes the script
+and so both kernel cache keys, which forces a full kernel rebuild on CI and on the lander once. It is folded in with
+the next change that moves those keys anyway.
 
 ### How the Rust tests reach hardware they do not have
 
@@ -83,7 +127,14 @@ drivers over simulated buses, a receiver stand-in, and the PiSP blocks. It has t
   Its state is its own: two instances in one test process share no clock, sensor bus, sensor-start
   queue, switches or frame log. A driver finds its instance by the board's name, which the builder
   makes unique; that name lookup is the only process-wide thing, and it holds no instance state.
-  The PiSP blocks are not in an instance (the driver installs its simulated block once per process).
+  With `SimBuilder::pisp()` the instance has the front end and back end too, on blocks of its own:
+  the driver's simulated-block hook is installed once per process and puts each block on the chain of
+  the board its driver was bound on, by the board's name. Each synthetic camera gets its own front end
+  (`camN-fe`), with its own sensor schedule, and `cam0-fe` links the back end (`cam0-isp`). With
+  `SimBuilder::shared_back_end()` every camera's front end links it, and the back end lends from each
+  (source N is `camN-fe`); more than 4 is refused at bind with that cause, as on a board. A paused
+  camera (`sim.camera/1` `pause`) sends its front end nothing: a queued job stays queued and makes no
+  frame.
 - **The process's own chain** (the crate's root functions and `offboard-daemon`): one per process,
   with the PiSP blocks. The chain proof uses it.
 
@@ -107,6 +158,94 @@ starts refused with `IO`, a silent receiver (no frames, no fault, its first unma
 receiver gone for good (`Health::Gone`, which under `auto_off_after` ends its stream), and a consumer
 fault (ended on the next tick). The table of which test pins which claim is in
 `testing/crates/camera-sim/README.md`.
+
+**The synthetic sensor** (`lemnos_camera_sim::synth`). `SimBuilder::synth(SynthSensor)` puts a
+synthetic camera on the instance in place of the register sensor and its power switch: a
+`synth-sensor` device (`cam0-sensor`, then `cam1-sensor`, ...) linked to its own receiver
+(`camN-receiver`), both named by the board's `camera` setting. Its modes, delays, colour response
+and scene are data the test sets. The defaults are four modes, delays of 2 / 1 / 2 frames (exposure,
+analogue gain, frame length; a delay of 0 is refused), sensitivities R 0.9, G 1.0, B 0.8, and the
+pattern scene. The four modes are 320 x 40 at 120 fps, 640 x 40 at 60 and 320 x 40 at 240 (line time
+9.1 µs), and 320 x 40 at 259.787 fps (1000 lines of 3.849307 µs).
+
+The driver serves `camera.sensor/1` with the board sensors' rules:
+- Exposure is in sixteenths of a line: at least 16, at most the frame length less 25 lines.
+- Analogue gain codes run 16 to 255, with 16 for 1x. There is no digital gain.
+- Frame length runs from the whole line count nearest the mode's top rate up to 52 000 lines.
+- Values outside these limits are clamped, with the `CLAMP_*` bits set.
+- Landings are read from the receiver's frame-start count, and `post_values_for` holds posts.
+
+A group written while frame `F` is being made shows on `F + delay`; `set_controls` shows on the next
+frame. The period is the frame length in force times the line time.
+
+Each frame is rendered from the codes in force on it, in every pace. The frame is raw10 RGGB, packed
+four samples in five bytes, and each row is written straight into its place in the buffer. The code at
+a pixel is
+
+```text
+clamp(round(64 + light × sensitivity(colour) × 0.5 × (exposure_us / 10000) × (gain_code / 16) × 959), 0, 1023)
+```
+
+At 10 ms and 1x, a light of 1.0 at a sensitivity of 1.0 sits halfway between black and full scale.
+
+- **Scenes.** `SynthScene::Flat(light)`, or `Pattern`: a ramp `(x + 0.5) / width` across, times 1.0
+  and 0.6 on alternating bands of eight rows.
+- **Read-back** (`Sim::synth_frame`, `synth_written`, `synth_writes`). The codes in force on each of
+  the last 16 frames, the last code written per lane (landed or not), and the write count.
+- **Faults.** `Sim::sensor_fault` makes the driver report `Failed` health on its tick, refuse calls
+  with `IO`, and stop its frames, until the fault is cleared. Its stream stays attached. A gone
+  fault is reported `Gone` once. The switches are per camera, and the `Sim` methods act on the first
+  camera.
+- **Settings.** A synthetic camera is also its `synth-sensor` device's settings, so a board file
+  alone describes one (the off-board daemon's way). The settings are `camera`, `scene` (`pattern`
+  or `flat:<light in thousandths>`), `delays`, `sensitivity` (thousandths) and `modes`
+  (`<w>x<h>@<fps in thousandths>`, with `/<line time in ps>` when it is not 9.1 µs). The builder
+  writes these settings into the board and makes the camera by reading them back. So both ways read
+  the same.
+- **Varying lengths.** The receiver setting `vary_bytes` (`SimBuilder::vary_bytes`) makes frame `n`
+  carry `height - (n mod 4)` lines, so its bytes differ from the buffer's size three frames in
+  four. A reader that takes the buffer's size, not the frame's bytes, is caught.
+
+**The rendering laws.** A consumer that checks brightness reads the law's number from
+`sim.camera/1` `info` and uses that number's formula. A new law takes the next number. A
+number's formula never changes.
+
+| Law | Name | Code at a pixel | Black | Span |
+|---|---|---|---|---|
+| 1 | LEMNOS-BLACK64 | `clamp(round(64 + light × sensitivity × 0.5 × (exposure_us / 10000) × (gain_code / 16) × 959), 0, 1023)` | 64 | 959 |
+
+Worked example: 10 ms at 1x (gain code 16), a light of 1.0 at sensitivity 1.0. LEMNOS-BLACK64
+reads 64 + 479.5 = 543.5. A law with no black offset and a span of 1023 (the consumer's own
+`light × sens × 0.5 × (exp / 10000) × gain × 1023`) reads 511.5. The difference is the black level
+and the narrower span above it. An ISP fed these frames is set to a black level of 64.
+
+**`sim.camera/1`: the switches over the socket** (`contracts/sim-camera`, driver
+`camera-sim-control`). Every instance has a `sim-control` device, so a test in another process
+drives the switches the way it reaches any device. Only the simulation's builds have the driver.
+Camera `n` is `camN`, and a camera the instance lacks is `NOT_FOUND`. Each camera has its own
+switches and its own lock-step grants.
+
+| # | Method | What it does |
+|---|---|---|
+| 1 | `info` | Cameras, pace, clock, memory, the law's number, black, the first camera's sensitivity |
+| 2 | `set_pace` | `Lockstep`, `Free` (on demand), `Real`. `BUSY` while a receiver runs |
+| 3 | `now` | The instance's clock |
+| 4 | `advance_to` | Moves an injected clock. `FAILED_PRECONDITION` on the host's clock |
+| 5 | `grant` | Lock-step: grants the camera's next frame, and answers its sequence |
+| 6 | `latched` | Waits up to 1000 ms (more is `INVALID_ARGUMENT`: the host's call deadline is 2 s) until a frame has begun, then answers its codes. `TIMED_OUT`: not begun yet, ask again. `NOT_FOUND`: past the last 16 kept, never answerable |
+| 7 | `pause` | No frames and no fault. Pausing forgets the last `stalled_from`; resuming keeps it |
+| 8 | `stalled_from` | The first frame left unmade since the last pause: the sequence it would have made next. `Free`: the first start taken while paused, which needs a buffer free for it (behind a front end, a queued front-end job), so `None` until a frame is asked for. `Real`: the first frame due after the pause. `Lockstep`: the first grant taken while paused, `None` with no grant. It is kept through a resume, stop or start |
+| 9 | `fail_starts` | The receiver's next n starts are `IO` |
+| 10 | `receiver_gone` | The receiver reports `Gone` from now on |
+| 11 | `sensor_fault` | `None`, `Failed` (health on the tick, `IO`, no frames, stream attached), `Gone` (once, then rebound) |
+| 12 | `fault_consumer` | The receiver's next tick ends its consumer |
+| 13 | `frame_codes` | The codes in force on one of the last 16 frames |
+| 14 | `last_written` | The last code written per lane |
+| 15 | `writes` | The sensor driver's write count |
+| 16 | `take_log` | The `camera.sensor/1` and `camera.receiver/1` calls in arrival order, as `(camN-sensor` or `camN-receiver, method)` records. The records answered are taken off the log |
+
+A value set before the stream starts is in force on frame 0, whatever its delay. The tests are in
+`testing/crates/camera-sim/tests/control.rs`.
 
 ### A consumer's tests: `lemnos-standin`
 
@@ -133,8 +272,10 @@ shows each use. The Orion precheck is left out (no Orion in a consumer's test).
   library on `backends/linux-stream`, the operating system's half of a frame stream, which a client
   program brings);
 - a type, module or file in `engine/` or `service/` is named after a kind of hardware;
-- `unsafe` appears outside `engine/abi`, `engine/capi`, `engine/measure`, `backends/linux-sys` and
-  `drivers/*-sys`, or a crate drops the workspace lints that forbid it;
+- `unsafe` appears outside `engine/abi`, `engine/capi`, `engine/measure`, `backends/linux-sys`,
+  `drivers/*-sys` and the shared-memory crates in `shm/` that hold it (`sample-time`, `ring`,
+  `ring-buffers`, `ring-holds`, `ring-doorbell`, `fdpass`, `measure`), or a crate drops the workspace
+  lints that forbid it;
 - a product name, a home directory or a mount path appears anywhere outside `testing/board-runs/`.
 
 ### The document check
@@ -302,7 +443,7 @@ grep -l 'drivers/bmi088' testing/board-runs/*.md
 2. **Build on a solid-state disk**, for the board:
 
    ```sh needs:the-board-target-installed
-   cargo build -p lemnosd -p lemnos-ctl --profile service --target aarch64-unknown-linux-musl
+   scripts/service-build.sh -p lemnosd -p lemnos-ctl --target aarch64-unknown-linux-musl
    ```
 
    Use a glibc target when the run needs driver packages.

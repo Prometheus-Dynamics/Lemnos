@@ -70,7 +70,7 @@ built_modules() {
 # they are built from: every source file copied above, this script, the kernel tree they are built
 # against and the compilers. A run whose hash is there takes those modules and builds none: the
 # same sources against the same kernel, built before. A changed source file is another hash, and
-# is built. Left unset (the whole run a landing uses leaves it unset), every run builds its modules.
+# is built. The lander sets it. Left unset, every run builds its modules.
 kept=""
 if [[ -n "${LEMNOS_QEMU_MODULES:-}" ]]; then
   key="$({
@@ -228,11 +228,66 @@ done
 accel=tcg
 if [[ -r /dev/kvm && -w /dev/kvm ]]; then accel=kvm; fi
 
+# The link check's daemon restarts with traffic on the board's network link (step 7): ten times in every
+# run, or LINK_CHECK_RESTARTS=N times.
+extra=""
+if [[ -n "${LINK_CHECK_RESTARTS:-}" ]]; then
+  [[ "$LINK_CHECK_RESTARTS" =~ ^[1-9][0-9]*$ ]] || { echo "LINK_CHECK_RESTARTS must be a positive number" >&2; exit 2; }
+  extra=" lemnos-qemu.link_restarts=$LINK_CHECK_RESTARTS"
+fi
+# LINK_CHECK_START_ONLY=1: the link check only starts the daemon and its gadget, for a narrow run of
+# the poison stanza (ncm-after-controller), which starts from there.
+if [[ "${LINK_CHECK_START_ONLY:-}" == 1 ]]; then extra+=" lemnos-qemu.link_start_only"; fi
+# And its kill steps (step 8): all seven in every run, or LINK_CHECK_KILLS=<step>,... (the names in
+# testing/crates/orion-link-check/src/daemon.rs, KillAt) or LINK_CHECK_KILLS=none.
+if [[ -n "${LINK_CHECK_KILLS:-}" ]]; then
+  [[ "$LINK_CHECK_KILLS" =~ ^(none|[A-Za-z]+(,[A-Za-z]+)*)$ ]] || { echo "LINK_CHECK_KILLS must be none or step names separated by commas" >&2; exit 2; }
+  extra+=" lemnos-qemu.link_kills=$LINK_CHECK_KILLS"
+fi
+# The seams of the link check's tail watch (the watch after the held-pair restart in step 7), each
+# off unless set, for the runs that show what the watch fails on. A gate run sets none of them.
+#   LINK_CHECK_TAIL_SECS=N      the watch runs N s instead of its 90 s.
+#   LINK_CHECK_TAIL_STOP=S:MS   a real silence: at second S of the watch the check stops its own
+#                               host session's child (SIGSTOP to the pid it started) for MS ms, then
+#                               continues it. The watch must fail.
+#   LINK_CHECK_CONSOLE_STALL=S:SECS[:N]  a console that backs up: when a guest's console shows the
+#                               watch's line for second S (or, with S `restarts`, the line that
+#                               the Orion session is up, just before step 7's restarts), this
+#                               script stops that guest's console
+#                               reader (the cat below, by the pid it recorded, and no other process)
+#                               for SECS s, then continues it; with N, N times more it lets the
+#                               reader run 0.1 s and stops it again for 3 s (a console that drains
+#                               slowly, in bursts, as under load). The guest runs on and its console
+#                               writers wait, as they do when the host reads the console slowly
+#                               under load (TAIL-CONSOLE-STAMP). The pipe holds 64 KiB first, so a
+#                               stall that makes the writers wait lasts past what the guest prints
+#                               in that time (about 20 s of the daemon's start trace). With --only
+#                               or --split: a whole run's console goes through tee, not this cat.
+if [[ -n "${LINK_CHECK_TAIL_SECS:-}" ]]; then
+  [[ "$LINK_CHECK_TAIL_SECS" =~ ^[1-9][0-9]*$ ]] || { echo "LINK_CHECK_TAIL_SECS must be a positive number" >&2; exit 2; }
+  extra+=" lemnos-qemu.link_tail_secs=$LINK_CHECK_TAIL_SECS"
+fi
+if [[ -n "${LINK_CHECK_TAIL_STOP:-}" ]]; then
+  [[ "$LINK_CHECK_TAIL_STOP" =~ ^[1-9][0-9]*:[1-9][0-9]*$ ]] || { echo "LINK_CHECK_TAIL_STOP must be <second>:<milliseconds>" >&2; exit 2; }
+  extra+=" lemnos-qemu.link_tail_stop=$LINK_CHECK_TAIL_STOP"
+fi
+stall_at=""
+stall_for=""
+stall_again=0
+if [[ -n "${LINK_CHECK_CONSOLE_STALL:-}" ]]; then
+  [[ "$LINK_CHECK_CONSOLE_STALL" =~ ^([1-9][0-9]*|restarts):([1-9][0-9]*)(:([1-9][0-9]*))?$ ]] || { echo "LINK_CHECK_CONSOLE_STALL must be <second>:<seconds>[:<times>] or restarts:<seconds>[:<times>]" >&2; exit 2; }
+  [[ "$mode" != whole ]] || { echo "LINK_CHECK_CONSOLE_STALL needs --only or --split" >&2; exit 2; }
+  stall_at="tail: +${BASH_REMATCH[1]} s:"
+  [[ "${BASH_REMATCH[1]}" != restarts ]] || stall_at="ok   an Orion session over the link is up"
+  stall_for="${BASH_REMATCH[2]}"
+  stall_again="${BASH_REMATCH[4]:-0}"
+fi
+
 # boot [<word for the kernel command line>]: one guest, its console on standard output.
 boot() {
   timeout 600 qemu-system-x86_64 -accel "$accel" -cpu max -smp 2 -m 768 -nographic -no-reboot \
     -kernel "$KERNEL" -initrd "$work/initramfs" \
-    -append "console=ttyS0 panic=-1 oops=panic cma=64M loglevel=4 memmap=64K\$0x20000000 lemnos.serial=0123456789abcdef${1:+ $1}"
+    -append "console=ttyS0 panic=-1 oops=panic cma=64M loglevel=4 memmap=64K\$0x20000000 lemnos.serial=0123456789abcdef${1:+ $1}$extra"
 }
 
 # verdict <console log> <QEMU's status> <what the guest was asked for>: fails unless the guest's
@@ -284,11 +339,68 @@ if [[ "$mode" == split ]]; then
   all="$(IFS=,; echo "${groups[*]}")"
   words+=("lemnos-qemu.except=$all")
 fi
+# stall_console: LINK_CHECK_CONSOLE_STALL's stall. Waits (bounded) for the line $stall_at on any
+# guest's console, then stops that guest's console reader by its recorded pid for
+# $stall_for s and continues it.
+stall_console() {
+  local n i pid start
+  for ((n = 0; n < 6000; n++)); do
+    for i in "${!words[@]}"; do
+      grep -qF "$stall_at" "$work/console-$i.log" 2>/dev/null || continue
+      pid="$(cat "$work/reader-$i.pid" 2>/dev/null || true)"
+      [[ "$pid" =~ ^[1-9][0-9]*$ ]] || { echo "qemu: guest $((i + 1))'s console reader has no recorded pid" >&2; return 1; }
+      # The reader's start time, so a signal never reaches another process that took its pid
+      # after the reader ended (the guest may power off while the stall runs).
+      start="$(reader_start "$pid")"
+      [[ -n "$start" ]] || { echo "qemu: guest $((i + 1))'s console reader (pid $pid) has ended" >&2; return 1; }
+      echo "qemu: LINK_CHECK_CONSOLE_STALL: SIGSTOP to guest $((i + 1))'s console reader (cat, pid $pid) for $stall_for s, then $stall_again times 0.1 s on and 3 s stopped" >&2
+      signal_reader STOP "$pid" "$start" || return 0
+      sleep "$stall_for"
+      for ((n = 0; n < stall_again; n++)); do
+        signal_reader CONT "$pid" "$start" || return 0
+        sleep 0.1
+        signal_reader STOP "$pid" "$start" || return 0
+        sleep 3
+      done
+      signal_reader CONT "$pid" "$start" || return 0
+      echo "qemu: LINK_CHECK_CONSOLE_STALL: SIGCONT to pid $pid" >&2
+      return 0
+    done
+    sleep 0.2
+  done
+  echo "qemu: LINK_CHECK_CONSOLE_STALL: no guest showed the line '$stall_at'" >&2
+}
+# reader_start <pid>: the process's start time (field 22 of its stat, after the name in parentheses).
+reader_start() {
+  local stat
+  stat="$(cat "/proc/$1/stat" 2>/dev/null)" || return 0
+  stat="${stat##*) }"
+  read -r -a fields <<<"$stat"
+  echo "${fields[19]}"
+}
+# signal_reader <STOP|CONT> <pid> <start time>: signals the reader only while it is the process
+# recorded (the same start time); false once it has ended.
+signal_reader() {
+  if [[ "$(reader_start "$2")" != "$3" ]]; then
+    echo "qemu: LINK_CHECK_CONSOLE_STALL: the console reader (pid $2) has ended; the stall ends" >&2
+    return 1
+  fi
+  kill "-$1" "$2"
+}
 pids=()
 for i in "${!words[@]}"; do
-  boot "${words[$i]}" >"$work/console-$i.log" 2>&1 </dev/null &
+  # The console goes through a pipe, never straight into a file. QEMU writes the guest's serial
+  # output from the vCPU, holding its big lock: a write into a file on a busy disk waits there,
+  # and the whole guest stands still with it (the orion-link stanza's host session Lost after
+  # 15 s of silence while nothing in the guest was stuck; STUCK-CALL-LINK-LOST). A pipe that is full
+  # makes QEMU hold the byte and try again, and the guest runs on; only its console writers wait.
+  # In a subshell so its pid is waited for below, and pipefail (above) makes QEMU's status its own.
+  # The reader records its pid (the exec keeps it) for LINK_CHECK_CONSOLE_STALL.
+  (boot "${words[$i]}" 2>&1 </dev/null | { echo "$BASHPID" >"$work/reader-$i.pid"; exec cat >"$work/console-$i.log"; }) &
   pids+=($!)
 done
+staller=""
+if [[ -n "$stall_at" ]]; then stall_console & staller=$!; fi
 failed=0
 for i in "${!words[@]}"; do
   status=0
@@ -298,6 +410,8 @@ for i in "${!words[@]}"; do
   echo
   verdict "$work/console-$i.log" "$status" "${words[$i]}" || { echo "qemu: guest $((i + 1)) (${words[$i]}) failed" >&2; failed=1; }
 done
+# Every guest's reader has ended: the staller signals no pid but its own reader's, so it is let go here.
+if [[ -n "$staller" ]]; then kill "$staller" 2>/dev/null || true; wait "$staller" 2>/dev/null || true; fi
 [[ $failed -eq 0 ]] || exit 1
 if [[ "$mode" == only ]]; then
   echo "qemu: passed on $accel, only ${groups[0]}: not the whole run"

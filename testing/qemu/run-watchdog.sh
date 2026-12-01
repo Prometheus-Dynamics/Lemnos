@@ -81,9 +81,13 @@ set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo="$(cd "$here/../.." && pwd)"
+# Every mode, in order. `run-watchdog.sh --modes` prints them and exits: the lander runs exactly these
+# (scripts/land/watchdog-modes.sh), so a mode added here runs there with no other edit.
+ALL_MODES="slot-init normal stall daemon daemon-late daemon-root daemon-hang daemon-stop daemon-loop daemon-loop-bind pid1-hang pid1-hang-stop pid1-dead"
+if [ "${1:-}" = --modes ]; then echo "$ALL_MODES"; exit 0; fi
 KERNEL="${KERNEL:?set KERNEL to the bzImage of a kernel with CONFIG_I6300ESB_WDT=y}"
 CARGO="${CARGO:-cargo}"
-MODES="${MODES:-slot-init normal stall daemon daemon-late daemon-root daemon-hang daemon-stop daemon-loop daemon-loop-bind pid1-hang pid1-hang-stop pid1-dead}"
+MODES="${MODES:-$ALL_MODES}"
 LOGS="${LOGS:-${TMPDIR:-/tmp}/qemu-watchdog}"
 target=x86_64-unknown-linux-musl
 DOG_SECONDS=15
@@ -130,6 +134,41 @@ expect() {
   fi
 }
 
+# sched_sample MODE OUT: diagnostic only. Samples the host scheduler's view of this mode's QEMU process every 0.25 s
+# until it exits: one line per thread, "<host stamp> <tid> <run_delay ns> <run ns>" (/proc/<pid>/task/*/schedstat:
+# time on a CPU, time runnable and waiting). Threads come and go, so totals are summed from each thread's own
+# increments between samples, never from a sum of the threads alive at two moments. A late reset with a large run_delay rise is the host not running the
+# guest; with none, it is the guest's own. Nothing is decided by it.
+sched_sample() {
+  local mode="$1" out="$2" pid="" i
+  # Found by its command line in /proc, not by pgrep: the lander's PATH guards pgrep (kills by pattern).
+  local p
+  for i in $(seq 1 80); do
+    for p in /proc/[0-9]*; do
+      [[ "$(tr '\0' ' ' <"$p/cmdline" 2>/dev/null)" == qemu-system-*"$work/initramfs-$mode "* ]] && { pid="${p#/proc/}"; break; }
+    done
+    [[ -n "$pid" ]] && break; sleep 0.05
+  done
+  [[ -n "$pid" ]] || return 0
+  : >"$out"
+  while [[ -d "/proc/$pid" ]]; do
+    local t task; t="$(date +%s.%N)"
+    for task in /proc/"$pid"/task/*; do
+      read -r run delay _ <"$task/schedstat" 2>/dev/null && echo "$t ${task##*/} $delay $run"
+    done >>"$out"
+    sleep 0.25
+  done
+}
+
+# sched_between MODE FROM TO: the run_delay and run time QEMU's threads gathered between two host stamps, from
+# the samples nearest inside them; prints "run_delay X ms, on CPU Y ms over Z s" or nothing without samples.
+sched_between() {
+  awk -v a="$2" -v b="$3" '$1<a || $1>b {next}
+    !t0 {t0=$1} {t1=$1}
+    ($2 in d) {dd+=$3-d[$2]; rr+=$4-r[$2]} {d[$2]=$3; r[$2]=$4}
+    END{if (t1>t0) printf "run_delay %.0f ms, on CPU %.0f ms over %.1f s", dd/1e6, rr/1e6, t1-t0}' "$work/sched-$1.log" 2>/dev/null
+}
+
 # One guest per mode: its /init and its command line, and the stand-in when there is one.
 run_mode() {
   local mode="$1" root="$work/root-$1" log="$work/console-$1.stamped" text="$work/text-$1.log" extra="" status=0 start level=6
@@ -149,6 +188,7 @@ run_mode() {
   esac
   (cd "$root" && find . -print0 | cpio --quiet --null -o -H newc | gzip -1) >"$work/initramfs-$mode"
   start="$(date +%s.%N)"
+  sched_sample "$mode" "$work/sched-$mode.log" & local sampler=$!
   # -no-reboot: a restart or a watchdog reset ends QEMU, so the run's end is the guest's end.
   # loglevel: see the header (2 for the hand-over modes, 6 for slot-init).
   # Each console line is stamped with the time it arrives, for the stall's timing.
@@ -164,6 +204,8 @@ run_mode() {
       done
     } >"$work/raw-$mode.log" || status=$?
   end="$(date +%s.%N)"  # global: the stall check reads it
+  wait "$sampler" 2>/dev/null || true
+  mkdir -p "$LOGS" 2>/dev/null; cp "$work/sched-$mode.log" "$LOGS/sched-$mode.log" 2>/dev/null || true
   echo "qemu-watchdog: $mode ended after $(awk -v a="$start" -v b="$end" 'BEGIN{printf "%.1f", b-a}') s, status $status" >&2
   # QEMU has exited and its output is closed: the checks read the whole console, without the stamps.
   sed 's/^[0-9.]* //' "$log" >"$text"
@@ -202,6 +244,8 @@ end_after_feed() {
   printed="$(piece "$work/text-$mode.log" 'root-phase feed')"
   awk -v e="$end" -v h="$hooked" -v o="$off" -v f="${feed_stamp:-0}" -v p="${printed:--1}" -v m="$mode" 'BEGIN{
     printf "qemu-watchdog: %s: feed offset (T - H) %.6f s; diagnostic only: the feed line'"'"'s console stamp gives %.1f s, its printed offset gives %.1f s\n", m, o, e-f, (e-h)-p > "/dev/stderr" }'
+  local sched; sched="$(sched_between "$mode" "$hooked" "$end")"
+  [[ -n "$sched" ]] && echo "qemu-watchdog: $mode: diagnostic only: QEMU's host scheduling from the hook's last feed to the end: $sched" >&2
   awk -v e="$end" -v h="$hooked" -v o="$off" 'BEGIN{printf "%.1f", (e-h)-o}'
 }
 

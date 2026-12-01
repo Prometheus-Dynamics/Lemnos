@@ -80,6 +80,8 @@ fn a_program_serves_the_gadget_through_the_service() {
     let mut stream = client
         .open_stream_writable(found.index, name, Arc::new(LinuxStreams))
         .unwrap();
+    // The service gave the job bell: the stream was opened with StreamOpenBell, and its posts ring.
+    assert!(stream.jobs_ring());
 
     // The USB host configures the device and asks it something only the program can answer.
     post(

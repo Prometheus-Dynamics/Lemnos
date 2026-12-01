@@ -434,13 +434,14 @@ impl Boot<'_> {
         )))
     }
 
-    /// Leaves the grow's state in `board/slots/grow-state`. A write that fails is logged, and the boot goes on.
+    /// Leaves the grow's state in `board/slots/grow-state`, durably: synced, renamed and the directory
+    /// synced before the pass goes on, so the attempt's marker is on the media before the pass's first
+    /// write and a reset inside the pass leaves it for the next boot. A write that fails is logged, and
+    /// the boot goes on.
     fn write_grow_state(&self, state: &grow::State) {
-        let state_dir = self.layout.state_dir();
-        let path = state_dir.join(grow::STATE_FILE);
-        let tmp = state_dir.join(format!("{}.tmp", grow::STATE_FILE));
+        let path = self.layout.state_dir().join(grow::STATE_FILE);
         if let Err(error) =
-            fs::write(&tmp, grow::encode_state(state)).and_then(|()| fs::rename(&tmp, &path))
+            lemnos_slot_store::store::replace(&path, grow::encode_state(state).as_bytes())
         {
             self.log(&format!(
                 "the grow's state can't be written to {}: {error}",
@@ -479,25 +480,25 @@ impl Boot<'_> {
             });
             return;
         };
-        match fs::read_to_string(&path)
+        let previous = fs::read_to_string(&path)
             .ok()
-            .and_then(|text| grow::decode_state(&text))
-        {
-            Some(grow::State::Running {
-                boot_id: earlier, ..
-            }) if earlier != boot_id => {
-                report(&grow::State::Refused {
-                    state: grow::STALLED.into(),
-                    reason: format!("refused: the last grow did not return (boot {earlier})"),
-                });
-                self.log(&format!("the data partition's grow is refused: its last attempt (boot {earlier}) did not return"));
+            .and_then(|text| grow::decode_state(&text));
+        match grow::before_pass(previous.as_ref(), &boot_id) {
+            grow::Before::Run => {}
+            grow::Before::Refuse(state) => {
+                report(&state);
+                if let Some(grow::State::Running {
+                    boot_id: earlier, ..
+                }) = &previous
+                {
+                    self.log(&format!("the data partition's grow is refused: its last attempt (boot {earlier}) did not return"));
+                }
                 return;
             }
-            Some(grow::State::Refused { state, .. }) if state == grow::STALLED => {
+            grow::Before::Keep => {
                 self.log("the data partition's grow stays refused: its last attempt did not return (lemnos-ctl grow-retry clears it)");
                 return;
             }
-            _ => {}
         }
         let wait = |time: Duration| self.ops.sleep(time);
         let now_ms = || {
@@ -505,7 +506,9 @@ impl Boot<'_> {
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
         };
-        match grow::run_boot(&boot_id, open, &wait, &now_ms, &report) {
+        match grow::run_boot(&boot_id, open, &wait, &now_ms, &report, &|words| {
+            self.log(words)
+        }) {
             Some(state) => self.log(&format!(
                 "the data partition's grow: {}",
                 grow::encode_state(&state).trim_end()

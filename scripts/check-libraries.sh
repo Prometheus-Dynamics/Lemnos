@@ -1,25 +1,15 @@
 #!/usr/bin/env bash
 # The crates other programs take as plain libraries, with no daemon, no host and no driver
-# runtime (docs/drivers.md, "Used as libraries"). Each is built, linted and tested alone with its
+# runtime (docs/drivers.md, "Used as libraries"). Each is built, linted and tested with its
 # default features off, which leaves the driver half out, and its normal dependency tree must
 # hold no part of the engine.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
-libraries=(
-  lemnos-v4l2
-  lemnos-driver-pisp lemnos-driver-pisp-sys lemnos-driver-pisp-fe-sys
-  lemnos-driver-rk-mpp lemnos-driver-rkvenc lemnos-driver-rkjpege
-  lemnos-driver-rkisp lemnos-driver-rkisp-sys
-  lemnos-driver-k230isp lemnos-driver-k230isp-sys
-  lemnos-driver-isp600 lemnos-driver-isp600-sys
-  lemnos-linux-hotplug
-  lemnos-identity
-  lemnos-wire lemnos-linux-stream
-  # The shared-memory ring family (docs/ring.md): standalone, so no Lemnos crate at all.
-  shm-sample-time shm-ring shm-ring-latest shm-ring-time shm-ring-doorbell shm-ring-buffers
-  shm-ring-holds shm-fdpass
-)
+# The list and how it is split into one merged call and the crates built alone: scripts/merged-sets.sh.
+# shellcheck source=scripts/merged-sets.sh
+source scripts/merged-sets.sh
+libraries=("${libraries_merged[@]}" "${libraries_alone[@]}")
 
 # The daemon, the host, the driver model and its macros, the contracts, the client and the
 # backends that carry the driver model.
@@ -31,8 +21,10 @@ forbidden='^(lemnosd|lemnos-ctl|lemnos-orion|lemnos-host|lemnos-host-static|lemn
 shm_direct='^(libc|serde|shm-[a-z-]+)$'
 for crate in "${libraries[@]}"; do
   [[ $crate == shm-* ]] || continue
-  direct=$(cargo tree -q -e normal --depth 1 -p "$crate" --no-default-features --prefix none --format '{p}' |
-    awk '{print $1}' | grep -v "^$crate\$" | sort -u || true)
+  # cargo tree on its own line, so its failure stops the check; only the filter may find nothing.
+  tree=$(cargo tree -q -e normal --depth 1 -p "$crate" --no-default-features --prefix none --format '{p}')
+  grep -q "^$crate " <<<"$tree" || { echo "check-libraries: cargo tree did not list $crate itself" >&2; exit 1; }
+  direct=$(awk '{print $1}' <<<"$tree" | { grep -v "^$crate\$" || true; } | sort -u)
   outside=$(grep -Ev "$shm_direct" <<<"$direct" || true)
   if [ -n "$outside" ]; then
     echo "$crate has a direct normal dependency outside libc, serde and the shm crates:" $outside >&2
@@ -40,8 +32,6 @@ for crate in "${libraries[@]}"; do
   fi
 done
 echo "    shm direct dependencies: libc, serde and shm crates only"
-# DEPS_ONLY=1 stops after the dependency checks (the lint and test runs follow below).
-if [ "${DEPS_ONLY:-}" = 1 ]; then exit 0; fi
 
 for crate in "${libraries[@]}"; do
   tree=$(cargo tree -q -e normal -p "$crate" --no-default-features --prefix none --format '{p}' |
@@ -54,6 +44,15 @@ for crate in "${libraries[@]}"; do
     exit 1
   fi
   echo "    $crate:" $(grep -v "^$crate\$" <<<"$tree" | tr '\n' ' ')
+done
+
+# The crates that build the same beside each other are linted and tested in one call each
+# (scripts/check-merged-sets.sh proves their features match); the rest alone.
+merged=()
+for crate in "${libraries_merged[@]}"; do merged+=(-p "$crate"); done
+cargo clippy -q "${merged[@]}" --no-default-features --all-targets -- -D warnings
+cargo test -q "${merged[@]}" --no-default-features
+for crate in "${libraries_alone[@]}"; do
   cargo clippy -q -p "$crate" --no-default-features --all-targets -- -D warnings
   cargo test -q -p "$crate" --no-default-features
 done

@@ -7,7 +7,7 @@ use std::path::PathBuf;
 
 use lemnos_fake_devices::{FakeCounter, FakeMagnetometer};
 use lemnos_host::board::{parse, parse_lenient};
-use lemnos_host::{Options, entry};
+use lemnos_host::entry;
 use lemnos_sim::SimBoard;
 use lemnosd::packages::{PackageConfig, PackageFile, PackageMode, PackageReport, add_packages};
 use lemnosd::{Config, Service};
@@ -44,7 +44,7 @@ fn start_with(packages: PackageReport) -> Running {
         board: parse_lenient(text).unwrap(),
         drivers: vec![entry::<FakeCounter>(), entry::<FakeMagnetometer>()],
         backend: Box::new(SimBoard::new()),
-        options: Options::default(),
+        options: lemnos_test_options::options(),
     };
     let service = Service::start_with_packages(config, packages).unwrap();
     Running {
@@ -423,6 +423,10 @@ fn validate_shows_the_defaults_with_no_host_section() {
         text.contains("host: call deadline 2000 ms, first retry 1000 ms, retry cap 8000 ms"),
         "{text}"
     );
+    assert!(
+        text.contains("restarts: degraded past 5 in 60 s\n"),
+        "{text}"
+    );
     assert!(text.contains("auto-off: none"), "{text}");
 }
 
@@ -430,12 +434,17 @@ fn validate_shows_the_defaults_with_no_host_section() {
 fn validate_shows_what_the_host_section_and_the_devices_set() {
     let text = validate(&format!(
         "{HEAD}[host]\ncall_deadline_ms = 500\nretry_first_ms = 250\nretry_cap_ms = 4000\n\
+         restart_warn = 2\nrestart_window_s = 30\n\
          [[devices]]\nid = \"a\"\ndriver = \"x\"\nauto_off_after = 3\n\
          [[devices]]\nid = \"b\"\ndriver = \"x\"\n"
     ))
     .unwrap();
     assert!(
         text.contains("host: call deadline 500 ms, first retry 250 ms, retry cap 4000 ms"),
+        "{text}"
+    );
+    assert!(
+        text.contains("restarts: degraded past 2 in 30 s\n"),
         "{text}"
     );
     assert!(text.contains("auto-off: a after 3\n"), "{text}");
@@ -559,7 +568,7 @@ fn start_counting() -> (Running, PathBuf) {
         board: parse(text).unwrap(),
         drivers: vec![entry::<Counter>()],
         backend: Box::new(SimBoard::new()),
-        options: Options::default(),
+        options: lemnos_test_options::options(),
     })
     .unwrap();
     (
@@ -626,4 +635,51 @@ fn validate_accepts_links_between_devices_the_board_has() {
          [[devices]]\nid = \"r\"\ndriver = \"x\"\n"
     ))
     .unwrap();
+}
+
+/// A board whose `n` front ends link one back end that reads a lend, the back end's config stream
+/// with `job_slots` slots.
+fn shared_back_end(n: usize, job_slots: u32) -> String {
+    let mut text = format!(
+        "{HEAD}[[devices]]\nid = \"be\"\ndriver = \"x\"\nlend = \"output0\"\n\
+         [devices.streams.config]\nbuffers = 4\nbuffer_bytes = 64\njob_slots = {job_slots}\n"
+    );
+    for i in 0..n {
+        text.push_str(&format!(
+            "[[devices]]\nid = \"fe{i}\"\ndriver = \"x\"\nlink = \"be\"\n"
+        ));
+    }
+    text
+}
+
+/// More devices link a lend's reader than a lend reads (4): refused, naming the file, the reader and
+/// every device, never cut to the first four.
+#[test]
+fn validate_refuses_more_than_four_devices_linking_one_lend() {
+    let error = validate(&shared_back_end(5, 16)).unwrap_err();
+    assert!(error.contains("board.toml"), "{error}");
+    assert!(
+        error.contains(
+            "device \"be\" reads a lend from 5 devices (fe0, fe1, fe2, fe3, fe4); a lend reads at most 4"
+        ),
+        "{error}"
+    );
+    validate(&shared_back_end(4, 16)).unwrap();
+}
+
+/// A lend's reader with n upstreams and fewer than 2n job slots on a stream is named as a warning:
+/// the board is still valid.
+#[test]
+fn validate_warns_when_a_shared_lend_reader_has_too_few_job_slots() {
+    let text = validate(&shared_back_end(2, 3)).unwrap();
+    assert!(
+        text.contains(
+            "warning: device \"be\" reads a lend from 2 devices, and its stream \"config\" has 3 job slots: give it at least 4, 2 for each"
+        ),
+        "{text}"
+    );
+    let text = validate(&shared_back_end(2, 4)).unwrap();
+    assert!(!text.contains("job slots"), "{text}");
+    let text = validate(&shared_back_end(1, 1)).unwrap();
+    assert!(!text.contains("job slots"), "one upstream: {text}");
 }

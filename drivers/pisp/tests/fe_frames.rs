@@ -36,7 +36,7 @@ use lemnos_driver_pisp::uapi::{
 use lemnos_driver_pisp::{FeLink, FeOptions, PispFe, PispFeNeeds};
 use lemnos_host::board::parse;
 use lemnos_host::stream::{Buffers, MemfdAllocator, StreamAllocator};
-use lemnos_host::{DeviceState, Host, Options as HostOptions, entry};
+use lemnos_host::{DeviceState, Host, entry};
 use lemnos_linux_sys::dma_buf::sealed_memfd;
 use lemnos_measure::test_alloc::allocations;
 use lemnos_sim::SimBoard;
@@ -164,7 +164,7 @@ fn host() -> Host {
         &[declared::<PispFe>()],
         Box::new(sim),
         Arc::new(clock),
-        HostOptions::default(),
+        lemnos_test_options::options(),
         Arc::new(Handles),
     )
     .unwrap()
@@ -625,6 +625,7 @@ impl App {
             outputs: [NO_BUFFER, NO_BUFFER, output0, output1],
             input_lent: false,
             lent_buffer: 0,
+            lent_source: 0,
         };
         let mut buf = [0; 128];
         let mut w = Writer::new(&mut buf);
@@ -1016,7 +1017,7 @@ fn bound(statistics: &str, output0: &str, output1: &str) -> Host {
         &[entry::<PispFe>()],
         Box::new(sim),
         Arc::new(clock),
-        HostOptions::default(),
+        lemnos_test_options::options(),
         Arc::new(Handles),
     )
     .unwrap()
@@ -1136,6 +1137,76 @@ fn an_output_1_buffer_given_back_and_named_again_within_one_pump_completes_its_j
     let counters = CameraIsp::counters(&mut fe).unwrap();
     assert_eq!((counters.jobs, counters.dropped), (3, 0));
     assert_eq!(hw.registered(), 0);
+}
+
+/// The same for output 0: a consumer gives its output 0 buffer back and names it in a job after
+/// the pump has taken the returns, before the pump reads that job. The job runs; nothing is
+/// dropped. (Seen as a dropped job, and a proof left a frame short, on a loaded host.)
+#[test]
+fn an_output_0_buffer_given_back_and_named_again_within_one_pump_completes_its_job() {
+    let host = host();
+    let hw = Hw::default();
+    let app = Arc::new(Mutex::new(App::attach(&host)));
+    let mut fe = driver(&host, &hw);
+    CameraIsp::start(&mut fe).unwrap();
+    {
+        let mut app = app.lock().unwrap();
+        app.config.fill(0, &config_for(0x11, false, false));
+        app.config.fill(1, &config_for(0x22, false, false));
+        app.post(1, 0, 1, NO_BUFFER);
+    }
+    // Job A runs and publishes its output 0 frame on buffer 1. The consumer has not popped it.
+    let now = two_ticks(&mut fe, 1);
+
+    // Job X is queued before the pump. When the pump posts X to the block, the consumer pops
+    // A's output 0 frame, gives buffer 1 back and names it in job B, all before the pump reads B.
+    app.lock().unwrap().post(2, 1, 3, NO_BUFFER);
+    let shared = Arc::clone(&app);
+    hw.hook_after_post(2, move || {
+        let mut app = shared.lock().unwrap();
+        let frame = app
+            .output0
+            .ring
+            .pop_entry()
+            .unwrap()
+            .and_then(|entry| entry.frame())
+            .expect("job A's output 0");
+        assert_eq!((frame.buffer, frame.identity), (1, 1));
+        assert!(
+            app.output0.read(frame.buffer, OUTPUT_BYTES as usize)
+                == expected(0, 0x11, 1, OUTPUT_BYTES as usize)
+        );
+        assert!(app.output0.ring.release(frame.buffer));
+        app.post(3, 0, 1, NO_BUFFER);
+    });
+    let now = fe.tick(now).unwrap();
+    fe.tick(now).unwrap();
+
+    let mut app = app.lock().unwrap();
+    let x = app
+        .output0
+        .ring
+        .pop_entry()
+        .unwrap()
+        .and_then(|entry| entry.frame())
+        .expect("job X's output 0");
+    assert_eq!((x.buffer, x.identity), (3, 2));
+    let b = app
+        .output0
+        .ring
+        .pop_entry()
+        .unwrap()
+        .and_then(|entry| entry.frame())
+        .expect("job B's output 0");
+    assert_eq!((b.buffer, b.identity), (1, 3));
+    assert!(
+        app.output0.read(b.buffer, OUTPUT_BYTES as usize)
+            == expected(0, 0x11, 3, OUTPUT_BYTES as usize)
+    );
+    assert_eq!(hw.with(|b| b.keys.clone()), [0x11, 0x22, 0x11]);
+    assert_eq!(hw.with(|b| b.lost), 0, "every result was in memory given");
+    let counters = CameraIsp::counters(&mut fe).unwrap();
+    assert_eq!((counters.jobs, counters.dropped), (3, 0));
 }
 
 #[test]

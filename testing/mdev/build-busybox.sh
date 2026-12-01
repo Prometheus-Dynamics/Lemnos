@@ -4,8 +4,9 @@
 #
 #   build-busybox.sh <directory> <version>
 #
-# <version> is one of the releases pinned below. The release tarball is fetched from busybox.net
-# into <directory> (once; a cached copy is checked again), checked against the sha256 pinned here
+# <version> is one of the releases pinned below. The release tarball (busybox.net) is put into
+# <directory> by scripts/pin-fetch.sh (once: a cache, the vendored copy, or busybox.net as the last source; a
+# cached copy is checked again), checked against the sha256 pinned here
 # (the value of busybox-<version>.tar.bz2.sha256 beside it on busybox.net), and extracted. Leaves the
 # binary at <directory>/busybox-<version>/busybox, ready to run.
 set -euo pipefail
@@ -22,10 +23,7 @@ jobs="${JOBS:-$(nproc)}"
 mkdir -p "$out"
 out="$(cd "$out" && pwd)"
 tarball="$out/busybox-$version.tar.bz2"
-if [[ ! -f "$tarball" ]]; then
-  curl -fsSL -o "$tarball.part" "https://busybox.net/downloads/busybox-$version.tar.bz2"
-  mv "$tarball.part" "$tarball"
-fi
+"$(dirname "${BASH_SOURCE[0]}")/../../scripts/pin-fetch.sh" "$tarball"
 echo "${sha256[$version]}  $tarball" | sha256sum -c - >&2
 
 src="$out/busybox-$version"

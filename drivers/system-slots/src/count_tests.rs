@@ -316,7 +316,7 @@ fn fixture(label: &str, boot: &str) -> (Dir, Layout) {
     }
     .save(&layout)
     .unwrap();
-    boots::append(&layout, boot, "b", "unknown", "power-on", "", 16).unwrap();
+    boots::append(&layout, boot, "b", "unknown", "power-on", "", false, 16).unwrap();
     (dir, layout)
 }
 
@@ -634,6 +634,7 @@ fn a_restart_goes_on_when_the_count_cannot_be_cleared_and_says_so() {
         Err("no boot disk in this test".into()),
         Box::new(rec(log, None)),
         Some(firmware),
+        "boot-1".into(),
     );
     assert_eq!((check.0)(true), Ok(None), "the restart is not refused");
     let state = State::load(&layout);

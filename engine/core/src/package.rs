@@ -724,6 +724,7 @@ pub fn manifest_in(
             name: need.name.as_str(),
             kind,
             optional: need.optional != 0,
+            may_be_down: false,
             stream: None,
         });
     }

@@ -21,10 +21,25 @@
 //!      kept: `UDC` stays set, the bridge keeps its offer and the session never breaks; twice in a
 //!      row;
 //!   6. the controller lets go after the rebinds: the instance that took the session up sees it,
-//!      enables the gadget again, and a host session comes up.
+//!      enables the gadget again, and a host session comes up;
+//!   7. the board's network link (the gadget's NCM function, to the host's `cdc_ncm` moved into a
+//!      network namespace of its own) carries a TCP connection, and the daemon restarts as
+//!      `systemctl restart` does, ten times (`lemnos-qemu.link_restarts=N` asks for N), under a
+//!      stand-in service manager that keeps the gadget's files in its store: `UDC` is never clear,
+//!      the connection never goes a second without an echo, fresh connections are answered, both
+//!      interfaces keep their index, and the daemon that comes up takes the gadget up as it was;
+//!      Then with the host at work: a restart with a control request to the link's interface sent
+//!      while no daemon runs (the next daemon stalls it before it serves anything: the host sees a
+//!      stall, not its timeout), and a restart under a paced Orion session (its round trips stall
+//!      while no daemon runs and go on after; the longest stall is said);
+//!   8. the same through a SIGKILL while the daemon runs and a SIGKILL at each step of the start
+//!      that follows (the root phase, its end, the host's start, the gadget's bind, its end, every
+//!      bind made, ready), then a host session over the Orion link.
 //! - `comm`: the comm core. `host N [HELLO_MS [PACE_MS]]`: the host session, with N round trips.
+//!   `netpeer NAME`: the host's end of the network link, in its own namespace.
 //!
-//! Nothing here stops a process: the guest powers off when the checks end. Prints one `ok` or
+//! Nothing here stops a process but the daemon in steps 7 and 8, by its PID: the guest powers off
+//! when the checks end. Prints one `ok` or
 //! `FAIL` line per check and exits non-zero if any failed.
 
 use std::fs;
@@ -43,13 +58,17 @@ macro_rules! say {
 
 mod bridge;
 mod comm;
+mod console;
 mod daemon;
 mod host;
+mod manager;
+mod net;
 #[cfg(feature = "trace")]
 mod trace;
 
 use bridge::Bridge;
-use daemon::{Lemnosd, enabled, wait_until};
+use daemon::{KillAt, Lemnosd, enabled, wait_until};
+use manager::Manager;
 
 /// The board: the gadget with the default composition (no `interfaces` key), deriving its addresses
 /// from the identity device, whose serial the kernel command line carries as `lemnos.serial=`.
@@ -80,7 +99,11 @@ config = { manufacturer = "Lemnos", product_name = "Gadget check", identity = "i
 "#;
 
 const DIR: &str = "/run/lemnos-link";
-const BOARD_PATH: &str = "/run/lemnos-link/board.toml";
+/// The board file sits outside the socket's directory, as /etc/lemnos/board.toml does on a board: the
+/// first daemon hands that directory to its user (mode 0750), and a restarted daemon's root phase,
+/// which has no `CAP_DAC_OVERRIDE`, could not read a board file inside it.
+const BOARD_DIR: &str = "/run/lemnos-link-board";
+const BOARD_PATH: &str = "/run/lemnos-link-board/board.toml";
 const LEMNOSD_SOCKET: &str = "/run/lemnos-link/lemnosd.sock";
 const COMM_SOCKET: &str = "/run/lemnos-link/orion.sock";
 
@@ -124,6 +147,7 @@ fn main() -> ExitCode {
             comm::run(Path::new(&socket), &links);
             return ExitCode::SUCCESS;
         }
+        Some("netpeer") => net::run_peer(&args.next().unwrap_or_default()),
         Some("host") => {
             let rounds = args.next().and_then(|n| n.parse().ok()).unwrap_or(ROUNDS);
             let hello_after_ms: u64 = args.next().and_then(|n| n.parse().ok()).unwrap_or(0);
@@ -144,7 +168,10 @@ fn main() -> ExitCode {
         failures += usize::from(!ok);
         ok
     };
-    if let Err(message) = check_link(&mut check) {
+    let result = check_link(&mut check);
+    // What the readers handed the console goes out before the check's last line.
+    console::drain(Duration::from_secs(10));
+    if let Err(message) = result {
         say!("FAIL {message}");
         return ExitCode::FAILURE;
     }
@@ -158,6 +185,7 @@ fn main() -> ExitCode {
 /// The checks, in order. An `Err` is a step that could not be set up at all.
 fn check_link(check: &mut dyn FnMut(bool, &str) -> bool) -> Result<(), String> {
     fs::create_dir_all(DIR)
+        .and_then(|()| fs::create_dir_all(BOARD_DIR))
         .and_then(|()| fs::write(BOARD_PATH, BOARD))
         .map_err(|error| format!("the board file is written: {error}"))?;
     let me = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("/lemnos-orion-link-check"));
@@ -198,16 +226,27 @@ fn check_link(check: &mut dyn FnMut(bool, &str) -> bool) -> Result<(), String> {
     let _ = lemnos_linux_sys::mount::unmount(Path::new("/dev/usb-ffs/dummy_udc.0"));
 
     // The daemon: its privileged start makes the gadget, and its driver enables it.
-    let daemon = Lemnosd::start(
+    // The service manager the daemon runs under: its notify socket and file descriptor store.
+    let manager = Manager::start()?;
+    let mut daemon = Lemnosd::start(
         &here.join("lemnosd"),
         Path::new(BOARD_PATH),
         Path::new(LEMNOSD_SOCKET),
+        Arc::clone(&manager),
     )?;
     if !check(
         wait_until(LONG, enabled),
         "the daemon enables the gadget on the dummy controller (default composition)",
     ) {
         diagnose();
+    }
+    if start_only() {
+        // A narrow run of what starts from this one (the poison stanza): the daemon up with the
+        // link's gadget bound is all it needs. It runs on as at the end of a whole check.
+        say!(
+            "     {START_ONLY_WORD}: the daemon is up with the gadget enabled; steps 1 to 8 are not run"
+        );
+        return Ok(());
     }
     let mut watcher = daemon
         .connect("link-check")
@@ -229,11 +268,6 @@ fn check_link(check: &mut dyn FnMut(bool, &str) -> bool) -> Result<(), String> {
     check(
         bare.wait_for(NO_LINK, 1, LONG),
         "without LEMNOS_ORION_LINKS the bridge says no USB link is configured",
-    );
-    std::thread::sleep(Duration::from_secs(5));
-    check(
-        bare.count(NO_LINK) == 1 && bare.count(OFFERED) == 0,
-        "it says so once and offers nothing",
     );
     // `pair_lent` gives `None` when the describe or the open is refused. Until M28 a describe was
     // answered `BUSY` while the driver was in a tick or a call, and `.ok()?` turned that into "no
@@ -263,6 +297,13 @@ fn check_link(check: &mut dyn FnMut(bool, &str) -> bool) -> Result<(), String> {
         bridge.wait_for(OFFERED, 1, LONG),
         "the bridge logs: link orion-link: offered the endpoints",
     );
+    // No fixed wait for an absence: the bridge without the setting starts no link at all (it has
+    // nothing that runs later), and by now the daemon has served a whole offer from the other one,
+    // so a second notice or an offer of its own would be in its log.
+    check(
+        bare.count(NO_LINK) == 1 && bare.count(OFFERED) == 0,
+        "the bridge without the setting says so once and offers nothing",
+    );
     check(
         enabled() && bridge.count(NO_LINK) == 0,
         "the gadget was enabled when the offer was made, and the bridge has a link configured",
@@ -291,12 +332,9 @@ fn check_link(check: &mut dyn FnMut(bool, &str) -> bool) -> Result<(), String> {
         "the daemon enables the gadget again",
     );
     // The controller let go and took the gadget back on the same endpoints: the bridge keeps its offer
-    // (no second offer). A new host's HELLO begins a session on the kept stream (C57).
-    std::thread::sleep(Duration::from_secs(3));
-    check(
-        bridge.count(OFFERED) == 1,
-        "the bridge keeps its offer across the controller's let-go: the endpoints did not change",
-    );
+    // (no second offer). A new host's HELLO begins a session on the kept stream (C57). The offer count
+    // is read once that session is up, not after a fixed wait: a bridge that offered again would
+    // have done so before a session could begin.
     check(
         wait_until(Duration::from_secs(10), || lent() == Some(true)),
         "the gadget's description says the pair is lent again",
@@ -304,6 +342,10 @@ fn check_link(check: &mut dyn FnMut(bool, &str) -> bool) -> Result<(), String> {
     check(
         host_session(&me, 2, 0),
         "host session 2: up again over the emulated bus, and the round trips with the node",
+    );
+    check(
+        bridge.count(OFFERED) == 1,
+        "the bridge keeps its offer across the controller's let-go: the endpoints did not change",
     );
 
     // 4. The hello sweep: each bounce, with the host's first HELLO sent a set time after it claims the
@@ -373,7 +415,793 @@ fn check_link(check: &mut dyn FnMut(bool, &str) -> bool) -> Result<(), String> {
         host_session(&me, 12, 0),
         "after the rebinds: a host session comes up again, and the round trips with the node",
     );
+
+    // 7 and 8. The daemon restarts, and is killed at each step of its start, while the board's
+    // network link carries a TCP connection.
+    keep_through_restarts(check, &me, &mut daemon, &bridge, &manager);
     Ok(())
+}
+
+/// What a stopped daemon left of its gadget, said between the stop and the next start: the
+/// FunctionFS mounts, every open descriptor of any process into one (its pid, name and path), the
+/// gadget's `UDC` and functions, and the USB network devices. Read only.
+fn say_left_behind() {
+    let mounts = fs::read_to_string("/proc/mounts").unwrap_or_default();
+    let ffs: Vec<&str> = mounts
+        .lines()
+        .filter(|line| line.split(' ').nth(2) == Some("functionfs"))
+        .filter_map(|line| line.split(' ').nth(1))
+        .collect();
+    say!("     left behind: functionfs mounts {ffs:?}");
+    let Ok(procs) = fs::read_dir("/proc") else {
+        return;
+    };
+    for proc_entry in procs.flatten() {
+        let pid = proc_entry.file_name().to_string_lossy().into_owned();
+        if !pid.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let comm = fs::read_to_string(format!("/proc/{pid}/comm")).unwrap_or_default();
+        let Ok(fds) = fs::read_dir(format!("/proc/{pid}/fd")) else {
+            continue;
+        };
+        for fd in fds.flatten() {
+            let Ok(target) = fs::read_link(fd.path()) else {
+                continue;
+            };
+            let target = target.to_string_lossy().into_owned();
+            if ffs.iter().any(|mount| target.starts_with(mount)) || target.contains("usb-ffs") {
+                say!(
+                    "     left behind: pid {pid} ({}) fd {} -> {target}",
+                    comm.trim(),
+                    fd.file_name().to_string_lossy()
+                );
+            }
+        }
+    }
+    let udc = fs::read_to_string(format!("{GADGET_DIR}/UDC")).unwrap_or_else(|e| format!("<{e}>"));
+    let functions: Vec<String> = fs::read_dir(format!("{GADGET_DIR}/functions"))
+        .map(|entries| {
+            entries
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    let nets: Vec<String> = fs::read_dir("/sys/class/net")
+        .map(|entries| {
+            entries
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|name| name != "lo")
+                .collect()
+        })
+        .unwrap_or_default();
+    say!(
+        "     left behind: UDC {:?}, functions {functions:?}, net devices {nets:?}",
+        udc.trim()
+    );
+}
+
+/// How many daemon restarts step 7 makes: `lemnos-qemu.link_restarts=N` on the kernel command line,
+/// else [`RESTARTS`].
+fn restarts_asked() -> u32 {
+    fs::read_to_string("/proc/cmdline")
+        .ok()
+        .and_then(|line| {
+            line.split_whitespace()
+                .find_map(|word| word.strip_prefix(RESTARTS_WORD))
+                .and_then(|n| n.parse().ok())
+        })
+        .unwrap_or(RESTARTS)
+        .max(1)
+}
+
+/// `lemnos-qemu.link_start_only` on the kernel command line: only the start (the comm core and the
+/// daemon with its gadget enabled), for a narrow run of a stanza that starts from this one. Never
+/// in a whole run.
+fn start_only() -> bool {
+    fs::read_to_string("/proc/cmdline")
+        .is_ok_and(|line| line.split_whitespace().any(|word| word == START_ONLY_WORD))
+}
+
+const START_ONLY_WORD: &str = "lemnos-qemu.link_start_only";
+
+/// Which kill steps step 8 makes: `lemnos-qemu.link_kills=<step>,...` on the kernel command line
+/// (the names of [`KillAt`], or `none`), else every one. A name that is no step leaves the word
+/// unread and every step runs, and says so: a narrow run never passes on fewer steps than it asked.
+fn kills_asked() -> Vec<KillAt> {
+    let word = fs::read_to_string("/proc/cmdline").ok().and_then(|line| {
+        line.split_whitespace()
+            .find_map(|word| word.strip_prefix(KILLS_WORD).map(str::to_owned))
+    });
+    let Some(word) = word else {
+        return KillAt::ALL.to_vec();
+    };
+    if word == "none" {
+        return Vec::new();
+    }
+    let picked: Option<Vec<KillAt>> = word
+        .split(',')
+        .map(|name| KillAt::ALL.into_iter().find(|at| format!("{at:?}") == name))
+        .collect();
+    picked.unwrap_or_else(|| {
+        say!(
+            "     {KILLS_WORD}{word}: not a list of kill steps ({:?}); every step runs",
+            KillAt::ALL
+        );
+        KillAt::ALL.to_vec()
+    })
+}
+
+/// The kernel command line's word for the kill steps step 8 makes.
+const KILLS_WORD: &str = "lemnos-qemu.link_kills=";
+/// The kernel command line's word for the restarts step 7 makes.
+const RESTARTS_WORD: &str = "lemnos-qemu.link_restarts=";
+const RESTARTS: u32 = 10;
+/// The longest the running connection may go without an echo across a restart or a kill. It sends
+/// every 50 ms; a link that never went down answers within that, and one that went down and came
+/// back takes the host's enumeration and the daemon's start, seconds.
+const MAX_GAP: Duration = Duration::from_secs(1);
+/// How far past the guest's own longest stall (the loopback reference's longest gap over the
+/// same time) the link's longest gap may go: a guest that stood still for a second (the machine
+/// under it busy) stalls every connection, the link's with it, and that is not the link's.
+const GAP_PAST_STALL: Duration = Duration::from_millis(250);
+
+/// TCP's least retransmission timeout (Linux's `TCP_RTO_MIN`), which doubles at each retry.
+const RTO_MIN: Duration = Duration::from_millis(200);
+
+/// Whether the link's longest gap `gap` is the link carrying traffic: under [`MAX_GAP`], or no
+/// more than [`GAP_PAST_STALL`] past the guest's own longest stall `stalled`. A guest that stood
+/// still past [`MAX_GAP`] can lose a transfer on the link, which loopback never does: TCP sends it
+/// again on its retransmission timeouts (from [`RTO_MIN`], doubling), so the link's gap may run on
+/// to the first of them at least [`GAP_PAST_STALL`] past the stall: one sent sooner can be lost
+/// too, the emulated bus not yet running again. Seen in QEMU with the machine under the guest
+/// busy: a 3923 ms stall over loopback, 4976 ms on the link; and a 1247 ms stall, 2806 ms on the
+/// link (the retry at 1400 ms lost, the one at 3000 ms carried).
+fn within_gap(gap: Duration, stalled: Duration) -> bool {
+    if gap <= MAX_GAP || gap <= stalled + GAP_PAST_STALL {
+        return true;
+    }
+    if stalled <= MAX_GAP {
+        return false;
+    }
+    let mut timeout = RTO_MIN;
+    let mut retried = RTO_MIN;
+    while retried < stalled + GAP_PAST_STALL {
+        timeout *= 2;
+        retried += timeout;
+    }
+    gap <= retried + GAP_PAST_STALL
+}
+/// What a daemon that took the kept gadget up says, and what one that set it up says instead.
+const TAKEN_UP: &str = "(taken up as it was)";
+const STORE_KEPT: &str = "kept bound through the restart";
+const SET_UP: &str = "(set up and bound)";
+const STORE_LET_GO: &str = "the files kept for it were let go";
+
+/// Watches the gadget's `UDC` from now on: when it was first seen clear.
+struct UdcWatch {
+    cleared: Arc<Mutex<Option<Instant>>>,
+    watching: Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl UdcWatch {
+    fn start() -> Self {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let cleared: Arc<Mutex<Option<Instant>>> = Arc::default();
+        let watching = Arc::new(AtomicBool::new(true));
+        let (seen, on) = (Arc::clone(&cleared), Arc::clone(&watching));
+        let thread = std::thread::spawn(move || {
+            while on.load(Ordering::Relaxed) {
+                if !enabled() {
+                    seen.lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .get_or_insert_with(Instant::now);
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+        Self {
+            cleared,
+            watching,
+            thread: Some(thread),
+        }
+    }
+
+    /// Stops watching. When `UDC` was first seen clear, if it was.
+    fn end(mut self) -> Option<Instant> {
+        self.watching
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+        *self.cleared.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// What the link must show after the daemon came back: the indexes it had, and the running
+/// connection's echoes.
+struct Link<'a> {
+    board_index: u32,
+    host_index: u32,
+    stream: &'a net::Stream,
+    /// The same echo over loopback: the guest's own stalls, to tell from the link's.
+    reference: &'a net::Stream,
+}
+
+/// Steps 7 and 8. The board's network link (the gadget's NCM function, to the host's `cdc_ncm` in a
+/// namespace of its own) carries a TCP connection that echoes every 50 ms. Step 7: the daemon
+/// restarts as `systemctl restart` does, [`restarts_asked`] times. Step 8: it is killed (SIGKILL),
+/// started again, killed at each step of that start ([`KillAt`]), and started once more. Through
+/// every one the service manager keeps the gadget's files: `UDC` is never cleared, the connection
+/// never goes [`MAX_GAP`] without an echo, fresh connections are answered, both interfaces keep
+/// their index, the daemon that comes up takes the gadget up as it was, and takes up the bridge's
+/// hold, whose END the store keeps too: the bridge never offers again.
+fn keep_through_restarts(
+    check: &mut dyn FnMut(bool, &str) -> bool,
+    me: &Path,
+    daemon: &mut Lemnosd,
+    bridge: &Bridge,
+    manager: &Manager,
+) {
+    let stored = manager.names();
+    check(
+        stored.iter().any(|name| name.ends_with(".record"))
+            && stored.iter().any(|name| name.ends_with(".ep0"))
+            && stored
+                .iter()
+                .filter(|name| name.contains(".ep") && !name.ends_with(".ep0"))
+                .count()
+                >= 2,
+        &format!("the service manager keeps the bound gadget's files: {stored:?}"),
+    );
+    check(
+        stored.iter().any(|name| name.starts_with(END_KEPT)),
+        &format!("the service manager keeps the bridge's lend's END: {stored:?}"),
+    );
+    let offers = bridge.count(OFFERED);
+    let mut peer = match net::Peer::start(me) {
+        Ok(peer) => peer,
+        Err(error) => {
+            check(
+                false,
+                &format!("the host's interface in a namespace of its own: {error}"),
+            );
+            return;
+        }
+    };
+    let (Ok(board_index), Some(host_index)) = (net::index(net::BOARD_IF), peer.host_index()) else {
+        check(false, "the link's interfaces have indexes on both ends");
+        return;
+    };
+    let stream = match net::Stream::start() {
+        Ok(stream) => stream,
+        Err(error) => {
+            check(false, &format!("a TCP connection over the link: {error}"));
+            return;
+        }
+    };
+    let opened = Instant::now();
+    check(
+        wait_until(LONG, || stream.echoes_since(opened) >= 10),
+        &format!(
+            "a TCP connection over the board's {} (index {board_index}) to the host's (index {host_index}): its echoes come back",
+            net::BOARD_IF
+        ),
+    );
+    check(
+        net::connects(3) == 3,
+        "fresh connections over the link are answered",
+    );
+    let reference = match net::Stream::loopback() {
+        Ok(reference) => reference,
+        Err(error) => {
+            check(
+                false,
+                &format!("the reference connection over loopback: {error}"),
+            );
+            return;
+        }
+    };
+    let link = Link {
+        board_index,
+        host_index,
+        stream: &stream,
+        reference: &reference,
+    };
+
+    // 7, with the host at work: a control request while no daemon runs. It goes first: the
+    // request claims the link's interface, which the session below holds from then on.
+    control_while_down(check, daemon, &mut peer, &link);
+
+    // 7 and 8 under one Orion session over the link, its round trips paced 100 ms apart: it
+    // lives through every restart and kill, and never sees its session lost.
+    let witness = daemon.witness();
+    let bridge_lines = bridge.shared_lines();
+    let on_lost: Box<dyn Fn() + Send> = Box::new(move || {
+        for line in witness.report() {
+            console::say(format!("     at the loss: {line}"));
+        }
+        let lines = bridge_lines.lock().unwrap_or_else(PoisonError::into_inner);
+        for line in lines
+            .iter()
+            .rev()
+            .take(15)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+        {
+            console::say(format!("     at the loss: bridge: {line}"));
+        }
+    });
+    let Some(session) = HostRun::start(me, 40, 0, 0, PACE_MS, Some(on_lost)) else {
+        check(false, "the Orion session over the link starts");
+        return;
+    };
+    check(
+        wait_until(LONG, || session.count(host::ROUND) >= 3),
+        "an Orion session over the link is up, its round trips under way",
+    );
+    let went_on = |check: &mut dyn FnMut(bool, &str) -> bool, named: &str, before: usize| {
+        check(
+            wait_until(LONG, || session.count(host::ROUND) > before + 3),
+            &format!(
+                "{named}: the Orion session's round trips went on ({} since the stop)",
+                session.count(host::ROUND) - before
+            ),
+        );
+    };
+
+    // 7. Restarts.
+    for round in 1..=restarts_asked() {
+        let named = format!("restart {round}");
+        let watch = UdcWatch::start();
+        let before = session.count(host::ROUND);
+        let stopped = daemon.restart(say_left_behind);
+        let Ok((stopped_at, clean)) = stopped else {
+            check(
+                false,
+                &format!(
+                    "{named}: the daemon restarts: {}",
+                    stopped.err().unwrap_or_default()
+                ),
+            );
+            return;
+        };
+        check(
+            clean,
+            &format!("{named}: the daemon stopped on SIGTERM inside the unit's 5 s stop bound"),
+        );
+        came_back(check, &named, daemon, &mut peer, &link, stopped_at, watch);
+        went_on(check, &named, before);
+    }
+
+    // The post-restart watch (USB-LINK-WEDGE): the held-pair restart, then TAIL_SECS of traffic.
+    held_restart_tail(check, daemon, &session, link.stream, bridge);
+
+    // 8. A kill while it runs, then a kill at each step of the next start.
+    let kills = kills_asked();
+    for &at in &kills {
+        let named = format!("kill at {at:?}");
+        let watch = UdcWatch::start();
+        let before = session.count(host::ROUND);
+        match daemon.kill_at(at) {
+            Ok((killed_at, last)) => {
+                say!("     {named}: the killed start's last line: {last}");
+                came_back(check, &named, daemon, &mut peer, &link, killed_at, watch);
+                went_on(check, &named, before);
+            }
+            Err(error) => {
+                watch.end();
+                check(false, &format!("{named}: {error}"));
+                return;
+            }
+        }
+    }
+    let trips = session.count(host::ROUND);
+    let stall = session.longest_gap(host::ROUND);
+    check(
+        session.finish(),
+        &format!(
+            "one Orion session through {} restarts and {} SIGKILLs (each of the running daemon, then of the next start at one of {} of its {} steps): never lost, {trips} round trips; the longest stall the host saw was {} ms",
+            restarts_asked(),
+            2 * kills.len(),
+            kills.len(),
+            KillAt::ALL.len(),
+            stall.as_millis()
+        ),
+    );
+    check(
+        bridge.count(OFFERED) == offers,
+        &format!(
+            "the bridge's hold went on through every restart and kill: no second offer ({offers} before, {} after)",
+            bridge.count(OFFERED)
+        ),
+    );
+    check(
+        host_session(me, 70, 0),
+        "after the restarts and kills: a host session comes up, and the round trips with the node",
+    );
+}
+
+/// How long the watch after the held-pair restart runs (USB-LINK-WEDGE): the board's wedge came
+/// about 38 s after a restart, so 90 s covers it with margin. A narrow run may ask for fewer with
+/// [`TAIL_SECS_WORD`] ([`tail_secs_asked`]); every gate run watches the whole 90 s.
+const TAIL_SECS: u64 = 90;
+/// The kernel command line's word for a shorter watch, `lemnos-qemu.link_tail_secs=N` (run.sh's
+/// `LINK_CHECK_TAIL_SECS`): for the forced runs that show the watch's fail-before and pass-after.
+const TAIL_SECS_WORD: &str = "lemnos-qemu.link_tail_secs=";
+/// The kernel command line's word for a forced real silence, `lemnos-qemu.link_tail_stop=S:MS`
+/// (run.sh's `LINK_CHECK_TAIL_STOP`): at second S of the watch the check stops its own host
+/// session's child (`SIGSTOP` to the pid it started, and no other) for MS milliseconds, then
+/// continues it. The session's traffic and its stamps really stop, so the watch must fail. Off
+/// unless asked; it shows that the watch still sees a silence.
+const TAIL_STOP_WORD: &str = "lemnos-qemu.link_tail_stop=";
+/// `SIGSTOP` and `SIGCONT` (the same numbers on every Linux the harness boots).
+const SIGSTOP: i32 = 19;
+const SIGCONT: i32 = 18;
+
+/// The watch's length: [`TAIL_SECS_WORD`] on the kernel command line, else [`TAIL_SECS`].
+fn tail_secs_asked() -> u64 {
+    cmdline_word(TAIL_SECS_WORD)
+        .and_then(|n| n.parse().ok())
+        .filter(|n| *n >= 1)
+        .unwrap_or(TAIL_SECS)
+}
+
+/// The forced silence [`TAIL_STOP_WORD`] asks for: at which second, for how long.
+fn tail_stop_asked() -> Option<(u64, Duration)> {
+    let word = cmdline_word(TAIL_STOP_WORD)?;
+    let (second, ms) = word.split_once(':')?;
+    Some((
+        second.parse().ok()?,
+        Duration::from_millis(ms.parse().ok()?),
+    ))
+}
+
+/// The value of the kernel command line's word that starts with `prefix`, if it has one.
+fn cmdline_word(prefix: &str) -> Option<String> {
+    fs::read_to_string("/proc/cmdline").ok().and_then(|line| {
+        line.split_whitespace()
+            .find_map(|word| word.strip_prefix(prefix).map(str::to_owned))
+    })
+}
+
+/// Stops the host session's child `pid` (the check's own) for `held`, then continues it, on a
+/// thread of its own so the watch goes on sampling.
+fn stop_host_child(pid: i32, held: Duration) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let stopped = lemnos_linux_sys::guest::kill(pid, SIGSTOP);
+        say!(
+            "     tail: forced silence: SIGSTOP to the host session's child (pid {pid}) for {} ms: {stopped:?}",
+            held.as_millis()
+        );
+        std::thread::sleep(held);
+        let continued = lemnos_linux_sys::guest::kill(pid, SIGCONT);
+        say!("     tail: forced silence: SIGCONT to pid {pid}: {continued:?}");
+    })
+}
+
+/// The longest silence the watch accepts on the link, on either channel: the Orion session's pong
+/// (its pings go every 100 ms) or the TCP echo (every 50 ms). A link that goes this long without
+/// either is the wedge's signature.
+const SILENCE: Duration = Duration::from_secs(2);
+/// The seconds after the restart at which the UDC state is recorded besides the start and the
+/// restart itself.
+const TAIL_UDC_AT: [u64; 3] = [30, 60, 90];
+
+/// The gadget's UDC attribute as the watch records it: the controller it is bound to, or `clear`.
+fn udc_state() -> String {
+    match fs::read_to_string(format!("{GADGET_DIR}/UDC")) {
+        Ok(text) if text.trim().is_empty() => "clear".to_owned(),
+        Ok(text) => format!("set ({})", text.trim()),
+        Err(error) => format!("unreadable ({error})"),
+    }
+}
+
+/// Whether the daemon's description says the gadget's pair is lent now (a fresh session each time).
+fn lent_now(daemon: &Lemnosd) -> bool {
+    daemon.connect("restart-tail").ok().and_then(|mut session| {
+        let device = session.find("usb.function/1").ok()??.index;
+        pair_lent(&mut session, device)
+    }) == Some(true)
+}
+
+/// USB-LINK-WEDGE's watch: the restart of the daemon while the comm core holds the FunctionFS
+/// pair and an Orion session and a TCP connection carry traffic, then [`TAIL_SECS`] of watching.
+/// Each second it says the ages of the last Orion pong, the last Orion ping sent and the last TCP
+/// echo, and records the first second with a silence over [`SILENCE`] on either channel. It records
+/// the UDC state at the start, at the restart and at each of [`TAIL_UDC_AT`]. A silence fails the
+/// check: that is the reproduction, not a harness fault.
+fn held_restart_tail(
+    check: &mut dyn FnMut(bool, &str) -> bool,
+    daemon: &mut Lemnosd,
+    session: &HostRun,
+    stream: &net::Stream,
+    bridge: &Bridge,
+) {
+    let lent_before = lent_now(&*daemon);
+    let offers_before = bridge.count(OFFERED);
+    say!(
+        "     tail: start: UDC {}; pair lent {lent_before}; offers so far {offers_before}",
+        udc_state()
+    );
+    let restart_at = Instant::now();
+    say!("     tail: restart at +0 s: UDC {}", udc_state());
+    let restarted = daemon.restart(say_left_behind);
+    let Ok((_, clean)) = restarted else {
+        check(
+            false,
+            &format!(
+                "tail: the daemon restarts: {}",
+                restarted.err().unwrap_or_default()
+            ),
+        );
+        return;
+    };
+    check(
+        clean,
+        "tail: the daemon stopped on SIGTERM inside the unit's 5 s stop bound",
+    );
+    console::lag_mark();
+    let tail_secs = tail_secs_asked();
+    if tail_secs != TAIL_SECS {
+        say!("     tail: {tail_secs} s asked ({TAIL_SECS_WORD}), not {TAIL_SECS} s");
+    }
+    let stop = tail_stop_asked();
+    let mut stopper = None;
+    let mut first: Option<String> = None;
+    for second in 1..=tail_secs {
+        let due = restart_at + Duration::from_secs(second);
+        let now = Instant::now();
+        if due > now {
+            std::thread::sleep(due - now);
+        }
+        let now = Instant::now();
+        let age = |at: Option<Instant>| {
+            at.map_or_else(
+                || now.saturating_duration_since(restart_at),
+                |at| now.saturating_duration_since(at),
+            )
+        };
+        let pong = age(session.last_at(host::ROUND));
+        let ping = age(session.last_at(host::PING_SENT));
+        let echo = age(stream.last_echo());
+        if let Some((at, held)) = stop
+            && at == second
+            && stopper.is_none()
+        {
+            stopper = Some(stop_host_child(session.pid(), held));
+        }
+        if TAIL_UDC_AT.contains(&second) {
+            say!("     tail: UDC at +{second} s: {}", udc_state());
+        }
+        say!(
+            "     tail: +{second} s: orion pong {} ms, orion ping sent {} ms, tcp echo {} ms",
+            pong.as_millis(),
+            ping.as_millis(),
+            echo.as_millis()
+        );
+        if first.is_none() && (pong > SILENCE || echo > SILENCE) {
+            first = Some(format!(
+                "+{second} s: orion pong {} ms, tcp echo {} ms",
+                pong.as_millis(),
+                echo.as_millis()
+            ));
+            say!(
+                "     tail: first silence over 2 s: {}",
+                first.as_deref().unwrap_or_default()
+            );
+        }
+    }
+    if let Some(stopper) = stopper {
+        let _ = stopper.join();
+    }
+    // The ages above are from stamps taken as each line was read, before any console write; the
+    // console's own lag over the watch is said beside them (a backed-up console is not the link's).
+    let lag = console::largest_lag();
+    say!(
+        "     tail: the console's largest lag over the watch (a line's stamp to its print): {} ms",
+        lag.as_millis()
+    );
+    check(
+        first.is_none(),
+        &format!(
+            "tail: no silence over 2 s on the link for {tail_secs} s after the held-pair restart (first: {}; the console's largest lag {} ms)",
+            first.as_deref().unwrap_or("none"),
+            lag.as_millis()
+        ),
+    );
+    let lent_after = wait_until(LONG, || lent_now(&*daemon));
+    check(lent_after, "tail: the pair is lent again after the restart");
+    check(
+        bridge.count(OFFERED) == offers_before,
+        &format!(
+            "tail: no second offer across the held-pair restart ({offers_before} before, {} after)",
+            bridge.count(OFFERED)
+        ),
+    );
+}
+
+/// The store's name for a lend's END hold.
+const END_KEPT: &str = "lemnos-end.";
+/// The daemon's line when it takes up the hold its last start lent.
+const HOLD_TAKEN_UP: &str =
+    "the hold the daemon before lent is taken up: the holder's link goes on";
+/// The daemon's line when it could not.
+const HOLD_DROPPED: &str = "the hold the daemon before lent is dropped";
+
+/// How long the host gives the control request sent while no daemon runs: past the restart's
+/// whole span, so a request left unanswered shows as this timeout, not as a stall.
+const CONTROL_WAIT_MS: u32 = 10_000;
+/// Linux's `EPIPE`: the device stalled the request.
+const EPIPE: i32 = 32;
+/// The next daemon's line for a request the host made while no daemon ran.
+const REFUSED_WHILE_DOWN: &str = "the host made while no daemon ran was refused (stalled)";
+
+/// A restart with a control request to the link's interface sent while no daemon runs. FunctionFS
+/// queues it as a setup event on the stored ep0, and the host waits: the next daemon reads it
+/// before it serves anything and stalls it, so the host gets a stall within the restart's span,
+/// never its own timeout.
+fn control_while_down(
+    check: &mut dyn FnMut(bool, &str) -> bool,
+    daemon: &mut Lemnosd,
+    peer: &mut net::Peer,
+    link: &Link,
+) {
+    let named = "restart with a control request";
+    let watch = UdcWatch::start();
+    let mut asked = None;
+    let stopped = daemon.restart(|| {
+        say_left_behind();
+        asked = Some(std::thread::spawn(|| {
+            host::control_request(CONTROL_WAIT_MS)
+        }));
+        // On the bus before the next start begins (the restart's own delay follows).
+        std::thread::sleep(Duration::from_millis(200));
+    });
+    let Ok((stopped_at, clean)) = stopped else {
+        check(
+            false,
+            &format!(
+                "{named}: the daemon restarts: {}",
+                stopped.err().unwrap_or_default()
+            ),
+        );
+        return;
+    };
+    check(clean, &format!("{named}: the daemon stopped on SIGTERM"));
+    came_back(check, named, daemon, peer, link, stopped_at, watch);
+    let answer = asked.map(std::thread::JoinHandle::join);
+    match answer {
+        Some(Ok(Ok((waited, got)))) => {
+            let stalled = matches!(&got, Err(error) if error.raw_os_error() == Some(EPIPE));
+            check(
+                stalled && waited < Duration::from_millis(u64::from(CONTROL_WAIT_MS)),
+                &format!(
+                    "{named}: the host's request, sent while no daemon ran, was stalled once the next daemon drained ep0, {} ms after it was sent (the host's timeout {CONTROL_WAIT_MS} ms): {got:?}",
+                    waited.as_millis()
+                ),
+            );
+        }
+        Some(Ok(Err(error))) => {
+            check(false, &format!("{named}: the host's request: {error}"));
+        }
+        _ => {
+            check(false, &format!("{named}: the host's request was not sent"));
+        }
+    }
+    check(
+        !daemon
+            .lines_since(stopped_at, REFUSED_WHILE_DOWN)
+            .is_empty(),
+        &format!(
+            "{named}: the next daemon says it refused the request the host made while none ran"
+        ),
+    );
+}
+
+/// The checks after one restart or kill (`named`), from `since`, the stop.
+#[allow(clippy::too_many_arguments)]
+fn came_back(
+    check: &mut dyn FnMut(bool, &str) -> bool,
+    named: &str,
+    daemon: &Lemnosd,
+    peer: &mut net::Peer,
+    link: &Link<'_>,
+    since: Instant,
+    watch: UdcWatch,
+) {
+    let up = wait_until(LONG, || !daemon.lines_since(since, TAKEN_UP).is_empty());
+    check(
+        up && !daemon.lines_since(since, STORE_KEPT).is_empty(),
+        &format!("{named}: the daemon that came up took the gadget up from the store, as it was"),
+    );
+    let set_up = daemon.lines_since(since, SET_UP);
+    let let_go = daemon.lines_since(since, STORE_LET_GO);
+    check(
+        set_up.is_empty() && let_go.is_empty(),
+        &format!("{named}: nothing was let go or set up again: {set_up:?} {let_go:?}"),
+    );
+    let lent = wait_until(LONG, || {
+        daemon
+            .connect("restart-check")
+            .ok()
+            .and_then(|mut session| {
+                let device = session.find("usb.function/1").ok()??.index;
+                pair_lent(&mut session, device)
+            })
+            == Some(true)
+    });
+    // The line comes through the daemon's error output, read on another thread: it may land a
+    // moment after the pair reads lent (seen: one line late).
+    let _ = wait_until(LONG, || {
+        !daemon.lines_since(since, HOLD_TAKEN_UP).is_empty()
+    });
+    let taken = daemon.lines_since(since, HOLD_TAKEN_UP);
+    let dropped = daemon.lines_since(since, HOLD_DROPPED);
+    check(
+        lent && !taken.is_empty() && dropped.is_empty(),
+        &format!(
+            "{named}: the daemon that came up took up the bridge's hold, and the pair is lent: {dropped:?}"
+        ),
+    );
+    // The connection past the daemon's ready, with no fixed wait: its first echo after the pair read
+    // lent, then the fresh connections and both indexes over the link. The window the gap is judged
+    // over ends after all of them, so it covers the link's first use by the new daemon.
+    let lent_at = Instant::now();
+    let _ = wait_until(LONG, || link.stream.echoes_since(lent_at) >= 1);
+    check(
+        net::connects(3) == 3,
+        &format!("{named}: fresh connections over the link are answered"),
+    );
+    let board = net::index(net::BOARD_IF).ok();
+    let host = peer.host_index();
+    check(
+        board == Some(link.board_index) && host == Some(link.host_index),
+        &format!(
+            "{named}: both interfaces kept their index: the board's {board:?} (was {}), the host's {host:?} (was {})",
+            link.board_index, link.host_index
+        ),
+    );
+    let now = Instant::now();
+    let cleared = watch.end();
+    check(
+        cleared.is_none(),
+        &format!(
+            "{named}: the gadget stayed bound (UDC never clear){}",
+            cleared.map_or_else(String::new, |at| format!(
+                ": clear {} ms after the stop",
+                at.saturating_duration_since(since).as_millis()
+            ))
+        ),
+    );
+    let gap = link.stream.longest_gap(since, now);
+    let stalled = link.reference.longest_gap(since, now);
+    check(
+        link.stream.failed().is_none()
+            && link.reference.failed().is_none()
+            && within_gap(gap, stalled),
+        &format!(
+            "{named}: the running connection carried traffic throughout: longest gap {} ms (at most {} ms, or {} ms past the guest's own longest stall, {} ms over loopback, or past TCP's retransmission timeout after a stall over {} ms){}",
+            gap.as_millis(),
+            MAX_GAP.as_millis(),
+            GAP_PAST_STALL.as_millis(),
+            stalled.as_millis(),
+            MAX_GAP.as_millis(),
+            link.stream
+                .failed()
+                .or_else(|| link.reference.failed())
+                .map_or_else(String::new, |why| format!(", ended: {why}"))
+        ),
+    );
+    let ran_past = daemon.lines_since(since, RAN_PAST);
+    check(
+        ran_past.is_empty(),
+        &format!("{named}: no call of the new daemon ran past its deadline: {ran_past:?}"),
+    );
 }
 
 /// The round trips of the paced host session in step 5, and the time between them.
@@ -406,7 +1234,7 @@ fn stuck_call_keeps_the_link(
         &named(&format!("the daemon's lane threads are found: {threads:?}")),
     );
     let offers = bridge.count(OFFERED);
-    let Some(run) = HostRun::start(me, 9 + round, PACED_ROUNDS, 0, PACE_MS) else {
+    let Some(run) = HostRun::start(me, 9 + round, PACED_ROUNDS, 0, PACE_MS, None) else {
         check(false, &named("the paced host session starts"));
         return;
     };
@@ -440,6 +1268,12 @@ fn stuck_call_keeps_the_link(
         held.len() == threads.len(),
         &named("every lane thread of the daemon stands still"),
     );
+    // Diagnostics (train 15's stuck call 1, see notes/HANG-UNDER-LOAD.md): the guest's times of each step
+    // from here, which deadline lines came and from whom, the binds, and the held threads' state when the
+    // deadline line is seen. Printed once the steps are done; nothing here is checked.
+    let frozen = Instant::now();
+    let mut steps: Vec<(&str, Duration)> = vec![("frozen", Duration::ZERO)];
+    let mut held_states = String::new();
     let before = run.count(host::ROUND);
     // The gadget ticks only when it has something to do, so the check's own call into it is what
     // runs past the deadline: it is answered with an error once the host abandons it.
@@ -448,6 +1282,7 @@ fn stuck_call_keeps_the_link(
         let mut reply = [0u8; 8];
         session.call(&mut handle, PAIR_LENT, &[], &mut reply)
     });
+    steps.push(("answered", frozen.elapsed()));
     check(
         answered.is_err(),
         &named(&format!(
@@ -460,6 +1295,14 @@ fn stuck_call_keeps_the_link(
         }),
         &named("the gadget's call runs past its deadline and the host abandons it"),
     );
+    steps.push(("deadline line seen", frozen.elapsed()));
+    for &tid in &threads {
+        let state = fs::read_to_string(format!("/proc/{tid}/stat"))
+            .ok()
+            .and_then(|stat| Some(stat.rsplit_once(") ")?.1.chars().next()?.to_string()))
+            .unwrap_or_else(|| "gone".to_string());
+        held_states.push_str(&format!(" {tid}:{state}"));
+    }
     std::thread::sleep(HELD_ON);
     let during = run.count(host::ROUND);
     check(
@@ -475,6 +1318,7 @@ fn stuck_call_keeps_the_link(
         .filter(Result::is_err)
         .count();
     let released = failed == 0;
+    steps.push(("released", frozen.elapsed()));
     check(released, &named("the lane threads run again"));
     check(
         daemon.wait_for(KEPT, kept + 1, LONG),
@@ -482,11 +1326,41 @@ fn stuck_call_keeps_the_link(
             "the call returned: the old instance parked its session and is kept across the rebind",
         ),
     );
+    steps.push(("kept line seen", frozen.elapsed()));
     check(
         wait_until(Duration::from_secs(10), || lent() == Some(true)),
         &named("the new instance has the holder's pair: the description says it is lent"),
     );
+    steps.push(("lent", frozen.elapsed()));
     let finished = run.finish();
+    steps.push(("session finished", frozen.elapsed()));
+    let ms = |d: Duration| d.as_millis();
+    let timeline: Vec<String> = steps
+        .iter()
+        .map(|(what, at)| format!("{what} +{} ms", ms(*at)))
+        .collect();
+    say!(
+        "     {}",
+        named(&format!("timeline: {}", timeline.join(", ")))
+    );
+    say!(
+        "     {}",
+        named(&format!(
+            "lane threads frozen: {threads:?}, state when the deadline line was seen:{held_states}; lane threads now: {:?}",
+            daemon.lane_threads()
+        ))
+    );
+    for (at, line) in daemon.lines_since(frozen, RAN_PAST) {
+        say!(
+            "     {}",
+            named(&format!("deadline at +{} ms: {line}", ms(at)))
+        );
+    }
+    for (at, line) in daemon.lines_since(frozen, "start trace: ") {
+        if line.contains(" bind ") {
+            say!("     {}", named(&format!("bind at +{} ms: {line}", ms(at))));
+        }
+    }
     sampling.store(false, Ordering::Relaxed);
     let _ = sampler.join();
     check(
@@ -710,13 +1584,13 @@ fn pair_lent_method(description: &lemnos_client::DeviceDescription) -> Option<u1
 /// Runs the host role as a child, with its lines on this check's output. True when the session came
 /// up, in that order the round trips followed, and the child exited cleanly.
 fn host_session(me: &Path, number: u32, hello_after_ms: u64) -> bool {
-    HostRun::start(me, number, ROUNDS, hello_after_ms, 0).is_some_and(HostRun::finish)
+    HostRun::start(me, number, ROUNDS, hello_after_ms, 0, None).is_some_and(HostRun::finish)
 }
 
 /// A host session running as a child, its lines kept as they come.
 struct HostRun {
     child: Child,
-    lines: Arc<Mutex<Vec<String>>>,
+    lines: Arc<Mutex<Vec<(Instant, String)>>>,
     reader: std::thread::JoinHandle<()>,
 }
 
@@ -727,30 +1601,45 @@ impl HostRun {
         rounds: u64,
         hello_after_ms: u64,
         pace_ms: u64,
+        on_lost: Option<Box<dyn Fn() + Send>>,
     ) -> Option<Self> {
         let child = Command::new(me)
             .arg("host")
             .arg(rounds.to_string())
             .arg(hello_after_ms.to_string())
             .arg(pace_ms.to_string())
+            .stdin(if rounds == 0 {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
             .stdout(Stdio::piped())
             .spawn();
         let Ok(mut child) = child else {
             say!("FAIL host session {number}: cannot start");
             return None;
         };
-        let lines: Arc<Mutex<Vec<String>>> = Arc::default();
+        let lines: Arc<Mutex<Vec<(Instant, String)>>> = Arc::default();
         let stdout = child.stdout.take();
         let reader = {
             let lines = Arc::clone(&lines);
             std::thread::spawn(move || {
                 if let Some(stdout) = stdout {
+                    let mut on_lost = on_lost;
+                    // Each line is stamped as read, kept, and only then said, through the relay: a
+                    // console that backs up never ages the session's traffic (crate::console).
                     for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                        say!("{line}");
+                        let at = Instant::now();
+                        let lost = line.starts_with("FAIL host:");
                         lines
                             .lock()
                             .unwrap_or_else(PoisonError::into_inner)
-                            .push(line);
+                            .push((at, line.clone()));
+                        console::relay(at, line);
+                        // A loss explains itself: what the daemon's side looked like, read now.
+                        if lost && let Some(report) = on_lost.take() {
+                            report();
+                        }
                     }
                 }
             })
@@ -762,26 +1651,59 @@ impl HostRun {
         })
     }
 
+    /// The child's pid: the process this check started for the session.
+    fn pid(&self) -> i32 {
+        i32::try_from(self.child.id()).unwrap_or(0)
+    }
+
+    /// When the last line that contains `text` came, if one has.
+    fn last_at(&self, text: &str) -> Option<Instant> {
+        self.lines
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .rev()
+            .find(|(_, line)| line.contains(text))
+            .map(|(at, _)| *at)
+    }
+
     /// How many lines so far contain `text`.
     fn count(&self, text: &str) -> usize {
         self.lines
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .iter()
-            .filter(|line| line.contains(text))
+            .filter(|(_, line)| line.contains(text))
             .count()
     }
 
+    /// The longest time between two lines that contain `text`.
+    fn longest_gap(&self, text: &str) -> Duration {
+        let lines = self.lines.lock().unwrap_or_else(PoisonError::into_inner);
+        let at: Vec<Instant> = lines
+            .iter()
+            .filter(|(_, line)| line.contains(text))
+            .map(|(at, _)| *at)
+            .collect();
+        at.windows(2)
+            .map(|pair| pair[1].duration_since(pair[0]))
+            .max()
+            .unwrap_or_default()
+    }
+
     /// Waits for the child. True when the session came up, the round trips followed, and the
-    /// child exited cleanly.
+    /// child exited cleanly. A session started with no count of rounds is told to end first.
     fn finish(mut self) -> bool {
+        drop(self.child.stdin.take());
         let status = self.child.wait();
         let _ = self.reader.join();
         let lines = self.lines.lock().unwrap_or_else(PoisonError::into_inner);
-        let up = lines.iter().position(|l| l.contains("host session up"));
+        let up = lines
+            .iter()
+            .position(|(_, l)| l.contains("host session up"));
         let trips = lines
             .iter()
-            .position(|l| l.contains("round trips with the node"));
+            .position(|(_, l)| l.contains("round trips with the node"));
         status.is_ok_and(|status| status.success())
             && matches!((up, trips), (Some(u), Some(t)) if u < t)
     }
@@ -809,5 +1731,35 @@ mod hold_tests {
         ));
         assert!(!in_futex_wait("-1 0x7ffd 0x4011"));
         assert!(!in_futex_wait("running"));
+    }
+}
+
+#[cfg(test)]
+mod gap_tests {
+    use super::{GAP_PAST_STALL, MAX_GAP, within_gap};
+    use std::time::Duration;
+
+    #[test]
+    fn a_link_gap_counts_against_the_link_only_past_the_guests_own_stall() {
+        let ms = Duration::from_millis;
+        assert!(within_gap(MAX_GAP, ms(0)));
+        assert!(
+            !within_gap(MAX_GAP + ms(1), ms(50)),
+            "a stalled link in a guest that ran"
+        );
+        assert!(
+            within_gap(ms(1368), ms(1300)),
+            "the whole guest stood still"
+        );
+        assert!(!within_gap(ms(900) + GAP_PAST_STALL + ms(1), ms(900)));
+        // A guest that stood still past a second: up to the retransmission timeout at least the
+        // margin past it (retries at 200, 600, 1400, 3000, 6200 ms).
+        assert!(within_gap(ms(1400) + GAP_PAST_STALL, ms(1100)));
+        assert!(!within_gap(ms(1400) + GAP_PAST_STALL + ms(1), ms(1100)));
+        assert!(within_gap(ms(3000) + GAP_PAST_STALL, ms(1300)));
+        assert!(!within_gap(ms(3000) + GAP_PAST_STALL + ms(1), ms(1300)));
+        assert!(within_gap(ms(2806), ms(1247)), "the retry at 1400 ms lost");
+        assert!(within_gap(ms(4976), ms(3923)), "the QEMU run under load");
+        assert!(!within_gap(ms(6200) + GAP_PAST_STALL + ms(1), ms(3923)));
     }
 }

@@ -11,12 +11,18 @@
 //! of the gadget and takes it back (`UDC` cleared and set) leaves the pair the same, so the hold and the
 //! comm core's stream on it are kept: the comm core's reader retries an endpoint that is down (its
 //! `ESHUTDOWN` and `EAGAIN`), and a new host's HELLO begins a new session on the same stream (C57). The
-//! gadget's state is still watched and logged. Failures wait at 1 s, doubling, capped at 8 s, and never
-//! give up.
+//! gadget's state is still watched and logged. A restart of lemnosd does not end the hold either: the
+//! daemon keeps END's write end in the service manager's store with the gadget's files, so END stays
+//! open, the watch is made again on the next daemon, and the host's session goes on after a stall.
+//!
+//! The comm session is open for the whole hold, and the comm core takes a session it has not heard from for
+//! its idle time as quiet. So every wait of the hold pumps it: the session's pings go out at half a heartbeat
+//! (no more than a quarter of the idle time), and what the comm core sends is drained. Failures wait at 1 s,
+//! doubling, capped at 8 s, and never give up.
 
 use std::os::fd::{AsFd, OwnedFd};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use lemnos_client::{Error, Session, UsbEndpointsEnd};
 use lemnos_linux_stream::LinuxStreams;
@@ -87,7 +93,9 @@ pub fn hold(config: &Config, link: &Link) -> Result<(), String> {
     let UsbEndpointsEnd { out, input, end } = lemnos
         .usb_endpoints_end(index, Arc::new(LinuxStreams))
         .map_err(|error| format!("taking the endpoints: {error}"))?;
-    let _comm = offer(config, link, &out, &input, &end)?;
+    // The comm session stays open for the whole hold, so every wait below pumps it: the comm core
+    // takes a session it has not heard from for its idle time as quiet.
+    let mut comm = offer(config, link, &out, &input, &end)?;
     log(&format!("link {}: offered the endpoints", link.link));
     // OUT and IN are closed here: the comm core holds its own copies, and END's. This hold keeps
     // END too: it is what says the hold is over for good.
@@ -95,46 +103,45 @@ pub fn hold(config: &Config, link: &Link) -> Result<(), String> {
 
     // The watch may end under the hold: a rebind of the gadget that keeps the link (the hold
     // goes on, END stays open) is not the hold's end. Only END says that; the watch is made again.
+    let mut watch = Some(watch);
     let mut wait = FIRST;
-    let over = loop {
-        match wait_while_held(&mut watch, link, &end) {
-            Ok(over) => break over,
-            Err(error) => {
-                if over(&end) {
-                    break true;
+    let ended = loop {
+        match watch.as_mut() {
+            Some(session) => match wait_while_held(&mut comm, session, link, &end)? {
+                Held::Over => break true,
+                Held::WatchFailed(error) => {
+                    log(&format!(
+                        "link {}: {error}; the hold is kept and the watch made again",
+                        link.link
+                    ));
+                    watch = None;
                 }
-                log(&format!(
-                    "link {}: {error}; the hold is kept and the watch made again",
-                    link.link
-                ));
-                loop {
-                    if over(&end) {
-                        break;
-                    }
-                    match watch_of(config, link) {
-                        Ok(again) => {
-                            watch = again;
-                            wait = FIRST;
-                            break;
-                        }
-                        Err(error) => {
-                            log(&format!("link {}: {error}", link.link));
-                            std::thread::sleep(wait);
-                            wait = wait.saturating_mul(2).min(CAP);
-                        }
-                    }
+            },
+            None => match watch_of(config, link) {
+                Ok(again) => {
+                    watch = Some(again);
+                    wait = FIRST;
                 }
-            }
+                Err(error) => {
+                    log(&format!("link {}: {error}", link.link));
+                    if held_for(&mut comm, &end, wait)? {
+                        break true;
+                    }
+                    wait = wait.saturating_mul(2).min(CAP);
+                }
+            },
         }
     };
     lemnos
         .usb_endpoints_release(index)
         .or_else(|error| match error {
-            // Already ended by the service when the hold went.
-            Error::Refused { .. } => Ok(()),
+            // Already ended by the service when the hold went; or the hold was a daemon's before
+            // this one, which this connection never had and the daemon ends itself; or there is
+            // no daemon to tell right now, and the next one ends a hold that is over by itself.
+            Error::Refused { .. } | Error::Disconnected => Ok(()),
             other => Err(format!("releasing the endpoints: {other}")),
         })?;
-    if over {
+    if ended {
         log(&format!("link {}: the endpoints' hold is over", link.link));
     }
     Ok(())
@@ -189,19 +196,35 @@ fn wait_for_ready(watch: &mut Session) -> Result<(), String> {
     }
 }
 
+/// What a wait while the hold is kept came to.
+enum Held {
+    /// END says the hold is over for good.
+    Over,
+    /// The gadget's state could not be read: the watch is made again.
+    WatchFailed(String),
+}
+
 /// Holds the endpoints while END says the hold is not over, and logs each change of the gadget's state
-/// (`up` and the host has chosen its configuration) without acting on it. Returns `Ok(true)` when END says the
+/// (`up` and the host has chosen its configuration) without acting on it. `Held::Over` when END says the
 /// hold is over for good: the endpoints are new, and the caller offers them again. A controller's let-go
-/// does not end the hold (see the module's header).
-fn wait_while_held(watch: &mut Session, link: &Link, end: &OwnedFd) -> Result<bool, String> {
+/// does not end the hold (see the module's header). Each wait for the gadget's state is bounded by the
+/// pump period, so the comm session is pumped at least that often.
+fn wait_while_held(
+    comm: &mut Comm,
+    watch: &mut Session,
+    link: &Link,
+    end: &OwnedFd,
+) -> Result<Held, String> {
+    let period = pump_period(comm);
     // The state record is a block: its length, then its four bools, `up` and `configured` first.
     let mut state = [0u8; 64];
     let mut ready: Option<bool> = None;
     loop {
         if over(end) {
-            return Ok(true);
+            return Ok(Held::Over);
         }
-        match watch.next_value(&mut state, Duration::from_secs(1)) {
+        pump(comm)?;
+        match watch.next_value(&mut state, period) {
             Ok(Some(info)) => {
                 let body = state.get(4..info.len).unwrap_or(&[]);
                 if let [up, configured, ..] = body {
@@ -221,8 +244,46 @@ fn wait_while_held(watch: &mut Session, link: &Link, end: &OwnedFd) -> Result<bo
                 }
             }
             Ok(None) => {}
-            Err(error) => return Err(format!("watching the gadget: {error}")),
+            Err(error) => return Ok(Held::WatchFailed(format!("watching the gadget: {error}"))),
         }
+    }
+}
+
+/// How long the hold waits between pumps of the comm session: half its heartbeat, the cadence of its
+/// pings, and no more than a quarter of its idle time, as the publisher's wait does (`publish.rs`).
+fn pump_period(comm: &Comm) -> Duration {
+    let welcomed = comm.welcomed();
+    (welcomed.heartbeat / 2)
+        .min(welcomed.idle / 4)
+        .max(Duration::from_millis(10))
+}
+
+/// Pumps the comm session: answers and sends its pings, and drains what it has. Nothing is asked of
+/// the comm core while the hold waits, so what it sends is dropped. An error is the session's loss.
+fn pump(comm: &mut Comm) -> Result<(), String> {
+    while comm
+        .next(Duration::ZERO)
+        .map_err(|error| format!("the comm core: {error}"))?
+        .is_some()
+    {}
+    Ok(())
+}
+
+/// Waits `wait` while the hold is kept, pumping the comm session as it goes. `Ok(true)` if END says the
+/// hold is over for good before the time is up.
+fn held_for(comm: &mut Comm, end: &OwnedFd, wait: Duration) -> Result<bool, String> {
+    let until = Instant::now() + wait;
+    let period = pump_period(comm);
+    loop {
+        if over(end) {
+            return Ok(true);
+        }
+        let now = Instant::now();
+        if now >= until {
+            return Ok(false);
+        }
+        std::thread::sleep(period.min(until - now));
+        pump(comm)?;
     }
 }
 

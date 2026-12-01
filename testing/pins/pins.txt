@@ -1,0 +1,12 @@
+# The pinned release tarballs the gate's steps build from or run: one line each,
+#   <file name> <sha256> <upstream URL>
+# The sha256 is the one the fetching script pins too (scripts/pin-fetch.sh refuses a file that does not match this
+# line, and the script checks its own pin after); testing/pins/check.sh fails when the two lists differ. A file under
+# about 5 MB is also vendored here, next to this list, byte for byte the upstream release. The upstream URL is the last
+# source scripts/pin-fetch.sh tries, and never under LEMNOS_OFFLINE=1 (the gate on CI).
+busybox-1.37.0.tar.bz2 3311dff32e746499f4df0d5df04d7eb396382d7e108bb9250e7b519b837043a4 https://busybox.net/downloads/busybox-1.37.0.tar.bz2
+busybox-1.38.0.tar.bz2 34f9ea6ff8636f2c9241153b9114eefa9e65674a45318ae1ef95bb5f31c53bb2 https://busybox.net/downloads/busybox-1.38.0.tar.bz2
+dtc-1.7.2.tar.xz 92d8ca769805ae1f176204230438fe52808f4e1c7944053c9eec0e649b237539 https://www.kernel.org/pub/software/utils/dtc/dtc-1.7.2.tar.xz
+shellcheck-v0.11.0.linux.x86_64.tar.xz 8c3be12b05d5c177a04c29e3c78ce89ac86f1595681cab149b65b97c4e227198 https://github.com/koalaman/shellcheck/releases/download/v0.11.0/shellcheck-v0.11.0.linux.x86_64.tar.xz
+shellcheck-v0.11.0.linux.aarch64.tar.xz 12b331c1d2db6b9eb13cfca64306b1b157a86eb69db83023e261eaa7e7c14588 https://github.com/koalaman/shellcheck/releases/download/v0.11.0/shellcheck-v0.11.0.linux.aarch64.tar.xz
+u-boot-v2026.10.tar.bz2 3f856da3cbbc93af51ff95fde18588a348b4a26723b01d9841e999d988481015 https://source.denx.de/u-boot/u-boot/-/archive/v2026.10/u-boot-v2026.10.tar.bz2

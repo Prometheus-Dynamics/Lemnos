@@ -18,4 +18,4 @@ lemnos-driver-hw-watchdog = { path = "../../../drivers/hw-watchdog" }
 lemnos-driver-system-slots = { path = "../../../drivers/system-slots" }
 # The `testing` feature is the boot-chain seam (`boot_node::TEST_ROOTS`): a test stands the boot
 # chain in, since an x86 guest has no device tree. Never in a shipped binary.
-lemnos-slot-store = { path = "../../../drivers/slot-store", features = ["testing"] }
+lemnos-slot-store = { path = "../../../drivers/slot-store", features = ["testing", "linux"] }

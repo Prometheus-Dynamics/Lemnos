@@ -391,6 +391,17 @@ fn waiting_reports_a_completion_or_a_departure() {
     assert_eq!(ring.reap().unwrap_err().raw_os_error(), Some(libc::ENODEV));
 }
 
+/// A device that has left completes nothing, even with a steady stream set: its reap is `ENODEV`,
+/// and a stream on it is `Unavailable` at the next call.
+#[test]
+fn a_device_that_left_completes_nothing_of_a_steady_stream() {
+    let (mut ring, fake) = ring();
+    ring.submit(0, 0x81, &LENGTHS).unwrap();
+    fake.set_steady_urb(good());
+    fake.set_gone(true);
+    assert_eq!(ring.reap().unwrap_err().raw_os_error(), Some(libc::ENODEV));
+}
+
 /// Every step of a steady stream through the ring, with the kernel's part played by the fake.
 #[test]
 fn a_steady_stream_allocates_nothing() {

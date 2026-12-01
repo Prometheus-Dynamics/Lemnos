@@ -1,5 +1,8 @@
-//! `lemnosd [--sim] [--board PATH] [--socket PATH] [--check]
+//! `lemnosd [--version] [--sim] [--board PATH] [--socket PATH] [--check]
 //!          [--packages DIR] [--package-keys FILE] [--package-mode signed|open]`
+//!
+//! `--version` prints `lemnosd <version> (<commit>)` and exits. Every start writes that same line
+//! first on the error output, before anything else.
 //!
 //! Driver packages are off unless `--packages` (or `LEMNOSD_PACKAGES`) names a directory. They
 //! then load in signed mode, against the keys in `--package-keys` (`LEMNOSD_PACKAGE_KEYS`),
@@ -27,7 +30,10 @@ use lemnosd::packages::{PackageConfig, add_packages};
 use lemnosd::privilege;
 use lemnosd::{Config, DEFAULT_BOARD, DEFAULT_SOCKET, Service};
 
-const USAGE: &str = "lemnosd [--sim] [--board PATH] [--socket PATH] [--check] \
+/// The version line: the package version and the Lemnos source commit this binary was built from.
+const VERSION_LINE: &str = env!("LEMNOS_VERSION_LINE");
+
+const USAGE: &str = "lemnosd [--version] [--sim] [--board PATH] [--socket PATH] [--check] \
      [--packages DIR] [--package-keys FILE] [--package-mode signed|open]";
 
 /// Prints each way the live device tree differs from the board file, from the SoC map the board
@@ -42,7 +48,7 @@ fn soc_map(board: &lemnos_host::board::BoardFile) -> Option<lemnos_devtree::SocM
     {
         Ok(map) => Some(map),
         Err(error) => {
-            let _ = writeln!(std::io::stderr(), "lemnosd: live tree not checked: {error}");
+            lemnos_linux_sys::stderr::line(&format!("lemnosd: live tree not checked: {error}"));
             None
         }
     }
@@ -68,19 +74,16 @@ fn report_live_tree(board: &lemnos_host::board::BoardFile, map: Option<&lemnos_d
         regulators: std::path::Path::new("/sys/class/regulator"),
     };
     let findings = lemnos_devtree::check(board, map, &live);
-    // One write per line (see the root phase's claim lines): stderr is unbuffered.
     for problem in &findings.problems {
-        let line = format!("lemnosd: live tree: {problem}\n");
-        let _ = std::io::stderr().write_all(line.as_bytes());
+        lemnos_linux_sys::stderr::line(&format!("lemnosd: live tree: {problem}"));
     }
     for note in &findings.notes {
-        let line = format!("lemnosd: live tree note: {note}\n");
-        let _ = std::io::stderr().write_all(line.as_bytes());
+        lemnos_linux_sys::stderr::line(&format!("lemnosd: live tree note: {note}"));
     }
 }
 
 fn complain(text: &str) -> ExitCode {
-    let _ = writeln!(std::io::stderr(), "lemnosd: {text}");
+    lemnos_linux_sys::stderr::line(&format!("lemnosd: {text}"));
     ExitCode::FAILURE
 }
 
@@ -155,16 +158,25 @@ fn test_boot_roots() {
         if let Ok(mut held) = lemnos_slot_store::boot_node::TEST_ROOTS.lock() {
             *held = Some(roots);
         }
-        let _ = writeln!(std::io::stderr(), "lemnosd: test boot roots {value}");
+        lemnos_linux_sys::stderr::line(&format!("lemnosd: test boot roots {value}"));
     } else {
-        let _ = writeln!(
-            std::io::stderr(),
+        lemnos_linux_sys::stderr::line(&format!(
             "lemnosd: LEMNOSD_TEST_BOOT_ROOTS is not CHOSEN:SYS:DEV: {value}"
-        );
+        ));
     }
 }
 
 fn main() -> ExitCode {
+    // The version line comes first: `--version` prints it and stops; a start writes it as its first
+    // line, before the trace, the signals or anything else.
+    if std::env::args().skip(1).any(|arg| arg == "--version") {
+        let _ = writeln!(std::io::stdout(), "{VERSION_LINE}");
+        return ExitCode::SUCCESS;
+    }
+    // Lines are stamped with CLOCK_MONOTONIC unless standard error is the journal, which times each
+    // line itself: decided once, here, before the first line and before any helper is forked.
+    lemnos_linux_sys::stderr::stamp_unless_journal();
+    lemnos_linux_sys::stderr::line(VERSION_LINE);
     // The start trace (`LEMNOSD_START_TRACE=1`): the start's steps and each device's bind and first
     // tick, stamped, for the watchdog hand-over's gap to be measured in its pieces.
     let tracing = std::env::var_os("LEMNOSD_START_TRACE").is_some_and(|v| !v.is_empty());
@@ -186,9 +198,8 @@ fn main() -> ExitCode {
         }
         lemnosd::start_trace_line("exec");
     } else if stop_after.is_some() {
-        let _ = writeln!(
-            std::io::stderr(),
-            "lemnosd: LEMNOSD_STOP_AFTER is honoured only with LEMNOSD_START_TRACE: not stopping"
+        lemnos_linux_sys::stderr::line(
+            "lemnosd: LEMNOSD_STOP_AFTER is honoured only with LEMNOSD_START_TRACE: not stopping",
         );
     }
     // The host's warnings are journal lines at warning priority, with or without the start trace.
@@ -261,7 +272,7 @@ fn main() -> ExitCode {
     let mut drivers = drivers();
     let refused = lemnos_host::settings_refusals(&board_file, &drivers);
     for (_, reason) in &refused {
-        let _ = writeln!(std::io::stderr(), "lemnosd: {board}: not started: {reason}");
+        lemnos_linux_sys::stderr::line(&format!("lemnosd: {board}: not started: {reason}"));
     }
     // The board's SoC map: the root phase claims the module's nodes from it, and the live tree is
     // checked against it after that. None under --sim, which touches no hardware.
@@ -313,12 +324,23 @@ fn main() -> ExitCode {
     }
     // A device the root phase could not set up is refused, and the daemon starts without it.
     for line in &root.warnings {
-        let _ = writeln!(std::io::stderr(), "lemnosd: {board}: {line}");
+        lemnos_linux_sys::stderr::line(&format!("lemnosd: {board}: {line}"));
     }
     for (_, reason) in &root.refused {
-        let _ = writeln!(std::io::stderr(), "lemnosd: {board}: not started: {reason}");
+        lemnos_linux_sys::stderr::line(&format!("lemnosd: {board}: not started: {reason}"));
     }
     privilege::refuse(&mut board_file, &root.refused);
+    // Without a root phase, the gadgets' files the service manager kept are taken here; any other
+    // descriptor it passed stays open as it was.
+    if !dropped {
+        for (name, fd) in lemnos_linux_sys::listen::take() {
+            if lemnos_linux::is_kept_name(&name) || lemnosd::ends::is_end_name(&name) {
+                root.kept_gadgets.push((name, fd));
+            } else {
+                std::mem::forget(fd);
+            }
+        }
+    }
     // The gadget helper the root phase forked, if the board has a gadget: the daemon's end, with the
     // gadgets' indexes in it.
     let gadget_helper: Option<GadgetHelper> = root.helper.take().map(|client| {
@@ -338,6 +360,18 @@ fn main() -> ExitCode {
     for line in packages.lines() {
         let _ = complain(&line);
     }
+    // Where the gadgets park their sessions, when their files are kept in the manager's store.
+    let mut gadget_parking: Option<lemnos_linux::Parking> = None;
+    // The lends' END holds, kept in the same store (the descriptors passed under their names).
+    let (ends_given, gadgets_given) = lemnosd::ends::split(std::mem::take(&mut root.kept_gadgets));
+    let store = if sim {
+        None
+    } else {
+        lemnosd::notify_for_gadgets()
+    };
+    let ends = store
+        .clone()
+        .map(|store| lemnosd::ends::EndStore::new(store, ends_given));
     let config = Config {
         socket: PathBuf::from(socket),
         name: board_file.board.id.clone(),
@@ -346,14 +380,27 @@ fn main() -> ExitCode {
         backend: if sim {
             Box::new(SimBoard::new())
         } else {
-            Box::new(linux_board(gadget_helper.as_ref()))
+            let mut board = linux_board(gadget_helper.as_ref());
+            if let Some(store) = store {
+                for line in board.keep_gadgets(store, gadgets_given) {
+                    lemnos_linux_sys::stderr::line(&format!("lemnosd: {line}"));
+                }
+                gadget_parking = Some(board.gadget_parking());
+            }
+            Box::new(board)
         },
-        options: Options::default(),
+        options: Options {
+            feed_keepalive_at_start: root.start_feeding,
+            ..Options::default()
+        },
     };
     if tracing {
         lemnosd::start_trace_line("host start begins: binds in board order");
     }
-    let started = Service::start_with_packages(config, packages);
+    let end_keeper = ends
+        .clone()
+        .map(|ends| ends as Arc<dyn lemnos_host::EndKeeper>);
+    let started = Service::start_keeping_ends(config, packages, end_keeper);
     if tracing {
         lemnosd::start_trace_line("host started: every bind made");
     }
@@ -361,6 +408,13 @@ fn main() -> ExitCode {
         Ok(service) => service,
         Err(error) => return complain(&error.to_string()),
     };
+    // Every board device took up its hold at start; one kept for a device this board no longer
+    // has is let go here, which ends that hold.
+    if let Some(ends) = &ends {
+        for line in ends.let_go_untaken() {
+            lemnos_linux_sys::stderr::line(&format!("lemnosd: {line}"));
+        }
+    }
     // Hints only: without them devices still bind, when their retries come round.
     if !sim
         && let Some(hints) = BoardHints::open(names.iter().map(String::as_str))
@@ -374,13 +428,17 @@ fn main() -> ExitCode {
     if let Err(error) = wait_for_signal(&signals) {
         let _ = complain(&format!("waiting for a signal: {error}"));
     }
-    service.stop();
-    // Stopping takes the gadgets down: unbound, their trees removed, their mounts unmounted. Then
-    // the helper ends with the daemon's end of its socket.
-    if let Some((client, _)) = &gadget_helper
-        && let Ok(mut client) = client.lock()
-    {
-        client.teardown_all();
+    // A gadget whose files the service manager keeps stays bound through the stop, for the next
+    // daemon; the tree is never taken down here. Without a manager (a BusyBox init: no
+    // NOTIFY_SOCKET, so no parking) nothing is kept: the stop takes the gadget off its controller
+    // and closes its files, and the next start sets it up again, as a first start.
+    if let Some(parking) = &gadget_parking {
+        parking.stopping();
     }
+    if let Some(ends) = &ends {
+        ends.stopping();
+    }
+    service.stop();
+    std::mem::drop(gadget_helper);
     ExitCode::SUCCESS
 }

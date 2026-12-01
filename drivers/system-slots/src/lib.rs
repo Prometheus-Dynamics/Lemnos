@@ -58,8 +58,8 @@
 //! - `boots_keep`: how many boots the boot history keeps (`lemnos/boots`), 16 by default.
 //! - `crash_log`: the pstore mount (`/sys/fs/pstore`) a board declares a crash-log region in. Unset,
 //!   there is no crash log. Set, the previous boot's record is stored in the boot history's crash
-//!   index and pstore is cleared (see [`crash`], `docs/slots.md`, "The crash log"). `crash_bytes`
-//!   bounds the stored tail (8192 by default, at most 65536).
+//!   index, and the next start's root phase clears pstore of it (see [`crash`], `docs/slots.md`,
+//!   "The crash log"). `crash_bytes` bounds the stored tail (8192 by default, at most 65536).
 //! - `reset_reason`: a file holding the board's reset reason, read at each boot for the history;
 //!   unset, the first watchdog's `bootstatus` is read.
 //!   The `system-reboot` driver's `data` (`/data` by default) is where it leaves the request
@@ -296,6 +296,8 @@ pub struct SystemSlots {
     crash_note: String,
     /// Where the board's reset reason is read from, when the board file names a file for it.
     reset_reason: Option<PathBuf>,
+    /// Where the boot's clock is looked at, for the history's `utc-unknown` flag (see [`boot`]).
+    clock_sources: boot::ClockSources,
     /// The last install's signature result, and the slot it made (`""` when it was refused):
     /// `info` shows it.
     last_signed: Option<(String, std::result::Result<Outcome, String>)>,
@@ -378,9 +380,30 @@ fn boot_node_of(cfg: &Config<'_>) -> core::result::Result<PathBuf, String> {
 /// read only, and the environment's own partition (the GPT form) or named device is handed over, read-write
 /// unless the boot partition holds the FAT environment ([`uboot::root_phase`]). Raw NAND's volumes come and
 /// go and are not handed over: under the daemon's own user their writes fail, by name, in health. Returns one
-/// line for the daemon's log.
+/// line for the daemon's log. A declared crash log (`crash_log`) is read here too, as root: its records are
+/// listed and the one the log keeps is opened, and pstore is cleared of the records the index holds
+/// ([`crash::hold`]). The record step after the drop stores what was held.
 #[must_use]
 pub fn root_phase(cfg: &Config<'_>) -> String {
+    let record = record_root_phase(cfg);
+    match cfg
+        .str("crash_log")
+        .filter(|dir| Path::new(dir).is_absolute())
+    {
+        Some(dir) => {
+            let mounted = crash::is_mounted(Path::new(dir));
+            let (layout, _) = layout_of(cfg);
+            format!(
+                "{record}; crash log: {}",
+                crash::hold(Path::new(dir), &layout, mounted)
+            )
+        }
+        None => record,
+    }
+}
+
+/// The record's part of [`root_phase`]: the boot partition, the environment, the firmware mailbox.
+fn record_root_phase(cfg: &Config<'_>) -> String {
     use lemnos_slot_store::boot_raw::{Prepared, prepare};
     match cfg.str("record").unwrap_or("tryboot") {
         "tryboot" => {
@@ -603,6 +626,7 @@ fn guard_check(
     node: core::result::Result<PathBuf, String>,
     record: Box<dyn BootRecord>,
     firmware: Option<count::Firmware>,
+    boot: String,
 ) -> Check {
     let record = Mutex::new(record);
     Check(Arc::new(move |restart| {
@@ -614,6 +638,16 @@ fn guard_check(
             return Ok(None);
         }
         let note = boot_guard::check(&layout, &node, record.as_mut(), restart)?;
+        // A restart this boot asked for, in a trial that reached the daemon, gives its attempt back:
+        // only here, never at start, so a reset (a hang and the watchdog, a power cut) uses it up.
+        let note = if restart {
+            match resolve::give_back_before_restart(&layout, record.as_mut(), &boot) {
+                Some(given) => Some(note.map_or(given.clone(), |n| format!("{n}; {given}"))),
+                None => note,
+            }
+        } else {
+            note
+        };
         // The U-Boot form's restart count is cleared before an intended restart too, with a write only
         // when it is not already 0 (see `count`).
         if restart
@@ -724,6 +758,7 @@ impl SystemSlots {
             crash_bytes: crash::DEFAULT_BYTES,
             crash_note: String::new(),
             reset_reason: None,
+            clock_sources: boot::ClockSources::board(),
             last_signed: None,
             attempt: None,
             check: None,
@@ -1136,17 +1171,14 @@ impl SystemSlots {
         let free = self.free().map_err(|_| Status::IO)?;
         if free < size.saturating_add(self.reserve) {
             let mut state = self.state();
-            state.error = match self
-                .grow
-                .as_ref()
-                .filter(|grow| !grow.retry.last.is_empty())
-            {
-                // The grow has failed on record: the partition has not grown, so the room is the
-                // partition's own, and the install needs the slot plus the board's reserve.
+            state.error = match self.grow.as_ref() {
+                // The grow is not finished (pending, running, refused, off, unconfirmed or failing):
+                // the room is the partition's first size, which holds the first slot and no second,
+                // so removing a slot is no way out. The words name the grow's state instead.
                 Some(grow) => format!(
                     "the data partition has {} MiB free and has not grown ({}; partition 2 is {}); installs need the slot plus the board's reserve of {} MiB",
                     free >> 20,
-                    grow.retry.last,
+                    grow.ungrown_reason(),
                     grow.partition_mib()
                         .map_or_else(|| "of unknown size".to_string(), |mib| format!("{mib} MiB")),
                     self.reserve >> 20
@@ -1964,8 +1996,9 @@ fn trial_policy<'a>(cfg: &Config<'a>) -> core::result::Result<Policy, ConfigErro
     Ok(policy)
 }
 
-/// This boot's id, from the kernel. Where the kernel doesn't say, a value unique to this start:
-/// then a boot may give its attempt back more than once, never fewer than once.
+/// This boot's id, from the kernel. Where the kernel doesn't say, a value unique to each call: then
+/// a boot counts its attempt more than once, never fewer, and an asked-for restart gives nothing
+/// back (the check's id never matches the trial's), so the trial only ends sooner.
 fn read_boot_id() -> String {
     match fs::read_to_string("/proc/sys/kernel/random/boot_id") {
         Ok(id) if !id.trim().is_empty() => id.trim().to_string(),
@@ -2195,8 +2228,11 @@ impl Lifecycle for SystemSlots {
             u32::try_from(keep).map_err(|_| ConfigError::new("keep", "must be 0 to 4294967295"))?;
         }
         if let Some(keep) = cfg.int("boots_keep") {
-            usize::try_from(keep)
+            let keep = usize::try_from(keep)
                 .map_err(|_| ConfigError::new("boots_keep", "must not be negative"))?;
+            if keep > boots::MAX_KEEP {
+                return Err(ConfigError::new("boots_keep", boots::KEEP_REFUSAL));
+            }
         }
         if let Some(dir) = cfg.str("crash_log")
             && !dir.starts_with('/')
@@ -2276,7 +2312,13 @@ impl Lifecycle for SystemSlots {
         let node = boot_node_of(cfg);
         let firmware = firmware_of(cfg);
         let base = record_for(cfg, &layout, &ubi_write, None)?;
-        let check = guard_check(layout.clone(), node.clone(), base, firmware.clone());
+        let check = guard_check(
+            layout.clone(),
+            node.clone(),
+            base,
+            firmware.clone(),
+            read_boot_id(),
+        );
         let look = guard_look(
             layout.clone(),
             node.clone(),
@@ -2728,7 +2770,7 @@ impl Lifecycle for SystemReboot {
         let (layout, ubi_write) = layout_of(cfg);
         let node = boot_node_of(cfg);
         let base = record_for(cfg, &layout, &ubi_write, None)?;
-        let check = guard_check(layout, node, base, firmware_of(cfg));
+        let check = guard_check(layout, node, base, firmware_of(cfg), read_boot_id());
         Ok(Self {
             restarter: restarter(cfg, Some(check)),
             data: PathBuf::from(cfg.str("data").unwrap_or("/data")),
@@ -2860,8 +2902,8 @@ impl SystemSlots {
 
 impl SystemSlots {
     /// Records this boot in the boot history, once per boot: its slot (on trial, when a trial is
-    /// running), the reset reason, and the restart `system.reboot` requested, which is then
-    /// taken away. Called once at start, after the trial's accounting.
+    /// running), the reset reason, whether the clock was known, and the restart `system.reboot`
+    /// requested, which is then taken away. Called once at start, after the trial's accounting.
     fn record_boot(&mut self) {
         let state = self.state();
         let running = self.running();
@@ -2877,12 +2919,14 @@ impl SystemSlots {
         };
         let requested = boot::read_request(&self.layout.state_dir());
         let reset = boot::reset_reason(self.reset_reason.as_deref());
+        let utc_unknown = !boot::utc_known(&self.clock_sources);
         let start = crash::Start {
             boot: &self.boot,
             slot: &slot,
             outcome,
             reset: &reset,
             requested: &requested,
+            utc_unknown,
             keep: self.boots_keep,
         };
         let pstore = self

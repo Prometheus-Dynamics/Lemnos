@@ -1,5 +1,5 @@
-//! An indicator: named states (`idle`, `receiving`, `writing`, `verifying`, `done`, `failed`)
-//! shown on LEDs, as `indicator/1`. A caller sets the state; the board says what each state looks
+//! An indicator: named states (`idle`, `receiving`, `writing`, `done`, `link_lost` and the rest of
+//! [`STATES`]) shown on LEDs, as `indicator/1`. A caller sets the state; the board says what each state looks
 //! like.
 //!
 //! # One writer, in layers
@@ -15,9 +15,11 @@
 //!    what is under it shows. An application that only pauses shows a dark frame and stays the
 //!    owner; one that is done releases, so another program can draw. A frame is taken whole at
 //!    `show`, so a frame sent in several `set` calls is never shown half way.
-//! 3. A state set through `indicator/1`: `receiving`, `writing`, `verifying`, `failed`, and `done`
-//!    for `done_ms` after it is set, when it drops to `idle`. `failed` stays until another state
-//!    is set.
+//! 3. A state set through `indicator/1`. Each stays until another state is set, but `done`, which
+//!    drops to `idle` `done_ms` after it is set (unless `done_ms` is 0). The same state set again
+//!    with a new progress carries its pattern on where it is (a breath changes pace, it never
+//!    jumps); a different state starts its pattern from the beginning. When the caller that set a
+//!    working state goes, `link_lost` shows (the contract's rule).
 //! 4. The `lamp` self-test, for its two seconds.
 //! 5. Locate (`indicator/1` `locate`), for the seconds asked, ending by itself.
 //!
@@ -46,17 +48,22 @@
 //! | `state.<name>` | the built-in pattern | The pattern for that state: see [`pattern`]. |
 //! | `brightness` | 255 | Scales every pattern that sets no brightness of its own. |
 //! | `locate` | `blink #ffffff period=250` | The pattern locate shows. |
-//! | `done_ms` | 5000 | How long `done` shows before it drops to `idle`: 0 to 60000. |
+//! | `done_ms` | 5000 | How long `done` shows before it drops to `idle`: 1 to 60000, or 0 to keep it until another state is set. |
 //!
 //! The built-in patterns are `idle` off, `receiving` a blue blink, `writing` a green bar over a dim
-//! green, `verifying` a yellow chase, `done` solid green and `failed` a fast red blink.
+//! green, `verifying` a yellow chase, `done` solid green, `failed` a fast red blink, `waiting` a warm
+//! white breath, `connected` a warm white fade-up, `backing_up` a teal bar, `erasing` an amber
+//! comet, `link_lost` a red breath, `write_failed` a red bar, `verify_mismatch` red and violet
+//! halves cross-fading, and `image_refused` solid orange. A board names its own in `state.<name>`.
 //!
 //! # Time
 //!
 //! The driver has no clock of its own. It is ticked: after it starts, after each method call, and when
-//! the time it returned comes round. A state whose pattern never changes (`off`, `solid`, and a bar
-//! at a fixed progress) costs nothing after it is drawn: its tick returns `None`. A blink or chase
-//! returns the next instant its frame changes.
+//! the time it returned comes round. A state whose pattern never changes (`off`, `solid`, a bar at a
+//! fixed progress, and a fade or bloom once it has risen) costs nothing after it is drawn: its tick
+//! returns `None`. A blink, chase or comet returns the next instant its frame changes; a pattern
+//! that moves all the time (a breath, a cross-fade, a fade or bloom while it rises) is drawn every
+//! [`pattern::STEP_MS`].
 //!
 //! # Failure
 //!
@@ -71,12 +78,11 @@
 //!
 //! # Allocation
 //!
-//! With the default `alloc` feature enabled, the daemon [`Indicator`] driver allocates its frame
-//! and the application's two buffers (4 bytes per LED each) when it starts; steady state allocates
-//! nothing. An application's frame costs two copies of 4 bytes per LED here (into its buffer at
-//! `set`, and to the shown frame at `show`), then the same `set` and `show` to the strip that
-//! driving the strip itself would have made.
-//!
+//! The frame and the application's two buffers (4 bytes per LED each) are allocated when the
+//! driver starts; steady state allocates nothing. An application's frame costs two copies of
+//! 4 bytes per LED here (into its buffer at `set`, and to the shown frame at `show`), then the
+//! same `set` and `show` to the strip that driving the strip itself would have made.
+
 //! With `default-features = false`, only the zero-allocation [`pattern`] module is built, with no
 //! heap allocator or daemon dependencies.
 

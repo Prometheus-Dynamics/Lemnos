@@ -697,8 +697,12 @@ fn the_grant_is_bounded_and_a_grant_that_would_starve_the_producer_is_refused_by
 #[test]
 fn grants_share_the_buffers_the_producer_does_not_need() {
     let mut stream = Stream::start(&board(3, 6, 10_000));
-    assert_eq!(stream.wire.ticket(2, 2, 0).expect("two").held, 2);
-    assert_eq!(stream.wire.ticket(3, 3, 0).expect("three more").held, 3);
+    // Each grant is kept: a dropped one hangs up its liveness pipe, and the daemon frees its slot and
+    // its buffers as soon as it sees that, which a slow run could see before the next ask.
+    let two = stream.wire.ticket(2, 2, 0).expect("two");
+    assert_eq!(two.held, 2);
+    let three = stream.wire.ticket(3, 3, 0).expect("three more");
+    assert_eq!(three.held, 3);
     // 8 - 5 - 1 = 2 left, and the producer needs 2: nothing more is granted.
     let (status, text) = stream.wire.ticket(4, 1, 0).err().expect("refused");
     assert_eq!(status, lemnos_core::Status::BUSY.0);
@@ -706,6 +710,7 @@ fn grants_share_the_buffers_the_producer_does_not_need() {
         text.contains("asked for 1") && text.contains("of 8 are left"),
         "{text}"
     );
+    drop((two, three));
 }
 
 #[test]

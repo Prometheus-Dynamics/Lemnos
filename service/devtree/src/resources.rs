@@ -86,6 +86,45 @@ pub fn refusals(board: &BoardFile, map: &SocMap) -> Vec<String> {
         .collect()
 }
 
+/// The board's `[[hardware]]` against its SoC map and its devices, as refusals: each entry whose
+/// `controller` the map does not have, and each bus a device names (`i2c-N`, `spidevB.C`, `udc:`, the
+/// forms a `[[hardware]]` entry gives a runtime name) that no entry declares by that `name`. A board
+/// whose buses the SoC has can still name one it never wired: a renamed entry leaves its devices on a
+/// bus the generator makes nothing for. Only for a board with a `soc`, with its map; empty when all
+/// is declared.
+pub fn hardware_refusals(board: &BoardFile, map: &SocMap) -> Vec<String> {
+    let mut found = Vec::new();
+    for hardware in &board.hardware {
+        let name = hardware.controller.as_str();
+        if !map.controllers.contains_key(name) {
+            found.push(format!(
+                "[[hardware]] controller {name:?} is not in the {} map; it has: {}",
+                map.soc,
+                map.controller_names()
+            ));
+        }
+    }
+    let declared: Vec<&str> = board
+        .hardware
+        .iter()
+        .filter_map(|hardware| hardware.name.as_deref())
+        .collect();
+    for (at, name) in names(board) {
+        let wired = matches!(
+            parse(name),
+            Ok(Name::I2c { .. } | Name::Spidev { .. } | Name::Udc { .. })
+        );
+        if wired && !declared.contains(&name) {
+            found.push(format!(
+                "{at}: {name}: no [[hardware]] entry is named {name:?} (the board's: {}); the device \
+                 tree wires only what [[hardware]] lists",
+                list(&declared)
+            ));
+        }
+    }
+    found
+}
+
 /// Why the map does not have `name`, or `None` when it has it, or the map does not hold the fact.
 fn refusal(name: &str, map: &SocMap) -> Option<String> {
     match parse(name).ok()? {

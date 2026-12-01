@@ -515,8 +515,16 @@ pub struct Log {
     pub last_time: String,
     /// Why it fell back, or why the board is asking for a restart at the deadline.
     pub reason: String,
-    /// The boot that gave its attempt back, so one boot gives back at most one.
+    /// The trial boot that reached the daemon and was counted, so a daemon restart within it
+    /// counts nothing more.
     pub boot: String,
+    /// The board's `trial_attempts` when the trial started: the most attempts the record holds,
+    /// and the most restarts asked for in the trial that give one back.
+    pub cap: u8,
+    /// How many attempts restarts asked for in the trial have given back.
+    pub given: u8,
+    /// The boot whose asked-for restart gave its attempt back, so one boot gives back at most one.
+    pub returned: String,
     /// Each attempt, numbered from 1, with when it was seen.
     pub attempts: Vec<(u32, String)>,
 }
@@ -540,6 +548,9 @@ impl Log {
                 "LAST_TIME" => log.last_time = value.to_string(),
                 "REASON" => log.reason = value.to_string(),
                 "BOOT" => log.boot = value.to_string(),
+                "CAP" => log.cap = value.parse().unwrap_or(0),
+                "GIVEN" => log.given = value.parse().unwrap_or(0),
+                "RETURNED" => log.returned = value.to_string(),
                 "ATTEMPT" => {
                     if let Some((n, time)) = value.split_once(' ') {
                         log.attempts
@@ -567,6 +578,9 @@ impl Log {
         line(&mut text, "LAST_TIME", &self.last_time);
         line(&mut text, "REASON", &self.reason);
         line(&mut text, "BOOT", &self.boot);
+        line(&mut text, "CAP", &self.cap.to_string());
+        line(&mut text, "GIVEN", &self.given.to_string());
+        line(&mut text, "RETURNED", &self.returned);
         for (n, time) in &self.attempts {
             line(&mut text, "ATTEMPT", &format!("{n} {time}"));
         }
@@ -680,7 +694,8 @@ impl Resolved {
         );
         replace(&Self::path(layout), text.as_bytes())?;
         // The boot history's entry for this trial takes the same outcome (`lemnos/boots`).
-        let _ = lemnos_slot_store::boots::set_outcome(layout, &self.slot, &self.outcome);
+        let _ =
+            lemnos_slot_store::boots::set_outcome(layout, &self.slot, &self.outcome, &self.reason);
         Ok(())
     }
 

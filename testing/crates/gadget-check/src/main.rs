@@ -22,7 +22,9 @@
 //! Prints one `ok` or `FAIL` line per check and exits non-zero if any failed. `host`, `hub` and
 //! `probe` are the roles of the child processes this program starts. `stage` is a check of its own,
 //! run before this one (`stage.rs`): a host that never ends a control data stage costs the device's
-//! consumer no wait.
+//! consumer no wait. `stall` is a check of its own too, run on the link's daemon (`stall.rs`): a host
+//! that never reads the IN endpoint while it sends, which the gadget's stall watch takes down and
+//! enables again.
 
 use std::fs;
 use std::os::unix::process::CommandExt;
@@ -96,6 +98,7 @@ mod contract;
 mod host;
 mod poison;
 mod stage;
+mod stall;
 
 fn main() -> ExitCode {
     // The first argument decides which role this process plays; the children are this program.
@@ -114,6 +117,13 @@ fn main() -> ExitCode {
         }
         Some("poison") => {
             return if poison::run() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            };
+        }
+        Some("stall") => {
+            return if stall::run() {
                 ExitCode::SUCCESS
             } else {
                 ExitCode::FAILURE
@@ -416,6 +426,9 @@ fn main() -> ExitCode {
         host_ok,
         "the host side saw the interfaces and got its bytes back",
     );
+    if let Some(pid) = daemon.pid() {
+        stage::measure_held(pid);
+    }
 
     // 5. The holder checks, on the same hold, through the daemon's events.
     holder::run(&mut daemon, &mut hub, hold, &mut check);

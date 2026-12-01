@@ -17,6 +17,8 @@
 
 mod common;
 
+use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -107,17 +109,77 @@ fn spawn_client(socket: &Path, device: &str) -> Killed {
 }
 
 /// Waits until `done` holds, and panics on `what` when it does not hold in time.
-fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(20);
+fn wait_for(what: &str, done: impl FnMut() -> bool) {
+    wait_up_to(Duration::from_secs(20), what, done);
+}
+
+/// How long a new controller takes to come down to its curve: it starts at full duty and slews
+/// down at its `slew_per_s` (50 per mille a second on these boards, so full to the floor of 300 is
+/// 14 s of the controller's own time), on top of [`wait_for`]'s bound for the start and the bind.
+const SETTLE: Duration = Duration::from_secs((1000 - 300) / 50 + 20);
+
+/// Waits for a new controller to settle at its curve.
+fn settled(what: &str, done: impl FnMut() -> bool) {
+    wait_up_to(SETTLE, what, done);
+}
+
+fn wait_up_to(bound: Duration, what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + bound;
     while !done() {
         assert!(Instant::now() < deadline, "timed out waiting for: {what}");
         std::thread::sleep(Duration::from_millis(5));
     }
 }
 
+/// A fan's sysfs attributes, read the way a sysfs attribute is read. A real attribute never reads empty: a read sees
+/// the old value or the new one. The fake is a plain file on tmpfs, and the hwmon driver's write truncates it before
+/// writing the new value (as `echo 115 > pwm1` does), so a read between the two is empty. The attribute still holds
+/// the value it held before that write, which is the last whole value read here, so an empty read gives that value.
+/// It is exact where the test reads a value it has waited for before it reads again, as these tests do.
+struct Sysfs {
+    dir: PathBuf,
+    last: RefCell<BTreeMap<String, String>>,
+}
+
+impl Sysfs {
+    /// The attributes of `dir`, each seeded with the value the test wrote, so an attribute always has one.
+    fn new(dir: &Path, seeded: &[(&str, &str)]) -> Self {
+        let last = seeded
+            .iter()
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+            .collect();
+        Self {
+            dir: dir.to_path_buf(),
+            last: RefCell::new(last),
+        }
+    }
+
+    fn read(&self, name: &str) -> String {
+        let text = fs::read_to_string(self.dir.join(name))
+            .unwrap()
+            .trim()
+            .to_string();
+        let mut last = self.last.borrow_mut();
+        if text.is_empty() {
+            return last
+                .get(name)
+                .cloned()
+                .unwrap_or_else(|| panic!("{name} read empty with no value before it"));
+        }
+        last.insert(name.to_string(), text.clone());
+        text
+    }
+}
+
 /// A scratch directory for one test, removed when the test starts.
-fn scratch(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("fan-caller-gone-{}-{name}", std::process::id()));
+fn scratch(name: &str) -> lemnos_scratch::Scratch {
+    let dir = lemnos_scratch::Scratch::adopt(
+        // In RAM, as sysfs is: a fake attribute on a disk waits behind the disk's flushes, and a
+        // controller's tick that writes it then runs past its call deadline and is restarted, which
+        // real sysfs never makes it do.
+        lemnos_scratch::ram_temp_dir()
+            .join(format!("fan-caller-gone-{}-{name}", std::process::id())),
+    );
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     dir
@@ -163,12 +225,8 @@ fn a_killed_client_hands_the_hwmon_fan_back_within_the_bound() {
     let client = Client::connect(&running.socket, "test").unwrap();
     wait_for("the fan is bound", || client.open::<dyn Fan>("fan").is_ok());
 
-    let read = |name: &str| {
-        fs::read_to_string(fan_dir.join(name))
-            .unwrap()
-            .trim()
-            .to_string()
-    };
+    let sysfs = Sysfs::new(&fan_dir, &[("pwm1", "77"), ("pwm1_enable", "2")]);
+    let read = |name: &str| sysfs.read(name);
     let mut child = spawn_client(&running.socket, "fan");
     wait_for("the client's override is on the fan", || {
         read("pwm1") == "153"
@@ -197,12 +255,11 @@ fn a_killed_client_hands_the_hwmon_fan_back_within_the_bound() {
         ),
     }
     drop(running);
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn a_killed_client_hands_the_pwm_fan_back_within_the_bound() {
-    let dir = scratch("pwm");
+    let _dir = scratch("pwm");
     let sim = SimBoard::new();
     let pwm = sim.add_pwm("pwm0");
     let board = "[[devices]]\nid = \"fan\"\ndriver = \"pwm-channel-fan\"\n\
@@ -234,7 +291,6 @@ fn a_killed_client_hands_the_pwm_fan_back_within_the_bound() {
         ),
     }
     drop(running);
-    let _ = fs::remove_dir_all(&dir);
 }
 
 /// The fan controller over a real hwmon fan. The controller steps once a second and writes its duty each
@@ -276,13 +332,9 @@ fn a_killed_override_under_a_controller_leaves_the_controller_in_charge() {
     let client = Client::connect(&running.socket, "test").unwrap();
     let mut control = client.open::<dyn FanControl>("fan-control").unwrap();
 
-    let read = |name: &str| {
-        fs::read_to_string(fan_dir.join(name))
-            .unwrap()
-            .trim()
-            .to_string()
-    };
-    wait_for("the controller holds the fan at its curve", || {
+    let sysfs = Sysfs::new(&fan_dir, &[("pwm1", "77"), ("pwm1_enable", "2")]);
+    let read = |name: &str| sysfs.read(name);
+    settled("the controller holds the fan at its curve", || {
         read("pwm1") == "115" && control.state().map(|s| s.duty) == Ok(450)
     });
 
@@ -314,7 +366,6 @@ fn a_killed_override_under_a_controller_leaves_the_controller_in_charge() {
     assert_eq!(read("pwm1"), "115");
     assert_eq!(control.state().unwrap().duty, 450);
     drop(running);
-    let _ = fs::remove_dir_all(&dir);
 }
 
 /// Starts `text` with the daemon's log going to a list, and returns the service and the list.
@@ -409,13 +460,9 @@ fn a_client_killed_before_the_controllers_next_step_leaves_the_controller_in_cha
     let (running, _lines) = logged(&board, drivers, SimBoard::new());
     let client = Client::connect(&running.socket, "test").unwrap();
     let mut control = client.open::<dyn FanControl>("fan-control").unwrap();
-    let read = |name: &str| {
-        fs::read_to_string(fan_dir.join(name))
-            .unwrap()
-            .trim()
-            .to_string()
-    };
-    wait_for("the controller holds the fan at its curve", || {
+    let sysfs = Sysfs::new(&fan_dir, &[("pwm1", "77"), ("pwm1_enable", "2")]);
+    let read = |name: &str| sysfs.read(name);
+    settled("the controller holds the fan at its curve", || {
         read("pwm1") == "115" && control.state().map(|s| s.duty) == Ok(450)
     });
 
@@ -455,7 +502,6 @@ fn a_client_killed_before_the_controllers_next_step_leaves_the_controller_in_cha
         Some(&("115".to_string(), "1".to_string())),
         "the controller did not take the fan back: {seen:?}"
     );
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -478,7 +524,7 @@ fn a_pwm_channel_under_a_controller_keeps_the_controllers_duty_when_the_client_i
     let (running, lines) = logged(&board, drivers, sim);
     let client = Client::connect(&running.socket, "test").unwrap();
     let mut control = client.open::<dyn FanControl>("fan-control").unwrap();
-    wait_for("the controller holds the channel at its curve", || {
+    settled("the controller holds the channel at its curve", || {
         pwm.current().duty_ns == 18_000 && control.state().map(|s| s.duty) == Ok(450)
     });
 
@@ -519,12 +565,11 @@ fn a_pwm_channel_under_a_controller_keeps_the_controllers_duty_when_the_client_i
         "the controller's duty never came back: {after:?}"
     );
     logs(&lines, "lemnosd: fan: handed back to the controller");
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn a_hand_back_to_the_declared_default_names_it_in_the_log() {
-    let dir = scratch("log-default");
+    let _dir = scratch("log-default");
     let sim = SimBoard::new();
     let _pwm = sim.add_pwm("pwm0");
     let board = "[[devices]]\nid = \"fan\"\ndriver = \"pwm-channel-fan\"\n\
@@ -539,12 +584,11 @@ fn a_hand_back_to_the_declared_default_names_it_in_the_log() {
         &lines,
         "lemnosd: fan: handed back to the declared default duty, per mille: 300",
     );
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn a_hand_back_to_full_duty_names_that_no_default_is_declared() {
-    let dir = scratch("log-full");
+    let _dir = scratch("log-full");
     let sim = SimBoard::new();
     let _pwm = sim.add_pwm("pwm0");
     let board = "[[devices]]\nid = \"fan\"\ndriver = \"pwm-channel-fan\"\n\
@@ -559,7 +603,6 @@ fn a_hand_back_to_full_duty_names_that_no_default_is_declared() {
         &lines,
         "lemnosd: fan: handed back to full duty: no default duty is declared",
     );
-    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -579,5 +622,4 @@ fn a_hand_back_to_the_governor_names_it_in_the_log() {
     let _ = child.0.kill();
     let _ = child.0.wait();
     logs(&lines, "lemnosd: fan: handed back to the governor");
-    let _ = fs::remove_dir_all(&dir);
 }

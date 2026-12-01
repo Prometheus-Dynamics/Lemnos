@@ -14,6 +14,8 @@ call_deadline_ms = 2000        # how long one driver call may run: 1 to 60000
 retry_first_ms = 1000          # the first wait before a failed device is bound again
 retry_cap_ms = 8000            # the longest wait: at most 8000, the failure rule's cap
 read_floor_ms = 10             # the fastest a subscribed reading is read: 1 to 60000
+restart_warn = 5               # restarts of a running driver in the window before it reads degraded
+restart_window_s = 60          # the window restarts are counted in: 1 to 3600
 dma_heaps = ["linux,cma"]       # the dma-heaps the drivers allocate from, by name: [] for none
 
 # `[boot]`: the payload bays on the boot partition, for `lemnos-ctl boot-partition`. One size per role
@@ -169,8 +171,8 @@ driver = "hwmon-fan"
 owner = "host"
 config = { name = "pwmfan", max_rpm = 3000, warn_below_rpm = 200 }
 
-# The daemon's keep-alive: a hardware watchdog, set to 15 s. The daemon feeds it only while it is
-# healthy; see docs/daemon.md, "If the daemon dies".
+# The daemon's keep-alive: a hardware watchdog, set to 15 s. The daemon feeds it through its
+# start, and after the start only while it is healthy; see docs/daemon.md, "If the daemon dies".
 [[devices]]
 id = "watchdog"
 driver = "hw-watchdog"

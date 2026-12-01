@@ -540,7 +540,7 @@ impl Board {
     /// the data partition's state. The slots and pointers are the caller's.
     fn fresh(boot_image: Vec<u8>, uboot: bool) -> Self {
         static NEXT: AtomicU32 = AtomicU32::new(0);
-        let root = std::env::temp_dir().join(format!(
+        let root = lemnos_scratch::ram_temp_dir().join(format!(
             "lemnos-slot-init-{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
@@ -2890,7 +2890,9 @@ fn an_erased_or_wrong_size_environment_is_refused_by_name_and_not_written() {
 fn the_device_form_writes_the_environment_where_the_locator_says() {
     // The device the locator names is a file of its own (the locator is in the image, so its path is
     // known before the board's tree is).
-    let device = std::env::temp_dir().join(format!("lemnos-envdev-{}", std::process::id()));
+    let device = lemnos_scratch::Scratch::adopt(
+        lemnos_scratch::ram_temp_dir().join(format!("lemnos-envdev-{}", std::process::id())),
+    );
     let place = Place::device(device.to_str().unwrap(), 1024, 0, 4096).unwrap();
     let mut image = vec![0xEEu8; 8192];
     image[..1024].copy_from_slice(&env_copy(&[("default", "os-2")], 6));
@@ -2902,7 +2904,6 @@ fn the_device_form_writes_the_environment_where_the_locator_says() {
     let mut dev = FileEnv::open(&device).unwrap();
     let g = Geometry::new(1024, 0, 4096).unwrap();
     let (_, vars) = uboot_env::load(&mut dev, &g).unwrap().unwrap();
-    let _ = fs::remove_file(&device);
     assert!(
         vars.contains(&("default".to_string(), "os-1".to_string())),
         "{vars:?}"
@@ -3506,6 +3507,85 @@ mod grow_state {
             cut: Cell::new(None),
             late_disk: RefCell::new(Vec::new()),
             naps: Cell::new(0),
+        }
+    }
+
+    /// A read-only data partition (the pass refuses at once) whose superblock has `inodes` per group of
+    /// 32768 4 KiB blocks.
+    struct Shaped {
+        inodes: u32,
+    }
+
+    impl Disk for Shaped {
+        fn disk_sectors(&self) -> io::Result<u64> {
+            Ok(1 << 20)
+        }
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+            buf.fill(0);
+            if offset == 1024 && buf.len() >= 0x3A {
+                buf[0x18..0x1C].copy_from_slice(&2u32.to_le_bytes());
+                buf[0x20..0x24].copy_from_slice(&32768u32.to_le_bytes());
+                buf[0x28..0x2C].copy_from_slice(&self.inodes.to_le_bytes());
+                buf[0x38..0x3A].copy_from_slice(&0xEF53u16.to_le_bytes());
+            }
+            Ok(())
+        }
+        fn write_at(&mut self, _: u64, _: &[u8]) -> io::Result<()> {
+            Ok(())
+        }
+        fn sync(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+        fn part_start(&self) -> io::Result<u64> {
+            Ok(0)
+        }
+        fn part_sectors(&self) -> io::Result<u64> {
+            Ok(0)
+        }
+        fn resize_partition(&mut self, _: u64, _: u64) -> io::Result<()> {
+            Ok(())
+        }
+        fn resize_fs(&mut self, _: u64) -> io::Result<()> {
+            Ok(())
+        }
+        fn fs_bytes(&self) -> io::Result<u64> {
+            Ok(0)
+        }
+        fn data_read_only(&self) -> io::Result<bool> {
+            Ok(true)
+        }
+        fn read_record(&self) -> io::Result<Option<Vec<u8>>> {
+            Ok(None)
+        }
+        fn write_record(&mut self, _: &[u8]) -> io::Result<()> {
+            Ok(())
+        }
+        fn clear_record(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn an_image_far_below_the_contracts_inodes_is_named_in_the_boot_log_and_the_boot_goes_on() {
+        for (inodes, warned) in [(64u32, true), (8192, false)] {
+            let board = Board::new();
+            let ops = fake(&board);
+            let boot = boot_as(&board, &ops, "boot-a");
+            boot.grow_data_with(&args(false), &|| {
+                Ok(Box::new(Shaped { inodes }) as Box<dyn Disk + Send>)
+            });
+            let logs = ops.logs.borrow();
+            let named = logs
+                .iter()
+                .any(|l| l.contains("has one inode per 2097152 bytes (64 inodes per group"));
+            assert_eq!(named, warned, "{inodes}: {logs:?}");
+            // A warning, not a refusal: the pass still ran and wrote its attempt.
+            assert!(
+                state_text(&board).starts_with("attempt started boot-a ")
+                    || state_text(&board).starts_with("refused data-read-only"),
+                "{}",
+                state_text(&board)
+            );
         }
     }
 

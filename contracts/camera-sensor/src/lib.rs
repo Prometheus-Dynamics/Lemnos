@@ -65,6 +65,26 @@
 //! at most one frame late, never early. Lemnos answers `NOT_SUPPORTED` when there is no link to a
 //! receiver or the receiver cannot count frame starts, and writes nothing in that case.
 //!
+//! Frame-addressed posts. `post_values_for` names the frame its values must first show on, as the
+//! receiver's frame sequence (the count the landing rule uses). The driver holds the values and
+//! writes the group itself during frame `frame - delay`, the one frame whose launch lands on
+//! `frame`, so a caller that is not scheduled at that moment does not move them: it posts as soon
+//! as it knows the frame. The controls a post names share one delay in the mode ([`write_frame`];
+//! Lemnos never staggers). While it holds a post, the driver reads the receiver's frame-start count
+//! on its own ticks, a quarter of a frame period apart, and writes as soon as it sees frame
+//! `frame - delay` begin; when that frame is the one in progress at the post, it writes at once.
+//! The answer is the landing that write gives when it is made in that frame. Where the values did
+//! land is `applied_landing`'s once they are written: a group the driver itself could only write
+//! later (its own thread held off past that whole frame) lands later, and says so there. A driver
+//! holds up to [`MAX_HELD_POSTS`] posts ([`HeldPosts`]); a post for a frame already held with the
+//! same write frame merges into it (each control it names replaces the held one), posts for one
+//! frame whose controls have unequal delays are held apart, each written in its own write frame,
+//! and one more is `BUSY`. Held posts are
+//! dropped by `stop`, `start`, a mode change and a recovery, as a values ring's jobs are. Refused
+//! before anything is held or written: `NOT_SUPPORTED` and `BUSY` as `post_values_at` refuses;
+//! `INVALID_ARGUMENT` when the sensor is not streaming, when the controls' delays differ, and when
+//! frame `frame - delay` has already ended, which is too late to land on `frame`.
+//!
 //! The order of calls is `select_mode`, `configure` the receiver with that mode's `link`, the
 //! receiver's `start`, then `start` here. The first `drop_frames` frames after `start` are not
 //! usable.
@@ -346,6 +366,110 @@ pub fn landing_of(frame: u64, delays: [u8; 3], posted: &Controls) -> Landing {
     }
 }
 
+/// The most posts a driver holds for [`CameraSensor::post_values_for`] at once.
+pub const MAX_HELD_POSTS: usize = 8;
+
+/// The frame in which a post for `frame` is written so that it first shows on `frame`: `frame - d`,
+/// with `d` the one delay the posted controls share in the mode (`exposure_delay`, `gain_delay`,
+/// `frame_length_delay`). `INVALID_ARGUMENT` when the post names no control with a delay, names
+/// controls whose delays differ, or `frame` comes before `d` frames have passed. Digital gain has
+/// no delay here and does not count.
+pub fn write_frame(frame: u64, delays: [u8; 3], posted: &Controls) -> Result<u64> {
+    let named = [
+        posted.exposure.map(|_| delays[0]),
+        posted.analogue_gain.map(|_| delays[1]),
+        posted.frame_length.map(|_| delays[2]),
+    ];
+    let mut delay = None;
+    for d in named.into_iter().flatten() {
+        match delay {
+            None => delay = Some(d),
+            Some(shared) if shared == d => {}
+            Some(_) => return Err(Status::INVALID_ARGUMENT),
+        }
+    }
+    let delay = delay.ok_or(Status::INVALID_ARGUMENT)?;
+    frame
+        .checked_sub(u64::from(delay))
+        .ok_or(Status::INVALID_ARGUMENT)
+}
+
+/// A post held for a frame: the frame it shows on, the frame it is written in, and its values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HeldPost {
+    pub frame: u64,
+    pub write_in: u64,
+    pub values: FrameValues,
+}
+
+/// The posts a driver holds for [`CameraSensor::post_values_for`], in a fixed table: holding and
+/// taking allocate nothing.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct HeldPosts {
+    posts: [Option<HeldPost>; MAX_HELD_POSTS],
+}
+
+impl HeldPosts {
+    pub const fn new() -> Self {
+        Self {
+            posts: [None; MAX_HELD_POSTS],
+        }
+    }
+
+    /// Holds `post`. A post for a frame already held with the same write frame merges into it: each
+    /// control it names replaces the held one, and its identity is the post's. Posts for one frame
+    /// with different write frames (controls of unequal delays) are held apart, so each is written
+    /// in its own write frame. `BUSY` when the table is full.
+    pub fn hold(&mut self, post: HeldPost) -> Result<()> {
+        if let Some(held) = self
+            .posts
+            .iter_mut()
+            .flatten()
+            .find(|h| h.frame == post.frame && h.write_in == post.write_in)
+        {
+            let (old, new) = (held.values.controls, post.values.controls);
+            held.values = FrameValues {
+                identity: post.values.identity,
+                controls: Controls {
+                    exposure: new.exposure.or(old.exposure),
+                    analogue_gain: new.analogue_gain.or(old.analogue_gain),
+                    digital_gain: new.digital_gain.or(old.digital_gain),
+                    frame_length: new.frame_length.or(old.frame_length),
+                },
+            };
+            return Ok(());
+        }
+        let free = self
+            .posts
+            .iter_mut()
+            .find(|slot| slot.is_none())
+            .ok_or(Status::BUSY)?;
+        *free = Some(post);
+        Ok(())
+    }
+
+    /// Takes the held post due soonest whose write frame is at or before `current`, the frame in
+    /// progress: the one to write now. `None` when none is due.
+    pub fn take_due(&mut self, current: u64) -> Option<HeldPost> {
+        let due = self
+            .posts
+            .iter_mut()
+            .filter(|slot| slot.is_some_and(|h| h.write_in <= current))
+            .min_by_key(|slot| slot.map_or(u64::MAX, |h| h.write_in))?;
+        due.take()
+    }
+
+    /// Whether no post is held.
+    pub fn is_empty(&self) -> bool {
+        self.posts.iter().all(Option::is_none)
+    }
+
+    /// Drops every held post.
+    pub fn clear(&mut self) {
+        self.posts = [None; MAX_HELD_POSTS];
+    }
+}
+
 /// Values to change. `None` leaves one as it is.
 #[derive(Encode, Decode, Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Controls {
@@ -470,6 +594,18 @@ pub trait CameraSensor {
     #[added]
     #[method(18)]
     fn set_frame_length(&mut self, lines: u32) -> Result<Landing>;
+    /// Posts values for frame `frame` (the receiver's frame sequence): the driver holds them and
+    /// writes them itself during frame `frame - delay`, so they first show on `frame` however late
+    /// the caller is scheduled (see the module's frame-addressed posts). Answers where the write
+    /// lands when it is made in that frame; `applied_landing` says where it did once it is
+    /// written. Refused before anything is held or written: `NOT_SUPPORTED` with no link to a
+    /// receiver that counts frame starts; `BUSY` while no frame start has been counted, and when
+    /// [`MAX_HELD_POSTS`] are held; `INVALID_ARGUMENT` when the sensor is not streaming, when the
+    /// posted controls' delays differ, and when frame `frame - delay` has already ended. Other
+    /// refusals are those of `post_values`.
+    #[added]
+    #[method(19)]
+    fn post_values_for(&mut self, frame: u64, values: FrameValues) -> Result<Landing>;
 }
 
 /// What a sensor's bind found about the board's `link` to its receiver. Three answers, and only

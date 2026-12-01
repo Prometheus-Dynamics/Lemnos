@@ -544,6 +544,42 @@ fn without_allow_first_flash_nothing_is_written() {
     assert_eq!(driver.write(SMALL, FORMAT_RAW), Err(Status::NOT_PERMITTED));
 }
 
+/// A manifest pushed again while its write runs: the same manifest is the job's own, so it is answered
+/// OK and changes nothing (the write goes on and ends with its own result); a different manifest is
+/// `BUSY` until the job ends. The job is still running when each push is made: it ends only after the
+/// image's last piece, so nothing here depends on timing.
+#[test]
+fn a_manifest_pushed_again_while_its_write_runs_is_ok_and_a_different_one_is_busy() {
+    let rig = Rig::new("samepush", SMALL);
+    let image = fixture("small.img");
+    let same = manifest_json(rig.board, SMALL, SMALL_SHA, None);
+    let mut driver = ready(&rig, SMALL_SHA, SMALL);
+    let job = driver.write(SMALL, FORMAT_RAW).unwrap();
+    assert_eq!(
+        driver.manifest(&same, &[]),
+        Ok(()),
+        "the job's own manifest, pushed again, is OK"
+    );
+    let other = manifest_json(rig.board, SMALL, &"0".repeat(64), None);
+    assert_eq!(
+        driver.manifest(&other, &[]),
+        Err(Status::BUSY),
+        "a different manifest is refused while the write runs"
+    );
+    assert_eq!(
+        driver.manifest(&same, &[]),
+        Ok(()),
+        "and the job's manifest is still OK after that refusal"
+    );
+    stream(&mut driver, &image, 1000).unwrap();
+    assert_eq!(
+        job_result(&mut driver, job),
+        (Status::OK, written(SMALL, 1)),
+        "the write ends with its own result"
+    );
+    assert_eq!(rig.file_bytes(), image);
+}
+
 #[test]
 fn a_write_needs_a_manifest_first() {
     let rig = Rig::new("nomanifest", SMALL);

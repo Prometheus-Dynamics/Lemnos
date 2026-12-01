@@ -7,8 +7,8 @@ use std::time::Duration;
 use lemnos_core::ErrorKind;
 use lemnos_hal::blocks::{
     BufferHandle, BufferKind, Clocks, ControlSetup, DmaBuffer, DmaBuffers, Interrupt,
-    InterruptEvent, IsoPacket, Registers, Reset, StreamEndpoint, StreamFrame, Uart, UartFormat,
-    UsbDevice, UsbFunction, UsbFunctionEvent,
+    InterruptEvent, IsoPacket, Registers, Reset, StreamEndpoint, StreamFrame, StreamStart, Uart,
+    UartFormat, UsbDevice, UsbFunction, UsbFunctionEvent,
 };
 use lemnos_hal::i2c::{self, I2c, Operation};
 use lemnos_hal::raw::{Edge, LineConfig, PwmConfig, RawLine, RawPwm, RawSpi, SpiSegment};
@@ -268,8 +268,13 @@ impl<T: StreamEndpoint<Error = ErrorKind>> StreamEndpoint for Faulty<T> {
         self.inner.buffer_kind()
     }
 
+    fn jobs_ring(&self) -> bool {
+        self.inner.jobs_ring()
+    }
+
     forward! {
         publish(frame: StreamFrame) -> ();
+        publish_start(start: StreamStart) -> ();
         next_buffer() -> Option<u32>;
         next_job(out: &mut [u8]) -> Option<usize>;
         write(buffer: u32, offset: usize, data: &[u8]) -> bool;
@@ -327,6 +332,9 @@ impl<T: UsbFunction<Error = ErrorKind>> UsbFunction for Faulty<T> {
     }
     fn enable_note(&self) -> Option<&'static str> {
         self.inner.enable_note()
+    }
+    fn wait_handle(&self) -> Option<lemnos_hal::blocks::BufferHandle<'_>> {
+        self.inner.wait_handle()
     }
     forward! {
         enable(descriptors: &[u8]) -> ();

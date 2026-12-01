@@ -122,18 +122,18 @@ impl RawWatchdog for Fake {
         self.with(|d| (d.min, d.max))
     }
 
-    fn has_attribute(&mut self, _name: &str) -> bool {
-        false
-    }
-
     fn time_left(&mut self) -> Option<u32> {
         self.with(|d| d.time_left)
+    }
+
+    fn has_attribute(&mut self, _name: &str) -> bool {
+        false
     }
 }
 
 /// A driver over `fake` asking for `wanted_s`, with no sysfs tree.
 fn driver(fake: &Fake, wanted_s: u32) -> HwWatchdog {
-    HwWatchdog::new(Held::boxed(Box::new(fake.clone())), wanted_s, (None, None))
+    HwWatchdog::new(Held::boxed(Box::new(fake.clone())), wanted_s)
 }
 
 /// Ticks at `at` (ns), with the fake's clock at the same time.
@@ -246,17 +246,18 @@ fn a_timeout_the_device_refuses_says_why_in_the_health_until_it_is_set() {
 fn a_timeout_request_the_kernel_refuses_keeps_the_kernels_errno() {
     // A real descriptor that is not a watchdog: the kernel answers the ioctl with ENOTTY, as it
     // does for any node without the watchdog ioctls.
-    let dir = std::env::temp_dir().join(format!("hw-watchdog-errno-{}", std::process::id()));
+    let dir = lemnos_scratch::Scratch::adopt(
+        std::env::temp_dir().join(format!("hw-watchdog-errno-{}", std::process::id())),
+    );
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("not-a-watchdog");
     let file = std::fs::File::create(&path).unwrap();
     let mut node = OpenNode {
         file,
-        sys_dir: dir.clone(),
+        sys_dir: dir.to_path_buf(),
     };
     let set = node.set_timeout(15);
     let get = node.timeout();
-    std::fs::remove_dir_all(&dir).unwrap();
     assert_eq!(set, Err(ErrorKind::Unsupported));
     assert_eq!(get, Err(ErrorKind::Unsupported));
     assert_eq!(
@@ -403,26 +404,25 @@ fn a_steady_feed_allocates_nothing() {
     assert_eq!(count, 0, "allocations in 1000 feeds");
 }
 
+/// The watchdog declares no value item: its attributes are read from sysfs, and no method of
+/// `self-test/1` answers them, so a value item for one could never be read. Its only item is the
+/// `self_test` action.
 #[test]
-fn the_device_gives_the_timeout_range_read_at_bind() {
-    use lemnos_core::{Description, Driver};
-    let mut with_range = HwWatchdog::new(
-        Held::boxed(Box::new(Fake::new(15))),
-        15,
-        (Some(1), Some(60)),
-    );
-    // Every attribute the device has: its timeout and time left take the device's range.
-    with_range.present = [true; ATTRIBUTES.len()];
+fn the_watchdog_declares_no_value_item() {
+    use lemnos_core::{Description, Driver, ItemKind};
+    let with_range = HwWatchdog::new(Held::boxed(Box::new(Fake::new(15))), 15);
     let mut out = Description::new();
     Driver::describe(&with_range, &mut out);
-    let timeout = out.find("timeout").unwrap();
     assert_eq!(
-        (timeout.min, timeout.max, timeout.step),
-        (Some(1), Some(60), Some(1))
+        out.items()
+            .filter(|item| item.kind == ItemKind::Value)
+            .count(),
+        0
     );
-    let left = out.find("timeleft").unwrap();
-    assert_eq!((left.min, left.max), (Some(0), Some(60)));
-    assert_eq!(out.find("state").unwrap().min, None);
+    assert_eq!(
+        out.items().map(|item| item.name).collect::<Vec<_>>(),
+        ["self_test"]
+    );
 }
 
 /// Runs the `answers` test to its answer on the driver's tick, and reads the answer back.
@@ -868,16 +868,9 @@ fn the_device_range_and_attributes_come_from_the_nodes_own_sysfs_directory() {
     let (result, _) = start_from(HwWatchdogNeeds { watchdog: None }, &entries);
     let dog = result.ok().unwrap();
     assert_eq!(
-        dog.timeout_range,
-        (Some(1), Some(60)),
-        "read from the node's own directory"
-    );
-    assert_eq!(
         dog.wanted_s, 60,
         "the configured 120 s is held to the device's maximum"
     );
-    // ATTRIBUTES: identity, timeout, timeleft, bootstatus, state. Only the first is absent.
-    assert_eq!(dog.present, [false, true, true, false, false]);
 }
 
 #[test]

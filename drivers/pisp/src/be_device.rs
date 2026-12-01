@@ -67,8 +67,8 @@
 //! frame stream.
 
 use lemnos_contract_camera_isp::{
-    CameraIsp, ConfigLayout, Counters, IspInfo, IspInput, IspJob, IspOutput, MAX_OUTPUTS,
-    MAX_STREAM_NAME, NO_BUFFER, OutputLayout,
+    CameraIsp, ConfigLayout, Counters, IspInfo, IspInput, IspJob, IspOutput, MAX_LENT_SOURCES,
+    MAX_OUTPUTS, MAX_STREAM_NAME, NO_BUFFER, OutputLayout,
 };
 use lemnos_contract_isp_pisp::{
     IspPisp, LAYOUT_BACK_END, OUTPUT_FRONT_END_0, OUTPUT_FRONT_END_1, PispInfo,
@@ -239,9 +239,14 @@ impl Buffers {
 /// the reason the job is refused (`Err`).
 type LendOutcome = core::result::Result<(u64, Lent, Option<LentJob>), u32>;
 
+// The contract's per-source counters cover every source a lend can have.
+const _: () = assert!(MAX_LENT_SOURCES == lemnos_hal::MAX_LEND_SOURCES as usize);
+
 /// A front-end buffer lent to a job as its input: what the lend is given back with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct LentJob {
+    /// The upstream it was lent from ([`IspJob::lent_source`]).
+    source: u8,
     buffer: u32,
     identity: u64,
 }
@@ -385,7 +390,8 @@ impl Lifecycle for PispBe {
 
     fn start(needs: PispBeNeeds, cfg: &Config<'_>) -> Result<Self> {
         let device = cfg.str("device").ok_or(Status::INVALID_ARGUMENT)?;
-        let settings = Settings::new(device, cfg.str("heap").unwrap_or("linux,cma"))?;
+        let settings =
+            Settings::new(device, cfg.str("heap").unwrap_or("linux,cma"))?.on_board(cfg.board());
         let int = |key, default| match cfg.int(key) {
             Some(v) => u32::try_from(v).map_err(|_| Status::INVALID_ARGUMENT),
             None => Ok(default),
@@ -921,7 +927,10 @@ impl PispBe {
         let (Some(lent), Some(source)) = (lent, self.lend.as_mut()) else {
             return;
         };
-        if source.unlend(lent.buffer, lent.identity).is_err() {
+        if source
+            .unlend_from(lent.source, lent.buffer, lent.identity)
+            .is_err()
+        {
             self.counters.errors = self.counters.errors.saturating_add(1);
         }
     }
@@ -938,7 +947,12 @@ impl PispBe {
             // This block was not given a lend source: the input can't be the front end's.
             return Ok(Err(reason::NOT_LENT));
         };
-        let frame = match source.lend(job.lent_buffer, job.identity) {
+        // An upstream the board doesn't link: the job's configuration is wrong, and nothing is lent.
+        let from = job.lent_source;
+        if from >= source.sources() || usize::from(from) >= MAX_LENT_SOURCES {
+            return Ok(Err(reason::BAD_CONFIG));
+        }
+        let frame = match source.lend_from(from, job.lent_buffer, job.identity) {
             Ok(lemnos_hal::Lend::Lent(frame)) => frame,
             Ok(lemnos_hal::Lend::Busy) => return Ok(Err(reason::BUSY)),
             Ok(lemnos_hal::Lend::IdentityMismatch) => return Ok(Err(reason::IDENTITY_MISMATCH)),
@@ -946,16 +960,18 @@ impl PispBe {
         };
         // The frame must hold the image the configuration reads, or the block would read past it.
         if u64::from(frame.bytes) < need {
-            let _ = source.unlend(job.lent_buffer, job.identity);
+            let _ = source.unlend_from(from, job.lent_buffer, job.identity);
             return Ok(Err(reason::SIZE_OR_STRIDE));
         }
         // The dma-buf the block is given, by inode: the consumer checks it against the frame's own
         // buffer. A descriptor that can't be read is refused before anything is registered.
         let Ok((_, inode)) = lemnos_linux_sys::dma_buf::identity(frame.handle.fd()) else {
-            let _ = source.unlend(job.lent_buffer, job.identity);
+            let _ = source.unlend_from(from, job.lent_buffer, job.identity);
             return Ok(Err(reason::NOT_LENT));
         };
         self.counters.lent = self.counters.lent.saturating_add(1);
+        let by_source = &mut self.counters.lent_by_source[usize::from(from)];
+        *by_source = by_source.saturating_add(1);
         self.counters.last_lent_inode = inode;
         let registered = match self.hw.register_lent(frame.handle.fd(), frame.generation) {
             Ok(registered) => registered,
@@ -963,7 +979,7 @@ impl PispBe {
             // that is this job's input, which the block cannot take, so the job is refused as its
             // consumer is told, and the stream goes on. Any other failure is the block's.
             Err(e) => {
-                let _ = source.unlend(job.lent_buffer, job.identity);
+                let _ = source.unlend_from(from, job.lent_buffer, job.identity);
                 if e == Status::INVALID_ARGUMENT {
                     return Ok(Err(reason::BAD_CONFIG));
                 }
@@ -976,6 +992,7 @@ impl PispBe {
             bytes: frame.bytes,
         };
         let job_lent = LentJob {
+            source: from,
             buffer: job.lent_buffer,
             identity: job.identity,
         };
@@ -1095,6 +1112,7 @@ impl CameraIsp for PispBe {
             // A lend source is given exactly when the board links a front end whose stream it
             // names (`lend`): without one a lent job could not be served.
             input_lend: self.lend.is_some(),
+            lent_sources: self.lend.as_ref().map_or(0, |l| l.sources()),
         })
     }
 

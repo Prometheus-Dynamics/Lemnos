@@ -6,7 +6,11 @@ as a fast-forward. Nothing lands on red. GitHub CI does not gate a merge on `nex
 
 ## Files
 
-- `land.sh <suffix> <id>...` starts `l-train.sh` as a systemd user unit named `<LAND_UNIT_PREFIX><suffix>`.
+- `land.sh <suffix> <id>...` starts `l-train.sh` as a systemd user unit named `<LAND_UNIT_PREFIX><suffix>`. It refuses
+  to start (exit 3, naming them) while a heavy worker unit (prefixes in `LAND_QUIET_UNITS`, default `w-`) or a
+  QEMU guest outside a train is running: a gate runs alone, and it never stops anything itself. During the train,
+  `l-train.sh` writes any such unit or guest that appears to the train's `quiet.log`, with its time, and the
+  verdict prints them (`quiet: ...`), so a red can be judged against them at once.
   The unit's log is `<LAND_STATE_DIR>/run-<suffix>.log`.
 - `l-train.sh <id>...` is the train. Each `<id>` is a branch `pr/<id>` on the remote.
 - `consumer-compile.sh <base> <cand> <logdir>` is the consumer-compile lane (below).
@@ -28,31 +32,69 @@ closed on landing.
 
 ## Consumer data
 
-Some consumers of the Lemnos crates are compiled by the lander. Their data is kept out of the repository in the
-directory named by `LAND_CC_DATA`:
+Some consumers of the Lemnos crates are compiled by the lander. Their data is in git under `consumers/`, by
+label (no consumer is named in the repository), and `setup` writes the machine's copy to the directory named
+by `LAND_CC_DATA`:
 
-- `consumers.tsv`: one line per consumer, with its name, repository path, pinned rev, workspace directory,
-  lockfile path and an optional status. A status of `excluded: pre-port pin` means the consumer is not checked.
+- `consumers.tsv`: one line per consumer, with its label, repository path (found by setup), pinned rev,
+  workspace directory, lockfile path and an optional status. A status of `excluded: pre-port pin` means the
+  consumer is not checked.
 - `shims.tsv`: Lemnos packages and features added to the tree copy when the tree lacks them.
 - `fields.tsv`: scratch values for E0063 "missing field" errors that the compile may fill.
 - `fixes/<consumer>-<rev8>.json`: scratch edits for one consumer at one pinned rev.
 
-The code finds each consumer's files by name from that directory. Nothing in the scripts names a consumer.
+The code finds each consumer's files by label from that directory. Nothing in the scripts names a consumer.
+
+## Setup
+
+Everything the lander needs outside git is made from git by one command, `scripts/land/setup [--base DIR]
+[--repo PATH] [--pin REV]` (DIR defaults to `/mnt/nvme-wd/lemnos-land`). It writes the env file from
+`machine.env`, the guard wrappers from `guard/`, `tools/slot-run.sh`, and the consumer data from
+`consumers/` (each consumer's checkout found by its pinned commit), and with `--pin` copies the lander
+scripts at REV to `bin/land-<rev8>`, which trains run from. Run again, it rewrites only what differs and
+names it. The caches (`cache/qk`, `cache/tarballs`, `cache/busybox`, and the consumer compile's) start
+empty and fill as trains run: a missing cache costs time, never a different result.
+
+The consumer fixes (`consumers/fixes/`) are gate inputs and live in git: one file per consumer pin, each
+entry with a one-line reason that names what it bridges at that pin (`consumers/fixes/README.md`).
 
 ## Lanes
 
-A train runs four lanes at once, each with its own CPU set and its own bound:
+A train runs five lanes at once, each with its own CPU set and its own bound:
+
+- `notes`: `scripts/check-boundaries.sh` and `scripts/check-docs.py --list`, every train (seconds).
 
 - `gate`: `scripts/gate.sh` in the stack worktree, with `CARGO_BUILD_JOBS` from `LAND_JOBS_GATE`, on
-  `LAND_CPUS_GATE`. Bound: 109164 s, 4 x the sum of the gate's step budgets (a backstop; each step is bounded by its CPU budget and its progress watch).
+  `LAND_CPUS_GATE`, and `CARGO_HOME` set to the gate's own home (`LAND_CARGO_HOME`, below). Bound: 109164 s, 4 x the sum of the gate's step budgets (a backstop; each step is bounded by its CPU budget and its progress watch).
 - `qemu`: the modules QEMU harness, on `LAND_CPUS_QEMU`. Its kernel comes from `LAND_QK_DIR`, built when missing.
-  Bound 1000 s.
-- `off`: the modules-off kernel and the built-in and three watchdog runs, side by side on `LAND_CPUS_OFF`.
-  Bound 600 s each.
+  Its modules are kept under `$LAND_SCRATCH/qemu-modules` by the hash of all they are built from
+  (`LEMNOS_QEMU_MODULES`), so a train that does not change them builds none. Every stanza runs each train:
+  most trains deal them over three guests side by side (`run.sh --split orion-link,in-stall,ncm-after-controller
+  gadget,route-a`), and every `LAND_WHOLE_EVERY`-th train (default 10) runs them all in one boot, so the
+  one-boot order is still checked. Bound 1000 s.
+- `off`: the modules-off kernel and the built-in and the watchdog runs, side by side on `LAND_CPUS_OFF`.
+  The kernel is kept like the modules kernel, its key also holding the tree hash of `kernel/`, which it
+  builds in; the newest three are kept. Bound 600 s each.
 - `ccomp`: consumer compile, niced, on `LAND_CPUS_CC`.
 
-Each lane writes its exit status to `<n>/<lane>.rc`. A part that already passed for the same tree is not run
-again. When every lane is 0 the stack is pushed; otherwise the train prints the first failure lines of each
+The gate's own home. `setup` makes `cache/cargo-home` with a `config.toml` that sets cargo offline and turns
+its automatic cleaning of the package cache off. Before any lane starts, the train fetches every committed
+lock file's crates into it (`cargo fetch --locked`, online) and writes `<n>/fetch.log`: each lock file's
+sha256, the sources (the registry, and each git source at its commit), the number of crate files and a
+sha256 over their sums. A failed fetch stops the train. Each gate lane gets its own copy of that home
+(`<LAND_CARGO_HOME>.lanes/<key>/<lane>`, reflinks where the disk has them, `GATE_LANE_HOMES`), kept while the
+fetch stays the same: cargo takes the package-cache lock for writing while it resolves, even offline, so lanes
+sharing one home wait on each other. The gate then never downloads and never shares a
+lock on the package cache with another program: in `~/.cargo`, a step waiting on another program's
+download makes no progress the gate can see, and its stall rule cannot tell that wait from a hang. The
+`qemu`, `off` and `ccomp` lanes keep `~/.cargo`.
+
+Each lane writes its exit status to `<n>/<lane>.rc`. No ceremony runs: a part is keyed by the paths it
+reads, and one already green for its key is not run again. The notes (`TODO.md`, `PARKED.md`, `notes/`,
+`testing/board-runs/`) are read only by the `notes` lane, so the gate's key is the tree without them. `docs/`
+is read by the gate's tests and checks and by nothing the other lanes run, so the `qemu`, `off` and `ccomp`
+key is the tree without the notes and `docs/` (`ccomp`'s also holds the base). A notes-only commit runs only
+the `notes` lane; a docs-only one runs it and the gate. When every lane is 0 the stack is pushed; otherwise the train prints the first failure lines of each
 red lane and pushes nothing.
 
 ## Consumer compile

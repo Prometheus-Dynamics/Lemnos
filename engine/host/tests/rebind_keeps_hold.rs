@@ -4,6 +4,8 @@
 //! switch-off and a shutdown let the kept instance go and end the hold; a parked session nothing
 //! took up is taken down with it, never left behind.
 
+mod test_options;
+
 use std::os::fd::{AsFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -256,7 +258,7 @@ fn host_with(key: usize, options: Options) -> (Host, SimClock, &'static Shared) 
 }
 
 fn host(key: usize) -> (Host, SimClock, &'static Shared) {
-    host_with(key, Options::default())
+    host_with(key, test_options::options())
 }
 
 const HOLDER: CallerId = CallerId(7);
@@ -490,10 +492,10 @@ fn overrun_and_rebind(host: &Host, clock: &SimClock, shared: &Shared, end: &Owne
         method: 1,
     };
     let mut reply = [0; 4];
-    let ms = 400u32.to_le_bytes();
+    let ms = 1500u32.to_le_bytes();
     assert!(host.call(index(host), method, &ms, &mut reply).is_err());
     // The call returns on its own; the bind after it finds the old instance free.
-    std::thread::sleep(Duration::from_millis(500));
+    std::thread::sleep(Duration::from_millis(1500));
     let until = Instant::now() + Duration::from_secs(10);
     while state(host) != DeviceState::Running || shared.binds.load(Ordering::Relaxed) < n + 1 {
         assert!(Instant::now() < until, "no rebind: {:?}", state(host));
@@ -520,7 +522,7 @@ fn overrun_and_rebind(host: &Host, clock: &SimClock, shared: &Shared, end: &Owne
 
 fn short_deadline() -> Options {
     Options {
-        call_deadline: Duration::from_millis(100),
+        call_deadline: Duration::from_millis(500),
         ..Options::default()
     }
 }

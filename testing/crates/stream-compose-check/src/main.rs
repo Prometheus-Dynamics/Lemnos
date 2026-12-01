@@ -42,11 +42,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use lemnos_client::{Client, FrameStream, HeldFrame, Next, ProducerState, Stall};
+use lemnos_client::{
+    Client, FrameStart, FrameStream, HeldFrame, Next, ProducerState, Stall, StartState, Waited,
+};
 use lemnos_contract_camera_receiver::{CameraReceiver, LinkConfig, MAX_STREAM_NAME, Packing};
 use lemnos_daemon_ready::Ready;
 use lemnos_linux_stream::LinuxStreams;
-use lemnos_linux_sys::test_csi2::{FE_ACK, FS, fire};
+use lemnos_linux_sys::test_csi2::{FE_ACK, FS, fire, peek};
 use lemnos_linux_sys::time::monotonic_ns;
 
 /// The receiver's name in the board file.
@@ -244,6 +246,33 @@ fn start_daemon(lemnosd: &Path, dir: &Path, board: &str) -> Result<(Daemon, Path
     let mut daemon = Daemon(step("start lemnosd", command.spawn())?);
     ready.wait(&mut daemon.0, READY_WAIT)?;
     Ok((daemon, socket))
+}
+
+/// Waits up to 2 s until the fake channel has a buffer armed (a nonzero ADDR0) and returns the
+/// address, or 0 when none was armed in time. On the board a channel with no address makes no frame
+/// start at all (testing/board-runs/D5.md, "Nothing armed, nothing seen"), so a start fired before
+/// the driver armed the consumer's buffer is not the case under test: it is waited out, never fired.
+fn wait_armed(node: &std::fs::File) -> Result<u32, String> {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let addr0 = step("peek the fake receiver", peek(node.as_fd()))?.addr0;
+        if addr0 != 0 || Instant::now() >= deadline {
+            return Ok(addr0);
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// The next frame start the stream tells, waiting up to two seconds for it.
+fn wait_start(stream: &mut FrameStream) -> Result<Option<FrameStart>, String> {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        if let Some(start) = stream.next_start() {
+            return Ok(Some(start));
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    Ok(None)
 }
 
 /// Fires frames at the fake receiver until told to stop. Returns the frames it fired.
@@ -550,8 +579,163 @@ fn run(lemnosd: &Path, receiver: &str, heap: &str, report: &mut Report) -> Resul
             }
         ),
     );
+    // Frames in progress: each frame start alone, then its end. The client is told at the start
+    // which buffer the block is writing and the sequence the frame will carry, before the frame;
+    // the frame then comes in that buffer with that sequence. A start the receiver's stop cuts off
+    // is told abandoned.
+    let mut progress = step(
+        "open the frame stream for the frames in progress",
+        client.open_stream(index, &name, Arc::new(LinuxStreams)),
+    )?;
+    report.check(
+        progress.starts_offered(),
+        "the frame stream says when a frame begins (the frame-starts part, field 1 of its ring)",
+    );
+    let node = step(
+        "open the fake receiver",
+        OpenOptions::new().read(true).write(true).open(TEST_NODE),
+    )?;
+    // The new consumer's buffers reach the block only once the driver has taken them: frames are
+    // fired until one comes through, and the starts said for them are passed over.
+    let mut through = None;
+    for _ in 0..50 {
+        step("fire a frame", fire(node.as_fd(), FS | FE_ACK))?;
+        if let Some(frame) = step(
+            "read a frame",
+            progress.next_frame(Duration::from_millis(100)),
+        )? {
+            through = Some(frame.sequence());
+            step("release a frame", progress.release(frame))?;
+            break;
+        }
+    }
+    let warm_up = through;
+    let through = through.is_some();
+    report.check(
+        through,
+        "frames reach the new stream before its starts are watched",
+    );
+    while progress.next_start().is_some() {}
+    let mut matched = 0;
+    for n in 0..3 {
+        // The released buffer goes back to the block through the driver, and under load that can
+        // come after the next fire: wait until it is armed (FLAKE-COMPOSE-START0, ltrain 75).
+        let before = step("counters", camera.counters())?;
+        let addr0 = wait_armed(&node)?;
+        step("fire a frame start", fire(node.as_fd(), FS))?;
+        let start = wait_start(&mut progress)?;
+        step("fire a frame end", fire(node.as_fd(), FE_ACK))?;
+        let frame = step(
+            "read the frame",
+            progress.next_frame(Duration::from_secs(2)),
+        )?;
+        let same = match (&start, &frame) {
+            (Some(s), Some(f)) => {
+                s.state == StartState::Started
+                    && s.buffer == f.buffer()
+                    && s.sequence == f.sequence()
+                    && s.start_ns == f.timestamp_ns()
+            }
+            _ => false,
+        };
+        report.check(
+            same,
+            format_args!(
+                "frame start {n} named the buffer, sequence and time its frame came with (start {:?}, frame {:?})",
+                start,
+                frame.as_ref().map(|f| (f.buffer(), f.sequence(), f.timestamp_ns()))
+            ),
+        );
+        if !same {
+            let after = step("counters", camera.counters())?;
+            let _ = writeln!(
+                std::io::stdout(),
+                "diag: frame start {n}: warm-up frame sequence {warm_up:?}; ADDR0 {addr0:#x} when fired \
+                 (0: nothing armed within 2 s); counters before frames {} dropped {} errors {}, \
+                 after frames {} dropped {} errors {}",
+                before.frames,
+                before.dropped,
+                before.errors,
+                after.frames,
+                after.dropped,
+                after.errors
+            );
+        }
+        matched += u32::from(same);
+        if let Some(frame) = frame {
+            step("release a frame", progress.release(frame))?;
+        }
+    }
+    // A reader already blocked waiting is woken by a frame start alone, and given it before
+    // its frame (next_or_start): the start is fired from another thread once the wait began.
+    {
+        let late = step(
+            "open the fake receiver",
+            OpenOptions::new().read(true).write(true).open(TEST_NODE),
+        )?;
+        let firer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            fire(late.as_fd(), FS)
+        });
+        let timeout = Duration::from_secs(2);
+        let asked = Instant::now();
+        let waited = step(
+            "wait for a start or a frame",
+            progress.next_or_start(timeout),
+        )?;
+        let took = asked.elapsed();
+        step(
+            "fire a frame start from another thread",
+            firer.join().map_err(|_| "the fire thread panicked")?,
+        )?;
+        let start = match waited {
+            Waited::Started(start) if start.state == StartState::Started && took < timeout => {
+                Some(start)
+            }
+            other => {
+                report.check(
+                    false,
+                    format_args!(
+                        "a blocked wait returns the frame start ({other:?} after {took:?})"
+                    ),
+                );
+                None
+            }
+        };
+        step("fire a frame end", fire(node.as_fd(), FE_ACK))?;
+        let frame = match step("wait for the frame", progress.next_or_start(timeout))? {
+            Waited::Next(Next::Frame(frame)) => Some(frame),
+            _ => None,
+        };
+        let same = matches!((&start, &frame), (Some(s), Some(f))
+            if s.buffer == f.buffer() && s.sequence == f.sequence());
+        report.check(
+            same,
+            format_args!(
+                "a reader blocked in next_or_start was woken by the frame start alone ({took:?}), \
+                 then given its frame (start {start:?}, frame {:?})",
+                frame.as_ref().map(|f| (f.buffer(), f.sequence()))
+            ),
+        );
+        if let Some(frame) = frame {
+            step("release a frame", progress.release(frame))?;
+        }
+    }
+    step("fire a frame start", fire(node.as_fd(), FS))?;
+    let cut = wait_start(&mut progress)?;
     step("stop", camera.stop())?;
     let finished = step("read the clock", monotonic_ns())?;
+    let ended = wait_start(&mut progress)?;
+    report.check(
+        matches!((&cut, &ended), (Some(c), Some(e))
+            if c.state == StartState::Started
+                && e.state == StartState::Abandoned
+                && (c.buffer, c.sequence) == (e.buffer, e.sequence)),
+        format_args!(
+            "a frame begun when the receiver stopped is told abandoned (start {cut:?}, then {ended:?}; {matched} of 3 matched before)"
+        ),
+    );
+    drop(progress);
 
     report.check(
         frames.len() >= FRAMES,

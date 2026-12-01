@@ -35,6 +35,9 @@ pub struct DeviceSpec {
     pub status: Status,
     /// The value items published for it, in order.
     pub items: Vec<ItemSpec>,
+    /// Its value items the bridge cannot publish, by name, with the reason. Each is labelled on
+    /// the device's resource and declared in no topic.
+    pub unpublished: Vec<(String, String)>,
     /// Its control and action items, which Orion's `set` action drives.
     pub controls: Vec<ControlSpec>,
 }
@@ -535,9 +538,10 @@ mod tests {
                 .map(|name| ItemSpec {
                     name: (*name).to_owned(),
                     unit: String::new(),
-                    plain: Plain::Number,
+                    plain: Plain::Number { float: true },
                 })
                 .collect(),
+            unpublished: Vec::new(),
             controls: Vec::new(),
         }
     }

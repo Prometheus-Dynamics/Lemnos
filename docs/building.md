@@ -24,12 +24,24 @@ cargo metadata --format-version 1 >/dev/null
 Then commit the `Cargo.lock` that run changed. It keeps every version already locked and adds only
 what the manifests newly need. Other cargo calls in the gate leave a consistent lock unchanged.
 
+## The builder's paths
+
+Build the shipped programs with `scripts/service-build.sh` (it runs `cargo build --locked --profile
+service` with the arguments given). It maps the cargo home to `/cargo` and the checkout to `/lemnos`
+in every path rustc writes into a binary (the panic locations of registry, git and vendored crates),
+so the bytes are the same whoever builds them, in whatever home and directory. A plain `cargo build`
+writes the builder's home directory into four of the seven programs. The script refuses when
+`RUSTFLAGS` or `CARGO_ENCODED_RUSTFLAGS` is set, since either would replace the maps and the target
+link flags below. `scripts/check-shipped-paths.sh [--target <triple>]` builds the seven programs in
+two cargo homes, compares them byte for byte and looks for both homes' paths and the checkout's; CI
+runs it.
+
 ## Vendored, offline build
 
 ```text
 cargo vendor --locked vendor/ > vendor-config.toml
 # append vendor-config.toml to .cargo/config.toml (keep the repository's target settings)
-cargo build --locked --offline --profile service --target <triple> -p <package>
+scripts/service-build.sh --offline --target <triple> -p <package>
 ```
 
 `cargo vendor` also vendors the Orion git dependency of `service/orion`, pinned by `rev` in its
@@ -100,6 +112,27 @@ tool. Each result is `stripped` and of the right word size (`file`).
 
 Not run: the glibc targets; the vendored build of `lemnos-slot-init`; a board.
 
+## The source revision
+
+`lemnosd`, `lemnos-ctl` and `lemnos-slot-init` embed the Lemnos source commit they were built from.
+`lemnosd --version` and `lemnos-ctl --version` print `<program> <version> (<commit>)`, with the full
+40-digit commit. Each start of `lemnosd` writes that same line first on the error output, and
+`lemnos-slot-init` writes it as its first log line.
+
+The commit is chosen in this order, by `engine/source-rev`:
+
+1. `LEMNOS_SOURCE_REV`, set by the image builder to the locked commit. It must be exactly 40 lowercase
+   hex digits. Any other value, including an empty one, fails the build.
+2. Otherwise `git rev-parse HEAD` in the package directory. No network. Works in a git worktree.
+3. Otherwise the literal `unknown`, so a build with no git and no variable still succeeds.
+
+An image builder sets both `LEMNOS_SOURCE_REV=<locked commit>` and `LEMNOS_REQUIRE_SOURCE_REV=1`. With the
+second one set to `1`, a build that finds neither a valid `LEMNOS_SOURCE_REV` nor a git commit fails
+instead of falling back to `unknown`. Only `1` counts as set.
+
+The build does not add a dirty marker: the commit alone is what a reproducible build depends on. Rebuilds
+run when the variable changes or when HEAD moves, not on every build.
+
 ## One build, the same programs
 
 `lemnosd`, `lemnos-ctl`, `lemnos-orion` and `lemnos-slot-init` must not depend on which of them are built
@@ -123,11 +156,12 @@ then lints and builds every crate's `--no-default-features` and `--all-features`
 reaches the same code of the crate in both sets is not run again: the crate's tests are built in both
 sets with their LLVM IR, compared function by function, and only the tests that reach a difference run
 (`scripts/feature-tests.py`). Each crate's result is kept under the target directory
-(`target/check-features`), keyed on everything that decides it (`scripts/features-cache.py`): the
+(`check-features` in it), keyed on everything that decides it (`scripts/features-cache.py`): the
 toolchain, the build configuration, the feature sets and every file of the workspace packages the
 crate can depend on. A crate whose key is unchanged reuses its pass and runs only its selected tests
 again; a changed one is checked again. The gate runs the step in a lane of its own, beside the tail
-lane. `LIST=1` prints the sets without running them.
+lane, with a target directory of its own (`lane-features` under the target directory), so it never
+waits on another lane's build lock. `LIST=1` prints the sets without running them.
 
 ## No C in the shipped programs
 
@@ -257,9 +291,12 @@ Nothing is compiled in. `--map FILE` names one map file instead. For the referen
 **What building needs.** Checked with a fresh `CARGO_HOME` for each case:
 
 - `cargo build -p lemnos-ctl --locked` online: exit 0. Cargo fetched the crates.io crates in `Cargo.lock` **and**
-  the git checkout of `https://github.com/Prometheus-Dynamics/Orion.git` at rev `172054f4`, although `lemnos-ctl`
-  does not use Orion (`cargo tree -p lemnos-ctl` shows no git package). `service/orion` declares those git
-  dependencies, and the workspace member is part of the resolution.
+  the git checkout of `https://github.com/Prometheus-Dynamics/Orion.git` at rev `172054f4`. `lemnos-ctl`'s own
+  code does not use Orion, but its manifest enables the shipped baseline's `orion` feature
+  (`service/ctl/Cargo.toml:20`, which turns on `dep:orion` at `service/shipped-features/Cargo.toml:43`), so
+  `cargo tree -p lemnos-ctl` lists the git package. The manifests were read on 2026-11-29; the three checks
+  below were recorded earlier and were not run again for this note.
+  `service/orion` declares those git dependencies, and the workspace member is part of the resolution.
 - The same build offline with only the crates.io cache (no Orion checkout): fails with `can't checkout from
   'https://github.com/Prometheus-Dynamics/Orion.git': you are in the offline mode`. So the git source must be
   present, from the network or from a vendor directory.

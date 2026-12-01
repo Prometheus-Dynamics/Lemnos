@@ -79,8 +79,7 @@ use lemnos_contract_self_test::{
 };
 use lemnos_core::{
     CallerId, Config, ConfigError, ConfigValue, Description, Figures, Health, Held, Item, JobId,
-    JobState, Key, Kind, Lifecycle, MethodId, RefusalKind, Reply, Result, Status, Unit, Watchdog,
-    driver,
+    JobState, Key, Kind, Lifecycle, MethodId, RefusalKind, Reply, Result, Status, Watchdog, driver,
 };
 use lemnos_hal::ErrorKind;
 use lemnos_hal::raw::RawWatchdog;
@@ -100,12 +99,6 @@ const SPECS: &[Spec] = &[Spec::read(
     "the device answers and reports its timeout (nothing is fed or changed)",
     20,
 )];
-
-/// The method the items point at. `self-test/1` has no method 0, so nothing answers it.
-const FACT: MethodId = MethodId {
-    contract: 0,
-    method: 0,
-};
 
 /// The byte written to feed the watchdog. Any byte but the magic close character `V` feeds it;
 /// this driver writes NUL and never writes `V`.
@@ -127,15 +120,6 @@ pub const BACKOFF_CAP_NS: u64 = 8 * NS_PER_S;
 const RETRY_FLOOR_NS: u64 = 10 * NS_PER_MS;
 /// How often to feed when the timeout is unknown: inside any timeout.
 const UNKNOWN_TIMEOUT_FEED_NS: u64 = NS_PER_S;
-
-/// Attributes under `class/watchdog/<device>`, described when present, with their units.
-const ATTRIBUTES: [(&str, Unit); 5] = [
-    ("identity", Unit::One),
-    ("timeout", Unit::Second),
-    ("timeleft", Unit::Second),
-    ("bootstatus", Unit::One),
-    ("state", Unit::One),
-];
 
 /// Reason strings for [`Health::Degraded`].
 const FEED_FAILING: &str = "feed failed: retried with backoff";
@@ -242,12 +226,12 @@ impl RawWatchdog for OpenNode {
         )
     }
 
-    fn has_attribute(&mut self, name: &str) -> bool {
-        self.sys_dir.join(name).exists()
-    }
-
     fn time_left(&mut self) -> Option<u32> {
         Self::seconds(&self.sys_dir.join("timeleft"))
+    }
+
+    fn has_attribute(&mut self, name: &str) -> bool {
+        self.sys_dir.join(name).exists()
     }
 }
 
@@ -258,10 +242,6 @@ pub struct HwWatchdog {
     /// started. Feeding writes [`FEED`] to it and nothing else.
     #[needs(optional)]
     watchdog: Option<Watchdog>,
-    /// Which of [`ATTRIBUTES`] existed at bind.
-    /// The device's limits on its timeout, in seconds, from `min_timeout` and `max_timeout`.
-    timeout_range: (Option<u32>, Option<u32>),
-    present: [bool; ATTRIBUTES.len()],
     /// The timeout to set, after clamping to the device's range.
     wanted_s: u32,
     /// Whether the timeout still has to be set (it is set once at bind, and again after a failure).
@@ -409,23 +389,8 @@ impl Lifecycle for HwWatchdog {
     }
 
     fn describe(&self, out: &mut Description) {
-        // The device's own limits on the timeout, read from sysfs at bind. Time left is never more
-        // than the timeout, and never less than 0.
-        let (min, max) = self.timeout_range;
-        for ((attr, unit), present) in ATTRIBUTES.into_iter().zip(self.present) {
-            if !present {
-                continue;
-            }
-            let mut item = Item::value(attr, FACT).unit(unit, 0);
-            if attr == "timeout" {
-                if let (Some(min), Some(max)) = (min, max) {
-                    item = item.range(i64::from(min), i64::from(max)).step(1);
-                }
-            } else if let (true, Some(max)) = (attr == "timeleft", max) {
-                item = item.range(0, i64::from(max)).step(1);
-            }
-            out.add(item);
-        }
+        // No value item is declared. The attributes (timeout, time left) are read from sysfs and
+        // no method of `self-test/1` answers them, so a value item for them could never be read.
         out.add(Item::action("self_test", RUN));
     }
 
@@ -500,19 +465,13 @@ impl HwWatchdog {
         // longer timeout itself. Taken as a maximum it would ask for 0 s, which the core refuses.
         let max = max.filter(|&max| max != 0);
         let wanted_s = clamp(requested, min.map(u64::from), max.map(u64::from));
-        Self::new(node, wanted_s, (min, max))
+        Self::new(node, wanted_s)
     }
 
     /// A driver over `node`, asking for `wanted_s`.
-    fn new(mut node: Watchdog, wanted_s: u32, timeout_range: (Option<u32>, Option<u32>)) -> Self {
-        let mut present = [false; ATTRIBUTES.len()];
-        for (slot, (attr, _)) in present.iter_mut().zip(ATTRIBUTES) {
-            *slot = node.has_attribute(attr);
-        }
+    fn new(node: Watchdog, wanted_s: u32) -> Self {
         Self {
             watchdog: Some(node),
-            present,
-            timeout_range,
             wanted_s,
             unset: true,
             applied_s: None,

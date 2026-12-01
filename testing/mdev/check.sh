@@ -30,14 +30,18 @@ cargo build -q -p lemnos-ctl
 ctl="$target/debug/lemnos-ctl"
 
 # How the namespace is made: a user namespace with the caller's subordinate ids when that works here,
-# else root in a private mount namespace through sudo (the same checks; mknod is then allowed too,
-# but the placeholders are used all the same).
+# else, on a CI runner only, root in a private mount namespace through sudo (the same checks; mknod is
+# then allowed too, but the placeholders are used all the same). Anywhere else sudo is never run: no user
+# namespace is a failure with its reason, since a check not run is not a pass.
 user="$(id -un)"
 if unshare -U -m true 2>/dev/null && command -v newuidmap >/dev/null && command -v newgidmap >/dev/null \
    && grep -q "^$user:" /etc/subuid && grep -q "^$user:" /etc/subgid; then
   runner=user
-else
+elif [[ "${GITHUB_ACTIONS:-}" == true ]]; then
   runner=sudo
+else
+  echo "mdev: not run: no user namespace with subordinate ids for $user (newuidmap, newgidmap, /etc/subuid, /etc/subgid), and sudo is used only on CI" >&2
+  exit 1
 fi
 echo "namespace: $runner"
 
@@ -106,8 +110,13 @@ add_device() {
 
 # Runs one BusyBox against one prepared directory and compares its result with the expectation.
 check_one() {
-  local label="$1" bb="$2" dir="$3" actual
-  actual="$(run_inner "$bb" "$dir" 2>/dev/null)" || true
+  local label="$1" bb="$2" dir="$3" actual rc=0
+  actual="$(run_inner "$bb" "$dir" 2>"$dir/inner.err")" || rc=$?
+  if ((rc != 0)); then
+    echo "FAIL $label: mdev or its namespace exited $rc"
+    cat "$dir/inner.err" "$dir/mdev.err" 2>/dev/null
+    return 1
+  fi
   if diff -u "$dir/expect" <(printf '%s\n' "$actual") >"$dir/diff"; then
     echo "ok   $label: $(wc -l <"$dir/expect") nodes as the udev rules give them"
     return 0

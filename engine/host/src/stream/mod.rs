@@ -418,11 +418,19 @@ impl Streams {
         ProducerEndpoint::claim(core)
     }
 
-    /// The lend view of `device`'s stream `name`: its buffers, lent to a block that reads them. The
-    /// producer keeps the stream; nothing is claimed.
-    pub(crate) fn lend_view(&self, device: u32, name: &str) -> Result<endpoint::LendView, Status> {
-        let core = self.core(device, name).ok_or(Status::NOT_FOUND)?;
-        Ok(endpoint::LendView::new(core))
+    /// The lend view of stream `name` on each of `devices`, source 0 first: their buffers, lent to a
+    /// block that reads them. The producers keep the streams; nothing is claimed. `NOT_FOUND` when
+    /// any of them has no such stream.
+    pub(crate) fn lend_view(
+        &self,
+        devices: &[u32],
+        name: &str,
+    ) -> Result<endpoint::LendView, Status> {
+        let cores = devices
+            .iter()
+            .map(|&device| self.core(device, name).ok_or(Status::NOT_FOUND))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(endpoint::LendView::new(cores))
     }
 
     /// Takes the consumer's end, for `caller`, on memory no earlier consumer has seen: the
@@ -432,9 +440,10 @@ impl Streams {
         device: u32,
         name: &str,
         caller: CallerId,
+        starts: bool,
     ) -> Result<Lease, Status> {
         let core = self.core(device, name).ok_or(Status::NOT_FOUND)?;
-        endpoint::lock(&core).attach(caller)
+        endpoint::lock(&core).attach(caller, starts)
     }
 
     /// As [`attach`](Self::attach), for a consumer that declares it holds `hold` buffers at once.
@@ -444,6 +453,7 @@ impl Streams {
         name: &str,
         caller: CallerId,
         hold: u32,
+        starts: bool,
     ) -> Result<Lease, TicketRefused> {
         let Some(core) = self.core(device, name) else {
             return Err(TicketRefused {
@@ -451,7 +461,26 @@ impl Streams {
                 text: format!("device {device} has no stream {name:?}"),
             });
         };
-        endpoint::lock(&core).attach_declared(caller, hold)
+        endpoint::lock(&core).attach_declared(caller, hold, starts)
+    }
+
+    /// Gives `caller`, the attached consumer of `device`'s stream `name`, a job doorbell (see
+    /// [`endpoint::JobBell`]).
+    pub(crate) fn job_bell(
+        &self,
+        device: u32,
+        name: &str,
+        caller: CallerId,
+    ) -> Result<endpoint::JobBell, Status> {
+        let core = self.core(device, name).ok_or(Status::NOT_FOUND)?;
+        endpoint::lock(&core).job_bell(caller)
+    }
+
+    /// Takes back a job doorbell whose watcher could not start.
+    pub(crate) fn drop_job_bell(&self, device: u32, name: &str, caller: CallerId) {
+        if let Some(core) = self.core(device, name) {
+            endpoint::lock(&core).drop_job_bell(caller);
+        }
     }
 
     /// Gives up a stream `caller` holds.

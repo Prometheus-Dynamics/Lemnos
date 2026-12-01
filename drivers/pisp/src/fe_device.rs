@@ -398,7 +398,8 @@ impl Lifecycle for PispFe {
 
     fn start(needs: PispFeNeeds, cfg: &Config<'_>) -> Result<Self> {
         let device = cfg.str("device").ok_or(Status::INVALID_ARGUMENT)?;
-        let settings = Settings::new(device, cfg.str("heap").unwrap_or("linux,cma"))?;
+        let settings =
+            Settings::new(device, cfg.str("heap").unwrap_or("linux,cma"))?.on_board(cfg.board());
         let int = |key, default: Option<u32>| match (cfg.int(key), default) {
             (Some(v), _) => u32::try_from(v).map_err(|_| Status::INVALID_ARGUMENT),
             (None, Some(v)) => Ok(v),
@@ -678,6 +679,11 @@ impl PispFe {
     /// Takes every buffer the config, statistics and output 1 streams have free.
     fn take_returns(&mut self) -> Result<()> {
         self.configs.take(&mut self.config)?;
+        // Output 0's buffers too: a consumer gives one back and names it in its next job, and that
+        // job may be read in the same pump, after the look before the jobs.
+        if let Some(frames) = self.output0.as_mut() {
+            self.relay.take(&mut **frames, &mut *self.hw)?;
+        }
         if let Some(stream) = self.statistics.as_mut() {
             self.stats.take(stream)?;
         }
@@ -1114,6 +1120,7 @@ impl CameraIsp for PispFe {
             statistics_layout: LAYOUT_STATISTICS,
             statistics_bytes: STATS_BYTES as u32,
             input_lend: false,
+            lent_sources: 0,
         })
     }
 

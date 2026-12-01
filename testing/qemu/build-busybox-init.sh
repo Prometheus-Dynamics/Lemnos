@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Builds the BusyBox the restart guest boots as PID 1 (testing/qemu/run-busybox-restart.sh): a static BusyBox with the
 # init applet and the applets its guest uses (sh, mount, mkdir, sleep, setuidgid). It is built from the release tarball
-# that testing/mdev/build-busybox.sh pins and fetches, with the same zig musl build, in its own tree beside the tarball.
+# that testing/mdev/build-busybox.sh pins (through scripts/pin-fetch.sh), with the same zig musl build, in its own tree beside the tarball.
 #
 #   build-busybox-init.sh <directory> <version>
 #
@@ -21,10 +21,15 @@ jobs="${JOBS:-$(nproc)}"
 mkdir -p "$out"
 out="$(cd "$out" && pwd)"
 tarball="$out/busybox-$version.tar.bz2"
-if [[ ! -f "$tarball" ]]; then
-  curl -fsSL -o "$tarball.part" "https://busybox.net/downloads/busybox-$version.tar.bz2"
+# testing/mdev/build-busybox.sh keeps the same pinned tarball at <directory>/<version>/ (the layout CI caches,
+# next.yml): take it from there before scripts/pin-fetch.sh looks further. (2026-11-29, CI on 23e38509: the cache held only that layout, so
+# every CI run fetched from busybox.net, and the gate-lanes copy failed on "curl: (28) Failed to connect to
+# busybox.net port 443".) The sha256 is checked below either way.
+if [[ ! -f "$tarball" && -f "$out/$version/busybox-$version.tar.bz2" ]]; then
+  cp "$out/$version/busybox-$version.tar.bz2" "$tarball.part"
   mv "$tarball.part" "$tarball"
 fi
+"$(dirname "${BASH_SOURCE[0]}")/../../scripts/pin-fetch.sh" "$tarball"
 echo "${sha256[$version]}  $tarball" | sha256sum -c - >&2
 
 tree="$out/init-$version"

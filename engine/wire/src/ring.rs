@@ -3,7 +3,7 @@
 //!
 //! | Object | Shm type | Written by | Read by |
 //! | --- | --- | --- | --- |
-//! | frames | `shm_ring::Ring`, one field, a frame's metadata as its payload | host | consumer |
+//! | frames | `shm_ring::Ring`: field 0 a frame's metadata as its payload, field 1 the frame-starts records ([`starts`]) | host | consumer |
 //! | pool | `shm_ring_buffers::Pool`, the buffers, one descriptor per plane of each buffer | host (and consumer, for a stream it fills) | consumer |
 //! | holds | a page of `shm_ring_holds::Marks`, one per consumer | consumer | host |
 //! | doorbell | `shm_ring_doorbell::Doorbell`: an eventfd and a page | consumer (page), host (eventfd) | consumer |
@@ -695,12 +695,13 @@ impl Layout {
         self.buffers as u64 * self.stride()
     }
 
-    /// The shape of the frame ring: one field, whose payloads are buffer entries naming up to
-    /// [`MAX_PLANES`] pool buffers and carrying a frame's metadata.
+    /// The shape of the frame ring: field 0, whose payloads are buffer entries naming up to
+    /// [`MAX_PLANES`] pool buffers and carrying a frame's metadata, and field [`starts::FIELD`],
+    /// the frame-starts records. A reader of field 0 alone passes the other field's samples over.
     #[must_use]
     pub const fn frame_spec(&self) -> Spec {
         Spec {
-            fields: 1,
+            fields: 2,
             history: self.frame_slots,
             max_payload: shm_ring_buffers::entry::len(MAX_PLANES, frame::META_BYTES) as u32,
             expiry_ms: 0,
@@ -864,6 +865,156 @@ impl FrameInfo {
     }
 }
 
+/// The frame-starts part: a frame announced at its start, before it is published, on field
+/// [`starts::FIELD`] of the frame ring. These constants are folded into that part's hash, and into
+/// no other, so a peer from before them keeps every other part.
+///
+/// One record per sample, [`starts::RECORD_BYTES`] bytes, little-endian:
+///
+/// | Bytes | Field |
+/// | --- | --- |
+/// | 0 to 3 | `buffer`: the stream buffer the frame is written into (not a pool index) |
+/// | 4 to 7 | `state`: [`starts::STARTED`] or [`starts::ABANDONED`]; another value is skipped |
+/// | 8 to 15 | `sequence`: the sequence the frame is published with |
+/// | 16 to 23 | `start_ns`: `CLOCK_MONOTONIC` nanoseconds of the frame's start |
+///
+/// The sample's time is `start_ns` too. A started record comes before the frame entry with the
+/// same buffer and sequence; an abandoned one says that start's frame will never be published.
+pub mod starts {
+    constants! {
+    /// The frame ring's field the records are on. Field 0 is the frames'.
+    pub const FIELD: u16 = 1;
+    /// Bytes of one record.
+    pub const RECORD_BYTES: usize = 24;
+    /// The frame began, into `buffer`.
+    pub const STARTED: u32 = 1;
+    /// The frame that began will not be published.
+    pub const ABANDONED: u32 = 2;
+    }
+}
+
+/// One record of the frame-starts field ([`starts`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StartRecord {
+    /// The stream buffer the frame is written into.
+    pub buffer: u32,
+    /// [`starts::STARTED`] or [`starts::ABANDONED`].
+    pub state: u32,
+    /// The sequence the frame is published with.
+    pub sequence: u64,
+    /// The frame's start, `CLOCK_MONOTONIC` nanoseconds.
+    pub start_ns: u64,
+}
+
+impl StartRecord {
+    #[must_use]
+    pub fn encode(self) -> [u8; starts::RECORD_BYTES] {
+        let mut out = [0_u8; starts::RECORD_BYTES];
+        out[0..4].copy_from_slice(&self.buffer.to_le_bytes());
+        out[4..8].copy_from_slice(&self.state.to_le_bytes());
+        out[8..16].copy_from_slice(&self.sequence.to_le_bytes());
+        out[16..24].copy_from_slice(&self.start_ns.to_le_bytes());
+        out
+    }
+
+    /// The record in `bytes`, or `None` if it is not exactly one.
+    #[must_use]
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        let bytes: &[u8; starts::RECORD_BYTES] = bytes.try_into().ok()?;
+        Some(Self {
+            buffer: u32::from_le_bytes(bytes[0..4].try_into().ok()?),
+            state: u32::from_le_bytes(bytes[4..8].try_into().ok()?),
+            sequence: u64::from_le_bytes(bytes[8..16].try_into().ok()?),
+            start_ns: u64::from_le_bytes(bytes[16..24].try_into().ok()?),
+        })
+    }
+}
+
+/// What the frame-starts part folds into its hash: the field, the record and its states.
+#[cfg_attr(not(feature = "protocol"), allow(dead_code))]
+pub(crate) const fn fold_frame_starts(hash: u64) -> u64 {
+    starts::fold_constants(hash)
+}
+
+/// Reads the frame-starts field of a frame ring, by its own lane: a second reader of the same
+/// memory, so the frame reader's order is untouched. Allocates nothing once made.
+pub struct StartReader {
+    reader: shm_ring::Reader<ReadMap>,
+    /// The lane sequence of the next record to read.
+    next: u64,
+    /// Records the ring wrote over before they were read.
+    missed: u64,
+}
+
+impl StartReader {
+    /// A reader over the ring `ring` names, from its first record. `None` when the ring has no
+    /// frame-starts field (a host from before it).
+    ///
+    /// # Errors
+    ///
+    /// [`RingError`] if the ring can't be mapped.
+    pub fn attach(ring: OwnedFd) -> Result<Option<Self>, RingError> {
+        let reader = shm_ring::Reader::attach_from_start(ring)?;
+        if reader.geometry().fields() <= u32::from(starts::FIELD) {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            reader,
+            next: 0,
+            missed: 0,
+        }))
+    }
+
+    /// The next record, or `None` when none is waiting. Records the ring wrote over before this
+    /// reader got to them are passed over and counted in [`missed`](Self::missed); a record that
+    /// is not one (wrong length) is passed over too.
+    pub fn next_record(&mut self) -> Option<StartRecord> {
+        let field = FieldId(starts::FIELD);
+        let head = self.reader.lane_head(field);
+        let history = u64::from(self.reader.geometry().history());
+        while self.next < head {
+            if head - self.next > history {
+                let oldest = head - history;
+                self.missed += oldest - self.next;
+                self.next = oldest;
+            }
+            let at = self.next;
+            self.next += 1;
+            match self.reader.at(field, at) {
+                Some(sample) => {
+                    if let Some(record) = StartRecord::decode(sample.payload) {
+                        return Some(record);
+                    }
+                }
+                None => self.missed += 1,
+            }
+        }
+        None
+    }
+
+    /// Whether a record is waiting: the frame-starts lane has one this reader has not looked at.
+    /// Reads only the lane's head, so a wait can ask it after arming the doorbell.
+    #[must_use]
+    pub fn pending(&self) -> bool {
+        self.reader.lane_head(FieldId(starts::FIELD)) > self.next
+    }
+
+    /// Records the ring wrote over before this reader read them.
+    #[must_use]
+    pub const fn missed(&self) -> u64 {
+        self.missed
+    }
+}
+
+impl core::fmt::Debug for StartReader {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("StartReader")
+            .field("next", &self.next)
+            .field("missed", &self.missed)
+            .finish_non_exhaustive()
+    }
+}
+
 /// The job-ack page, written by the host: word 0 is how many jobs it has collected, and words 1 to 5
 /// say the state of the stream's producer ([`producer`]). A reader that knows only word 0 ignores
 /// the rest. The page's size is not in any hash: it is not a layout the handshake checks.
@@ -909,6 +1060,9 @@ pub struct JobPoster {
     acks: ReadMap,
     job_bytes: u32,
     slots: u32,
+    /// The job doorbell, when the host gave one (the job-bell part): rung after a post while the
+    /// host's page says the producer sleeps.
+    bell: Option<shm_ring_doorbell::Bell>,
 }
 
 impl core::fmt::Debug for JobPoster {
@@ -933,7 +1087,20 @@ impl JobPoster {
             acks,
             job_bytes: layout.job_bytes,
             slots: layout.job_slots,
+            bell: None,
         })
+    }
+
+    /// Rings `bell` after each post the producer may be asleep for: the job doorbell the host
+    /// passed at the end of a StreamOpenBell's answer (its eventfd and page, read-only).
+    pub fn set_bell(&mut self, bell: shm_ring_doorbell::Bell) {
+        self.bell = Some(bell);
+    }
+
+    /// Whether posts ring the host: the host gave this poster a job doorbell.
+    #[must_use]
+    pub fn rings(&self) -> bool {
+        self.bell.is_some()
     }
 
     /// The producer's state, read as one consistent set; `None` from a host whose page has no room
@@ -977,6 +1144,13 @@ impl JobPoster {
         self.ring
             .publish(FieldId(0), SampleTime::ZERO, Flags::NONE, job)
             .map_err(|_| RingError::BadLayout)?;
+        // The lost-wakeup rule, the consumer's half (see `JobCollector::next` for the host's): the
+        // publish above stored the job ring's head (Release); `Bell::ring` then fences (SeqCst) and
+        // reads the host's page word 0 (Acquire), and writes the eventfd only if the host is
+        // asleep and was not rung for this sleep already. One ring per sleep, however many posts.
+        if let Some(bell) = self.bell.as_mut() {
+            bell.ring();
+        }
         Ok(true)
     }
 }
@@ -990,6 +1164,9 @@ pub struct JobCollector {
     /// The producer words' sequence lock, as this end last wrote it.
     seq: u64,
     job_bytes: u32,
+    /// The job doorbell, the host's side, when the consumer asked for one; and whether its page
+    /// says "asleep" now.
+    bell: Option<(shm_ring_doorbell::Doorbell, bool)>,
 }
 
 impl core::fmt::Debug for JobCollector {
@@ -1014,7 +1191,25 @@ impl JobCollector {
             collected: 0,
             seq: 0,
             job_bytes: layout.job_bytes,
+            bell: None,
         })
+    }
+
+    /// Sleeps on `bell` whenever the ring is found empty (see [`next`](Self::next)): the job
+    /// doorbell whose publisher's side the consumer was given.
+    pub fn set_bell(&mut self, bell: shm_ring_doorbell::Doorbell) {
+        self.bell = Some((bell, false));
+    }
+
+    /// Stops sleeping on the job doorbell: the ring is read as it was before [`set_bell`](Self::set_bell).
+    pub fn clear_bell(&mut self) {
+        self.bell = None;
+    }
+
+    /// Whether the consumer rings when it posts: this end has a job doorbell.
+    #[must_use]
+    pub fn rings(&self) -> bool {
+        self.bell.is_some()
     }
 
     /// Writes the producer's state into the page, under the sequence lock. A page with no room for
@@ -1042,8 +1237,33 @@ impl JobCollector {
     /// The next job in `out`, its length; `None` if there is none. A job the reader lost (the
     /// consumer posted more than the ring holds) is [`RingError::Broken`]: the consumer broke the
     /// rules, and nothing it posted after the lost job can be trusted in order.
+    ///
+    /// With a job doorbell, an empty ring puts the producer to sleep on it. The lost-wakeup rule,
+    /// the host's half: `Doorbell::arm` stores "asleep" in the page's word 0 (SeqCst) and fences
+    /// (SeqCst), and then the ring's head is read once more. The consumer's half stores the head,
+    /// fences, and reads word 0 ([`JobPoster::post`]). The two fences are in one total order: if
+    /// this one is first the consumer sees "asleep" and rings, and if the consumer's is first this
+    /// look finds its job. A job found while asleep marks the page awake.
+    ///
+    /// Every empty look arms a new sleep, even when the page already says asleep. The consumer
+    /// rings once per sleep, and the watcher takes the ring out of the eventfd before this end
+    /// looks: a ring may already be spent, by a post whose job an earlier look took, and a look
+    /// that then finds nothing must not stay in that sleep, or the next post (which sees it rung)
+    /// rings no one. The `job_model` loom test found that interleaving.
     pub fn next(&mut self, out: &mut [u8]) -> Result<Option<usize>, RingError> {
-        match self.reader.next() {
+        let mut next = self.reader.next();
+        if let Some((bell, asleep)) = self.bell.as_mut() {
+            if matches!(next, shm_ring::Next::Empty) {
+                bell.arm();
+                *asleep = true;
+                next = self.reader.next();
+            }
+            if *asleep && !matches!(next, shm_ring::Next::Empty) {
+                bell.awake();
+                *asleep = false;
+            }
+        }
+        match next {
             shm_ring::Next::Empty => Ok(None),
             shm_ring::Next::Skipped(_) => Err(RingError::Broken),
             shm_ring::Next::Sample(sample) => {
@@ -1079,6 +1299,8 @@ pub struct Consumer {
     /// can hand them on. A mapped consumer's view owns them, and this is empty.
     pool_fds: Vec<OwnedFd>,
     frames: shm_ring_buffers::BufferReader<ReadMap, shm_ring_holds::Marks<WriteMap>>,
+    /// The frame-starts field's reader; `None` on a ring without that field.
+    starts: Option<StartReader>,
     /// The frames [`pop_entry`](Self::pop_entry) took and nobody has released, by buffer.
     held: Vec<Option<shm_ring_buffers::Held<shm_ring_holds::Marks<WriteMap>>>>,
     /// How many planes each buffer has: one, or each plane's pool buffer.
@@ -1191,6 +1413,7 @@ impl Consumer {
         // The ring is new for this attachment, so the consumer reads from its first sample: a
         // frame the host published on standby before this consumer could map the ring is still
         // there.
+        let starts = StartReader::attach(clone_owned(&ring)?)?;
         let reader = shm_ring::Reader::attach_from_start(ring)?;
         if reader.geometry().history() != layout.frame_slots {
             return Err(RingError::BadLayout);
@@ -1247,6 +1470,7 @@ impl Consumer {
             planes: planes.len().max(1) as u32,
             layout,
             frames,
+            starts,
             fills,
             jobs,
             bell,
@@ -1396,6 +1620,25 @@ impl Consumer {
         &self.frames
     }
 
+    /// Whether the frame ring has the frame-starts field.
+    #[must_use]
+    pub const fn has_starts(&self) -> bool {
+        self.starts.is_some()
+    }
+
+    /// The frame-starts field's reader, to look at without reading. `None` as for
+    /// [`starts_mut`](Self::starts_mut).
+    #[must_use]
+    pub const fn starts(&self) -> Option<&StartReader> {
+        self.starts.as_ref()
+    }
+
+    /// The frame-starts field's reader, or `None` on a ring without that field (a host from before
+    /// the frame-starts part). See [`starts`].
+    pub fn starts_mut(&mut self) -> Option<&mut StartReader> {
+        self.starts.as_mut()
+    }
+
     /// The buffer reader of the frame ring, to read frames from.
     pub fn frames_mut(
         &mut self,
@@ -1445,6 +1688,12 @@ impl Consumer {
     /// Posts jobs. See [`JobPoster::post`].
     pub fn jobs(&mut self) -> &mut JobPoster {
         &mut self.jobs
+    }
+
+    /// Whether this consumer's job posts ring the host (see [`JobPoster::rings`]).
+    #[must_use]
+    pub fn jobs_ring(&self) -> bool {
+        self.jobs.rings()
     }
 
     /// The doorbell the host rings after each frame, for a consumer that sleeps until one comes.

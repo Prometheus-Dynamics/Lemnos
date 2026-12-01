@@ -279,6 +279,7 @@ fn job(identity: u64, config_buffer: u32) -> IspJob {
         outputs: [NO_BUFFER; 4],
         input_lent: false,
         lent_buffer: 0,
+        lent_source: 0,
     }
 }
 
@@ -1188,6 +1189,7 @@ impl lemnos_core::Driver for StatsSource {
             name: "statistics",
             kind: NeedKind::Bus(BusKind::Stream),
             optional: true,
+            may_be_down: false,
             stream: Some(StreamKind::JobDriven),
         }],
         provides: &[],
@@ -1219,7 +1221,7 @@ fn statistics_host(buffers: u32) -> lemnos_host::Host {
         &[lemnos_host::entry::<StatsSource>()],
         Box::new(sim),
         Arc::new(clock),
-        lemnos_host::Options::default(),
+        lemnos_test_options::options(),
     )
     .unwrap()
 }

@@ -818,6 +818,16 @@ fn quantised(per_mille: u16, levels: u32) -> u16 {
     ((level * 1000 + levels / 2) / levels) as u16
 }
 
+/// Writes a fake attribute so a reader sees the old value or the new one, never an empty file, as a sysfs attribute
+/// reads. The new value is written beside the file and renamed over it: a truncating write would show a reader an
+/// empty file between its truncate and its write.
+fn write_attribute(path: &Path, text: &str) -> std::io::Result<()> {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let tmp = path.with_file_name(format!(".{name}.tmp"));
+    std::fs::write(&tmp, text)?;
+    std::fs::rename(&tmp, path)
+}
+
 impl FakeFan {
     /// Sets the duty, and the file that keeps it. The file is written first, so a refused write
     /// leaves the duty where it was. A fan with a resolution keeps the nearest level.
@@ -827,7 +837,7 @@ impl FakeFan {
             None => per_mille,
         };
         if let Some(path) = &self.file {
-            std::fs::write(path, format!("{per_mille}\n")).map_err(|_| Status::IO)?;
+            write_attribute(path, &format!("{per_mille}\n")).map_err(|_| Status::IO)?;
         }
         self.duty = per_mille;
         Ok(())

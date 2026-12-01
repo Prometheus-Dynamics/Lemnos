@@ -72,15 +72,40 @@
 //!
 //! The work is done in [`Lifecycle::tick`], which never waits: endpoint transfers are asked
 //! for with no timeout, so one that can't move yet is tried again by the next tick, and the
-//! function loses nothing meanwhile. While the gadget is up the driver looks for events every
-//! [`POLL_NS`], and every [`SERVE_NS`] while a consumer has the data stream open (at once
-//! when bytes moved and more wait). When enabling fails, or the function reports
+//! function loses nothing meanwhile. A function that wakes the driver
+//! ([`UsbFunction::wait_handle`](lemnos_hal::UsbFunction::wait_handle), the Linux backend's) is
+//! not polled: its descriptor is the driver's [`Lifecycle::wait_fd`], and an event, a data stage
+//! that ended or a transfer that completed ticks the driver at once. Its own ticks come only when
+//! something is due (a data stage reaching the control timeout) or at [`BACKSTOP_NS`], which
+//! catches a wake that was lost. A function without one is looked at every [`POLL_NS`]. Either
+//! way the data stream is served at once while bytes moved and more wait. Otherwise, while a
+//! consumer has it open: a consumer that rings the job bell
+//! ([`StreamEndpoint::jobs_ring`](lemnos_hal::StreamEndpoint::jobs_ring)) wakes the driver when it
+//! posts, so a function that wakes the driver is then not polled at all; any other consumer's
+//! stream, or any stream of a function that doesn't wake it, is served every [`SERVE_NS`].
+//! When enabling fails, or the function reports
 //! that its controller let go, the driver disables the function and enables it again after a
 //! backoff that starts at `retry_first_ms` (1 s when not set), doubles, and stops at
 //! `retry_cap_ms` (8 s when not set). The backoff clears once the gadget has stayed up for the cap.
 //! It never gives up and never switches itself off. Both settings are in the device's `config`
 //! table; [`check`] refuses, by key, a cap above 8 s (the failure rule's cap), a value below 1 ms
 //! (retrying never stops, so nothing means off), and a first wait longer than the cap.
+//!
+//! A controller can also stop completing IN transfers with nothing said: it stays configured, no
+//! unbind comes, and nothing the board sends reaches the host. The stall watch catches it through
+//! the network function, which the host's driver reads all the time: while the host has the
+//! device configured, the bus is awake and the interface has carrier, every [`WATCH_NS`] the
+//! driver reads the interface's counts and sends a probe
+//! ([`UsbFunction::net_probe`](lemnos_hal::UsbFunction::net_probe)). A check that finds the
+//! transmit count where it was, with a probe sent (or, when none can be sent, with packets
+//! received), is a strike. [`STALL_STRIKES`] in a row, with the host heard since the strikes
+//! began, log the record ([`STALL_TX`] and the notes after it: the counts, the probes, and the
+//! controller's interrupts between the last two checks) and take the gadget down with
+//! [`STALLED`], to be enabled again by the same backoff. There is no cap on how often: a path that
+//! stays stopped is enabled again and again. A host whose interface is down (its driver bound, so
+//! carrier, but nothing read and nothing sent) is never judged while it stays quiet: taking the
+//! gadget down would cost its console and link for nothing. The watch reads only what the
+//! daemon's user can (the interface's counters, `/proc/interrupts`), and allocates nothing.
 //!
 //! A host that is not there is not a failure: the gadget is up, waiting for it, and health is
 //! `Ok`. A reset or a pulled cable needs nothing from the driver: the function stays enabled
@@ -137,14 +162,17 @@ use lemnos_core::{
     Lifecycle, MethodId, Note, Notes, RefusalKind, Result, Retry, Status, StreamHandle,
     UsbFunctionHandle, driver, status_of,
 };
-use lemnos_hal::ErrorKind;
 use lemnos_hal::blocks::{TookUp, UsbFunctionEvent};
 use lemnos_hal::usb_descriptors::{self, UsbDescriptors};
+use lemnos_hal::{ErrorKind, StreamEndpoint};
 use serve::Serve;
 
 const NS_PER_MS: u64 = 1_000_000;
 /// How often an enabled function is asked for events.
 pub const POLL_NS: u64 = 20 * NS_PER_MS;
+/// How often a function whose enable is under way off the tick is asked whether it is done
+/// ([`UsbFunction::enable_pending`](lemnos_hal::UsbFunction::enable_pending)).
+pub const PENDING_POLL_NS: u64 = 100 * NS_PER_MS;
 /// The first wait after a failure when the board file gives no `retry_first_ms`. Each further
 /// failure doubles it.
 pub const BACKOFF_FIRST_NS: u64 = 1_000 * NS_PER_MS;
@@ -163,8 +191,14 @@ pub const RETRY_FIRST_ZERO: &str =
 /// Why `retry_first_ms` is refused when it is longer than the cap it doubles to.
 pub const RETRY_FIRST_OVER_CAP: &str =
     "must be at most retry_cap_ms (8000 when retry_cap_ms is not set)";
-/// How often the data stream is served while a consumer has it open.
+/// How often the data stream is served while a consumer that doesn't ring the job bell has it
+/// open, or the function doesn't wake the driver.
 pub const SERVE_NS: u64 = NS_PER_MS;
+/// The longest an enabled function that wakes the driver
+/// ([`UsbFunction::wait_handle`](lemnos_hal::UsbFunction::wait_handle)) goes without a tick when
+/// nothing is due: the backstop, which catches a wake that was lost. Such a function is not
+/// polled at [`POLL_NS`]: its events, stages and transfers wake the driver.
+pub const BACKSTOP_NS: u64 = 1_000 * NS_PER_MS;
 /// The most events dealt with in one tick, so a host that floods requests can't hold the
 /// lane.
 const EVENTS_PER_TICK: usize = 16;
@@ -195,6 +229,12 @@ pub const LINK_NOT_UP: &str = "the gadget did not come up again";
 /// [`STAGE_WAITING`] gives it.
 pub const STAGE_ABANDONED: &str = "the host abandoned a control request's data stage (request \
                                    as bmRequestType << 24 | bRequest << 16 | wLength)";
+/// Logged when a data stage from the host ends with the host's next request before its caller
+/// took the bytes (`control_out`), with the request as [`STAGE_WAITING`] gives it. Whether the
+/// host had sent them, the caller never has them.
+pub const STAGE_NOT_TAKEN: &str = "a control request's data stage from the host ended with the \
+                                   host's next request before its bytes were taken (request as \
+                                   bmRequestType << 24 | bRequest << 16 | wLength)";
 /// The name the data stream is opened by: its need's.
 const DATA_STREAM: &str = "data";
 
@@ -208,6 +248,29 @@ pub const DENIED: &str = "not allowed to set the gadget up: retrying";
 pub const IN_USE: &str = "something else holds the controller: retrying";
 pub const ENABLE_FAILED: &str = "the gadget could not be enabled: retrying";
 pub const LET_GO: &str = "the controller let go of the gadget: enabling it again";
+/// How often the stall watch looks at the network interface while the host has the device
+/// configured: once a check, a probe goes out and the next check sees whether it was sent.
+pub const WATCH_NS: u64 = 5_000 * NS_PER_MS;
+/// Checks in a row whose sending stood still before the gadget is enabled again: a stall costs the
+/// link about 15 s.
+pub const STALL_STRIKES: u8 = 3;
+/// Why the gadget is down after its IN path stopped.
+pub const STALLED: &str = "the gadget's IN path stopped: nothing it sent reached the host for 3 \
+                           checks while configured with carrier, and the host was sending: \
+                           enabling it again";
+/// The stall's record, one note each, logged before the gadget is taken down.
+pub const STALL_TX: &str = "IN path stall: packets sent, the count that stood still";
+pub const STALL_RX: &str = "IN path stall: packets received";
+pub const STALL_TX_ERRORS: &str = "IN path stall: send errors";
+pub const STALL_TX_DROPPED: &str = "IN path stall: packets dropped before sending";
+pub const STALL_IRQS: &str = "IN path stall: controller interrupts between the last two checks";
+pub const STALL_PROBE: &str = "IN path stall: probes sent (0: no probe could be sent; received \
+                               packets with none sent were the sign)";
+pub const STALL_COUNT: &str = "IN path stalls since the driver started";
+/// Logged once when the interface takes no probe: the watch then counts a check whose received
+/// count moved and whose sent count did not.
+pub const NO_PROBE: &str = "the stall watch can send no probe on the network interface (no \
+                            link-local address?): it watches for packets received with none sent";
 /// The description item for the NCM interface's name, read by the `ifname` method.
 const IFNAME: MethodId = MethodId {
     contract: 0,
@@ -315,7 +378,51 @@ pub struct UsbGadget {
     up_since_ns: u64,
     /// Failures since the gadget last stayed up.
     attempts: u32,
+    /// The function's enable is under way off the tick.
+    pending: bool,
     fault: &'static str,
+    /// The IN path's stall watch.
+    watch: Watch,
+}
+
+/// The stall watch: what the last check saw. See [`UsbGadget::watch`].
+#[derive(Debug, Clone, Copy, Default)]
+struct Watch {
+    /// When the next check is due; 0 when none is under way.
+    next_ns: u64,
+    /// The counts the last check read.
+    last: Option<lemnos_hal::NetCounters>,
+    /// Whether the last check sent a probe.
+    probed: bool,
+    /// The controller's interrupt count at the last check and the one before it.
+    irqs: [Option<u64>; 2],
+    /// Checks in a row that saw the sending stand still.
+    strikes: u8,
+    /// Whether the host sent anything (the received count moved) since the strikes began.
+    heard: bool,
+    /// Probes sent since the strikes began.
+    probes: u32,
+    /// Whether the interface took no probe was logged.
+    told_no_probe: bool,
+    /// Stalls since the driver started.
+    stalls: u32,
+}
+
+impl Watch {
+    /// Forgets what the checks saw: a new configuration, a bus that slept, a gadget taken down.
+    fn restart(&mut self) {
+        self.next_ns = 0;
+        self.restart_keep_next();
+    }
+
+    fn restart_keep_next(&mut self) {
+        self.last = None;
+        self.probed = false;
+        self.strikes = 0;
+        self.heard = false;
+        self.probes = 0;
+        self.irqs = [None, None];
+    }
 }
 
 impl UsbGadget {
@@ -361,6 +468,7 @@ impl UsbGadget {
         match self.function.enable(self.set.bytes()) {
             Ok(()) => {
                 self.up = true;
+                self.pending = false;
                 self.enabled_without = self.function.enable_note();
                 if self.function.took_up() == Some(TookUp::Adopted) {
                     self.notes.push(Note::new(LINK_TAKEN_UP));
@@ -368,10 +476,24 @@ impl UsbGadget {
                 self.read_serial_note();
                 self.ifname = self.read_interface_name();
                 self.up_since_ns = now_ns;
-                self.next_ns = now_ns.saturating_add(POLL_NS);
+                // A function that wakes the driver rings for what it has from now on.
+                self.next_ns = if self.function.wait_handle().is_some() {
+                    self.due(now_ns)
+                } else {
+                    now_ns.saturating_add(POLL_NS)
+                };
+                self.next_ns
+            }
+            Err(_) if self.function.enable_pending() => {
+                // Under way off the tick (the helper's answer, the bind, the gap): asked again
+                // soon, neither a failure nor a reason to take anything down.
+                self.pending = true;
+                self.fault = self.function.enable_note().unwrap_or(STARTING);
+                self.next_ns = now_ns.saturating_add(PENDING_POLL_NS);
                 self.next_ns
             }
             Err(kind) => {
+                self.pending = false;
                 // After a failed enable nothing is left, but a function that says it is
                 // already enabled is: take it down so the next attempt starts clean.
                 let reason = self
@@ -387,7 +509,13 @@ impl UsbGadget {
     /// The controller let go, or the function failed: the gadget comes down, and what waited
     /// on it ends.
     fn let_go(&mut self, now_ns: u64) -> u64 {
+        self.take_down(LET_GO, now_ns)
+    }
+
+    /// The gadget comes down for `fault`, and is enabled again after the backoff.
+    fn take_down(&mut self, fault: &'static str, now_ns: u64) -> u64 {
         self.up = false;
+        self.watch.restart();
         self.ifname = None;
         self.suspended = false;
         self.serve.request_deadline_ns = None;
@@ -407,7 +535,99 @@ impl UsbGadget {
                 });
         }
         let _ = self.function.disable();
-        self.backoff(LET_GO, now_ns)
+        self.backoff(fault, now_ns)
+    }
+
+    /// The IN path's stall watch, while the host has the device configured and the bus is not
+    /// suspended. A controller can stop completing IN transfers with nothing said: it stays
+    /// configured, no unbind comes, and nothing the board sends reaches the host. The network
+    /// function shows it, because the host's network driver keeps reading from it: every
+    /// [`WATCH_NS`] a probe goes out ([`UsbFunction::net_probe`]), and the next check sees
+    /// whether the transmit count moved. With carrier and a probe sent, a count that stood still
+    /// is a strike. An interface that takes no probe is judged on its own traffic: packets came in
+    /// and none went out. [`STALL_STRIKES`] in a row, with the host heard (its packets received)
+    /// since the strikes began, log the record (counts, the controller's interrupts between the
+    /// last two checks) and take the gadget down, to be enabled again after the backoff. Never
+    /// gives up. A host that has its interface down (its driver bound, so carrier, but nothing
+    /// read and nothing sent) looks the same from here as a stopped IN path while it stays quiet,
+    /// and taking the gadget down would cost its console and link for nothing: it is never
+    /// judged until it sends. Without carrier, or with no network function, nothing is judged.
+    /// Returns `Some(next)` when the gadget was taken down.
+    fn watch(&mut self, now_ns: u64) -> Option<u64> {
+        if !self.configured || self.suspended {
+            self.watch.restart();
+            return None;
+        }
+        if self.watch.next_ns == 0 {
+            self.watch.next_ns = now_ns.saturating_add(WATCH_NS);
+            return None;
+        }
+        if now_ns < self.watch.next_ns {
+            return None;
+        }
+        self.watch.next_ns = now_ns.saturating_add(WATCH_NS);
+        self.watch.irqs = [
+            self.function.controller_interrupts().ok().flatten(),
+            self.watch.irqs[0],
+        ];
+        let Ok(Some(now)) = self.function.net_counters() else {
+            self.watch.restart_keep_next();
+            return None;
+        };
+        if !now.carrier {
+            self.watch.strikes = 0;
+            self.watch.heard = false;
+            self.watch.probes = 0;
+            self.watch.last = Some(now);
+            self.watch.probed = false;
+            return None;
+        }
+        let (stood, heard) = match self.watch.last {
+            Some(last) if last.carrier => {
+                let sent = now.tx_packets != last.tx_packets;
+                let heard = now.rx_packets != last.rx_packets;
+                (!sent && (self.watch.probed || heard), heard)
+            }
+            _ => (false, false),
+        };
+        if stood {
+            self.watch.strikes = self.watch.strikes.saturating_add(1);
+            self.watch.heard |= heard;
+        } else {
+            self.watch.strikes = 0;
+            self.watch.heard = false;
+            self.watch.probes = 0;
+        }
+        if self.watch.strikes >= STALL_STRIKES && self.watch.heard {
+            self.watch.stalls = self.watch.stalls.saturating_add(1);
+            let count = |n: u64| u32::try_from(n).unwrap_or(u32::MAX);
+            for note in [
+                Note::with_value(STALL_TX, count(now.tx_packets)),
+                Note::with_value(STALL_RX, count(now.rx_packets)),
+                Note::with_value(STALL_TX_ERRORS, count(now.tx_errors)),
+                Note::with_value(STALL_TX_DROPPED, count(now.tx_dropped)),
+                Note::with_value(STALL_PROBE, self.watch.probes),
+                Note::with_value(STALL_COUNT, self.watch.stalls),
+            ] {
+                self.notes.push(note);
+            }
+            if let [Some(now_irqs), Some(before)] = self.watch.irqs {
+                self.notes.push(Note::with_value(
+                    STALL_IRQS,
+                    count(now_irqs.saturating_sub(before)),
+                ));
+            }
+            return Some(self.take_down(STALLED, now_ns));
+        }
+        self.watch.last = Some(now);
+        self.watch.probed = matches!(self.function.net_probe(), Ok(true));
+        if self.watch.probed {
+            self.watch.probes = self.watch.probes.saturating_add(1);
+        } else if !self.watch.told_no_probe {
+            self.watch.told_no_probe = true;
+            self.notes.push(Note::new(NO_PROBE));
+        }
+        None
     }
 
     /// Refuses the control request that waits, if one does, and counts it.
@@ -470,6 +690,31 @@ impl UsbGadget {
         }
     }
 
+    /// The host made a new request while a data stage was under way: that stage has ended. The
+    /// function holds events back while a stage runs, so it ended after this tick's
+    /// [`watch_stage`](Self::watch_stage) looked and before the request was read; its end is
+    /// learned and logged here as `watch_stage` would have, or it would go unlogged. A stage to
+    /// the host says how it ended. A stage from the host ends with its caller's `control_out`
+    /// taking its bytes; a new request before that call ends it with them not taken, whatever
+    /// the host did, so the note is that ([`STAGE_NOT_TAKEN`]) by its request, and no bytes are
+    /// read for it.
+    fn stage_ended_by_request(&mut self, now_ns: u64) {
+        let Some(stage) = self.stage else {
+            return;
+        };
+        if !stage.to_host {
+            self.stage = None;
+            self.notes.push(Note::with_value(
+                STAGE_NOT_TAKEN,
+                request_word(&self.request),
+            ));
+            return;
+        }
+        let seen = stage.seen_ns.unwrap_or(now_ns);
+        let taken = matches!(self.function.control_end(&mut []), Ok(Some(_)));
+        self.ended_stage(now_ns, seen, taken);
+    }
+
     fn keep_up(&mut self, now_ns: u64) -> u64 {
         if now_ns.saturating_sub(self.up_since_ns) >= self.retry_cap_ns {
             self.attempts = 0;
@@ -495,10 +740,16 @@ impl UsbGadget {
         }
         // Reading on would stall a request that waits, so nothing is read until it is answered.
         let mut events = EVENTS_PER_TICK;
+        // Whether the last read found nothing left: a function that wakes the driver rings for
+        // the next event only once its reader has seen that.
+        let mut drained = false;
         while events > 0 && self.serve.request_deadline_ns.is_none() {
             events -= 1;
             match self.function.next_event() {
-                Ok(None) => break,
+                Ok(None) => {
+                    drained = true;
+                    break;
+                }
                 Ok(Some(UsbFunctionEvent::Configured)) => {
                     self.configured = true;
                     self.suspended = false;
@@ -526,7 +777,7 @@ impl UsbGadget {
                 }
                 Ok(Some(UsbFunctionEvent::Setup { setup, length })) => {
                     // A new request: whatever stage was under way has ended with the old one.
-                    self.stage = None;
+                    self.stage_ended_by_request(now_ns);
                     self.request = Request {
                         request_type: setup.request_type,
                         request: setup.request,
@@ -553,6 +804,9 @@ impl UsbGadget {
                 Err(_) => return self.let_go(now_ns),
             }
         }
+        if let Some(next) = self.watch(now_ns) {
+            return next;
+        }
         let mut again = false;
         if serving && let Some(stream) = self.data.as_deref_mut() {
             // A stream that fails leaves its jobs where they are, for the next tick.
@@ -561,12 +815,42 @@ impl UsbGadget {
                 .run(stream, &mut *self.function, now_ns)
                 .unwrap_or(false);
         }
+        // Events left unread with nobody's answer awaited: the next tick reads on at once.
+        let unread = !drained && self.serve.request_deadline_ns.is_none();
+        let wakes = self.function.wait_handle().is_some();
+        // A consumer that rings the job bell wakes the driver when it posts, as the function does
+        // when transfers move: neither is polled, and the backstop catches a lost wake.
+        let rings = self.data.as_deref().is_some_and(StreamEndpoint::jobs_ring);
         self.next_ns = match (serving, again) {
             (true, true) => now_ns,
+            (_, false) if unread && wakes => now_ns,
+            (true, false) if wakes && rings => self.due(now_ns),
+            // Nothing tells the driver a consumer has posted a job, so the stream is polled.
             (true, false) => now_ns.saturating_add(SERVE_NS),
+            (false, _) if wakes => self.due(now_ns),
             (false, _) => now_ns.saturating_add(POLL_NS),
         };
+        if self.watch.next_ns != 0 {
+            self.next_ns = self.next_ns.min(self.watch.next_ns);
+        }
         self.next_ns
+    }
+
+    /// When a function that wakes the driver next needs a tick of its own: when a data stage
+    /// under way reaches the control timeout (to be logged), or else at the backstop.
+    fn due(&self, now_ns: u64) -> u64 {
+        let backstop = now_ns.saturating_add(BACKSTOP_NS);
+        let stage = self
+            .stage
+            .as_ref()
+            .filter(|stage| !stage.reported)
+            .map(|stage| {
+                stage
+                    .seen_ns
+                    .unwrap_or(now_ns)
+                    .saturating_add(self.control_timeout_ns)
+            });
+        stage.map_or(backstop, |at| at.min(backstop))
     }
 
     /// A data stage the function began and the host has not ended.
@@ -733,6 +1017,12 @@ impl Lifecycle for UsbGadget {
     /// The NCM interface's name, once the gadget is bound and the kernel has named it (absent
     /// otherwise, and while the gadget is down), and whether a caller holds the bulk pair (always
     /// there).
+    /// The function's wake, when it has one: its events, data stages and transfers wake the
+    /// driver, which then polls neither events nor stages.
+    fn wait_fd(&self) -> Option<BufferHandle<'_>> {
+        self.function.wait_handle()
+    }
+
     fn describe(&self, out: &mut Description) {
         if self.ifname.is_some() {
             out.add(Item::value("ifname", IFNAME));
@@ -852,6 +1142,8 @@ impl Lifecycle for UsbGadget {
             up_since_ns: 0,
             attempts: 0,
             fault: STARTING,
+            pending: false,
+            watch: Watch::default(),
         })
     }
 
@@ -866,6 +1158,7 @@ impl Lifecycle for UsbGadget {
                 .or(self.note)
                 .map_or(Health::Ok, Health::Degraded),
             (false, STARTING) => Health::Degraded(STARTING),
+            (false, fault) if self.pending => Health::Degraded(fault),
             (false, fault) => Health::Failed(fault),
         }
     }
@@ -884,7 +1177,10 @@ impl Lifecycle for UsbGadget {
     }
 
     fn tick(&mut self, now_ns: u64) -> Option<u64> {
-        if now_ns < self.next_ns {
+        // A tick before its time is a wake (or a method call): an enabled function that wakes
+        // the driver has something to look at, and nothing else does.
+        let woken = self.up && self.function.wait_handle().is_some();
+        if now_ns < self.next_ns && !woken {
             return Some(self.next_ns);
         }
         Some(if self.up {

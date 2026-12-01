@@ -92,6 +92,7 @@ lemnos-driver-ws2812 = { path = "../../drivers/ws2812" }
 # generated: end drivers
 
 [dev-dependencies]
+lemnos-scratch = { path = "../../testing/crates/scratch" }
 lemnos-socket-dir = { path = "../../testing/crates/socket-dir" }
 lemnos-contract-light = { path = "../../contracts/light" }
 lemnos-contract-raw-bus = { path = "../../contracts/raw-bus" }
@@ -105,9 +106,14 @@ lemnos-hal = { path = "../../engine/hal", features = ["std"] }
 lemnos-fake-devices = { path = "../../testing/crates/fake-devices" }
 lemnos-measure = { path = "../../engine/measure", features = ["alloc-count"] }
 # The shm crates alone: the stream test reads a stream with nothing above them.
+lemnos-test-options = { path = "../../testing/crates/test-options" }
 shm-ring = { path = "../../shm/ring" }
 shm-ring-buffers = { path = "../../shm/ring-buffers" }
 shm-ring-holds = { path = "../../shm/ring-holds" }
 shm-ring-doorbell = { path = "../../shm/ring-doorbell" }
 # Signs a package for the test that starts the daemon in signed mode.
 ed25519-dalek = { version = "2.2", default-features = false }
+
+[build-dependencies]
+# The commit the binary's version line carries (`--version`, the first journal line).
+lemnos-source-rev = { path = "../../engine/source-rev" }

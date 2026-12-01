@@ -14,7 +14,7 @@ use lemnos_hal::{ErrorKind, StreamEndpoint};
 use lemnos_wire::Planes;
 use lemnos_wire::ring::{
     FrameInfo, JOB_ACK_BYTES, JobCollector, Layout, ProducerWords, RingError, STATE_CLOSED,
-    STATE_FAULT, fds, producer,
+    STATE_FAULT, StartRecord, fds, producer, starts,
 };
 use shm_ring::{
     FieldId, ReadMap, Ring, SampleTime, WriteMap, liveness_pipe, read_only, sealed_memfd,
@@ -63,6 +63,34 @@ struct Attached {
     cut_at: Box<[Option<(u64, u64)>]>,
     /// How many cut-offs of readers this attachment has seen.
     cut_total: u64,
+    /// The watcher of the job doorbell, when the consumer was given one: stopped when the
+    /// attachment goes, by whatever path.
+    job_watch: Option<JobWatch>,
+    /// The consumer agreed to frame starts (the wire's `FRAME_STARTS`). Without it no start
+    /// record is written and no start rings its bell: it wakes once per frame.
+    starts: bool,
+}
+
+/// What stops a job doorbell's watcher thread: set `stop`, then knock so its wait returns.
+pub(crate) struct JobWatch {
+    pub(crate) stop: Arc<std::sync::atomic::AtomicBool>,
+    knock: shm_ring_doorbell::Watcher,
+}
+
+impl Drop for JobWatch {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+        self.knock.knock();
+    }
+}
+
+/// A job doorbell given to the attached consumer: the two descriptors its answer carries (the
+/// eventfd, then the page read-only), and the watcher for the host's thread, with the flag that
+/// tells the thread to stop.
+pub(crate) struct JobBell {
+    pub(crate) descriptors: [OwnedFd; 2],
+    pub(crate) watcher: shm_ring_doorbell::Watcher,
+    pub(crate) stop: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// Counts that aren't buffer states.
@@ -372,8 +400,8 @@ impl StreamCore {
 
     /// Takes the consumer's end for `caller`: the memory waiting on standby, with the frame kept
     /// on it at once, or memory made now.
-    pub(crate) fn attach(&mut self, caller: CallerId) -> Result<Lease, Status> {
-        self.attach_inner(caller, None)
+    pub(crate) fn attach(&mut self, caller: CallerId, starts: bool) -> Result<Lease, Status> {
+        self.attach_inner(caller, None, starts)
     }
 
     /// Takes the consumer's end for `caller`, which declares it holds `hold` buffers at once. The
@@ -384,6 +412,7 @@ impl StreamCore {
         &mut self,
         caller: CallerId,
         hold: u32,
+        starts: bool,
     ) -> Result<Lease, TicketRefused> {
         let stream = self.name.to_string();
         let buffers = self.layout.buffers;
@@ -404,15 +433,21 @@ impl StreamCore {
                 ),
             ));
         }
-        self.attach_inner(caller, Some(hold)).map_err(|status| {
-            refuse(
-                status,
-                format!("can't open stream {stream:?} (status {status:?})"),
-            )
-        })
+        self.attach_inner(caller, Some(hold), starts)
+            .map_err(|status| {
+                refuse(
+                    status,
+                    format!("can't open stream {stream:?} (status {status:?})"),
+                )
+            })
     }
 
-    fn attach_inner(&mut self, caller: CallerId, hold: Option<u32>) -> Result<Lease, Status> {
+    fn attach_inner(
+        &mut self,
+        caller: CallerId,
+        hold: Option<u32>,
+        starts: bool,
+    ) -> Result<Lease, Status> {
         if self.attached.is_some() {
             return Err(Status::BUSY);
         }
@@ -451,6 +486,8 @@ impl StreamCore {
             grants: Vec::new(),
             cut_at: vec![None; shm_ring_buffers::MAX_READERS as usize].into_boxed_slice(),
             cut_total: 0,
+            job_watch: None,
+            starts,
         });
         if let Some(frame) = self.kept.take() {
             self.deliver(frame);
@@ -876,6 +913,44 @@ impl StreamCore {
         }
     }
 
+    /// Gives the attached consumer, `caller`, a job doorbell: from now on the producer sleeps on it
+    /// when it finds the job ring empty, and the consumer rings it after a post (the job-bell
+    /// part). `NOT_FOUND` when `caller` is not the attached consumer; `BUSY` when it has one.
+    pub(crate) fn job_bell(&mut self, caller: CallerId) -> Result<JobBell, Status> {
+        let attached = self
+            .attached
+            .as_mut()
+            .filter(|a| a.caller == caller)
+            .ok_or(Status::NOT_FOUND)?;
+        if attached.job_watch.is_some() {
+            return Err(Status::BUSY);
+        }
+        let doorbell = Doorbell::create().map_err(|_| Status::IO)?;
+        let (eventfd, page) = doorbell.bell_fds().map_err(|_| Status::IO)?;
+        let watcher = doorbell.watcher().map_err(|_| Status::IO)?;
+        let knock = doorbell.watcher().map_err(|_| Status::IO)?;
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        attached.jobs.set_bell(doorbell);
+        attached.job_watch = Some(JobWatch {
+            stop: Arc::clone(&stop),
+            knock,
+        });
+        Ok(JobBell {
+            descriptors: [eventfd, page],
+            watcher,
+            stop,
+        })
+    }
+
+    /// Takes back the job doorbell `caller` was given, when the host could not start its watcher:
+    /// the producer then reads the ring as it would for a consumer that never rings.
+    pub(crate) fn drop_job_bell(&mut self, caller: CallerId) {
+        if let Some(attached) = self.attached.as_mut().filter(|a| a.caller == caller) {
+            attached.jobs.clear_bell();
+            attached.job_watch = None;
+        }
+    }
+
     pub(crate) fn detach_if(&mut self, caller: CallerId) -> Result<(), Status> {
         if self.attached.as_ref().is_some_and(|a| a.caller == caller) {
             self.detach(STATE_CLOSED);
@@ -1073,6 +1148,49 @@ impl StreamCore {
         }
     }
 
+    /// Puts a frame start on the frame ring's frame-starts field and rings the doorbell. A start
+    /// is said only for a buffer the producer holds on the memory in place; its abandonment for
+    /// any buffer of the stream, since by then the buffer may have gone back. Nothing when no
+    /// consumer is attached, when the consumer did not agree to starts, or a start's buffer is not
+    /// the producer's on this memory: it reaches no one. Lock held; bounded; allocates nothing.
+    fn publish_start(&mut self, start: lemnos_hal::StreamStart) -> Result<(), ErrorKind> {
+        let state = self
+            .pool
+            .state(start.buffer)
+            .ok_or(ErrorKind::InvalidInput)?;
+        let current = matches!(state, BufferState::Producer { epoch } if epoch == self.epoch);
+        if start.state == lemnos_hal::StartState::Started && !current {
+            return Ok(());
+        }
+        let Some(attached) = self.attached.as_mut() else {
+            return Ok(());
+        };
+        // A consumer that didn't agree to starts gets no record and no wake for one.
+        if !attached.starts {
+            return Ok(());
+        }
+        let record = StartRecord {
+            buffer: start.buffer,
+            state: match start.state {
+                lemnos_hal::StartState::Started => starts::STARTED,
+                lemnos_hal::StartState::Abandoned => starts::ABANDONED,
+            },
+            sequence: start.sequence,
+            start_ns: start.start_ns,
+        }
+        .encode();
+        let time = SampleTime::from_nanos(start.start_ns);
+        if attached
+            .memory
+            .publisher
+            .publish_other(FieldId(starts::FIELD), time, &record)
+            .is_ok()
+        {
+            attached.bell.ring();
+        }
+        Ok(())
+    }
+
     /// Puts a job's end on the ring: no buffer, only the metadata, so the consumer learns the job
     /// ended and why. Lock held; bounded. Refused for a reason of 0, which is a result.
     fn publish_job_end(
@@ -1176,6 +1294,11 @@ impl StreamCore {
                 Ok(None)
             }
         }
+    }
+
+    /// Whether the attached consumer rings the job doorbell when it posts.
+    fn jobs_ring(&self) -> bool {
+        self.attached.as_ref().is_some_and(|a| a.jobs.rings())
     }
 
     /// Whether `buffer` is one the producer holds (not published, not kept).
@@ -1465,17 +1588,28 @@ impl BufferWriter {
     }
 }
 
-/// A stream's buffers lent to a block, from the stream's own core and without claiming the stream: the
-/// producer keeps it. Lends and unlends run under the core's lock, so a buffer is never lent while
-/// the stream reuses it.
+/// Streams' buffers lent to a block, from each stream's own core and without claiming it: the
+/// producers keep them. One stream per upstream, source 0 first in board order. Lends and unlends
+/// run under that stream's core lock, so a buffer is never lent while its stream reuses it.
 #[derive(Clone)]
 pub struct LendView {
-    core: Arc<Mutex<StreamCore>>,
+    sources: Vec<Arc<Mutex<StreamCore>>>,
 }
 
 impl LendView {
-    pub(crate) const fn new(core: Arc<Mutex<StreamCore>>) -> Self {
-        Self { core }
+    /// At least one source and at most [`lemnos_hal::MAX_LEND_SOURCES`]: the host checks both
+    /// before it makes one.
+    pub(crate) fn new(sources: Vec<Arc<Mutex<StreamCore>>>) -> Self {
+        debug_assert!(
+            !sources.is_empty() && sources.len() <= usize::from(lemnos_hal::MAX_LEND_SOURCES)
+        );
+        Self { sources }
+    }
+
+    fn source(&self, source: u8) -> Result<&Arc<Mutex<StreamCore>>, ErrorKind> {
+        self.sources
+            .get(usize::from(source))
+            .ok_or(ErrorKind::InvalidInput)
     }
 }
 
@@ -1483,11 +1617,28 @@ impl lemnos_hal::LendSource for LendView {
     type Error = ErrorKind;
 
     fn lend(&mut self, buffer: u32, identity: u64) -> Result<lemnos_hal::Lend<'static>, ErrorKind> {
-        lock(&self.core).lend(buffer, identity)
+        self.lend_from(0, buffer, identity)
     }
 
     fn unlend(&mut self, buffer: u32, identity: u64) -> Result<(), ErrorKind> {
-        lock(&self.core).unlend(buffer, identity)
+        self.unlend_from(0, buffer, identity)
+    }
+
+    fn sources(&self) -> u8 {
+        u8::try_from(self.sources.len()).unwrap_or(u8::MAX)
+    }
+
+    fn lend_from(
+        &mut self,
+        source: u8,
+        buffer: u32,
+        identity: u64,
+    ) -> Result<lemnos_hal::Lend<'static>, ErrorKind> {
+        lock(self.source(source)?).lend(buffer, identity)
+    }
+
+    fn unlend_from(&mut self, source: u8, buffer: u32, identity: u64) -> Result<(), ErrorKind> {
+        lock(self.source(source)?).unlend(buffer, identity)
     }
 }
 
@@ -1515,6 +1666,10 @@ impl StreamEndpoint for ProducerEndpoint {
         lock(&self.core).publish_job_end(identity, reason, end_ns)
     }
 
+    fn publish_start(&mut self, start: lemnos_hal::StreamStart) -> Result<(), ErrorKind> {
+        lock(&self.core).publish_start(start)
+    }
+
     fn next_buffer(&mut self) -> Result<Option<u32>, ErrorKind> {
         Ok(lock(&self.core).next_buffer())
     }
@@ -1525,6 +1680,10 @@ impl StreamEndpoint for ProducerEndpoint {
 
     fn next_job(&mut self, out: &mut [u8]) -> Result<Option<usize>, ErrorKind> {
         lock(&self.core).next_job(out)
+    }
+
+    fn jobs_ring(&self) -> bool {
+        lock(&self.core).jobs_ring()
     }
 
     fn write(&mut self, buffer: u32, offset: usize, data: &[u8]) -> Result<bool, ErrorKind> {

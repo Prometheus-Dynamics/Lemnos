@@ -19,6 +19,7 @@ use crate::boot::{BootRecord, hex};
 use crate::install::Install;
 use crate::json::Json;
 use crate::manifest::BLOCK;
+use crate::resolve::give_back_before_restart;
 use crate::store::{self, Layout, Meta, State};
 use crate::trial::{Log, Resolved, Source};
 use crate::{SystemReboot, SystemSlots, TrustedKey};
@@ -35,7 +36,7 @@ impl TempDir {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
-        let dir = std::env::temp_dir().join(format!(
+        let dir = lemnos_scratch::ram_temp_dir().join(format!(
             "lemnos-slots-{label}-{}-{nanos}-{}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
@@ -947,7 +948,7 @@ fn a_leftover_file_at_the_next_scratch_name_does_not_stop_a_test() {
     let last = probe.0.file_name().unwrap().to_str().unwrap().to_string();
     let counter: u32 = last.rsplit('-').next().unwrap().parse().unwrap();
     drop(probe);
-    let temp = std::env::temp_dir();
+    let temp = lemnos_scratch::ram_temp_dir();
     let planted = Planted(
         (counter + 1..=counter + 64)
             .map(|n| temp.join(format!("lemnos-slots-plant-{}-{n}", std::process::id())))
@@ -1429,7 +1430,7 @@ impl Drop for TestRoots {
 fn through_a_host_an_install_is_a_job_and_a_trial_restarts_with_tryboot() {
     use lemnos_core::{Encode, MethodId, Writer};
     use lemnos_host::board::parse;
-    use lemnos_host::{Host, JobEvent, JobUpdate, Options, entry};
+    use lemnos_host::{Host, JobEvent, JobUpdate, entry};
 
     let dir = TempDir::new("host");
     let layout = layout(&dir.0);
@@ -1486,7 +1487,7 @@ config = {{ restart_socket = "{ctl}" }}
         &[entry::<SystemSlots>(), entry::<crate::SystemReboot>()],
         Box::new(sim),
         Arc::new(clock),
-        Options::default(),
+        lemnos_test_options::options(),
     )
     .unwrap();
     let slots = host.device("slots").unwrap().index;
@@ -1520,9 +1521,14 @@ config = {{ restart_socket = "{ctl}" }}
             .unwrap();
         offset += chunk.len() as u64;
     }
-    // The finish's steps run from the host's ticks, one a tick, until the job ends.
+    // The finish's steps run from the host's ticks, one a tick, until the job ends. Waited for
+    // the end, bounded by wall time: some steps wait on work off the tick (a thread's answer,
+    // the disk), and a count of ticks spun without waiting ran out before that work on a loaded
+    // machine (about 0.2 s for 1000).
     let mut updates: Vec<JobUpdate> = Vec::new();
-    for _ in 0..1000 {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while std::time::Instant::now() < deadline {
+        std::thread::yield_now();
         host.run_ticks();
         host.take_job_updates(&mut updates);
         if updates
@@ -1729,7 +1735,11 @@ impl Board {
     /// Ticks an install from a file to its end: its status, result and the progress seen.
     fn run_file_job(&mut self, job: JobId) -> (Status, Vec<u8>, Vec<u64>) {
         let mut seen = Vec::new();
-        for _ in 0..10_000 {
+        // Bounded by wall time, not by a count of ticks: the finish waits on the flush worker's
+        // barriers (`sync_all`), which a spin of ticks can outrun on a loaded disk.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while std::time::Instant::now() < deadline {
+            std::thread::yield_now();
             let next = self.slots.tick(0);
             match self.poll(job) {
                 Some(JobState::Running { done, total }) => {
@@ -1894,6 +1904,52 @@ fn a_refused_install_names_the_ungrown_partition_while_the_grow_is_failing() {
         "{error}"
     );
     assert!(!error.contains("remove a slot first"), "{error}");
+}
+
+/// A data partition sized for a large first slot (169 MiB, with 9,195,520 B left over the slot) on a
+/// 14,910 MiB disk, with a 2048 MiB reserve: before the grow, a second slot of the same size is
+/// refused by the reserve, and the words name the grow, whatever its state, never "remove a slot
+/// first" (the partition holds only its first slot). Once grown (14,827 MiB), the same slot fits.
+#[test]
+fn a_large_first_slot_leaves_no_room_until_the_grow_and_the_refusal_names_the_grow() {
+    const SLOT: u64 = 163_409_920;
+    const UNGROWN_FREE: u64 = 9_195_520;
+    const GROWN_FREE: u64 = (14_827 << 20) - 168_005_632;
+    let mut board = Board::new("os-1");
+    board.slots.reserve = 2048 << 20;
+    board.slots.offline_free = Some(UNGROWN_FREE);
+    let data = board.layout().data.clone();
+    board.slots.grow = Some(crate::grow::Task::new(
+        Err("the boot disk is not known".into()),
+        data,
+    ));
+    assert_eq!(board.slots.accept(SLOT), Err(crate::install::NO_SPACE));
+    let error = board.state().error;
+    assert!(
+        error.contains("the data partition has 8 MiB free and has not grown (the grow has not run yet; partition 2 is of unknown size)"),
+        "{error}"
+    );
+    assert!(
+        error.contains("installs need the slot plus the board's reserve of 2048 MiB"),
+        "{error}"
+    );
+    assert!(!error.contains("remove a slot first"), "{error}");
+    // Grown: the task is gone and the partition's free space is the disk's.
+    board.slots.grow = None;
+    board.slots.offline_free = Some(GROWN_FREE);
+    assert_eq!(board.slots.accept(SLOT), Ok(()));
+    // The reserve still holds on the grown disk: a slot that would eat into it is refused, and with
+    // no grow pending the words say to remove a slot.
+    assert_eq!(
+        board.slots.accept(GROWN_FREE - (2048 << 20) + 1),
+        Err(crate::install::NO_SPACE)
+    );
+    assert!(
+        board.state().error.contains("remove a slot first"),
+        "{}",
+        board.state().error
+    );
+    assert_eq!(board.slots.accept(GROWN_FREE - (2048 << 20)), Ok(()));
 }
 
 #[test]
@@ -2520,41 +2576,141 @@ fn a_slot_state_that_cant_be_written_does_not_confirm() {
 }
 
 #[test]
-fn a_power_cut_on_each_of_three_boots_is_still_tried_and_the_fourth_confirms() {
+fn a_trial_that_reaches_the_daemon_and_resets_on_each_boot_falls_back_with_no_further_trial() {
+    // The pv1496 loop: each trial boot reaches the daemon, then the board resets (a hang and the
+    // watchdog, or a power cut) before the confirm. The daemon starting is not health: each such
+    // boot uses its attempt up, and the default starts once they are gone.
     let mut board = trial_board();
     board.baseline("a", "dev builtin\n");
     let view = View(vec![("dev", Origin::BuiltIn, true, GOOD)]);
-    for n in 1..=3 {
-        assert_eq!(board.next_boot(n), "b", "boot {n} is tried");
+    for n in 1..=3u8 {
+        assert_eq!(board.next_boot(u32::from(n)), "b", "boot {n} is tried");
         board.settle_at(0, &view);
-        board.settle_at(10, &view); // the power goes here, before the uptime
+        board.settle_at(10, &view); // the reset comes here, before the uptime
         assert_eq!(
             board.told.trial(),
-            ("b".to_string(), 3),
-            "attempt given back"
+            ("b".to_string(), 3 - n),
+            "the attempt stays taken"
         );
-        assert_eq!(board.state().trial, "b");
+        // A second start within the same boot counts nothing more and gives nothing back.
+        board.slots.resolve_at_start();
+        assert_eq!(board.told.trial().1, 3 - n);
     }
-    // Recorded: each boot is an attempt.
     let trial = board.slots.trial_json(&board.state());
-    assert!(trial.contains("\"attempts_left\":3"), "{trial}");
+    assert!(trial.contains("\"attempts_left\":0"), "{trial}");
     assert!(
         trial.contains("\"last\":\"daemon-reached-not-yet-confirmed\""),
         "{trial}"
     );
-    assert_eq!(board.next_boot(4), "b");
-    // A second start within the same boot gives nothing back twice.
-    board.slots.resolve_at_start();
+    // The default starts, and the trial is out: marked failed, recorded, no attempt left to start it.
+    assert_eq!(board.next_boot(4), "a", "the default starts");
+    let record = resolved(&board);
+    assert_eq!(
+        (
+            record.slot.as_str(),
+            record.outcome.as_str(),
+            record.by.as_str()
+        ),
+        ("b", "fell-back", "auto")
+    );
+    assert!(
+        record
+            .reason
+            .starts_with("slot b was not confirmed in 3 boots"),
+        "{}",
+        record.reason
+    );
+    assert_eq!(board.state().trial, "");
+    assert!(
+        board.meta("b").failed(),
+        "the trial's slot is marked failed"
+    );
     assert_eq!(
         board.told.trial(),
-        ("b".to_string(), 3),
-        "the same boot gives nothing more back"
+        (String::new(), 0),
+        "no trial left to start"
     );
-    assert_eq!(board.settle_at(31, &view), None);
-    assert_eq!(board.state().default, "b");
-    assert_eq!(resolved(&board).by, "auto");
+    assert_eq!(
+        board.next_boot(5),
+        "a",
+        "and the boots after it start the default"
+    );
 }
 
+#[test]
+fn with_one_attempt_a_trial_that_resets_after_the_daemon_starts_is_tried_once() {
+    // As the board that looped: `trial_attempts = 1`.
+    let mut board = Board::new("a");
+    board.slots.policy.attempts = 1;
+    board.install_ok("b");
+    board.trial_slot("b");
+    board.baseline("a", "dev builtin\n");
+    assert_eq!(board.next_boot(1), "b");
+    let view = View(vec![("dev", Origin::BuiltIn, true, GOOD)]);
+    board.settle_at(5, &view);
+    assert_eq!(
+        board.told.trial(),
+        ("b".to_string(), 0),
+        "nothing given back at start"
+    );
+    assert_eq!(
+        board.next_boot(2),
+        "a",
+        "the reset's next boot starts the default"
+    );
+    assert_eq!(resolved(&board).outcome, "fell-back");
+    assert_eq!(board.told.trial().0, "");
+}
+
+#[test]
+fn a_restart_the_trial_asks_for_gives_its_attempt_back_once_per_boot_and_at_most_its_attempts_times()
+ {
+    let mut board = trial_board();
+    board.baseline("a", "dev builtin\n");
+    let view = View(vec![("dev", Origin::BuiltIn, true, GOOD)]);
+    let layout = board.layout().clone();
+    for n in 1..=3u32 {
+        assert_eq!(board.next_boot(n), "b", "boot {n} is tried");
+        board.settle_at(5, &view);
+        assert_eq!(board.told.trial().1, 2, "the loader took one");
+        let boot = format!("boot-{n}");
+        let given = give_back_before_restart(&layout, &mut board.told, &boot);
+        assert!(
+            given.is_some(),
+            "boot {n}: the asked-for restart gives back"
+        );
+        assert_eq!(board.told.trial(), ("b".to_string(), 3));
+        // Twice in one boot gives back once.
+        assert_eq!(
+            give_back_before_restart(&layout, &mut board.told, &boot),
+            None
+        );
+        // Another boot's id is not this trial boot's.
+        assert_eq!(
+            give_back_before_restart(&layout, &mut board.told, "not-this-boot"),
+            None
+        );
+    }
+    // The fourth asked-for restart gives nothing back: a trial that keeps restarting still ends.
+    assert_eq!(board.next_boot(4), "b");
+    board.settle_at(5, &view);
+    assert_eq!(
+        give_back_before_restart(&layout, &mut board.told, "boot-4"),
+        None,
+        "at most trial_attempts give-backs"
+    );
+    assert_eq!(board.told.trial().1, 2);
+    // A boot of the default (not the trial's) gives nothing back either.
+    let mut other = trial_board();
+    other.next_boot(1);
+    other.boot_into("a");
+    other.slots.boot = "boot-9".into();
+    let layout = other.layout().clone();
+    assert_eq!(
+        give_back_before_restart(&layout, &mut other.told, "boot-9"),
+        None
+    );
+}
 #[test]
 fn three_boots_that_never_reach_the_daemon_fall_back_with_the_reason_and_it_is_recorded_on_the_next_boot()
  {
@@ -5583,7 +5739,7 @@ fn with_no_crash_log_declared_the_history_is_what_it_was() {
 }
 
 #[test]
-fn a_record_is_stored_for_the_boot_after_the_crash_and_only_then_cleared() {
+fn a_record_is_stored_for_the_boot_after_the_crash_and_left_for_the_next_start_to_clear() {
     let mut board = Board::new("a");
     let (pmem, source) = pmem_with("dmesg-ramoops-0", &[b'x'; 10_000], board.layout());
     pmem.lock().unwrap().mounted = true;
@@ -5594,14 +5750,14 @@ fn a_record_is_stored_for_the_boot_after_the_crash_and_only_then_cleared() {
     let pmem = pmem.lock().unwrap();
     assert_eq!(
         pmem.log,
-        vec![
-            "tail:dmesg-ramoops-0".to_string(),
-            format!("history:{n}"),
-            "remove:dmesg-ramoops-0".to_string(),
-        ],
-        "the tail is read, the history entry is written, and only then is the record removed"
+        vec!["tail:dmesg-ramoops-0".to_string()],
+        "the tail is read, and the record step removes nothing"
     );
-    assert!(pmem.records.is_empty(), "pstore is cleared");
+    assert_eq!(
+        pmem.records.len(),
+        1,
+        "pstore is not cleared by the record step: the next start's root phase does it"
+    );
     let index = crash_index(&board);
     assert_eq!(index.len(), 1, "one index row for the boot");
     let row: Vec<&str> = index[0].split(' ').collect();
@@ -5625,7 +5781,10 @@ fn a_record_is_stored_for_the_boot_after_the_crash_and_only_then_cleared() {
     );
     assert!(
         board.slots.crash_note.contains("stored dmesg-ramoops-0")
-            && board.slots.crash_note.contains("pstore cleared"),
+            && board
+                .slots
+                .crash_note
+                .contains("pstore is cleared at the next start"),
         "{}",
         board.slots.crash_note
     );
@@ -5674,20 +5833,15 @@ fn a_store_that_fails_keeps_the_record_on_pstore() {
 }
 
 #[test]
-fn a_refused_removal_is_stored_once_and_not_twice_on_the_next_boot() {
+fn a_record_stored_by_an_earlier_boot_is_not_stored_a_second_time() {
     let mut board = Board::new("a");
     let (pmem, source) = pmem_with("dmesg-ramoops-0", b"panic\n", board.layout());
-    pmem.lock().unwrap().fail_remove = true;
     board.slots.crash = Some(source);
     board.next_boot(1);
     assert_eq!(crash_index(&board).len(), 1);
-    assert!(
-        board.slots.crash_note.contains("not cleared"),
-        "{}",
-        board.slots.crash_note
-    );
 
-    pmem.lock().unwrap().fail_remove = false;
+    // The record is still on pstore: the record step does not clear it, so the next boot finds it again.
+    board.slots.crash = Some(Box::new(FakePstore(pmem.clone())));
     board.next_boot(2);
     let index = crash_index(&board);
     assert_eq!(
@@ -5700,10 +5854,7 @@ fn a_refused_removal_is_stored_once_and_not_twice_on_the_next_boot() {
         "{}",
         board.slots.crash_note
     );
-    assert!(
-        pmem.lock().unwrap().records.is_empty(),
-        "the second boot clears it"
-    );
+    assert_eq!(pmem.lock().unwrap().records.len(), 1);
 }
 
 #[test]
@@ -5738,6 +5889,188 @@ fn an_empty_pstore_is_recorded_as_no_record() {
         "crash log: no record from the last boot"
     );
     assert!(pmem.lock().unwrap().log.is_empty());
+}
+
+/// pstore as a fixture directory: real files, read and cleared as the driver reads and clears them.
+/// Its mount is said by the test (a plain directory is not a mount), so `mounted` is true here.
+struct Fixture(crate::crash::FsPstore);
+
+impl Pstore for Fixture {
+    fn dir(&self) -> PathBuf {
+        self.0.dir()
+    }
+
+    fn mounted(&self) -> bool {
+        true
+    }
+
+    fn records(&self) -> std::io::Result<Vec<Record>> {
+        self.0.records()
+    }
+
+    fn tail(&self, record: &Record, bytes: usize) -> std::io::Result<Vec<u8>> {
+        self.0.tail(record, bytes)
+    }
+
+    fn remove(&self, record: &Record) -> std::io::Result<()> {
+        self.0.remove(record)
+    }
+}
+
+/// A fixture directory's mode, put back when the guard goes so the temporary directory can be removed.
+struct Mode(PathBuf);
+
+impl Mode {
+    fn set(path: &Path, mode: u32) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+        Self(path.to_path_buf())
+    }
+}
+
+impl Drop for Mode {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+    }
+}
+
+fn fixture_pstore(label: &str, record: &str, body: &[u8]) -> TempDir {
+    let dir = TempDir::new(label);
+    fs::write(dir.0.join(record), body).unwrap();
+    dir
+}
+
+#[test]
+fn an_unreadable_pstore_is_named_unreadable_and_is_never_no_record() {
+    let dir = fixture_pstore("pstore-unreadable", "dmesg-ramoops-0", b"panic\n");
+    let _mode = Mode::set(&dir.0, 0o000);
+    assert!(
+        fs::read_dir(&dir.0).is_err(),
+        "the directory is not readable by this user"
+    );
+    let mut board = Board::new("a");
+    board.slots.crash = Some(Box::new(Fixture(crate::crash::FsPstore::new(&dir.0))));
+    board.next_boot(1);
+    let note = board.slots.crash_note.clone();
+    assert!(
+        note.starts_with("crash log: unreadable: permission denied on"),
+        "{note}"
+    );
+    assert!(!note.contains("no record"), "{note}");
+    assert!(crash_index(&board).is_empty(), "nothing is stored");
+}
+
+#[test]
+fn the_root_phase_holds_the_record_and_the_record_step_stores_it_with_pstore_unreadable() {
+    let dir = fixture_pstore("pstore-held", "dmesg-ramoops-0", &[b'x'; 10_000]);
+    let mut board = Board::new("a");
+    let line = crate::crash::hold(&dir.0, board.layout(), true);
+    assert_eq!(line, "crash log: dmesg-ramoops-0 kept for the record step");
+    let mode = Mode::set(&dir.0, 0o000);
+    board.slots.crash = Some(Box::new(Fixture(crate::crash::FsPstore::new(&dir.0))));
+    board.slots.crash_bytes = 4096;
+    board.next_boot(1);
+    let note = board.slots.crash_note.clone();
+    assert!(
+        note.contains("stored dmesg-ramoops-0")
+            && note.contains("pstore is cleared at the next start"),
+        "{note}"
+    );
+    let n = history(&board).last().unwrap().n;
+    let text = fs::read_to_string(board.layout().marker("crash").join(n.to_string())).unwrap();
+    assert!(
+        text.starts_with("cut: 5904 bytes before this not kept\n")
+            && text.len() == "cut: 5904 bytes before this not kept\n".len() + 4096,
+        "the held tail is stored with its cut said: {} bytes",
+        text.len()
+    );
+    assert_eq!(crash_index(&board).len(), 1);
+    drop(mode);
+    assert!(
+        dir.0.join("dmesg-ramoops-0").exists(),
+        "the record step removes nothing"
+    );
+}
+
+#[test]
+fn the_next_start_clears_a_record_the_index_holds_and_says_so() {
+    let dir = fixture_pstore("pstore-next", "dmesg-ramoops-0", b"panic\n");
+    let mut board = Board::new("a");
+    crate::crash::hold(&dir.0, board.layout(), true);
+    board.slots.crash = Some(Box::new(Fixture(crate::crash::FsPstore::new(&dir.0))));
+    board.next_boot(1);
+    assert!(
+        dir.0.join("dmesg-ramoops-0").exists(),
+        "kept after the store"
+    );
+
+    // The next start: the root phase finds the record in the index and clears it.
+    let line = crate::crash::hold(&dir.0, board.layout(), true);
+    assert_eq!(
+        line,
+        "crash log: dmesg-ramoops-0 was stored by an earlier run; pstore cleared"
+    );
+    assert!(!dir.0.join("dmesg-ramoops-0").exists(), "pstore is cleared");
+    board.next_boot(2);
+    assert!(
+        board
+            .slots
+            .crash_note
+            .contains("dmesg-ramoops-0 was stored by an earlier run"),
+        "{}",
+        board.slots.crash_note
+    );
+    assert_eq!(crash_index(&board).len(), 1, "still one row");
+}
+
+#[test]
+fn a_refused_clear_by_the_root_phase_is_said_and_the_record_stays() {
+    let dir = fixture_pstore("pstore-refused", "dmesg-ramoops-0", b"panic\n");
+    let mut board = Board::new("a");
+    crate::crash::hold(&dir.0, board.layout(), true);
+    board.slots.crash = Some(Box::new(Fixture(crate::crash::FsPstore::new(&dir.0))));
+    board.next_boot(1);
+    // Readable but not writable: the owner cannot remove a record from it.
+    let _mode = Mode::set(&dir.0, 0o500);
+    let line = crate::crash::hold(&dir.0, board.layout(), true);
+    assert!(line.contains("clearing pstore failed"), "{line}");
+    assert!(dir.0.join("dmesg-ramoops-0").exists());
+    board.next_boot(2);
+    assert!(
+        board.slots.crash_note.contains("clearing pstore failed"),
+        "{}",
+        board.slots.crash_note
+    );
+    assert_eq!(crash_index(&board).len(), 1, "not stored a second time");
+}
+
+#[test]
+fn a_mount_the_root_phase_is_not_told_of_is_never_listed_or_cleared() {
+    let dir = fixture_pstore("pstore-plain", "dmesg-ramoops-0", b"panic\n");
+    let board = Board::new("a");
+    let line = crate::crash::hold(&dir.0, board.layout(), false);
+    assert_eq!(
+        line,
+        format!("crash log: {} is not mounted", dir.0.display())
+    );
+    assert!(dir.0.join("dmesg-ramoops-0").exists());
+}
+
+#[test]
+fn an_empty_pstore_holds_nothing_and_is_no_record() {
+    let dir = TempDir::new("pstore-empty");
+    let mut board = Board::new("a");
+    assert_eq!(
+        crate::crash::hold(&dir.0, board.layout(), true),
+        "crash log: no record from the last boot"
+    );
+    board.slots.crash = Some(Box::new(Fixture(crate::crash::FsPstore::new(&dir.0))));
+    board.next_boot(1);
+    assert_eq!(
+        board.slots.crash_note,
+        "crash log: no record from the last boot"
+    );
 }
 
 #[test]
@@ -6448,9 +6781,11 @@ fn a_verify_slower_than_the_call_deadline_neither_overruns_a_tick_nor_loops() {
         ticks > 5,
         "the ticks went on while the verify ran ({ticks})"
     );
+    // A tick that waited for the verify would take its whole delay. A loaded machine can stretch a
+    // tick that does not wait well past its 500 ms budget in wall time, so the bound is the delay.
     assert!(
-        longest < std::time::Duration::from_millis(500),
-        "a tick took {longest:?}"
+        longest < board.slots.verify_delay,
+        "a tick took {longest:?}, as long as the verify"
     );
     assert_eq!(board.slots.verifies_started, 1);
     assert_eq!(board.slots.record.restarts().unwrap(), Some(0));
@@ -6709,13 +7044,17 @@ fn the_call_that_takes_the_last_byte_returns_before_the_finish_runs() {
     let mut buf = vec![0u8; 64 * 1024];
     let mut last = bundle.len() as u64;
     let mut ticks = 0;
+    // Bounded by wall time, not by a count of ticks: the first step waits on the flush worker's
+    // barriers, which a spin of ticks outruns on a loaded disk.
+    let deadline = Instant::now() + Duration::from_secs(30);
     while let Some(JobState::Running { done, .. }) = board.poll(job) {
         assert!(done >= last, "progress went back: {done} after {last}");
         last = done;
+        assert!(Instant::now() < deadline, "the finish never ended");
+        std::thread::yield_now();
         board.slots.tick(0);
         board.slots.list(&mut buf).unwrap();
         ticks += 1;
-        assert!(ticks < 1000, "the finish never ended");
     }
     // Every phase, and every boot file's copy, is a step of its own.
     assert!(ticks > 5, "the finish took {ticks} steps");
@@ -6830,7 +7169,11 @@ fn install_slowly(board: &mut Board, bundle: &[u8], step_ns: u64) -> (Status, Ve
         offset += chunk.len() as u64;
     }
     let mut ticks = Vec::new();
+    // Bounded by wall time, not by a count of ticks (the flush worker's barriers can outrun one).
+    let deadline = Instant::now() + Duration::from_secs(30);
     while board.slots.install.as_ref().is_some_and(Install::finishing) {
+        assert!(Instant::now() < deadline, "the finish never ended");
+        std::thread::yield_now();
         let before = now.load(Ordering::Relaxed);
         board.slots.tick(0);
         ticks.push(
@@ -6838,7 +7181,6 @@ fn install_slowly(board: &mut Board, bundle: &[u8], step_ns: u64) -> (Status, Ve
                 .saturating_sub(before)
                 .saturating_sub(step_ns),
         );
-        assert!(ticks.len() < 100_000, "the finish never ended");
     }
     let mut out = [0u8; 128];
     match board.slots.job(job, &mut Reply::new(&mut out)) {
@@ -7131,4 +7473,85 @@ fn a_bundle_rebuilt_from_the_kept_manifest_and_slot_sig_installs_with_the_switch
     );
     assert_eq!(fs::read(second.layout().signature("os-2")).unwrap(), kept);
     security::set_view_for_thread(None);
+}
+
+#[test]
+fn a_fallen_back_trial_records_the_reason_it_fell_back_in_its_entry() {
+    let mut board = trial_board();
+    board.baseline("a", "dev builtin\n");
+    board.next_boot(1);
+    for _ in 0..3 {
+        board.told.boot();
+    }
+    board.next_boot(4);
+    let entries = history(&board);
+    let trial = entries.iter().find(|e| e.slot == "b").unwrap();
+    let reason = resolved(&board).reason;
+    assert!(!reason.is_empty(), "the resolution has a reason");
+    assert_eq!(
+        trial.reason,
+        lemnos_slot_store::boots::field(&reason),
+        "the entry names the reason the resolution gives"
+    );
+}
+
+#[test]
+fn a_boot_with_no_rtc_and_no_time_sync_records_its_clock_as_unknown() {
+    let mut board = trial_board();
+    let dir = TempDir::new("clock-unknown");
+    // An empty RTC class and no sync marker: nothing set the clock.
+    board.slots.clock_sources = crate::boot::ClockSources {
+        rtc_class: dir.0.join("rtc"),
+        synced: dir.0.join("synchronized"),
+    };
+    board.next_boot(1);
+    assert_eq!(history(&board).last().unwrap().utc_unknown, Some(true));
+}
+
+#[test]
+fn a_boot_whose_clock_an_rtc_or_time_sync_set_records_it_as_known() {
+    let mut board = trial_board();
+    let dir = TempDir::new("clock-known");
+    let rtc = dir.0.join("rtc/rtc0");
+    std::fs::create_dir_all(&rtc).unwrap();
+    std::fs::write(rtc.join("hctosys"), "1\n").unwrap();
+    board.slots.clock_sources = crate::boot::ClockSources {
+        rtc_class: dir.0.join("rtc"),
+        synced: dir.0.join("synchronized"),
+    };
+    board.next_boot(1);
+    assert_eq!(history(&board).last().unwrap().utc_unknown, Some(false));
+
+    let dir = TempDir::new("clock-synced");
+    std::fs::write(dir.0.join("synchronized"), "").unwrap();
+    board.slots.clock_sources = crate::boot::ClockSources {
+        rtc_class: dir.0.join("rtc"),
+        synced: dir.0.join("synchronized"),
+    };
+    board.next_boot(2);
+    assert_eq!(history(&board).last().unwrap().utc_unknown, Some(false));
+}
+
+#[test]
+fn boots_keep_is_refused_above_the_largest_the_history_file_holds_and_names_it() {
+    use crate::boots;
+    use lemnos_core::{Config, ConfigValue, Lifecycle};
+    fn check(
+        entries: &'static [(&'static str, ConfigValue<'static>)],
+    ) -> core::result::Result<(), lemnos_core::ConfigError<'static>> {
+        <SystemSlots as Lifecycle>::check_config(&Config::new(entries))
+    }
+    let largest = boots::MAX_KEEP as i64;
+    // The bare config is refused for its other settings; the largest value is not refused for its own.
+    let fits = check(&[("boots_keep", ConfigValue::Int(boots::MAX_KEEP as i64))]);
+    assert!(
+        fits.err().is_none_or(|err| err.key != "boots_keep"),
+        "the largest value that fits is not refused under boots_keep"
+    );
+    let refused =
+        check(&[("boots_keep", ConfigValue::Int(boots::MAX_KEEP as i64 + 1))]).unwrap_err();
+    assert_eq!(refused.key, "boots_keep");
+    let text = refused.to_string();
+    assert!(text.contains(&largest.to_string()), "{text}");
+    assert!(text.contains(&boots::FILE_BOUND.to_string()), "{text}");
 }
