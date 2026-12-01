@@ -66,7 +66,10 @@ one thing it needs is named), **parked** (in `PARKED.md`).
   then the frame or its failure. Add a `SimBuilder` switch, per camera, that publishes a start at each
   frame's start and the frame one interval later, and an abandon switch (`n`: sequences `n-1`,
   `2n-1`, ... fail after their start). Consumer test: `crates/core/lemnos/tests/starts.rs` at its
-  `d90b1e47`.
+  `d90b1e47`. Same landing, the host side: `publish_start` (engine/host stream endpoint) writes start
+  records and rings the doorbell whether or not the attached client negotiated `FRAME_STARTS`.
+  Gate both on the negotiated bit: a client that didn't ask gets no start records and no extra
+  wake. Test: a client without the bit wakes once per frame.
 - [ ] `SIM-BUFFERS` (after `SIM-STARTS`): the receiver's frame stream buffer count per instance
   (`SimBuilder::receiver_buffers(n)` or per camera), as a board's stream `buffers` setting is.
   Consumer tests use 12 to check hold limits (`crates/core/lemnos/tests/hold.rs`).
