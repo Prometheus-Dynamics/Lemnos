@@ -88,6 +88,12 @@ one thing it needs is named), **parked** (in `PARKED.md`).
   callback, the commit says so;
   (2) a wait path that holds the session across its sleep is fixed here, covered by the second case;
   (3) `docs/client.md` says a bare `Session`'s owner is its only writer, so it closes explicitly.
+- [ ] `SIM-MEMORY-ISP` (low; after the current list, G4 last): memory-fed ISP sims for K230 and
+  RK (rkisp) in `lemnos-camera-sim`, built like `SimBuilder::pisp()`. A consumer's camera tests move
+  onto `lemnos-camera-sim`; its own `job_isp` (memory-fed ISP sims for those two) has no Lemnos
+  counterpart yet and stays on the consumer's side until this lands, then is deleted there.
+  Simulated silicon is Lemnos's. Before designing: get from the consumer the `job_isp` behaviour its
+  tests rely on (inputs, outputs, timing, faults), and match that, failing where the real blocks fail.
 - [ ] `TRIAL-ATTEMPTS` (next, after `JOB-BELL`; from Gaia's F15): the slot record is a generated
   `[[record]]` (layout v3), so these are the generator's: a trial-attempts counter, 0 to 3, and a
   first flash that writes no trial pending (the image comes up confirmed). Check first whether the
