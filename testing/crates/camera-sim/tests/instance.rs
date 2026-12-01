@@ -746,16 +746,22 @@ fn the_frame_length_a_test_sets_moves_the_period_and_the_stamps_follow_it() {
 }
 
 #[test]
-fn a_gone_sensor_is_spent_once_the_host_has_seen_it() {
+fn a_gone_sensor_stays_gone_until_cleared_and_answers_after() {
     let sim = lockstep();
     let mut consumer = started(&sim);
-    // The fault is spent by the next transaction to the sensor: that one finds no device, and the
-    // one after it works (the host has bound the sensor again).
+    // Every transaction to the sensor finds no device until the fault is cleared, as hardware gone
+    // from its bus: the host's binds of it fail meanwhile.
     sim.sensor_fault(SensorFault::Gone("test"));
     assert!(
         consumer.set_frame_length(LINES).is_err(),
         "the transaction that meets the gone sensor fails"
     );
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(
+        consumer.set_frame_length(LINES).is_err(),
+        "still gone: the fault is not spent"
+    );
+    sim.clear_sensor_fault();
     frame_length_when_back(&mut consumer, LINES).expect("the sensor is bound again and answers");
     // Frames still come once the sensor is back.
     let f = next_frame(&mut consumer);

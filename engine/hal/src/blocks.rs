@@ -394,6 +394,10 @@ pub enum BufferKind {
 
 /// The producer's end of a stream of buffers. Whoever opened the stream reads
 /// the other end.
+///
+/// A producer that fails stalls its streams through its driver's health, which the host reads
+/// after the driver's ticks only (see `Lifecycle::health` in `lemnos-core`): a producer must keep
+/// ticking while it streams to have a failure between calls seen.
 pub trait StreamEndpoint {
     /// Every stream's errors have the kinds' meaning, so a default here can refuse.
     type Error: HalError + From<crate::ErrorKind>;

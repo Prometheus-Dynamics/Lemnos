@@ -342,14 +342,10 @@ impl HalI2c for Handle {
                 self.own.insert(address);
             }
             if address == 0x60 && self.bus == "i2c-10" {
-                // A sensor fault: failed answers until it is cleared; gone once, and spent.
-                let mut faults = home.chain().faults();
-                match faults.sensor {
+                // A sensor fault: failed answers, or no device, until it is cleared.
+                match home.chain().faults().sensor {
                     Some(SensorFault::Failed(_)) => return Err(ErrorKind::Failed),
-                    Some(SensorFault::Gone(_)) => {
-                        faults.sensor = None;
-                        return Err(ErrorKind::NotFound);
-                    }
+                    Some(SensorFault::Gone(_)) => return Err(ErrorKind::NotFound),
                     None => {}
                 }
             }

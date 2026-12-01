@@ -344,13 +344,14 @@ impl Sim {
         self.chain.faults_of(camera.as_deref())
     }
 
-    /// Sets the sensor fault. [`SensorFault::Failed`] stays until cleared; [`SensorFault::Gone`]
-    /// is spent by the next transaction to the sensor.
+    /// Sets the sensor fault. Either stays until [`clear_sensor_fault`](Self::clear_sensor_fault):
+    /// [`SensorFault::Failed`] keeps the sensor bound and failing; [`SensorFault::Gone`] has the host
+    /// bind it again, and every bind fails until the fault is cleared.
     pub fn sensor_fault(&self, fault: SensorFault) {
         self.switches().sensor = Some(fault);
     }
 
-    /// Clears a sensor fault that has not been spent.
+    /// Clears the sensor fault.
     pub fn clear_sensor_fault(&self) {
         self.switches().sensor = None;
     }

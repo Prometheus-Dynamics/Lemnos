@@ -31,7 +31,8 @@ are in `tests/instance.rs`.
 | lock-step: a control posted for frame k lands on exactly frame k | `a_control_posted_for_frame_k_lands_on_exactly_frame_k` |
 | lock-step: a late control is refused `Late`; a bad value is refused `Value` | `a_late_control_is_refused_late_and_a_bad_value_is_refused_by_value` |
 | sensor `Failed`: retried, stays bound, stream stays attached | `a_sensor_failure_keeps_the_stream_attached_and_is_cleared` |
-| sensor `Gone`: bound again, the fault spent once seen | `a_gone_sensor_is_spent_once_the_host_has_seen_it` |
+| sensor `Gone`: gone until cleared, bound again after | `a_gone_sensor_stays_gone_until_cleared_and_answers_after`, `a_gone_synthetic_sensor_stays_gone_until_cleared_and_is_bound_again_after` |
+| a synthetic sensor's fault while it streams: reported stalled within its watch (100 ms), resumed when cleared | `a_synthetic_sensor_that_fails_while_streaming_is_reported_stalled_then_resumed` |
 | receiver start refused N times with `IO` | `a_refused_receiver_start_is_refused_with_io_the_number_of_times_asked` |
 | receiver silent: no frames, no fault, first unmade sequence recorded | `a_silent_receiver_makes_no_frames_and_no_fault_and_records_the_first_unmade_frame` |
 | receiver gone for good: `Health::Gone`, the failure rule applies | `a_gone_receiver_reports_gone_for_good` |
