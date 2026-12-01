@@ -59,6 +59,25 @@ one thing it needs is named), **parked** (in `PARKED.md`).
   erasing, writing (the breathing rate rises with %), verifying, done, and the error looks (link
   lost, write failed, verify mismatch, image refused). Never off, no hard blinks. Size and the call
   shape go to the coordinator first.
+- [ ] `CONTROLLER-RESTART-LOOP` (after `FLASH-INDICATOR`; from t86's red on 2026-12-01): a driver the
+  host restarts again and again (a call past its deadline taken as hung, a bind refused, a panic) logs
+  "running ok" each time and nothing flags it. In t86 the fan controller was restarted every few
+  seconds and never reached its curve, and nothing said so. A slow I2C hwmon write on a board could do
+  the same.
+  - In the host, for every device (the engine knows no kinds): count restarts per device in a
+    window. More than `restart_warn` in `restart_window_s` (defaults 5 in 60 s, board-file `[host]`
+    keys) sets the device's health `Degraded`, naming the count, the window and the last cause
+    ("restarted 6 times in 60 s: a call ran past its 1000 ms deadline"). The warning clears once a
+    whole window passes without a restart.
+  - The same line goes to the journal once at warning level when the count crosses, and once when it
+    clears, not per restart. Health already rolls up to the devices that use it and to the board
+    check, which reads `list`. Tests on the sim with a driver that blocks past the deadline:
+    degraded with the reason, cleared after a quiet window, one warning line each way.
+  - Measure, do not guess: on the board, time the fan chip's and the INA238's hwmon writes and reads
+    over I2C (p50, p99, max over a few minutes, idle and under load). Check the call deadline against
+    the max with at least 4x margin, and write the numbers and the margin in `docs/daemon.md`. A
+    board run under `testing/board-runs/RESTART-LOOP.md`. Until it runs, this part is "untested on
+    board".
 - [ ] `SIM-STARTS` (after `FLASH-INDICATOR`; first of the four sim rows, then `SIM-BUFFERS`,
   `SIM-IDENTITY`, `SIM-UNLINKED`, each its own small landing; a consumer's move off its own sim
   waits on all four): `lemnos-camera-sim`'s receiver stand-in never calls
