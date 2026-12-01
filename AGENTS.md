@@ -29,7 +29,7 @@ kill %1
 wait
 ```
 
-Before a change lands, the whole gate must pass. It is what CI runs.
+Before a change lands, the whole gate must pass. It is what the lander and CI run.
 
 ```sh needs:the-gate-itself
 scripts/gate.sh
@@ -40,10 +40,13 @@ and board runs.
 
 ## Landing a change
 
-- Work on a branch and open a pull request into `next`. `dev` is the earlier version, kept as a
-  reference: read it with `git show origin/dev:<path>`, and never change it.
-- A change lands when `scripts/gate.sh` passes. Check its exit status before committing. Paste the
-  output that proves the change into the pull request.
+- Work on a branch `pr/<id>` based on `next`. `dev` is the earlier version, kept as a reference:
+  read it with `git show origin/dev:<path>`, and never change it.
+- A change lands through the lander ([`scripts/land/README.md`](scripts/land/README.md)). It runs
+  the full gate and both QEMU harnesses on one machine, and on green it pushes the branch to `next`
+  as a fast-forward. Nothing lands on red, and GitHub CI does not gate a merge. Check the gate's
+  exit status before committing. Put the output that proves the change in the commit message or
+  the pull request.
 - Never push tags. Never force-push `next` or `dev`.
 - Workspace members are globs: add a crate by creating its directory under the right folder.
   Inherit shared dependencies with `workspace = true`. `Cargo.lock` is tracked: a change to a manifest
@@ -75,8 +78,9 @@ and board runs.
   at 8 s. No automatic off. A caller's request is never redone and never replaced.
 - **`unsafe` only in** `engine/abi`, `engine/capi`, `engine/measure`, `backends/linux-sys`, crates
   named `drivers/*-sys`, and the shared-memory crates `shm/sample-time`, `shm/ring`,
-  `shm/ring-buffers`, `shm/ring-holds`, `shm/ring-doorbell`, `shm/fdpass` and `shm/measure`, with
-  one operation per block and a `SAFETY` comment.
+  `shm/ring-buffers`, `shm/ring-holds`, `shm/ring-doorbell`, `shm/fdpass` and `shm/measure`, and,
+  outside the cargo workspace, the kernel module's Rust (`kernel/`) and the QEMU test devices
+  (`testing/qemu/`). One operation per block, with a `SAFETY` comment.
 - **A caller's bytes are never trusted.** Every address, offset, size, descriptor or handle that
   comes from a caller is checked against memory the caller really holds, with arithmetic that
   cannot overflow, before hardware sees it. If a kernel interface makes that impossible, the
