@@ -39,6 +39,19 @@ one thing it needs is named), **parked** (in `PARKED.md`).
 - [ ] `JOB-BELL` (next, after `SHARED-BE`; part 2 of `GADGET-WAIT-NOT-POLL`): a new wire part with a
   feature bit, and a new open frame. JobPoster rings the host doorbell. It is tested old consumer
   with new host and new consumer with old host, and lands on its own.
+- [ ] `STREAM-DROP-CLOSE` (next, after `SIM-FAULTS` (G1+G2)): a `FrameStream` that is dropped and
+  not closed is closed only with its client's next write (`engine/client/src/holds.rs`). A client
+  that drops a stream and goes quiet holds it BUSY for as long as it stays connected, and a second
+  client's open is refused. The drop sends the close at once when the client's session is free
+  (try-lock, never blocking). A call that waits while it holds the session sends queued closes each
+  time it wakes. A test against an in-process lemnosd: client A drops a stream and stays connected
+  and idle, client B opens it (BUSY before the fix, granted after). Also the drop while another
+  thread waits on client A. Size: small, client-only, no wire change. Risk: lock ordering and
+  re-entry from a callback. Approved with conditions, all part of this landing:
+  (1) a test that drops a stream inside a callback the session calls, or, if there is no such
+  callback, the commit says so;
+  (2) a wait path that holds the session across its sleep is fixed here, covered by the second case;
+  (3) `docs/client.md` says a bare `Session`'s owner is its only writer, so it closes explicitly.
 - [ ] `TRIAL-ATTEMPTS` (next, after `JOB-BELL`; from Gaia's F15): the slot record is a generated
   `[[record]]` (layout v3), so these are the generator's: a trial-attempts counter, 0 to 3, and a
   first flash that writes no trial pending (the image comes up confirmed). Check first whether the
@@ -52,6 +65,20 @@ one thing it needs is named), **parked** (in `PARKED.md`).
 
 ## Flakes and their confirmation
 
+- [ ] `FLAKE-CONTROLLER-CASE3` (unreproduced): `service/lemnosd/tests/controller_on_fakes.rs`
+      `case_3_writes_and_reads_both_fail_the_duty_is_absent_and_control_resumes_when_bound_again`
+      failed once with "timed out waiting for: the controller's write takes, and control is back"
+      (line 304). That was in a prepush test run at `e3e9082e` (2026-11-30, about 18:27), at load
+      about 26 (1-min 23, 5-min 19, 15-min 27), shortly after the build disk filled (ENOSPC, 64 KiB
+      free, at about 18:20), freed before the run. Not reproduced: 3 of 3 alone, 24 of 24 under 12
+      parallel copies at CPUQuota 300 %, then the full prepush green. If it shows again, the next
+      landing carries a fix plus diagnostics. No reruns.
+- [ ] `FLAKE-HEALTH-DEGRADED-1S` (unreproduced): `service/lemnosd/tests/health_events.rs`
+      `a_health_change_with_no_state_change_reaches_the_subscriber_and_its_recovery_does_too` failed
+      once with "no Degraded event within 1s of the health change" (line 148). Same run, rev, time,
+      load and disk context as `FLAKE-CONTROLLER-CASE3`. Not reproduced: 3 of 3 alone, 96 of 96
+      under 24 parallel copies at CPUQuota 300 %, then the full prepush green. If it shows again,
+      the next landing carries a fix plus diagnostics. No reruns.
 - [ ] `FLAKE-K230-WATCHDOG` (next): the fix landed (`bf5b6d17`). The before and after loops, eight times
       over, are not recorded. Run them and record the result.
 - [ ] `FLAKE-BE-WAIT` (next): the bounded wait landed (`7543ae9d`); the identity fix and diagnostic
