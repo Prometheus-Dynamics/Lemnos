@@ -119,6 +119,40 @@ one thing it needs is named), **parked** (in `PARKED.md`).
   those two). `job_isp` was written before either block's memory-fed path ran on a board: where it is
   looser than the hardware, match the hardware; the consumer's tests follow. On landing, name the
   tests that must change.
+- [ ] `COMPAT-PER-METHOD` (next after `TRIAL-GIVE-BACK`, ahead of `CONTROLLER-FAKES-STARVED`; found
+  on a board run 2026-12-01): the client's bind check (`engine/client/src/bind.rs`) refuses the whole
+  contract when one method, or one added field of one method, is missing on the device, so a newer
+  client cannot open a device on an older daemon even for the methods both have (the stream replay's
+  open of `camera.isp/1` was refused for `lent_sources` of `info`, which it never calls). Keep the
+  base hash check at open; record per method whether it is there with the same shape and every added
+  field, and refuse only a call to a method that is not, with the same named error
+  (`MethodMissing`, `MethodShape`, `FieldMissing`) at the call. Blocking, async and polled clients
+  alike, and the generated stubs. Tests: a client with a method and a field the device lacks opens
+  it, calls the shared methods, and gets the named refusal on the others; docs/writing-a-driver.md's
+  compatibility section says so.
+- [ ] `CONTROLLER-FAKES-STARVED` (after `COMPAT-PER-METHOD`): a fan controller rebound while a
+  temperature input is off did not bind (a need whose device is not running refuses the bind) and
+  the drop had handed the fan back to its baseline, a fixed duty on the board (pwm1 255 manual on
+  B12); a rebind at 70 C dropped the duty to the curve at once. Approved: `#[needs(may_be_down)]`
+  (the route is handed over at bind, calls answer `NO_DEVICE` until the device runs; not carried in
+  a package's table), the controller's inputs marked so; a controller starts at full duty and slews
+  down; a drop with an input failed releases the fan (full duty) instead of handing it back. Tests in
+  `service/lemnosd/tests/controller_on_fakes.rs` that fail before.
+- [ ] `INA-BUS-HEALTH` (after `CONTROLLER-FAKES-STARVED`; from a board's supply sagging to a reset
+  under load on 2026-12-01): the ina2xx driver's `bus_warn_below_v`, `bus_warn_above_v` and
+  `current_warn_above_a` only set the items' warning limits, and the chip is read only when asked.
+  Sample the bus and current once a second on the host's tick; health `Degraded` while a reading is
+  past its limit, naming the reading and the limit ("bus 4.34 V, under its warning of 4.60 V"),
+  cleared after a few seconds back inside so it does not flap. A warning only: nothing is switched or
+  throttled. Same keys, so a board file that sets them now needs no change. Tests on the sim chip.
+- [ ] `THROTTLED-READ` (after the queue; asked for on 2026-11-30): a lemnosd method that
+  reads the firmware's throttled word (mailbox tag `0x00030046`, through the `/dev/vcio` hold the
+  firmware driver already has), so a program on an image with no hwmon can see
+  under-voltage, frequency capping and throttling, now and since boot. Read with 0 so the sticky bits
+  stay (hwmon asks with `0xffff`, which clears them); say in the contract that a reader never
+  clears them. A contract with the word and its named bits, the driver over the hold, a sim with a
+  settable word, `lemnos-ctl` printing it. The bit names and the read are in
+  `drivers/rpi-firmware-sys` (`Throttled`, `Mailbox::throttled`) from STREAM-HANG-RUN.
 - [ ] `WEDGE-QUIET-HOST` (low): a stalled IN path with a host that is waiting on it. The
   network watch (`USB-IN-STALL`) only judges a stall while the host sends on the NCM link, and
   cannot see a wedge on another function's endpoints: the two seen on 2026-11-30 were on the
