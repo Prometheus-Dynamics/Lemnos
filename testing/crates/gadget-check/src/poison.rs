@@ -238,7 +238,7 @@ fn where_the_daemon_waits() -> Vec<String> {
 /// started it, and read it, has ended, so its lines go nowhere unless something reads them. The
 /// thread reads all the time: a reader that only read at the end would let the pipe fill, and a
 /// daemon whose writes block stops answering calls.
-fn daemon_stderr() -> Option<std::sync::Arc<std::sync::Mutex<Vec<u8>>>> {
+pub(crate) fn daemon_stderr() -> Option<std::sync::Arc<std::sync::Mutex<Vec<u8>>>> {
     for entry in fs::read_dir("/proc").ok()?.flatten() {
         let pid = entry.file_name().to_string_lossy().into_owned();
         if pid.bytes().all(|b| b.is_ascii_digit())

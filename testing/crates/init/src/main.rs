@@ -1225,6 +1225,17 @@ fn orion_link(c: &mut Checks) {
     );
 }
 
+/// The IN path stopped under the link's daemon: a host side that takes the NCM pair, sends, and never
+/// reads IN. The gadget's stall watch takes it down and enables it again, and a host whose interface
+/// is down after that is never judged. Before the controller's device goes (the next stanza): that
+/// leaves the boot with no network function.
+fn in_stall(c: &mut Checks) {
+    c.check(
+        run(&["/lemnos-gadget-check", "stall"]) == 0,
+        "lemnos_gadget_check_stall",
+    );
+}
+
 /// The USB controller's device goes and comes back under the link's daemon, whose gadget has an NCM
 /// function: the kernel then refuses the network device for the rest of the boot, and the gadget
 /// must retry with the reason named, never bind a function whose registration failed again (a
@@ -1456,6 +1467,12 @@ const STANZAS: &[Stanza] = &[
         block: None,
         needs: &["wedge"],
         run: orion_link,
+    },
+    Stanza {
+        name: "in-stall",
+        block: None,
+        needs: &["wedge", "orion-link"],
+        run: in_stall,
     },
     Stanza {
         name: "ncm-after-controller",
