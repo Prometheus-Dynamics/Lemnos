@@ -81,6 +81,7 @@ PiSP blocks per instance (`SimBuilder::pisp`; tests in `testing/crates/camera-pr
 | two cameras on one board, each through its own front end, each at its own rate | `two_synthetic_cameras_on_one_board_each_run_through_their_own_front_end_at_once` |
 | a back end five front ends link is refused at bind, naming the cause and every device | `a_back_end_five_front_ends_link_is_refused_at_bind_with_the_cause` |
 | two cameras' jobs through one back end (`lent_source` 0 and 1) at full rate; cam1 paused leaves cam0 at full rate; a paused front end makes no frame and sets `stalled_from`; a source past the last is `bad-config` | `two_cameras_share_one_back_end_and_a_paused_one_leaves_the_other_at_full_rate` (`chain_shared_be.rs`, on the dma-heap) |
+| the back end stopped and its streams opened again, on the same client and on a new one, with an output of the last open held and with a job in flight at the stop: each open runs its jobs, its first naming a buffer the driver took for the consumer before | `the_back_end_runs_jobs_after_a_stop_and_an_open_on_the_same_client_and_on_a_new_one` (`chain_be_reopen.rs`, on the dma-heap) |
 
 ## Not carried over
 
