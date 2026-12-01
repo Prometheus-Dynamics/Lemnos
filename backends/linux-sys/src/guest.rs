@@ -371,16 +371,7 @@ pub fn set_cpu_affinity(cpu: Option<usize>) -> io::Result<()> {
 ///
 /// `setrlimit(2)` fails.
 pub fn set_nofile_limit(limit: u64) -> io::Result<()> {
-    let lim = libc::rlimit {
-        rlim_cur: limit,
-        rlim_max: limit,
-    };
-    // SAFETY: `lim` is a live `rlimit` for the call, which only reads it.
-    let rc = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &lim) };
-    if rc != 0 {
-        return Err(last_error());
-    }
-    Ok(())
+    set_nofile_limits(limit, limit)
 }
 
 /// Whether `fd` is close-on-exec (`FD_CLOEXEC`).
@@ -541,7 +532,9 @@ pub fn nofile_limits() -> io::Result<(u64, u64)> {
     if rc != 0 {
         return Err(last_error());
     }
-    Ok((lim.rlim_cur, lim.rlim_max))
+    // `libc::rlim_t` is `u32` on 32-bit Linux (`armv7`) and `u64` on 64-bit Linux.
+    #[allow(clippy::useless_conversion)]
+    Ok((u64::from(lim.rlim_cur), u64::from(lim.rlim_max)))
 }
 
 /// Sets the descriptor limits, soft and hard, to `soft` and `hard` (unlike [`set_nofile_limit`],
@@ -549,12 +542,15 @@ pub fn nofile_limits() -> io::Result<(u64, u64)> {
 ///
 /// # Errors
 ///
-/// `setrlimit(2)` fails.
+/// `setrlimit(2)` fails, or a limit does not fit in `rlim_t` on 32-bit Linux.
 pub fn set_nofile_limits(soft: u64, hard: u64) -> io::Result<()> {
-    let lim = libc::rlimit {
-        rlim_cur: soft,
-        rlim_max: hard,
-    };
+    #[allow(clippy::useless_conversion)]
+    let rlim_cur =
+        libc::rlim_t::try_from(soft).map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
+    #[allow(clippy::useless_conversion)]
+    let rlim_max =
+        libc::rlim_t::try_from(hard).map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
+    let lim = libc::rlimit { rlim_cur, rlim_max };
     // SAFETY: `lim` is a live `rlimit` for the call, which only reads it.
     let rc = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &lim) };
     if rc != 0 {
