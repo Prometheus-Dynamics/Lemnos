@@ -130,11 +130,27 @@ step_tmp_clear() {
   return 0
 }
 
+# put <file> <value>: writes the value whole, by a rename. A file another process waits for (a step's .done, its .rc)
+# exists only with its value in it: written in place, it is there empty between the shell's create and its write,
+# and a reader that comes then reads "" (t74: "lock-checks failed (exit )" from a step that had passed).
+put() { printf '%s\n' "$2" >"$1.part" && mv -f -- "$1.part" "$1"; }
+
+# status_of <file>: the exit status the file holds. Anything but a number is the harness's own fault, named with
+# its file, never taken for the step's exit.
+status_of() {
+  local v
+  v="$(cat -- "$1" 2>/dev/null)"
+  case "$v" in
+    ''|*[!0-9]*) echo "gate: harness fault: $1 holds '$v', not an exit status" >&2; echo 125 ;;
+    *) echo "$v" ;;
+  esac
+}
+
 # bounded <key> <budget> <command...>: runs the command as step <key>, in its own process group, with stdin from
 # /dev/null and its output in $gate_out/<key>.out. The output is a file, never a pipe. Sets step_rc (the status,
 # or 124 when the step was killed), step_killed (0 not killed, 1 over its CPU budget, 2 stalled) and step_live
 # (the CPU-seconds its tree had used when it was killed). <budget> is in CPU-seconds.
-# Keys are unique within a run, so the .done file is not there before the step writes it.
+# Keys are unique within a run, so the .done file is not there before the step writes it, and put writes it whole.
 bounded() {
   local key="$1" budget="$2" token pid steptmp before loops=0 stalled=0 budget_ticks
   shift 2
@@ -151,7 +167,7 @@ bounded() {
     # The step's CPU: bash's times, whose second line is the children this subshell waited for (user, then
     # system). Straight to a file: in a pipeline, times would run in a new subshell that has no children.
     times >"$gate_out/$key.cpu"
-    echo "$rc" >"$gate_out/$key.done"
+    put "$gate_out/$key.done" "$rc"
   ) </dev/null >"$gate_out/$key.out" 2>&1 &
   pid=$!
   set +m
@@ -189,7 +205,7 @@ bounded() {
     stop_step "$pid" "$token"
     step_rc=124
   else
-    step_rc="$(cat "$gate_out/$key.done")"
+    step_rc="$(status_of "$gate_out/$key.done")"
   fi
   wait "$pid" 2>/dev/null || true
   # Starved: a freeze or stop of the machine showed as a gap between looks, or at least half the looks found the
@@ -223,7 +239,7 @@ unit() {
   echo "$((SECONDS - start))" >"$gate_out/$key.secs"
   echo "$step_killed" >"$gate_out/$key.killed"
   echo "$step_live" >"$gate_out/$key.live"
-  echo "$step_rc" >"$gate_out/$key.rc"
+  put "$gate_out/$key.rc" "$step_rc"
   return "$step_rc"
 }
 
@@ -231,7 +247,7 @@ unit() {
 finish() {
   local key="$1" label rc killed
   label="$(cat "$gate_out/$key.label")"
-  rc="$(cat "$gate_out/$key.rc")"
+  rc="$(status_of "$gate_out/$key.rc")"
   killed="$(cat "$gate_out/$key.killed")"
   echo "==> $label"
   cat "$gate_out/$key.out"

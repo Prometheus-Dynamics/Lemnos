@@ -397,6 +397,9 @@ side_lane() {
   # The consumer-lock checkers (scripts/check-lemnos-pin.sh, scripts/check-shm-one-source.sh) pass the pinned fixture lock
   # and fail the stray one, listing its strays (testing/lock-checks/). No lander measurement yet.
   cheap lock-checks 180 testing/lock-checks/check.sh
+  # How a step's exit status crosses between the gate's processes: written whole by a rename, so a poller never
+  # reads it empty; anything but a number is a named harness fault (testing/gate-bounds/status.sh; t74).
+  cheap gate-status 180 testing/gate-bounds/status.sh
   # The lander's QEMU census (scripts/land/qemu-seen.sh): one word per process through the quiet watch's split, and a
   # pid gone mid-read silent (two real qemu-named sleeps it starts and stops by pid).
   cheap qemu-seen 60 bash scripts/land/qemu-seen-test.sh
