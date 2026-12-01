@@ -6,6 +6,7 @@ mod common;
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use common::{Running, start_board};
@@ -16,6 +17,25 @@ use lemnos_driver_fan_control::FanController;
 use lemnos_fake_devices::{FakeFan, FakeThermalZone};
 use lemnos_host::{DriverEntry, entry};
 use lemnos_sim::SimBoard;
+
+/// The host's rebinds of a device since the test began, from its warnings.
+static REBINDS: AtomicU32 = AtomicU32::new(0);
+
+/// Every host warning to the test's output, and the rebinds counted: a deadline, an abandoned call
+/// or a rebind under load names itself when a test fails.
+fn host_warnings() {
+    lemnos_host::set_warning_sink(|line| {
+        use std::io::Write as _;
+        if line.contains("rebinds") {
+            REBINDS.fetch_add(1, Ordering::Relaxed);
+        }
+        let _ = writeln!(std::io::stderr(), "host warning: {line}");
+    });
+}
+
+fn rebinds() -> u32 {
+    REBINDS.load(Ordering::Relaxed)
+}
 
 /// The drivers `lemnosd --sim` serves for these devices.
 fn drivers() -> Vec<DriverEntry> {
@@ -118,11 +138,7 @@ fn index_of(client: &Client, name: &str) -> u32 {
 
 #[test]
 fn the_controller_binds_to_the_fakes_and_follows_its_curve() {
-    // A deadline or rebind under load names itself in the test's output.
-    lemnos_host::set_warning_sink(|line| {
-        use std::io::Write as _;
-        let _ = writeln!(std::io::stderr(), "host warning: {line}");
-    });
+    host_warnings();
     let dir = scratch("curve");
     let zone = dir.join("zone");
     set_temp(&zone, 45_000);
@@ -188,7 +204,9 @@ fn the_controller_binds_to_the_fakes_and_follows_its_curve() {
             let since = now.duration_since(before_last).as_secs_f64();
             assert!(
                 f64::from(from - duty) <= 50.0 * since + 1.0,
-                "the duty fell from {from} to {duty} in {since:.2} s since the tick before"
+                "the duty fell from {from} to {duty} in {since:.2} s since the tick before; the host \
+                 rebound a device {} time(s) in this test",
+                rebinds()
             );
             before_last = before;
         }
@@ -200,6 +218,7 @@ fn the_controller_binds_to_the_fakes_and_follows_its_curve() {
 
 #[test]
 fn a_zone_that_fails_as_the_real_one_does_drops_the_fan_to_full_duty() {
+    host_warnings();
     // A zone whose read fails with IO, the status a zone that will not give a number returns.
     let dir = scratch("io");
     let zone = dir.join("zone");
@@ -225,6 +244,7 @@ fn a_zone_that_fails_as_the_real_one_does_drops_the_fan_to_full_duty() {
 
 #[test]
 fn a_zone_with_no_temp_file_fails_as_a_missing_zone_and_recovers() {
+    host_warnings();
     // The zone's directory has no `temp`: its read fails with NOT_FOUND, as a missing sysfs zone's.
     let dir = scratch("missing");
     let zone = dir.join("zone");
@@ -247,6 +267,7 @@ fn a_zone_with_no_temp_file_fails_as_a_missing_zone_and_recovers() {
 
 #[test]
 fn switching_the_zone_off_on_the_host_is_a_failed_sensor_until_it_is_back() {
+    host_warnings();
     let dir = scratch("off");
     let zone = dir.join("zone");
     set_temp(&zone, 45_000);
@@ -272,6 +293,7 @@ fn switching_the_zone_off_on_the_host_is_a_failed_sensor_until_it_is_back() {
 
 #[test]
 fn a_fan_that_refuses_its_writes_is_degraded_and_keeps_its_duty() {
+    host_warnings();
     // The fan refuses every write with IO, as hwmon does when the kernel says no. The controller
     // wants 300 for 30 C, and the fan stays where it was: at its baseline.
     let dir = scratch("refuse");
@@ -320,7 +342,9 @@ fn state(control: &mut dyn FanControl) -> lemnos_contract_fan_control::State {
             {
                 assert!(
                     Instant::now() < deadline,
-                    "the controller's state: still {status:?}"
+                    "the controller's state: still {status:?}; the host rebound a device {} time(s) \
+                     in this test",
+                    rebinds()
                 );
                 std::thread::sleep(Duration::from_millis(20));
             }
@@ -337,6 +361,7 @@ fn state_duty(control: &mut dyn FanControl) -> Option<i32> {
 #[test]
 fn case_1_writes_refused_and_the_drop_lands_the_duty_is_read_back_then_unknown_then_read_again_on_rebind()
  {
+    host_warnings();
     // The fan refuses its writes and its release, so the fan stays at 450 and the duty reads back 450. The host
     // binds it out after five refusals; the drop (the fake's default: its drop lands) puts it at full duty. While it is
     // out nothing can be read, so the duty is unknown. Bound again, it is at full duty, and control resumes.
@@ -403,6 +428,7 @@ fn case_1_writes_refused_and_the_drop_lands_the_duty_is_read_back_then_unknown_t
 #[test]
 fn case_2_writes_refused_and_the_drop_refused_too_the_duty_is_the_last_duty_and_control_resumes_on_rebind()
  {
+    host_warnings();
     // The fan refuses its writes, its release and its drop: it stays at 600 all through, and the duty reads back 600.
     // Bound out, the duty is unknown. Bound again, it reads 600 and control resumes.
     let dir = scratch("refuse-drop");
@@ -463,6 +489,7 @@ fn case_2_writes_refused_and_the_drop_refused_too_the_duty_is_the_last_duty_and_
 
 #[test]
 fn case_3_writes_and_reads_both_fail_the_duty_is_absent_and_control_resumes_when_bound_again() {
+    host_warnings();
     // The fan refuses its writes, its release and its drop, and its reads fail too. The duty is unknown from the first
     // failure, and stays unknown when the host binds the fan out. Bound again, the reads still fail: the controller's
     // write takes, and control resumes.
@@ -549,6 +576,7 @@ fn attempt_of(client: &Client) -> Option<u32> {
 /// sim never flapped as the board does.
 #[test]
 fn a_refused_fan_is_bound_again_while_its_writes_are_still_refused_and_the_backoff_goes_on() {
+    host_warnings();
     let dir = scratch("flap");
     let zone = dir.join("zone");
     set_temp(&zone, 45_000);
@@ -618,6 +646,7 @@ fn a_refused_fan_is_bound_again_while_its_writes_are_still_refused_and_the_backo
 
 #[test]
 fn disabling_the_controller_hands_the_fan_back_to_its_baseline() {
+    host_warnings();
     let dir = scratch("disable");
     let zone = dir.join("zone");
     set_temp(&zone, 45_000);
@@ -652,6 +681,7 @@ fn disabling_the_controller_hands_the_fan_back_to_its_baseline() {
 
 #[test]
 fn stopping_the_daemon_hands_the_fan_back_to_its_baseline() {
+    host_warnings();
     let dir = scratch("stop");
     let zone = dir.join("zone");
     set_temp(&zone, 45_000);
