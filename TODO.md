@@ -65,6 +65,20 @@ one thing it needs is named), **parked** (in `PARKED.md`).
 
 ## Flakes and their confirmation
 
+- [ ] `FLAKE-QEMU-SEEN-FAKES` (unreproduced, diagnostics in): the lander's census self-test
+      (`scripts/land/qemu-seen-test.sh`, gate step `qemu-seen`) failed once, in ltrain 73 (SIM-FAULTS
+      candidate `9a125368`, 2026-11-30, about 19:15). Neither of its two qemu-named fakes came out of
+      the census ("outside process came out 0 times", "other process came out 0 times"), though the
+      start check had just seen both named. Load at the end was 92 / 116 / 108, and the longest
+      scheduling delay 4.2 s. Another repository's gate was starting about ten QEMU processes beside
+      it. Not reproduced: 20 of 20 at load 104 with that gate still running. Neither the fakes'
+      lifetime nor the selection explains it. The fixed 60 s lifetime was removed anyway (`ead64054`):
+      the fakes live until killed and die with the test. On a missing fake the test now prints each
+      fake's liveness, comm, state, parent, cgroup, ps line and exit status, plus the time from the
+      start check to the census. It is not the gate's status-file race found at t74 (`31ba19d6`):
+      the census reads `ps` through a pipe and `/proc` files the kernel fills in one piece, and writes
+      no file that it reads back. If it shows again, the next landing carries a fix from that record.
+      No reruns.
 - [ ] `FLAKE-CONTROLLER-CASE3` (unreproduced): `service/lemnosd/tests/controller_on_fakes.rs`
       `case_3_writes_and_reads_both_fail_the_duty_is_absent_and_control_resumes_when_bound_again`
       failed once with "timed out waiting for: the controller's write takes, and control is back"
