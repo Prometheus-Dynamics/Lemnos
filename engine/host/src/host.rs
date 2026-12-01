@@ -4689,7 +4689,7 @@ impl Host {
         name: &str,
         caller: CallerId,
     ) -> core::result::Result<Lease, Status> {
-        self.inner.streams.attach(device, name, caller)
+        self.inner.streams.attach(device, name, caller, true)
     }
 
     /// As [`stream_attach`](Self::stream_attach), for a consumer that declares it holds `hold`
@@ -4711,7 +4711,40 @@ impl Host {
     ) -> core::result::Result<Lease, TicketRefused> {
         self.inner
             .streams
-            .attach_declared(device, name, caller, hold)
+            .attach_declared(device, name, caller, hold, true)
+    }
+
+    /// As [`stream_attach`](Self::stream_attach) (`hold` `None`) or
+    /// [`stream_attach_declared`](Self::stream_attach_declared), for a consumer that says whether it
+    /// takes frame starts. With `starts` false (a client that did not agree to the wire's
+    /// `FRAME_STARTS`) the producer's starts write no record on its ring and ring no bell, so it
+    /// wakes once per frame; the other two attach with starts on.
+    ///
+    /// # Errors
+    ///
+    /// As those two: [`TicketRefused`] with the status and, for a declaration, its reason.
+    pub fn stream_attach_with(
+        &self,
+        device: u32,
+        name: &str,
+        caller: CallerId,
+        hold: Option<u32>,
+        starts: bool,
+    ) -> core::result::Result<Lease, TicketRefused> {
+        match hold {
+            Some(hold) => self
+                .inner
+                .streams
+                .attach_declared(device, name, caller, hold, starts),
+            None => self
+                .inner
+                .streams
+                .attach(device, name, caller, starts)
+                .map_err(|status| TicketRefused {
+                    status,
+                    text: String::from("can't open the stream"),
+                }),
+        }
     }
 
     /// Gives `caller`, who has `device`'s stream `name` open as its consumer, the stream's job

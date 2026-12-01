@@ -240,6 +240,9 @@ pub struct SynthSensor {
     /// Red, green, blue.
     sensitivity: [f64; 3],
     scene: SynthScene,
+    /// The receiver says each frame's start and publishes the frame one interval later
+    /// ([`SynthSensor::starts`]); `Some(n)` with `n > 0` abandons every `n`th start.
+    starts: Option<u32>,
 }
 
 impl Default for SynthSensor {
@@ -262,11 +265,28 @@ impl Default for SynthSensor {
             delays: [2, 1, 2],
             sensitivity: [0.9, 1.0, 0.8],
             scene: SynthScene::Pattern,
+            starts: None,
         }
     }
 }
 
 impl SynthSensor {
+    /// The camera's receiver says each frame's start, as rp1-csi2 does from its frame start
+    /// interrupt, and publishes the frame one interval later, when the next frame starts. With
+    /// `abandon_every` = `n` > 0 the frames numbered `n-1`, `2n-1`, ... are abandoned after their
+    /// start: the start is ended as abandoned and the frame is never published. 0 abandons none.
+    /// A start reaches only a consumer that asked for starts (the negotiated `FRAME_STARTS`).
+    #[must_use]
+    pub fn starts(mut self, abandon_every: u32) -> Self {
+        self.starts = Some(abandon_every);
+        self
+    }
+
+    /// The receiver settings [`SynthSensor::starts`] asks for: `None` when it was not called.
+    pub(crate) fn starts_setting(&self) -> Option<u32> {
+        self.starts
+    }
+
     /// Replaces the modes.
     ///
     /// # Errors

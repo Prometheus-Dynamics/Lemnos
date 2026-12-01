@@ -66,6 +66,9 @@ struct Attached {
     /// The watcher of the job doorbell, when the consumer was given one: stopped when the
     /// attachment goes, by whatever path.
     job_watch: Option<JobWatch>,
+    /// The consumer agreed to frame starts (the wire's `FRAME_STARTS`). Without it no start
+    /// record is written and no start rings its bell: it wakes once per frame.
+    starts: bool,
 }
 
 /// What stops a job doorbell's watcher thread: set `stop`, then knock so its wait returns.
@@ -397,8 +400,8 @@ impl StreamCore {
 
     /// Takes the consumer's end for `caller`: the memory waiting on standby, with the frame kept
     /// on it at once, or memory made now.
-    pub(crate) fn attach(&mut self, caller: CallerId) -> Result<Lease, Status> {
-        self.attach_inner(caller, None)
+    pub(crate) fn attach(&mut self, caller: CallerId, starts: bool) -> Result<Lease, Status> {
+        self.attach_inner(caller, None, starts)
     }
 
     /// Takes the consumer's end for `caller`, which declares it holds `hold` buffers at once. The
@@ -409,6 +412,7 @@ impl StreamCore {
         &mut self,
         caller: CallerId,
         hold: u32,
+        starts: bool,
     ) -> Result<Lease, TicketRefused> {
         let stream = self.name.to_string();
         let buffers = self.layout.buffers;
@@ -429,15 +433,21 @@ impl StreamCore {
                 ),
             ));
         }
-        self.attach_inner(caller, Some(hold)).map_err(|status| {
-            refuse(
-                status,
-                format!("can't open stream {stream:?} (status {status:?})"),
-            )
-        })
+        self.attach_inner(caller, Some(hold), starts)
+            .map_err(|status| {
+                refuse(
+                    status,
+                    format!("can't open stream {stream:?} (status {status:?})"),
+                )
+            })
     }
 
-    fn attach_inner(&mut self, caller: CallerId, hold: Option<u32>) -> Result<Lease, Status> {
+    fn attach_inner(
+        &mut self,
+        caller: CallerId,
+        hold: Option<u32>,
+        starts: bool,
+    ) -> Result<Lease, Status> {
         if self.attached.is_some() {
             return Err(Status::BUSY);
         }
@@ -477,6 +487,7 @@ impl StreamCore {
             cut_at: vec![None; shm_ring_buffers::MAX_READERS as usize].into_boxed_slice(),
             cut_total: 0,
             job_watch: None,
+            starts,
         });
         if let Some(frame) = self.kept.take() {
             self.deliver(frame);
@@ -1140,8 +1151,8 @@ impl StreamCore {
     /// Puts a frame start on the frame ring's frame-starts field and rings the doorbell. A start
     /// is said only for a buffer the producer holds on the memory in place; its abandonment for
     /// any buffer of the stream, since by then the buffer may have gone back. Nothing when no
-    /// consumer is attached, or a start's buffer is not the producer's on this memory: it reaches
-    /// no one. Lock held; bounded; allocates nothing.
+    /// consumer is attached, when the consumer did not agree to starts, or a start's buffer is not
+    /// the producer's on this memory: it reaches no one. Lock held; bounded; allocates nothing.
     fn publish_start(&mut self, start: lemnos_hal::StreamStart) -> Result<(), ErrorKind> {
         let state = self
             .pool
@@ -1154,6 +1165,10 @@ impl StreamCore {
         let Some(attached) = self.attached.as_mut() else {
             return Ok(());
         };
+        // A consumer that didn't agree to starts gets no record and no wake for one.
+        if !attached.starts {
+            return Ok(());
+        }
         let record = StartRecord {
             buffer: start.buffer,
             state: match start.state {

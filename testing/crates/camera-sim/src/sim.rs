@@ -20,7 +20,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use lemnos_client::{Client, FrameStream, HeldFrame, Next, RemoteCaller};
+use lemnos_client::{Client, FrameStart, FrameStream, HeldFrame, Next, RemoteCaller, Waited};
 use lemnos_contract_camera_receiver::{CameraReceiver, Counters, Packing};
 use lemnos_contract_camera_sensor::{CameraSensor, Controls};
 use lemnos_core::{Bound, Status};
@@ -566,6 +566,13 @@ fn synth_devices(
         r.config
             .insert("camera".into(), toml::Value::String(camera.clone()));
         r.config.insert("device".into(), device_value.clone());
+        if let Some(abandon_every) = data.starts_setting() {
+            r.config.insert("starts".into(), toml::Value::Boolean(true));
+            r.config.insert(
+                "abandon_every".into(),
+                toml::Value::Integer(i64::from(abandon_every)),
+            );
+        }
         r.link = None;
         if let (true, Some(front_end)) = (pisp, front_end.as_ref()) {
             let mut fe = front_end.clone();
@@ -621,6 +628,17 @@ fn synth_devices(
         chain.add_synth(&camera, SynthState::new(data));
     }
     Ok(())
+}
+
+/// What [`Consumer::next_or_start`] found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartOrFrame {
+    /// A frame start, said before its frame.
+    Started(FrameStart),
+    /// A frame, already given back.
+    Frame { buffer: u32, sequence: u64 },
+    /// The time passed with neither.
+    Nothing,
 }
 
 /// One event of a lock-step consumer.
@@ -747,6 +765,37 @@ impl Consumer {
     #[must_use]
     pub fn skipped(&self) -> u64 {
         self.frames.skipped()
+    }
+
+    /// Waits for a frame start or a frame, for a camera whose receiver says starts
+    /// ([`crate::SynthSensor::starts`]): [`Started`] with the start (its state says whether it began
+    /// or was abandoned), [`Frame`] with the frame's buffer and sequence (it is given back here), or
+    /// [`Nothing`] when the time passed. Anything else on the stream is an error.
+    ///
+    /// [`Started`]: StartOrFrame::Started
+    /// [`Frame`]: StartOrFrame::Frame
+    /// [`Nothing`]: StartOrFrame::Nothing
+    ///
+    /// # Errors
+    /// The stream fails, or ends, stalls or ends a job.
+    pub fn next_or_start(&mut self, timeout: Duration) -> Result<StartOrFrame, String> {
+        match self
+            .frames
+            .next_or_start(timeout)
+            .map_err(|e| e.to_string())?
+        {
+            Waited::Started(start) => Ok(StartOrFrame::Started(start)),
+            Waited::Next(Next::Frame(frame)) => {
+                let seen = (frame.buffer(), frame.sequence());
+                self.frames.release(frame).map_err(|e| e.to_string())?;
+                Ok(StartOrFrame::Frame {
+                    buffer: seen.0,
+                    sequence: seen.1,
+                })
+            }
+            Waited::Next(Next::TimedOut) => Ok(StartOrFrame::Nothing),
+            Waited::Next(other) => Err(format!("not a start or a frame: {other:?}")),
+        }
     }
 
     /// Sets the sensor's frame length in lines (its vertical total): the frame period follows it.
