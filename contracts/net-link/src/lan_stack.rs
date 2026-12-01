@@ -40,9 +40,10 @@ use crate::responder::ResponderAction;
 use crate::sntp_client::SntpClockSample;
 use crate::udp_beacon::{BeaconRxStats, BeaconTxStats, UdpBroadcastBeacon, UdpBroadcastBeaconRx};
 use crate::udp_diag::{
-    LanArpSummarySnapshot, LanIgmpSummarySnapshot, LanLldpSummarySnapshot, LanMdnsSummarySnapshot,
-    LanSecuSummarySnapshot, LanStackCountersSnapshot, LanTimeSyncSummarySnapshot, UdpDiagContext,
-    UdpDiagResponder, UdpDiagRxEvent, UdpDiagStats,
+    LanArpSummarySnapshot, LanBeaconSummarySnapshot, LanIgmpSummarySnapshot,
+    LanLldpSummarySnapshot, LanMdnsSummarySnapshot, LanSecuSummarySnapshot,
+    LanStackCountersSnapshot, LanTimeSyncSummarySnapshot, UdpDiagContext, UdpDiagResponder,
+    UdpDiagRxEvent, UdpDiagStats,
 };
 use crate::wol::{ETHERTYPE_WOL, WolDetector, WolStats, WolTransport};
 use crate::{Ipv4Addr, LinkTransport, MacAddr, NetLinkSnapshot};
@@ -743,6 +744,7 @@ impl<'a, const MAX_PEERS: usize, const MAX_ARP: usize> LanServiceStack<'a, MAX_P
             let arp_sum = self.arp_summary_snapshot(now_ms);
             let igmp_sum = self.igmp_summary_snapshot(now_ms);
             let secu_sum = self.secu_summary_snapshot(now_ms);
+            let beac_sum = self.beacon_summary_snapshot(now_ms);
             let local_mac = self.auto_ip.mac();
             let mut ctx = UdpDiagContext::new(&health)
                 .with_counters(&counters)
@@ -751,7 +753,8 @@ impl<'a, const MAX_PEERS: usize, const MAX_ARP: usize> LanServiceStack<'a, MAX_P
                 .with_mdns(&mdns_sum)
                 .with_arp(&arp_sum)
                 .with_igmp(&igmp_sum)
-                .with_secu(&secu_sum);
+                .with_secu(&secu_sum)
+                .with_beacon(&beac_sum);
             if let Some(f) = fleet.as_ref() {
                 ctx = ctx.with_fleet(f);
             }
@@ -774,7 +777,8 @@ impl<'a, const MAX_PEERS: usize, const MAX_ARP: usize> LanServiceStack<'a, MAX_P
                         | UdpDiagRxEvent::MdnsReply(len)
                         | UdpDiagRxEvent::ArpsReply(len)
                         | UdpDiagRxEvent::IgmpReply(len)
-                        | UdpDiagRxEvent::SecuReply(len),
+                        | UdpDiagRxEvent::SecuReply(len)
+                        | UdpDiagRxEvent::BeacReply(len),
                     ) => {
                         return LanStackAction::SendFrame(len);
                     }
@@ -1337,6 +1341,16 @@ impl<'a, const MAX_PEERS: usize, const MAX_ARP: usize> LanServiceStack<'a, MAX_P
             self.wol.as_ref(),
             self.acd.as_ref(),
             self.acl.as_ref(),
+            now_ms as u32,
+        )
+    }
+
+    /// Captures a deterministic [`LanBeaconSummarySnapshot`] from the installed
+    /// [`UdpBroadcastBeacon`] and [`UdpBroadcastBeaconRx`] endpoints at `now_ms`.
+    pub fn beacon_summary_snapshot(&self, now_ms: u64) -> LanBeaconSummarySnapshot {
+        LanBeaconSummarySnapshot::from_endpoints(
+            self.beacon_tx.as_ref(),
+            self.beacon_rx.as_ref(),
             now_ms as u32,
         )
     }
@@ -6817,5 +6831,175 @@ mod tests {
         assert_eq!(after_clear.acd_state, AcdStateCode::Disabled);
         assert_eq!(after_clear.acd_candidate_ip, None);
         assert_eq!(after_clear.acl_total_denied(), 0);
+    }
+
+    #[test]
+    fn lan_service_stack_udp_diag_beac_and_acl_gate() {
+        use crate::frame::{UdpFrameParams, build_eth_ipv4_udp};
+        use crate::udp_beacon::{BeaconTarget, build_udp_beacon_frame};
+        use crate::udp_diag::{
+            DEFAULT_UDP_DIAG_PORT, LAN_BEACON_SUMMARY_MAGIC, LAN_BEACON_SUMMARY_WIRE_LEN,
+            UDP_DIAG_BEAC_REPLY_FRAME_LEN, UDP_DIAG_CMD_BEAC, decode_lan_beacon_summary,
+        };
+
+        let svc = MdnsServiceConfig::new("node-diag-beac", "_http._tcp", 80, Ipv4Addr::UNSPECIFIED)
+            .with_ttl(60);
+        let mut stack: LanServiceStack<'_, 4, 8> =
+            LanServiceStack::new(DEV_MAC, svc).with_udp_diag(UdpDiagResponder::with_default_port());
+
+        let server_cfg = server_offer_cfg(3_600);
+        let mut tx_buf = [0u8; 512];
+        let mut rx_buf = [0u8; 512];
+
+        let disc_len = stack.on_link_change(true, 1_000, &mut tx_buf).unwrap();
+        complete_dhcp_handshake(&mut stack, &server_cfg, 1_020, &tx_buf[..disc_len]);
+
+        // 1. Query BEAC before beacon TX or RX are installed -> disabled summary.
+        let beac_req_params = UdpFrameParams::new(
+            PEER_MAC,
+            DEV_MAC,
+            PEER_IP,
+            OFFERED_IP,
+            49_951,
+            DEFAULT_UDP_DIAG_PORT,
+        );
+        let req_len =
+            build_eth_ipv4_udp(&beac_req_params, &UDP_DIAG_CMD_BEAC, &mut rx_buf).unwrap();
+        assert_eq!(
+            stack.handle_ethernet_frame(&rx_buf[..req_len], 1_100, 0, &mut tx_buf),
+            LanStackAction::SendFrame(UDP_DIAG_BEAC_REPLY_FRAME_LEN)
+        );
+        let parsed = parse_eth_ipv4_udp(&tx_buf[..UDP_DIAG_BEAC_REPLY_FRAME_LEN]).unwrap();
+        assert_eq!(parsed.payload.len(), LAN_BEACON_SUMMARY_WIRE_LEN);
+        assert_eq!(&parsed.payload[..4], &LAN_BEACON_SUMMARY_MAGIC);
+        let decoded_off = decode_lan_beacon_summary(parsed.payload).unwrap();
+        assert_eq!(decoded_off, stack.beacon_summary_snapshot(1_100));
+        assert!(!decoded_off.tx_enabled);
+        assert!(!decoded_off.rx_enabled);
+        assert!(!decoded_off.has_last_peer);
+        assert_eq!(decoded_off.now_ms, 1_100);
+        assert_eq!(decoded_off.rx_last_src_ip, Ipv4Addr::UNSPECIFIED);
+
+        // 2. Install beacon TX and RX endpoints and exercise both paths.
+        let tx = UdpBroadcastBeacon::broadcast(DEV_MAC, Ipv4Addr::UNSPECIFIED, 5_820, 1_000);
+        let rx = UdpBroadcastBeaconRx::new(5_820).with_magic_prefix(*b"NLH1");
+        stack.set_beacon_tx(Some(tx));
+        stack.set_beacon_rx(Some(rx));
+        assert_eq!(stack.update_health_beacon(1_200), Ok(LAN_HEALTH_BEACON_LEN));
+
+        // Emit one beacon TX frame directly via beacon_tx_mut.
+        assert!(
+            stack
+                .beacon_tx_mut()
+                .unwrap()
+                .poll_tx(1_200, &mut tx_buf)
+                .unwrap()
+                .is_some()
+        );
+
+        // Feed one bad-magic beacon and one valid peer beacon through handle_ethernet_frame.
+        let bad_magic_len = build_udp_beacon_frame(
+            PEER_MAC,
+            PEER_IP,
+            5_820,
+            5_820,
+            BeaconTarget::LimitedBroadcast,
+            1,
+            10,
+            b"BAD!-frame",
+            &mut rx_buf,
+        )
+        .unwrap();
+        assert_eq!(
+            stack.handle_ethernet_frame(&rx_buf[..bad_magic_len], 1_250, 0, &mut tx_buf),
+            LanStackAction::None
+        );
+
+        let good_len = build_udp_beacon_frame(
+            PEER_MAC,
+            PEER_IP,
+            5_820,
+            5_820,
+            BeaconTarget::LimitedBroadcast,
+            1,
+            11,
+            b"NLH1-peer-beacon-payload",
+            &mut rx_buf,
+        )
+        .unwrap();
+        assert!(matches!(
+            stack.handle_ethernet_frame(&rx_buf[..good_len], 1_300, 0, &mut tx_buf),
+            LanStackAction::ReceivedBeacon {
+                src_ip: PEER_IP,
+                dst_port: 5_820,
+                payload_len: 24,
+                ..
+            }
+        ));
+
+        // 3. Install fail-closed ACL: external BEAC probe is denied, LAN BEAC probe succeeds.
+        let mut acl = NetAclFilter::lan_only();
+        acl.allow_udp_port(DEFAULT_UDP_DIAG_PORT).unwrap();
+        stack.set_acl(Some(acl));
+
+        let ext_params = UdpFrameParams::new(
+            PEER_MAC,
+            DEV_MAC,
+            Ipv4Addr::new(198, 51, 100, 77),
+            OFFERED_IP,
+            49_952,
+            DEFAULT_UDP_DIAG_PORT,
+        );
+        let ext_len = build_eth_ipv4_udp(&ext_params, &UDP_DIAG_CMD_BEAC, &mut rx_buf).unwrap();
+        assert_eq!(
+            stack.handle_ethernet_frame(&rx_buf[..ext_len], 1_400, 0, &mut tx_buf),
+            LanStackAction::None
+        );
+        assert_eq!(stack.acl_stats().total_denied(), 1);
+        assert_eq!(stack.udp_diag_stats().beac_replies_sent, 1);
+
+        let lan_len =
+            build_eth_ipv4_udp(&beac_req_params, &UDP_DIAG_CMD_BEAC, &mut rx_buf).unwrap();
+        assert_eq!(
+            stack.handle_ethernet_frame(&rx_buf[..lan_len], 1_500, 0, &mut tx_buf),
+            LanStackAction::SendFrame(UDP_DIAG_BEAC_REPLY_FRAME_LEN)
+        );
+        let parsed_live = parse_eth_ipv4_udp(&tx_buf[..UDP_DIAG_BEAC_REPLY_FRAME_LEN]).unwrap();
+        let decoded_live = decode_lan_beacon_summary(parsed_live.payload).unwrap();
+        assert_eq!(decoded_live, stack.beacon_summary_snapshot(1_500));
+        assert!(decoded_live.tx_enabled);
+        assert!(decoded_live.rx_enabled);
+        assert!(decoded_live.has_last_peer);
+        assert_eq!(decoded_live.now_ms, 1_500);
+        assert_eq!(decoded_live.tx_dst_port, 5_820);
+        assert_eq!(decoded_live.tx_interval_ms, 1_000);
+        assert_eq!(decoded_live.tx_frames_sent, 1);
+        assert_eq!(decoded_live.tx_last_sent_ms, 1_200);
+        assert_eq!(decoded_live.tx_skipped_or_small, 0);
+        assert_eq!(
+            decoded_live.tx_last_payload_len,
+            LAN_HEALTH_BEACON_LEN as u16
+        );
+        assert_eq!(decoded_live.rx_dst_port, 5_820);
+        assert_eq!(decoded_live.rx_frames_accepted, 1);
+        assert_eq!(decoded_live.rx_bytes_received, 24);
+        assert_eq!(decoded_live.rx_rejected_magic, 1);
+        assert_eq!(decoded_live.rx_rejected_malformed, 0);
+        assert_eq!(decoded_live.rx_last_rx_ms, 1_300);
+        assert_eq!(decoded_live.rx_last_payload_len, 24);
+        assert_eq!(decoded_live.rx_last_src_ip, PEER_IP);
+        assert_eq!(stack.udp_diag_stats().beac_replies_sent, 2);
+        assert_eq!(stack.udp_diag_stats().total_replies_sent(), 2);
+
+        // 4. Clearing beacon TX and RX transitions beacon_summary_snapshot back to disabled.
+        stack.clear_beacon_tx();
+        stack.clear_beacon_rx();
+        let after_clear = stack.beacon_summary_snapshot(1_600);
+        assert!(!after_clear.tx_enabled);
+        assert!(!after_clear.rx_enabled);
+        assert!(!after_clear.has_last_peer);
+        assert_eq!(after_clear.tx_frames_sent, 0);
+        assert_eq!(after_clear.rx_frames_accepted, 0);
+        assert_eq!(after_clear.rx_last_src_ip, Ipv4Addr::UNSPECIFIED);
     }
 }

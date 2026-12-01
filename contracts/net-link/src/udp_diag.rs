@@ -1,5 +1,5 @@
 //! Zero-allocation `#![no_std]` UDP diagnostic responder for `"PING"`, `"HLTH"`, `"PEER"`,
-//! `"STAT"`, `"LLDP"`, `"TIME"`, `"MDNS"`, `"ARPS"`, `"IGMP"`, and `"SECU"` probes.
+//! `"STAT"`, `"LLDP"`, `"TIME"`, `"MDNS"`, `"ARPS"`, `"IGMP"`, `"SECU"`, and `"BEAC"` probes.
 //!
 //! [`UdpDiagResponder`] inspects incoming Ethernet II + IPv4 + UDP frames addressed to a
 //! configured diagnostic port (default [`DEFAULT_UDP_DIAG_PORT`], `5811`) and writes unicast
@@ -24,6 +24,8 @@
 //!   optional IGMPv2 multicast membership summary (or fallback derived from [`LanHealthSnapshot`]).
 //! - `"SECU"` (`4` bytes) -> 64-byte `"NLW1"` [`LanSecuSummarySnapshot`] encoded from an
 //!   optional WoL / ACD / ACL security summary (or fallback derived from [`LanHealthSnapshot`]).
+//! - `"BEAC"` (`4` bytes) -> 64-byte `"NLB1"` [`LanBeaconSummarySnapshot`] encoded from an
+//!   optional fleet-beacon TX/RX summary (or fallback derived from [`LanHealthSnapshot`]).
 //!
 //! Uses no heap allocation, `core::fmt`, floating-point math, 64-bit division, variable 64-bit
 //! shifts, or `unsafe` code.
@@ -36,8 +38,9 @@ use crate::frame::{
 };
 use crate::health::{
     LAN_HEALTH_BEACON_LEN, LAN_SUBSYSTEM_ACD, LAN_SUBSYSTEM_ACL, LAN_SUBSYSTEM_ARP,
-    LAN_SUBSYSTEM_IGMP, LAN_SUBSYSTEM_MDNS, LAN_SUBSYSTEM_PTP, LAN_SUBSYSTEM_SNTP,
-    LAN_SUBSYSTEM_WOL, LanHealthSnapshot, encode_lan_health_beacon,
+    LAN_SUBSYSTEM_BEACON_RX, LAN_SUBSYSTEM_BEACON_TX, LAN_SUBSYSTEM_IGMP, LAN_SUBSYSTEM_MDNS,
+    LAN_SUBSYSTEM_PTP, LAN_SUBSYSTEM_SNTP, LAN_SUBSYSTEM_WOL, LanHealthSnapshot,
+    encode_lan_health_beacon,
 };
 use crate::health_peers::LanHealthFleetSummary;
 use crate::igmp::{IgmpV2Client, is_joinable_multicast_group};
@@ -46,7 +49,7 @@ use crate::mdns_peers::MdnsPeerCache;
 use crate::ptp::{PtpTransport, PtpV2Client};
 use crate::sntp_client::{SNTP_MAX_STRATUM, SntpClockSample};
 use crate::telemetry_udp::crc32c;
-use crate::udp_beacon::is_ipv4_multicast;
+use crate::udp_beacon::{UdpBroadcastBeacon, UdpBroadcastBeaconRx, is_ipv4_multicast};
 use crate::wol::WolDetector;
 use crate::{Ipv4Addr, MacAddr};
 use lemnos_core::{Result, Status};
@@ -90,6 +93,9 @@ pub const UDP_DIAG_CMD_IGMP: [u8; 4] = *b"IGMP";
 /// Four-byte ASCII command payload requesting a 64-byte `"NLW1"` WoL / ACD / ACL security summary
 /// reply.
 pub const UDP_DIAG_CMD_SECU: [u8; 4] = *b"SECU";
+
+/// Four-byte ASCII command payload requesting a 64-byte `"NLB1"` fleet-beacon TX/RX summary reply.
+pub const UDP_DIAG_CMD_BEAC: [u8; 4] = *b"BEAC";
 
 /// Four-byte magic prefix for compact binary LAN fleet-peer summary payloads (`"NLP1"`).
 pub const LAN_FLEET_PEERS_MAGIC: [u8; 4] = *b"NLP1";
@@ -274,6 +280,29 @@ const LAN_SECU_SUMMARY_VALID_FLAGS: u8 = LAN_SECU_SUMMARY_FLAG_WOL_ENABLED
     | LAN_SECU_SUMMARY_FLAG_ACL_ENABLED
     | LAN_SECU_SUMMARY_FLAG_ACD_HAS_CANDIDATE_IP;
 
+/// Four-byte magic prefix for compact binary fleet-beacon TX/RX summary payloads (`"NLB1"`).
+pub const LAN_BEACON_SUMMARY_MAGIC: [u8; 4] = *b"NLB1";
+
+/// Wire format version for `"NLB1"` fleet-beacon TX/RX summary payloads (`1`).
+pub const LAN_BEACON_SUMMARY_VERSION: u8 = 1;
+
+/// Fixed wire length in bytes of an `"NLB1"` fleet-beacon TX/RX summary payload (`64`).
+pub const LAN_BEACON_SUMMARY_WIRE_LEN: usize = 64;
+
+/// Flag bit indicating that a [`UdpBroadcastBeacon`] transmitter is installed on the sender.
+pub const LAN_BEACON_SUMMARY_FLAG_TX_ENABLED: u8 = 1 << 0;
+
+/// Flag bit indicating that a [`UdpBroadcastBeaconRx`] receiver is installed on the sender.
+pub const LAN_BEACON_SUMMARY_FLAG_RX_ENABLED: u8 = 1 << 1;
+
+/// Flag bit indicating that `rx_last_src_ip` carries a valid peer IPv4 address.
+pub const LAN_BEACON_SUMMARY_FLAG_HAS_LAST_PEER: u8 = 1 << 2;
+
+/// Bitmask of all defined `"NLB1"` flag bits (bits `0..=2`; bits `3..=7` must be zero).
+const LAN_BEACON_SUMMARY_VALID_FLAGS: u8 = LAN_BEACON_SUMMARY_FLAG_TX_ENABLED
+    | LAN_BEACON_SUMMARY_FLAG_RX_ENABLED
+    | LAN_BEACON_SUMMARY_FLAG_HAS_LAST_PEER;
+
 /// Fixed wire length in bytes of an Ethernet II + IPv4 + UDP `"PONG"` reply frame (`46`).
 pub const UDP_DIAG_PING_REPLY_FRAME_LEN: usize = ETH_IPV4_UDP_HEADER_LEN + 4;
 
@@ -317,6 +346,11 @@ pub const UDP_DIAG_IGMP_REPLY_FRAME_LEN: usize =
 /// summary reply frame (`106`).
 pub const UDP_DIAG_SECU_REPLY_FRAME_LEN: usize =
     ETH_IPV4_UDP_HEADER_LEN + LAN_SECU_SUMMARY_WIRE_LEN;
+
+/// Fixed wire length in bytes of an Ethernet II + IPv4 + UDP `"NLB1"` fleet-beacon TX/RX summary
+/// reply frame (`106`).
+pub const UDP_DIAG_BEAC_REPLY_FRAME_LEN: usize =
+    ETH_IPV4_UDP_HEADER_LEN + LAN_BEACON_SUMMARY_WIRE_LEN;
 
 /// Mask covering the IPv4 More Fragments (MF) bit and 13-bit fragment offset field.
 const IPV4_FRAG_MASK: u16 = 0x3FFF;
@@ -2489,12 +2523,301 @@ const fn fallback_secu_from_health(
     snap
 }
 
+/// Point-in-time `Copy` summary of periodic UDP fleet-beacon TX and RX state, serialized into the
+/// fixed 64-byte `"NLB1"` wire payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct LanBeaconSummarySnapshot {
+    /// `true` when a [`UdpBroadcastBeacon`] transmitter is installed on the sender.
+    pub tx_enabled: bool,
+    /// `true` when a [`UdpBroadcastBeaconRx`] receiver is installed on the sender.
+    pub rx_enabled: bool,
+    /// `true` when [`Self::rx_last_src_ip`] carries a valid non-zero peer IPv4 address.
+    pub has_last_peer: bool,
+    /// Sender-side monotonic timestamp in milliseconds when this summary was captured.
+    pub now_ms: u32,
+    /// Configured UDP destination port of the beacon transmitter (`0` when disabled).
+    pub tx_dst_port: u16,
+    /// Configured transmit interval in milliseconds of the beacon transmitter (`0` when disabled).
+    pub tx_interval_ms: u32,
+    /// Total beacon frames successfully emitted by the transmitter.
+    pub tx_frames_sent: u32,
+    /// Monotonic millisecond timestamp of the most recently emitted beacon frame.
+    pub tx_last_sent_ms: u32,
+    /// Saturating sum of `skipped_not_ready` and `buffer_too_small` transmit attempts.
+    pub tx_skipped_or_small: u32,
+    /// UDP payload length in bytes of the most recently emitted beacon frame.
+    pub tx_last_payload_len: u16,
+    /// Configured UDP destination port of the beacon receiver (`0` when disabled or wildcard).
+    pub rx_dst_port: u16,
+    /// Total beacon frames accepted by the beacon receiver.
+    pub rx_frames_accepted: u32,
+    /// Cumulative UDP payload bytes accepted by the beacon receiver.
+    pub rx_bytes_received: u32,
+    /// Total beacon frames rejected due to a magic prefix mismatch.
+    pub rx_rejected_magic: u32,
+    /// Total malformed, fragmented, or empty-payload frames rejected by the beacon receiver.
+    pub rx_rejected_malformed: u32,
+    /// Monotonic millisecond timestamp of the most recently accepted beacon frame.
+    pub rx_last_rx_ms: u32,
+    /// UDP payload length in bytes of the most recently accepted beacon frame.
+    pub rx_last_payload_len: u16,
+    /// Source IPv4 address of the most recently accepted beacon frame (`0.0.0.0` when none).
+    pub rx_last_src_ip: Ipv4Addr,
+}
+
+impl Default for LanBeaconSummarySnapshot {
+    fn default() -> Self {
+        Self::zero()
+    }
+}
+
+impl LanBeaconSummarySnapshot {
+    /// Returns a zeroed beacon summary usable in `const` and `static` contexts.
+    pub const fn zero() -> Self {
+        Self {
+            tx_enabled: false,
+            rx_enabled: false,
+            has_last_peer: false,
+            now_ms: 0,
+            tx_dst_port: 0,
+            tx_interval_ms: 0,
+            tx_frames_sent: 0,
+            tx_last_sent_ms: 0,
+            tx_skipped_or_small: 0,
+            tx_last_payload_len: 0,
+            rx_dst_port: 0,
+            rx_frames_accepted: 0,
+            rx_bytes_received: 0,
+            rx_rejected_magic: 0,
+            rx_rejected_malformed: 0,
+            rx_last_rx_ms: 0,
+            rx_last_payload_len: 0,
+            rx_last_src_ip: Ipv4Addr::UNSPECIFIED,
+        }
+    }
+
+    /// Packs the boolean state fields into the `"NLB1"` wire flag byte.
+    pub const fn flags(&self) -> u8 {
+        let mut flags = 0u8;
+        if self.tx_enabled {
+            flags |= LAN_BEACON_SUMMARY_FLAG_TX_ENABLED;
+        }
+        if self.rx_enabled {
+            flags |= LAN_BEACON_SUMMARY_FLAG_RX_ENABLED;
+        }
+        if self.has_last_peer {
+            flags |= LAN_BEACON_SUMMARY_FLAG_HAS_LAST_PEER;
+        }
+        flags
+    }
+
+    /// Captures a deterministic beacon summary from optional TX and RX endpoints at `now_ms`
+    /// without allocating.
+    pub fn from_endpoints<const MAX_PAYLOAD: usize>(
+        tx: Option<&UdpBroadcastBeacon<MAX_PAYLOAD>>,
+        rx: Option<&UdpBroadcastBeaconRx>,
+        now_ms: u32,
+    ) -> Self {
+        let mut snap = Self::zero();
+        snap.now_ms = now_ms;
+
+        if let Some(b) = tx {
+            let s = b.stats();
+            snap.tx_enabled = true;
+            snap.tx_dst_port = b.dst_port();
+            snap.tx_interval_ms = b.interval_ms();
+            snap.tx_frames_sent = s.frames_sent;
+            snap.tx_last_sent_ms = s.last_sent_ms;
+            snap.tx_skipped_or_small = s.skipped_not_ready.saturating_add(s.buffer_too_small);
+            snap.tx_last_payload_len = s.last_payload_len;
+        }
+
+        if let Some(r) = rx {
+            let s = r.stats();
+            let has_last_peer = s.frames_accepted > 0 && !s.last_src_ip.is_unspecified();
+            snap.rx_enabled = true;
+            snap.has_last_peer = has_last_peer;
+            snap.rx_dst_port = r.dst_port();
+            snap.rx_frames_accepted = s.frames_accepted;
+            snap.rx_bytes_received = s.bytes_received;
+            snap.rx_rejected_magic = s.rejected_magic;
+            snap.rx_rejected_malformed = s.rejected_malformed;
+            snap.rx_last_rx_ms = s.last_rx_ms;
+            snap.rx_last_payload_len = s.last_payload_len;
+            snap.rx_last_src_ip = if has_last_peer {
+                s.last_src_ip
+            } else {
+                Ipv4Addr::UNSPECIFIED
+            };
+        }
+
+        snap
+    }
+}
+
+const fn validate_beacon_summary(summary: &LanBeaconSummarySnapshot) -> Result<()> {
+    if !summary.tx_enabled
+        && (summary.tx_dst_port != 0
+            || summary.tx_interval_ms != 0
+            || summary.tx_frames_sent != 0
+            || summary.tx_last_sent_ms != 0
+            || summary.tx_skipped_or_small != 0
+            || summary.tx_last_payload_len != 0)
+    {
+        return Err(Status::INVALID_ARGUMENT);
+    }
+    if !summary.rx_enabled
+        && (summary.has_last_peer
+            || summary.rx_dst_port != 0
+            || summary.rx_frames_accepted != 0
+            || summary.rx_bytes_received != 0
+            || summary.rx_rejected_magic != 0
+            || summary.rx_rejected_malformed != 0
+            || summary.rx_last_rx_ms != 0
+            || summary.rx_last_payload_len != 0
+            || !summary.rx_last_src_ip.is_unspecified())
+    {
+        return Err(Status::INVALID_ARGUMENT);
+    }
+    if summary.has_last_peer {
+        if !summary.rx_enabled
+            || summary.rx_frames_accepted == 0
+            || summary.rx_last_src_ip.is_unspecified()
+        {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+    } else if !summary.rx_last_src_ip.is_unspecified() {
+        return Err(Status::INVALID_ARGUMENT);
+    }
+    Ok(())
+}
+
+/// Encodes `summary` into a fixed 64-byte little-endian `"NLB1"` fleet-beacon TX/RX summary
+/// payload with a trailing Castagnoli CRC-32C checksum over `out[0..60]`.
+///
+/// Returns `Err(Status::BUFFER_TOO_SMALL)` when `out.len() < LAN_BEACON_SUMMARY_WIRE_LEN`,
+/// `Err(Status::INVALID_ARGUMENT)` when `summary` fails coherence validation, or
+/// `Ok(LAN_BEACON_SUMMARY_WIRE_LEN)` on success.
+pub fn encode_lan_beacon_summary(
+    summary: &LanBeaconSummarySnapshot,
+    out: &mut [u8],
+) -> Result<usize> {
+    if out.len() < LAN_BEACON_SUMMARY_WIRE_LEN {
+        return Err(Status::BUFFER_TOO_SMALL);
+    }
+    validate_beacon_summary(summary)?;
+
+    out[0..4].copy_from_slice(&LAN_BEACON_SUMMARY_MAGIC);
+    out[4] = LAN_BEACON_SUMMARY_VERSION;
+    out[5] = summary.flags();
+    out[6..8].copy_from_slice(&summary.tx_dst_port.to_le_bytes());
+    out[8..12].copy_from_slice(&summary.now_ms.to_le_bytes());
+    out[12..16].copy_from_slice(&summary.tx_interval_ms.to_le_bytes());
+    out[16..20].copy_from_slice(&summary.tx_frames_sent.to_le_bytes());
+    out[20..24].copy_from_slice(&summary.tx_last_sent_ms.to_le_bytes());
+    out[24..28].copy_from_slice(&summary.tx_skipped_or_small.to_le_bytes());
+    out[28..32].copy_from_slice(&summary.rx_frames_accepted.to_le_bytes());
+    out[32..36].copy_from_slice(&summary.rx_rejected_magic.to_le_bytes());
+    out[36..40].copy_from_slice(&summary.rx_rejected_malformed.to_le_bytes());
+    out[40..44].copy_from_slice(&summary.rx_last_rx_ms.to_le_bytes());
+    out[44..48].copy_from_slice(&summary.rx_last_src_ip.octets());
+    out[48..50].copy_from_slice(&summary.rx_dst_port.to_le_bytes());
+    out[50..52].copy_from_slice(&summary.tx_last_payload_len.to_le_bytes());
+    out[52..54].copy_from_slice(&summary.rx_last_payload_len.to_le_bytes());
+    out[54..56].copy_from_slice(&0u16.to_le_bytes());
+    out[56..60].copy_from_slice(&summary.rx_bytes_received.to_le_bytes());
+
+    let checksum = crc32c(&out[..60]);
+    out[60..64].copy_from_slice(&checksum.to_le_bytes());
+    Ok(LAN_BEACON_SUMMARY_WIRE_LEN)
+}
+
+/// Decodes and validates an untrusted 64-byte `"NLB1"` fleet-beacon TX/RX summary payload
+/// fail-closed.
+///
+/// Returns `Err(Status::BUFFER_TOO_SMALL)` when `buf.len() < LAN_BEACON_SUMMARY_WIRE_LEN`.
+/// Rejects trailing bytes, unknown magic or version, unknown flag bits, non-zero reserved bytes
+/// `[54..56]`, incoherent flags/fields, or Castagnoli CRC-32C mismatches with
+/// `Err(Status::INVALID_ARGUMENT)`.
+pub fn decode_lan_beacon_summary(buf: &[u8]) -> Result<LanBeaconSummarySnapshot> {
+    if buf.len() < LAN_BEACON_SUMMARY_WIRE_LEN {
+        return Err(Status::BUFFER_TOO_SMALL);
+    }
+    if buf.len() != LAN_BEACON_SUMMARY_WIRE_LEN {
+        return Err(Status::INVALID_ARGUMENT);
+    }
+    if buf[0..4] != LAN_BEACON_SUMMARY_MAGIC || buf[4] != LAN_BEACON_SUMMARY_VERSION {
+        return Err(Status::INVALID_ARGUMENT);
+    }
+
+    let flags = buf[5];
+    if (flags & !LAN_BEACON_SUMMARY_VALID_FLAGS) != 0 {
+        return Err(Status::INVALID_ARGUMENT);
+    }
+    if buf[54] != 0 || buf[55] != 0 {
+        return Err(Status::INVALID_ARGUMENT);
+    }
+
+    let expected_crc = u32::from_le_bytes([buf[60], buf[61], buf[62], buf[63]]);
+    if crc32c(&buf[..60]) != expected_crc {
+        return Err(Status::INVALID_ARGUMENT);
+    }
+
+    let summary = LanBeaconSummarySnapshot {
+        tx_enabled: (flags & LAN_BEACON_SUMMARY_FLAG_TX_ENABLED) != 0,
+        rx_enabled: (flags & LAN_BEACON_SUMMARY_FLAG_RX_ENABLED) != 0,
+        has_last_peer: (flags & LAN_BEACON_SUMMARY_FLAG_HAS_LAST_PEER) != 0,
+        now_ms: u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]),
+        tx_dst_port: u16::from_le_bytes([buf[6], buf[7]]),
+        tx_interval_ms: u32::from_le_bytes([buf[12], buf[13], buf[14], buf[15]]),
+        tx_frames_sent: u32::from_le_bytes([buf[16], buf[17], buf[18], buf[19]]),
+        tx_last_sent_ms: u32::from_le_bytes([buf[20], buf[21], buf[22], buf[23]]),
+        tx_skipped_or_small: u32::from_le_bytes([buf[24], buf[25], buf[26], buf[27]]),
+        tx_last_payload_len: u16::from_le_bytes([buf[50], buf[51]]),
+        rx_dst_port: u16::from_le_bytes([buf[48], buf[49]]),
+        rx_frames_accepted: u32::from_le_bytes([buf[28], buf[29], buf[30], buf[31]]),
+        rx_bytes_received: u32::from_le_bytes([buf[56], buf[57], buf[58], buf[59]]),
+        rx_rejected_magic: u32::from_le_bytes([buf[32], buf[33], buf[34], buf[35]]),
+        rx_rejected_malformed: u32::from_le_bytes([buf[36], buf[37], buf[38], buf[39]]),
+        rx_last_rx_ms: u32::from_le_bytes([buf[40], buf[41], buf[42], buf[43]]),
+        rx_last_payload_len: u16::from_le_bytes([buf[52], buf[53]]),
+        rx_last_src_ip: Ipv4Addr::new(buf[44], buf[45], buf[46], buf[47]),
+    };
+
+    validate_beacon_summary(&summary)?;
+    Ok(summary)
+}
+
+const fn fallback_beacon_from_health(
+    health: &LanHealthSnapshot,
+    now_ms: u32,
+) -> LanBeaconSummarySnapshot {
+    let tx_enabled = (health.active_subsystems & LAN_SUBSYSTEM_BEACON_TX) != 0;
+    let rx_enabled = (health.active_subsystems & LAN_SUBSYSTEM_BEACON_RX) != 0;
+    let mut snap = LanBeaconSummarySnapshot::zero();
+    snap.tx_enabled = tx_enabled;
+    snap.rx_enabled = rx_enabled;
+    snap.has_last_peer = false;
+    snap.now_ms = now_ms;
+    snap.tx_frames_sent = if tx_enabled {
+        health.beacon_tx_frames
+    } else {
+        0
+    };
+    snap.rx_frames_accepted = if rx_enabled {
+        health.beacon_rx_accepted
+    } else {
+        0
+    };
+    snap
+}
+
 /// Borrowed diagnostic context passed to
 /// [`UdpDiagResponder::handle_ethernet_frame_with_diag_context`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UdpDiagContext<'a> {
     /// Required node health snapshot used for `"HLTH"` replies and `"STAT"`/`"TIME"`/`"MDNS"`/
-    /// `"ARPS"`/`"IGMP"`/`"SECU"` fallbacks.
+    /// `"ARPS"`/`"IGMP"`/`"SECU"`/`"BEAC"` fallbacks.
     pub health: &'a LanHealthSnapshot,
     /// Optional fleet peer summary used for `"PEER"` replies.
     pub fleet: Option<&'a LanHealthFleetSummary>,
@@ -2512,6 +2835,8 @@ pub struct UdpDiagContext<'a> {
     pub igmp: Option<&'a LanIgmpSummarySnapshot>,
     /// Optional WoL / ACD / ACL security summary used for `"SECU"` replies.
     pub secu: Option<&'a LanSecuSummarySnapshot>,
+    /// Optional fleet-beacon TX/RX summary used for `"BEAC"` replies.
+    pub beacon: Option<&'a LanBeaconSummarySnapshot>,
 }
 
 impl<'a> UdpDiagContext<'a> {
@@ -2527,6 +2852,7 @@ impl<'a> UdpDiagContext<'a> {
             arp: None,
             igmp: None,
             secu: None,
+            beacon: None,
         }
     }
 
@@ -2577,6 +2903,12 @@ impl<'a> UdpDiagContext<'a> {
         self.secu = Some(secu);
         self
     }
+
+    /// Attaches a fleet-beacon TX/RX summary for `"BEAC"` replies.
+    pub const fn with_beacon(mut self, beacon: &'a LanBeaconSummarySnapshot) -> Self {
+        self.beacon = Some(beacon);
+        self
+    }
 }
 
 /// Saturating counters recorded by [`UdpDiagResponder`].
@@ -2607,6 +2939,9 @@ pub struct UdpDiagStats {
     /// Total `"NLW1"` WoL / ACD / ACL security summary reply frames emitted in response to
     /// `"SECU"` probes.
     pub secu_replies_sent: u32,
+    /// Total `"NLB1"` fleet-beacon TX/RX summary reply frames emitted in response to `"BEAC"`
+    /// probes.
+    pub beac_replies_sent: u32,
     /// Total 4-byte requests carrying an unrecognized diagnostic command.
     pub unknown_commands: u32,
     /// Total requests rejected due to invalid headers, addresses, ports, or payload lengths.
@@ -2629,6 +2964,7 @@ impl UdpDiagStats {
             arps_replies_sent: 0,
             igmp_replies_sent: 0,
             secu_replies_sent: 0,
+            beac_replies_sent: 0,
             unknown_commands: 0,
             malformed_requests: 0,
             buffer_too_small: 0,
@@ -2638,7 +2974,7 @@ impl UdpDiagStats {
     /// Returns the saturating sum of [`Self::ping_replies_sent`], [`Self::health_replies_sent`],
     /// [`Self::peer_replies_sent`], [`Self::stat_replies_sent`], [`Self::lldp_replies_sent`],
     /// [`Self::time_replies_sent`], [`Self::mdns_replies_sent`], [`Self::arps_replies_sent`],
-    /// [`Self::igmp_replies_sent`], and [`Self::secu_replies_sent`].
+    /// [`Self::igmp_replies_sent`], [`Self::secu_replies_sent`], and [`Self::beac_replies_sent`].
     pub const fn total_replies_sent(&self) -> u32 {
         self.ping_replies_sent
             .saturating_add(self.health_replies_sent)
@@ -2650,6 +2986,7 @@ impl UdpDiagStats {
             .saturating_add(self.arps_replies_sent)
             .saturating_add(self.igmp_replies_sent)
             .saturating_add(self.secu_replies_sent)
+            .saturating_add(self.beac_replies_sent)
     }
 }
 
@@ -2689,6 +3026,9 @@ pub enum UdpDiagRxEvent {
     /// Encoded a unicast `"NLW1"` WoL / ACD / ACL security summary reply frame of `len` bytes into
     /// `out[..len]`.
     SecuReply(usize),
+    /// Encoded a unicast `"NLB1"` fleet-beacon TX/RX summary reply frame of `len` bytes into
+    /// `out[..len]`.
+    BeacReply(usize),
     /// Received a valid 4-byte request carrying an unknown command.
     UnknownCommand,
     /// Received a request on this responder's port with invalid IPv4/UDP fields or payload length.
@@ -2696,7 +3036,7 @@ pub enum UdpDiagRxEvent {
 }
 
 /// Zero-allocation `#![no_std]` UDP diagnostic responder answering `"PING"`, `"HLTH"`, `"PEER"`,
-/// `"STAT"`, `"LLDP"`, `"TIME"`, `"MDNS"`, `"ARPS"`, `"IGMP"`, and `"SECU"` requests.
+/// `"STAT"`, `"LLDP"`, `"TIME"`, `"MDNS"`, `"ARPS"`, `"IGMP"`, `"SECU"`, and `"BEAC"` requests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UdpDiagResponder {
     port: u16,
@@ -2810,6 +3150,7 @@ impl UdpDiagResponder {
             arp: None,
             igmp: None,
             secu: None,
+            beacon: None,
         };
         self.handle_ethernet_frame_with_diag_context(frame, local_mac, local_ip, now_ms, &ctx, out)
     }
@@ -2840,6 +3181,7 @@ impl UdpDiagResponder {
             arp: None,
             igmp: None,
             secu: None,
+            beacon: None,
         };
         self.handle_ethernet_frame_with_diag_context(frame, local_mac, local_ip, now_ms, &ctx, out)
     }
@@ -2849,7 +3191,7 @@ impl UdpDiagResponder {
     /// reply into `out`.
     ///
     /// Delegates to [`Self::handle_ethernet_frame_with_diag_context`] with `time_sync = None`,
-    /// `mdns = None`, `arp = None`, `igmp = None`, and `secu = None`.
+    /// `mdns = None`, `arp = None`, `igmp = None`, `secu = None`, and `beacon = None`.
     #[allow(clippy::too_many_arguments)]
     pub fn handle_ethernet_frame_full(
         &mut self,
@@ -2873,6 +3215,7 @@ impl UdpDiagResponder {
             arp: None,
             igmp: None,
             secu: None,
+            beacon: None,
         };
         self.handle_ethernet_frame_with_diag_context(frame, local_mac, local_ip, now_ms, &ctx, out)
     }
@@ -2902,9 +3245,11 @@ impl UdpDiagResponder {
     ///   reply was written to `out[..len]`.
     /// - `Ok(UdpDiagRxEvent::SecuReply(len))` when an `"NLW1"` WoL / ACD / ACL security summary
     ///   reply was written to `out[..len]`.
+    /// - `Ok(UdpDiagRxEvent::BeacReply(len))` when an `"NLB1"` fleet-beacon TX/RX summary reply
+    ///   was written to `out[..len]`.
     /// - `Ok(UdpDiagRxEvent::UnknownCommand)` for valid 4-byte payloads other than `"PING"`,
-    ///   `"HLTH"`, `"PEER"`, `"STAT"`, `"LLDP"`, `"TIME"`, `"MDNS"`, `"ARPS"`, `"IGMP"`, or
-    ///   `"SECU"`.
+    ///   `"HLTH"`, `"PEER"`, `"STAT"`, `"LLDP"`, `"TIME"`, `"MDNS"`, `"ARPS"`, `"IGMP"`,
+    ///   `"SECU"`, or `"BEAC"`.
     /// - `Ok(UdpDiagRxEvent::Malformed)` for fragmented packets, invalid source ports/IPs, or
     ///   non-4-byte payloads.
     /// - `Err(Status::BUFFER_TOO_SMALL)` when a valid reply does not fit in `out`.
@@ -3237,6 +3582,34 @@ impl UdpDiagResponder {
                     self.ip_id = self.ip_id.wrapping_add(1);
                     self.stats.secu_replies_sent = self.stats.secu_replies_sent.saturating_add(1);
                     Ok(UdpDiagRxEvent::SecuReply(len))
+                }
+                Err(Status::BUFFER_TOO_SMALL) => {
+                    self.stats.buffer_too_small = self.stats.buffer_too_small.saturating_add(1);
+                    Err(Status::BUFFER_TOO_SMALL)
+                }
+                Err(err) => Err(err),
+            }
+        } else if parsed.payload == UDP_DIAG_CMD_BEAC {
+            let summary = match ctx.beacon {
+                Some(s) => *s,
+                None => fallback_beacon_from_health(health, now_ms),
+            };
+            let mut buf = [0u8; LAN_BEACON_SUMMARY_WIRE_LEN];
+            let payload_len = encode_lan_beacon_summary(&summary, &mut buf)?;
+            let mut params = UdpFrameParams::new(
+                local_mac,
+                parsed.eth.src_mac,
+                local_ip,
+                parsed.ipv4.src_ip,
+                self.port,
+                parsed.udp.src_port,
+            );
+            params.identification = self.ip_id;
+            match build_eth_ipv4_udp(&params, &buf[..payload_len], out) {
+                Ok(len) => {
+                    self.ip_id = self.ip_id.wrapping_add(1);
+                    self.stats.beac_replies_sent = self.stats.beac_replies_sent.saturating_add(1);
+                    Ok(UdpDiagRxEvent::BeacReply(len))
                 }
                 Err(Status::BUFFER_TOO_SMALL) => {
                     self.stats.buffer_too_small = self.stats.buffer_too_small.saturating_add(1);
@@ -8201,6 +8574,643 @@ mod tests {
         assert_eq!(resp.stats().arps_replies_sent, 1);
         assert_eq!(resp.stats().igmp_replies_sent, 1);
         assert_eq!(resp.stats().secu_replies_sent, 5);
+        assert_eq!(resp.stats().total_replies_sent(), 14);
+    }
+
+    #[test]
+    fn lan_beacon_summary_const_zero_and_live_endpoints_roundtrip() {
+        use crate::udp_beacon::build_udp_beacon_frame;
+
+        const ZERO: LanBeaconSummarySnapshot = LanBeaconSummarySnapshot::zero();
+        let zero = LanBeaconSummarySnapshot::default();
+        assert_eq!(ZERO, zero);
+        assert_eq!(LAN_BEACON_SUMMARY_MAGIC, *b"NLB1");
+        assert_eq!(LAN_BEACON_SUMMARY_VERSION, 1);
+        assert_eq!(LAN_BEACON_SUMMARY_WIRE_LEN, 64);
+        assert_eq!(UDP_DIAG_BEAC_REPLY_FRAME_LEN, 106);
+        assert_eq!(zero.flags(), 0);
+        assert!(!zero.tx_enabled);
+        assert!(!zero.rx_enabled);
+        assert!(!zero.has_last_peer);
+        assert_eq!(zero.rx_last_src_ip, Ipv4Addr::UNSPECIFIED);
+
+        // Both endpoints disabled via from_endpoints.
+        let disabled = LanBeaconSummarySnapshot::from_endpoints::<64>(None, None, 1_234);
+        assert_eq!(disabled.now_ms, 1_234);
+        assert!(!disabled.tx_enabled);
+        assert!(!disabled.rx_enabled);
+        assert!(!disabled.has_last_peer);
+        assert_eq!(disabled.flags(), 0);
+
+        let mut wire = [0u8; LAN_BEACON_SUMMARY_WIRE_LEN];
+        assert_eq!(
+            encode_lan_beacon_summary(&disabled, &mut wire),
+            Ok(LAN_BEACON_SUMMARY_WIRE_LEN)
+        );
+        assert_eq!(decode_lan_beacon_summary(&wire), Ok(disabled));
+
+        // RX enabled with zero accepted frames -> has_last_peer is false.
+        let rx_idle = UdpBroadcastBeaconRx::new(5_820).with_magic_prefix(*b"NLH1");
+        let idle_snap = LanBeaconSummarySnapshot::from_endpoints::<64>(None, Some(&rx_idle), 2_000);
+        assert!(!idle_snap.tx_enabled);
+        assert!(idle_snap.rx_enabled);
+        assert!(!idle_snap.has_last_peer);
+        assert_eq!(idle_snap.rx_dst_port, 5_820);
+        assert_eq!(idle_snap.rx_last_src_ip, Ipv4Addr::UNSPECIFIED);
+        assert_eq!(idle_snap.flags(), LAN_BEACON_SUMMARY_FLAG_RX_ENABLED);
+        assert_eq!(
+            encode_lan_beacon_summary(&idle_snap, &mut wire),
+            Ok(LAN_BEACON_SUMMARY_WIRE_LEN)
+        );
+        assert_eq!(decode_lan_beacon_summary(&wire), Ok(idle_snap));
+
+        // Live TX + RX endpoints with sends, skipped/too-small, accepted, bad magic, malformed.
+        let mut tx: UdpBroadcastBeacon<64> =
+            UdpBroadcastBeacon::broadcast(LOCAL_MAC, Ipv4Addr::UNSPECIFIED, 5_820, 1_500);
+        tx.set_payload(b"NLH1-payload-1").unwrap();
+        let mut frame = [0u8; 256];
+        // 1 skipped_not_ready (source IP unspecified).
+        assert_eq!(tx.poll_tx(1_000, &mut frame), Ok(None));
+        tx.set_source_ip(LOCAL_IP);
+        // 1 buffer_too_small.
+        let mut tiny = [0u8; 16];
+        assert_eq!(tx.poll_tx(1_000, &mut tiny), Err(Status::BUFFER_TOO_SMALL));
+        // 2 successful transmissions.
+        assert!(tx.poll_tx(1_000, &mut frame).unwrap().is_some());
+        tx.set_payload(b"NLH1-payload-second").unwrap();
+        assert!(tx.poll_tx(2_500, &mut frame).unwrap().is_some());
+
+        let mut rx = UdpBroadcastBeaconRx::new(5_820).with_magic_prefix(*b"NLH1");
+        // 1 malformed frame (truncated below Ethernet header length).
+        assert!(rx.ingest_ethernet_frame(&[0u8; 8], 2_550).is_none());
+        // 1 bad-magic frame.
+        let bad_magic_len = build_udp_beacon_frame(
+            PEER_MAC,
+            PEER_IP,
+            5_820,
+            5_820,
+            crate::udp_beacon::BeaconTarget::LimitedBroadcast,
+            1,
+            1,
+            b"BAD!-payload",
+            &mut frame,
+        )
+        .unwrap();
+        assert!(
+            rx.ingest_ethernet_frame(&frame[..bad_magic_len], 2_560)
+                .is_none()
+        );
+        // 2 accepted frames, second from PEER_IP.
+        let good1_len = build_udp_beacon_frame(
+            OTHER_MAC,
+            OTHER_IP,
+            5_820,
+            5_820,
+            crate::udp_beacon::BeaconTarget::LimitedBroadcast,
+            1,
+            2,
+            b"NLH1-first",
+            &mut frame,
+        )
+        .unwrap();
+        assert!(
+            rx.ingest_ethernet_frame(&frame[..good1_len], 2_600)
+                .is_some()
+        );
+        let good2_len = build_udp_beacon_frame(
+            PEER_MAC,
+            PEER_IP,
+            5_820,
+            5_820,
+            crate::udp_beacon::BeaconTarget::LimitedBroadcast,
+            1,
+            3,
+            b"NLH1-second-peer",
+            &mut frame,
+        )
+        .unwrap();
+        assert!(
+            rx.ingest_ethernet_frame(&frame[..good2_len], 2_700)
+                .is_some()
+        );
+
+        let live = LanBeaconSummarySnapshot::from_endpoints(Some(&tx), Some(&rx), 3_000);
+        assert!(live.tx_enabled);
+        assert!(live.rx_enabled);
+        assert!(live.has_last_peer);
+        assert_eq!(live.now_ms, 3_000);
+        assert_eq!(live.tx_dst_port, 5_820);
+        assert_eq!(live.tx_interval_ms, 1_500);
+        assert_eq!(live.tx_frames_sent, 2);
+        assert_eq!(live.tx_last_sent_ms, 2_500);
+        assert_eq!(live.tx_skipped_or_small, 2);
+        assert_eq!(live.tx_last_payload_len, 19);
+        assert_eq!(live.rx_dst_port, 5_820);
+        assert_eq!(live.rx_frames_accepted, 2);
+        assert_eq!(live.rx_bytes_received, 26);
+        assert_eq!(live.rx_rejected_magic, 1);
+        assert_eq!(live.rx_rejected_malformed, 1);
+        assert_eq!(live.rx_last_rx_ms, 2_700);
+        assert_eq!(live.rx_last_payload_len, 16);
+        assert_eq!(live.rx_last_src_ip, PEER_IP);
+        assert_eq!(
+            live.flags(),
+            LAN_BEACON_SUMMARY_FLAG_TX_ENABLED
+                | LAN_BEACON_SUMMARY_FLAG_RX_ENABLED
+                | LAN_BEACON_SUMMARY_FLAG_HAS_LAST_PEER
+        );
+
+        assert_eq!(
+            encode_lan_beacon_summary(&live, &mut wire),
+            Ok(LAN_BEACON_SUMMARY_WIRE_LEN)
+        );
+        assert_eq!(&wire[0..4], &LAN_BEACON_SUMMARY_MAGIC);
+        assert_eq!(wire[4], LAN_BEACON_SUMMARY_VERSION);
+        assert_eq!(wire[5], live.flags());
+        assert_eq!(&wire[6..8], &5_820u16.to_le_bytes());
+        assert_eq!(&wire[8..12], &3_000u32.to_le_bytes());
+        assert_eq!(&wire[12..16], &1_500u32.to_le_bytes());
+        assert_eq!(&wire[16..20], &2u32.to_le_bytes());
+        assert_eq!(&wire[20..24], &2_500u32.to_le_bytes());
+        assert_eq!(&wire[24..28], &2u32.to_le_bytes());
+        assert_eq!(&wire[28..32], &2u32.to_le_bytes());
+        assert_eq!(&wire[32..36], &1u32.to_le_bytes());
+        assert_eq!(&wire[36..40], &1u32.to_le_bytes());
+        assert_eq!(&wire[40..44], &2_700u32.to_le_bytes());
+        assert_eq!(&wire[44..48], &PEER_IP.octets());
+        assert_eq!(&wire[48..50], &5_820u16.to_le_bytes());
+        assert_eq!(&wire[50..52], &19u16.to_le_bytes());
+        assert_eq!(&wire[52..54], &16u16.to_le_bytes());
+        assert_eq!(&wire[54..56], &[0u8, 0u8]);
+        assert_eq!(&wire[56..60], &26u32.to_le_bytes());
+        assert_eq!(decode_lan_beacon_summary(&wire), Ok(live));
+    }
+
+    #[test]
+    fn lan_beacon_summary_fail_closed_validation() {
+        let resign_crc = |buf: &mut [u8; LAN_BEACON_SUMMARY_WIRE_LEN]| {
+            let c = crc32c(&buf[..60]);
+            buf[60..64].copy_from_slice(&c.to_le_bytes());
+        };
+
+        let valid = LanBeaconSummarySnapshot {
+            tx_enabled: true,
+            rx_enabled: true,
+            has_last_peer: true,
+            now_ms: 12_345,
+            tx_dst_port: 5_820,
+            tx_interval_ms: 1_000,
+            tx_frames_sent: 10,
+            tx_last_sent_ms: 12_000,
+            tx_skipped_or_small: 1,
+            tx_last_payload_len: 64,
+            rx_dst_port: 5_820,
+            rx_frames_accepted: 8,
+            rx_bytes_received: 512,
+            rx_rejected_magic: 2,
+            rx_rejected_malformed: 1,
+            rx_last_rx_ms: 12_100,
+            rx_last_payload_len: 64,
+            rx_last_src_ip: PEER_IP,
+        };
+
+        let mut wire = [0u8; LAN_BEACON_SUMMARY_WIRE_LEN];
+        assert_eq!(
+            encode_lan_beacon_summary(&valid, &mut wire),
+            Ok(LAN_BEACON_SUMMARY_WIRE_LEN)
+        );
+        assert_eq!(decode_lan_beacon_summary(&wire), Ok(valid));
+
+        // Encode buffer too small.
+        let mut small = [0u8; LAN_BEACON_SUMMARY_WIRE_LEN - 1];
+        assert_eq!(
+            encode_lan_beacon_summary(&valid, &mut small),
+            Err(Status::BUFFER_TOO_SMALL)
+        );
+
+        // Encode coherence rejections: disabled TX/RX with non-zero fields.
+        let disabled_mutators: [fn(&mut LanBeaconSummarySnapshot); 15] = [
+            |s| s.tx_dst_port = 5_820,
+            |s| s.tx_interval_ms = 1_000,
+            |s| s.tx_frames_sent = 1,
+            |s| s.tx_last_sent_ms = 100,
+            |s| s.tx_skipped_or_small = 1,
+            |s| s.tx_last_payload_len = 64,
+            |s| s.has_last_peer = true,
+            |s| s.rx_dst_port = 5_820,
+            |s| s.rx_frames_accepted = 1,
+            |s| s.rx_bytes_received = 64,
+            |s| s.rx_rejected_magic = 1,
+            |s| s.rx_rejected_malformed = 1,
+            |s| s.rx_last_rx_ms = 100,
+            |s| s.rx_last_payload_len = 64,
+            |s| s.rx_last_src_ip = PEER_IP,
+        ];
+        for mutate in disabled_mutators {
+            let mut m = LanBeaconSummarySnapshot::zero();
+            mutate(&mut m);
+            assert_eq!(
+                encode_lan_beacon_summary(&m, &mut wire),
+                Err(Status::INVALID_ARGUMENT)
+            );
+        }
+
+        // Encode coherence rejections: last-peer invariants with rx_enabled = true.
+        let mut bad = valid;
+        bad.rx_frames_accepted = 0;
+        assert_eq!(
+            encode_lan_beacon_summary(&bad, &mut wire),
+            Err(Status::INVALID_ARGUMENT)
+        );
+
+        let mut bad = valid;
+        bad.rx_last_src_ip = Ipv4Addr::UNSPECIFIED;
+        assert_eq!(
+            encode_lan_beacon_summary(&bad, &mut wire),
+            Err(Status::INVALID_ARGUMENT)
+        );
+
+        let mut bad = valid;
+        bad.has_last_peer = false;
+        assert_eq!(
+            encode_lan_beacon_summary(&bad, &mut wire),
+            Err(Status::INVALID_ARGUMENT)
+        );
+
+        // Re-encode valid payload for decode mutation checks.
+        encode_lan_beacon_summary(&valid, &mut wire).unwrap();
+
+        // Decode length checks.
+        assert_eq!(
+            decode_lan_beacon_summary(&wire[..LAN_BEACON_SUMMARY_WIRE_LEN - 1]),
+            Err(Status::BUFFER_TOO_SMALL)
+        );
+        let mut oversized = [0u8; LAN_BEACON_SUMMARY_WIRE_LEN + 1];
+        oversized[..LAN_BEACON_SUMMARY_WIRE_LEN].copy_from_slice(&wire);
+        assert_eq!(
+            decode_lan_beacon_summary(&oversized),
+            Err(Status::INVALID_ARGUMENT)
+        );
+
+        // Bad magic.
+        let mut bad_wire = wire;
+        bad_wire[0] = b'X';
+        resign_crc(&mut bad_wire);
+        assert_eq!(
+            decode_lan_beacon_summary(&bad_wire),
+            Err(Status::INVALID_ARGUMENT)
+        );
+
+        // Bad version.
+        let mut bad_wire = wire;
+        bad_wire[4] = 2;
+        resign_crc(&mut bad_wire);
+        assert_eq!(
+            decode_lan_beacon_summary(&bad_wire),
+            Err(Status::INVALID_ARGUMENT)
+        );
+
+        // Unknown flag bits (bits 3..=7).
+        for bit in 3..8 {
+            let mut bad_wire = wire;
+            bad_wire[5] |= 1 << bit;
+            resign_crc(&mut bad_wire);
+            assert_eq!(
+                decode_lan_beacon_summary(&bad_wire),
+                Err(Status::INVALID_ARGUMENT)
+            );
+        }
+
+        // Non-zero reserved bytes [54..56].
+        for idx in [54usize, 55usize] {
+            let mut bad_wire = wire;
+            bad_wire[idx] = 1;
+            resign_crc(&mut bad_wire);
+            assert_eq!(
+                decode_lan_beacon_summary(&bad_wire),
+                Err(Status::INVALID_ARGUMENT)
+            );
+        }
+
+        // Wire flag/field incoherence with valid CRC.
+        // 1. TX disabled with non-zero TX fields.
+        let mut bad_wire = wire;
+        bad_wire[5] &= !LAN_BEACON_SUMMARY_FLAG_TX_ENABLED;
+        resign_crc(&mut bad_wire);
+        assert_eq!(
+            decode_lan_beacon_summary(&bad_wire),
+            Err(Status::INVALID_ARGUMENT)
+        );
+
+        // 2. RX disabled with non-zero RX fields.
+        let mut bad_wire = wire;
+        bad_wire[5] &=
+            !(LAN_BEACON_SUMMARY_FLAG_RX_ENABLED | LAN_BEACON_SUMMARY_FLAG_HAS_LAST_PEER);
+        resign_crc(&mut bad_wire);
+        assert_eq!(
+            decode_lan_beacon_summary(&bad_wire),
+            Err(Status::INVALID_ARGUMENT)
+        );
+
+        // 3. HAS_LAST_PEER set with zero IP.
+        let mut bad_wire = wire;
+        bad_wire[44..48].fill(0);
+        resign_crc(&mut bad_wire);
+        assert_eq!(
+            decode_lan_beacon_summary(&bad_wire),
+            Err(Status::INVALID_ARGUMENT)
+        );
+
+        // 4. HAS_LAST_PEER set with rx_frames_accepted == 0.
+        let mut bad_wire = wire;
+        bad_wire[28..32].fill(0);
+        resign_crc(&mut bad_wire);
+        assert_eq!(
+            decode_lan_beacon_summary(&bad_wire),
+            Err(Status::INVALID_ARGUMENT)
+        );
+
+        // 5. HAS_LAST_PEER clear with non-zero IP.
+        let mut bad_wire = wire;
+        bad_wire[5] &= !LAN_BEACON_SUMMARY_FLAG_HAS_LAST_PEER;
+        resign_crc(&mut bad_wire);
+        assert_eq!(
+            decode_lan_beacon_summary(&bad_wire),
+            Err(Status::INVALID_ARGUMENT)
+        );
+
+        // CRC-32C mismatch.
+        let mut bad_wire = wire;
+        bad_wire[63] ^= 0x01;
+        assert_eq!(
+            decode_lan_beacon_summary(&bad_wire),
+            Err(Status::INVALID_ARGUMENT)
+        );
+    }
+
+    #[test]
+    fn udp_diag_beac_unicast_broadcast_fallback_and_all_commands() {
+        let mut resp = UdpDiagResponder::with_default_port();
+        let mut snap = sample_health();
+        snap.active_subsystems |= LAN_SUBSYSTEM_BEACON_TX | LAN_SUBSYSTEM_BEACON_RX;
+        snap.beacon_tx_frames = 14;
+        snap.beacon_rx_accepted = 9;
+
+        let explicit_beac = LanBeaconSummarySnapshot {
+            tx_enabled: true,
+            rx_enabled: true,
+            has_last_peer: true,
+            now_ms: 44_444,
+            tx_dst_port: 5_820,
+            tx_interval_ms: 1_000,
+            tx_frames_sent: 14,
+            tx_last_sent_ms: 44_000,
+            tx_skipped_or_small: 2,
+            tx_last_payload_len: 64,
+            rx_dst_port: 5_820,
+            rx_frames_accepted: 9,
+            rx_bytes_received: 576,
+            rx_rejected_magic: 3,
+            rx_rejected_malformed: 1,
+            rx_last_rx_ms: 44_200,
+            rx_last_payload_len: 64,
+            rx_last_src_ip: PEER_IP,
+        };
+
+        let mut req = [0u8; 128];
+        let mut out = [0u8; 256];
+
+        // 1. Unicast BEAC with explicit UdpDiagContext -> BeacReply(106).
+        let unicast_len = build_req(
+            PEER_MAC,
+            LOCAL_MAC,
+            PEER_IP,
+            LOCAL_IP,
+            48_501,
+            DEFAULT_UDP_DIAG_PORT,
+            &UDP_DIAG_CMD_BEAC,
+            &mut req,
+        );
+        assert!(resp.is_candidate_frame(&req[..unicast_len]));
+        let ctx_explicit = UdpDiagContext::new(&snap).with_beacon(&explicit_beac);
+        let ev = resp
+            .handle_ethernet_frame_with_diag_context(
+                &req[..unicast_len],
+                LOCAL_MAC,
+                LOCAL_IP,
+                44_444,
+                &ctx_explicit,
+                &mut out,
+            )
+            .unwrap();
+        assert_eq!(ev, UdpDiagRxEvent::BeacReply(UDP_DIAG_BEAC_REPLY_FRAME_LEN));
+        let parsed = parse_eth_ipv4_udp(&out[..UDP_DIAG_BEAC_REPLY_FRAME_LEN]).unwrap();
+        assert_eq!(parsed.eth.src_mac, LOCAL_MAC);
+        assert_eq!(parsed.eth.dst_mac, PEER_MAC);
+        assert_eq!(parsed.ipv4.src_ip, LOCAL_IP);
+        assert_eq!(parsed.ipv4.dst_ip, PEER_IP);
+        assert_eq!(parsed.ipv4.identification, 0);
+        assert_eq!(parsed.udp.src_port, DEFAULT_UDP_DIAG_PORT);
+        assert_eq!(parsed.udp.dst_port, 48_501);
+        assert_eq!(parsed.payload.len(), LAN_BEACON_SUMMARY_WIRE_LEN);
+        assert_eq!(&parsed.payload[..4], &LAN_BEACON_SUMMARY_MAGIC);
+        assert_eq!(
+            decode_lan_beacon_summary(parsed.payload).unwrap(),
+            explicit_beac
+        );
+
+        // 2. Broadcast BEAC with beacon = None -> coherent fallback from health.
+        let bcast_len = build_req(
+            PEER_MAC,
+            MacAddr::BROADCAST,
+            PEER_IP,
+            Ipv4Addr::BROADCAST,
+            48_502,
+            DEFAULT_UDP_DIAG_PORT,
+            &UDP_DIAG_CMD_BEAC,
+            &mut req,
+        );
+        let ctx_fallback = UdpDiagContext::new(&snap);
+        let ev = resp
+            .handle_ethernet_frame_with_diag_context(
+                &req[..bcast_len],
+                LOCAL_MAC,
+                LOCAL_IP,
+                55_555,
+                &ctx_fallback,
+                &mut out,
+            )
+            .unwrap();
+        assert_eq!(ev, UdpDiagRxEvent::BeacReply(UDP_DIAG_BEAC_REPLY_FRAME_LEN));
+        let parsed_fb = parse_eth_ipv4_udp(&out[..UDP_DIAG_BEAC_REPLY_FRAME_LEN]).unwrap();
+        assert_eq!(parsed_fb.eth.dst_mac, PEER_MAC);
+        assert_eq!(parsed_fb.ipv4.dst_ip, PEER_IP);
+        assert_eq!(parsed_fb.ipv4.identification, 1);
+        let decoded_fb = decode_lan_beacon_summary(parsed_fb.payload).unwrap();
+        assert!(decoded_fb.tx_enabled);
+        assert!(decoded_fb.rx_enabled);
+        assert!(!decoded_fb.has_last_peer);
+        assert_eq!(decoded_fb.now_ms, 55_555);
+        assert_eq!(decoded_fb.tx_frames_sent, 14);
+        assert_eq!(decoded_fb.rx_frames_accepted, 9);
+        assert_eq!(decoded_fb.rx_last_src_ip, Ipv4Addr::UNSPECIFIED);
+
+        // 3. Fallback via backwards-compatible handle_ethernet_frame when beacon TX/RX are off.
+        let mut off_snap = snap;
+        off_snap.active_subsystems &= !(LAN_SUBSYSTEM_BEACON_TX | LAN_SUBSYSTEM_BEACON_RX);
+        let ev_compat = resp
+            .handle_ethernet_frame(
+                &req[..unicast_len],
+                LOCAL_MAC,
+                LOCAL_IP,
+                &off_snap,
+                &mut out,
+            )
+            .unwrap();
+        assert_eq!(
+            ev_compat,
+            UdpDiagRxEvent::BeacReply(UDP_DIAG_BEAC_REPLY_FRAME_LEN)
+        );
+        let decoded_off = decode_lan_beacon_summary(
+            parse_eth_ipv4_udp(&out[..UDP_DIAG_BEAC_REPLY_FRAME_LEN])
+                .unwrap()
+                .payload,
+        )
+        .unwrap();
+        assert!(!decoded_off.tx_enabled);
+        assert!(!decoded_off.rx_enabled);
+        assert!(!decoded_off.has_last_peer);
+        assert_eq!(decoded_off.tx_frames_sent, 0);
+        assert_eq!(decoded_off.rx_frames_accepted, 0);
+        assert_eq!(decoded_off.now_ms, off_snap.captured_ms as u32);
+
+        // 4. BUFFER_TOO_SMALL increments buffer_too_small without advancing beac_replies_sent.
+        let mut small = [0u8; UDP_DIAG_BEAC_REPLY_FRAME_LEN - 1];
+        assert_eq!(
+            resp.handle_ethernet_frame_with_diag_context(
+                &req[..unicast_len],
+                LOCAL_MAC,
+                LOCAL_IP,
+                60_000,
+                &ctx_explicit,
+                &mut small,
+            ),
+            Err(Status::BUFFER_TOO_SMALL)
+        );
+        assert_eq!(resp.stats().beac_replies_sent, 3);
+        assert_eq!(resp.stats().buffer_too_small, 1);
+
+        // 5. All 11 commands through UdpDiagContext builders verify stats and ip_id.
+        let fleet = LanHealthFleetSummary::zero();
+        let counters = LanStackCountersSnapshot::zero();
+        let lldp = LanLldpSummarySnapshot::zero();
+        let time_sync = LanTimeSyncSummarySnapshot::zero();
+        let mdns = LanMdnsSummarySnapshot::zero();
+        let arp = LanArpSummarySnapshot::zero();
+        let igmp = LanIgmpSummarySnapshot::zero();
+        let secu = LanSecuSummarySnapshot::zero();
+        let ctx_all = UdpDiagContext::new(&snap)
+            .with_fleet(&fleet)
+            .with_counters(&counters)
+            .with_lldp(&lldp)
+            .with_time_sync(&time_sync)
+            .with_mdns(&mdns)
+            .with_arp(&arp)
+            .with_igmp(&igmp)
+            .with_secu(&secu)
+            .with_beacon(&explicit_beac);
+        for (port_off, cmd, expected_ev) in [
+            (
+                60u16,
+                UDP_DIAG_CMD_PING,
+                UdpDiagRxEvent::PingReply(UDP_DIAG_PING_REPLY_FRAME_LEN),
+            ),
+            (
+                61u16,
+                UDP_DIAG_CMD_HEALTH,
+                UdpDiagRxEvent::HealthReply(UDP_DIAG_HEALTH_REPLY_FRAME_LEN),
+            ),
+            (
+                62u16,
+                UDP_DIAG_CMD_PEER,
+                UdpDiagRxEvent::PeerReply(UDP_DIAG_PEER_REPLY_FRAME_LEN),
+            ),
+            (
+                63u16,
+                UDP_DIAG_CMD_STAT,
+                UdpDiagRxEvent::StatReply(UDP_DIAG_STAT_REPLY_FRAME_LEN),
+            ),
+            (
+                64u16,
+                UDP_DIAG_CMD_LLDP,
+                UdpDiagRxEvent::LldpReply(UDP_DIAG_LLDP_REPLY_FRAME_LEN),
+            ),
+            (
+                65u16,
+                UDP_DIAG_CMD_TIME,
+                UdpDiagRxEvent::TimeReply(UDP_DIAG_TIME_REPLY_FRAME_LEN),
+            ),
+            (
+                66u16,
+                UDP_DIAG_CMD_MDNS,
+                UdpDiagRxEvent::MdnsReply(UDP_DIAG_MDNS_REPLY_FRAME_LEN),
+            ),
+            (
+                67u16,
+                UDP_DIAG_CMD_ARPS,
+                UdpDiagRxEvent::ArpsReply(UDP_DIAG_ARPS_REPLY_FRAME_LEN),
+            ),
+            (
+                68u16,
+                UDP_DIAG_CMD_IGMP,
+                UdpDiagRxEvent::IgmpReply(UDP_DIAG_IGMP_REPLY_FRAME_LEN),
+            ),
+            (
+                69u16,
+                UDP_DIAG_CMD_SECU,
+                UdpDiagRxEvent::SecuReply(UDP_DIAG_SECU_REPLY_FRAME_LEN),
+            ),
+            (
+                70u16,
+                UDP_DIAG_CMD_BEAC,
+                UdpDiagRxEvent::BeacReply(UDP_DIAG_BEAC_REPLY_FRAME_LEN),
+            ),
+        ] {
+            let len = build_req(
+                PEER_MAC,
+                LOCAL_MAC,
+                PEER_IP,
+                LOCAL_IP,
+                48_500 + port_off,
+                DEFAULT_UDP_DIAG_PORT,
+                &cmd,
+                &mut req,
+            );
+            assert_eq!(
+                resp.handle_ethernet_frame_with_diag_context(
+                    &req[..len],
+                    LOCAL_MAC,
+                    LOCAL_IP,
+                    61_000,
+                    &ctx_all,
+                    &mut out,
+                ),
+                Ok(expected_ev)
+            );
+        }
+        let parsed_last = parse_eth_ipv4_udp(&out[..UDP_DIAG_BEAC_REPLY_FRAME_LEN]).unwrap();
+        assert_eq!(parsed_last.ipv4.identification, 13);
+        assert_eq!(resp.stats().ping_replies_sent, 1);
+        assert_eq!(resp.stats().health_replies_sent, 1);
+        assert_eq!(resp.stats().peer_replies_sent, 1);
+        assert_eq!(resp.stats().stat_replies_sent, 1);
+        assert_eq!(resp.stats().lldp_replies_sent, 1);
+        assert_eq!(resp.stats().time_replies_sent, 1);
+        assert_eq!(resp.stats().mdns_replies_sent, 1);
+        assert_eq!(resp.stats().arps_replies_sent, 1);
+        assert_eq!(resp.stats().igmp_replies_sent, 1);
+        assert_eq!(resp.stats().secu_replies_sent, 1);
+        assert_eq!(resp.stats().beac_replies_sent, 4);
         assert_eq!(resp.stats().total_replies_sent(), 14);
     }
 }
