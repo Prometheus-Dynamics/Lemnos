@@ -1592,6 +1592,9 @@ pub struct FunctionFsGadget {
     /// The function's wake ([`UsbFunction::wait_handle`]): a blocking eventfd every session it has
     /// rings. `None` when none could be made, and the caller polls.
     wake: Option<std::os::fd::OwnedFd>,
+    /// The stall watch's files and socket, opened at the first look after a bind and kept while
+    /// the gadget is bound ([`crate::gadget_watch`]).
+    watch: Option<crate::gadget_watch::NetWatch>,
 }
 
 /// What a gadget's work reaches, on the caller's thread or the gadget's own: its paths, its helper
@@ -2451,6 +2454,25 @@ pub fn resolve_udc(udc_class: &Path, name: &str) -> Option<String> {
 }
 
 impl FunctionFsGadget {
+    /// The stall watch of the bound gadget's network interface, opened at the first look after a
+    /// bind. `None` while not bound, with no network function, or when its files can't be opened.
+    fn net_watch(&mut self) -> Option<&mut crate::gadget_watch::NetWatch> {
+        if self.session.is_none() {
+            self.watch = None;
+            return None;
+        }
+        if self.watch.is_none() {
+            let (name, _) = self.wired.network_now()?;
+            self.watch = crate::gadget_watch::NetWatch::open(
+                &self.wired.net_class(),
+                &name,
+                &self.wired.paths.name,
+                Path::new("/proc/interrupts"),
+            );
+        }
+        self.watch.as_mut()
+    }
+
     /// Makes `session` this function's, ringing this function's wake from now on.
     fn adopt(&mut self, mut session: Session<FfsWire>) {
         if let Some(wake) = self.wake.as_ref() {
@@ -2498,6 +2520,7 @@ impl FunctionFsGadget {
             parked_here: None,
             took_up: None,
             wake: eventfd::create_blocking().ok(),
+            watch: None,
         })
     }
 
@@ -2762,6 +2785,29 @@ impl UsbFunction for FunctionFsGadget {
 
     fn serial_string_set(&mut self) -> Result<Option<bool>, ErrorKind> {
         Ok(self.serial.filter(|_| self.session.is_some()))
+    }
+
+    /// The NCM interface's counts, from sysfs: see [`crate::gadget_watch`].
+    fn net_counters(&mut self) -> Result<Option<lemnos_hal::NetCounters>, ErrorKind> {
+        let Some(watch) = self.net_watch() else {
+            return Ok(None);
+        };
+        let counters = watch.counters();
+        if counters.is_none() {
+            // The interface went away: opened again at the next look.
+            self.watch = None;
+        }
+        Ok(counters)
+    }
+
+    fn net_probe(&mut self) -> Result<bool, ErrorKind> {
+        Ok(self
+            .net_watch()
+            .is_some_and(crate::gadget_watch::NetWatch::probe))
+    }
+
+    fn controller_interrupts(&mut self) -> Result<Option<u64>, ErrorKind> {
+        Ok(self.net_watch().and_then(|watch| watch.interrupts()))
     }
 
     /// Begins the bring-up on the gadget's own thread and says `Busy` with
