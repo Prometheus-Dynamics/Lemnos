@@ -234,10 +234,12 @@ fn stalled_from_stays_until_the_next_pause_and_a_pause_is_one_cameras() {
     frame(&mut cam0, WAIT).expect("frames after the resume");
     assert_eq!(control.stalled_from(0), Ok(Some(stalled)));
     control.pause(0, true).unwrap();
-    assert_eq!(
-        control.stalled_from(0),
-        Ok(None),
-        "a new pause forgets the last"
+    // The pause clears the stall, but the producer runs on and may already have left a frame unmade
+    // under the new pause: that is a new stall, past the last. The last one again is the failure.
+    let again = control.stalled_from(0).unwrap();
+    assert!(
+        again.is_none_or(|at| at > stalled),
+        "a new pause forgets the last: {again:?} after the stall at {stalled}"
     );
 }
 
