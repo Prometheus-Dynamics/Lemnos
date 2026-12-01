@@ -484,6 +484,18 @@ impl UsbFunction for ReadOnly<UsbFunctionHandle> {
         self.0.serial_string_set()
     }
 
+    fn net_counters(&mut self) -> Refusable<Option<lemnos_hal::NetCounters>> {
+        self.0.net_counters()
+    }
+
+    fn net_probe(&mut self) -> Refusable<bool> {
+        Err(REFUSED)
+    }
+
+    fn controller_interrupts(&mut self) -> Refusable<Option<u64>> {
+        self.0.controller_interrupts()
+    }
+
     fn next_event(&mut self) -> Refusable<Option<UsbFunctionEvent>> {
         self.0.next_event()
     }

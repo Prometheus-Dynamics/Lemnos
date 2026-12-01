@@ -10,9 +10,9 @@ use super::{Shared, with};
 use crate::ErrorKind;
 use crate::blocks::{
     BufferHandle, BufferKind, Clocks, ControlSetup, DmaBuffer, DmaBuffers, Interrupt,
-    InterruptEvent, IsoPacket, Registers, Reset, StreamEndpoint, StreamFrame, StreamStart, TookUp,
-    Uart, UartFormat, UsbDevice, UsbDeviceId, UsbDeviceInfo, UsbFunction, UsbFunctionEvent,
-    UsbHost,
+    InterruptEvent, IsoPacket, NetCounters, Registers, Reset, StreamEndpoint, StreamFrame,
+    StreamStart, TookUp, Uart, UartFormat, UsbDevice, UsbDeviceId, UsbDeviceInfo, UsbFunction,
+    UsbFunctionEvent, UsbHost,
 };
 use crate::usb_descriptors::{self, UsbDescriptors, UsbEndpoint};
 
@@ -1250,6 +1250,18 @@ struct UsbFunctionState {
     /// The NCM interface's name the function reports once enabled.
     interface: Option<Vec<u8>>,
     serial_string: Option<bool>,
+    /// The network interface's counts ([`UsbFunction::net_counters`]), `None` for no interface.
+    net: Option<NetCounters>,
+    /// Whether a probe can be sent ([`UsbFunction::net_probe`]).
+    probe_sends: bool,
+    /// Probes sent.
+    probes: u32,
+    /// The IN path is wedged: a probe is handed over and never completes, so the transmit count
+    /// stands still. `heal` clears it at the next `enable`.
+    wedged: bool,
+    heal: bool,
+    /// What [`UsbFunction::controller_interrupts`] reports.
+    interrupts: Option<u64>,
     enables: u32,
     events: VecDeque<(UsbFunctionEvent, Vec<u8>)>,
     /// The request being answered, its `wLength`, and the data stage the host sends with it.
@@ -1406,6 +1418,46 @@ impl MockUsbFunction {
         with(&self.state, |s| {
             s.interface = name.map(|name| name.as_bytes().to_vec())
         });
+    }
+
+    /// The network interface's counts the function reports while enabled (`None`: no interface),
+    /// and whether a probe can be sent on it. A probe sent while not wedged completes at once and
+    /// counts one packet sent.
+    pub fn set_net(&self, net: Option<NetCounters>, probe_sends: bool) {
+        with(&self.state, |s| {
+            s.net = net;
+            s.probe_sends = probe_sends;
+        });
+    }
+
+    /// Moves the network counts by what the host and the board sent meanwhile.
+    pub fn net_traffic(&self, tx: u64, rx: u64) {
+        with(&self.state, |s| {
+            if let Some(net) = s.net.as_mut() {
+                net.tx_packets += tx;
+                net.rx_packets += rx;
+            }
+        });
+    }
+
+    /// Wedges the IN path, as a controller that stops completing IN transfers with nothing said:
+    /// probes go in and the transmit count stands still. With `heal`, the next `enable` clears it,
+    /// as a rebind does on the board.
+    pub fn wedge_in(&self, wedged: bool, heal: bool) {
+        with(&self.state, |s| {
+            s.wedged = wedged;
+            s.heal = heal;
+        });
+    }
+
+    /// Probes sent so far.
+    pub fn probes(&self) -> u32 {
+        with(&self.state, |s| s.probes)
+    }
+
+    /// What `controller_interrupts` says.
+    pub fn set_controller_interrupts(&self, interrupts: Option<u64>) {
+        with(&self.state, |s| s.interrupts = interrupts);
     }
 
     /// Whether the function reports a USB serial string once it is enabled (`None`: it cannot
@@ -1572,6 +1624,34 @@ impl UsbFunction for MockUsbFunction {
         })
     }
 
+    fn net_counters(&mut self) -> Result<Option<NetCounters>, ErrorKind> {
+        with(&self.state, |s| {
+            Ok(s.net.filter(|_| s.descriptors.is_some()))
+        })
+    }
+
+    fn net_probe(&mut self) -> Result<bool, ErrorKind> {
+        with(&self.state, |s| {
+            if s.descriptors.is_none() || !s.probe_sends {
+                return Ok(false);
+            }
+            let Some(net) = s.net.as_mut() else {
+                return Ok(false);
+            };
+            s.probes += 1;
+            if !s.wedged {
+                net.tx_packets += 1;
+            }
+            Ok(true)
+        })
+    }
+
+    fn controller_interrupts(&mut self) -> Result<Option<u64>, ErrorKind> {
+        with(&self.state, |s| {
+            Ok(s.interrupts.filter(|_| s.descriptors.is_some()))
+        })
+    }
+
     fn park(&mut self) -> bool {
         if self.parked_here.is_some() {
             return false;
@@ -1631,6 +1711,9 @@ impl UsbFunction for MockUsbFunction {
             }
             s.descriptors = Some(descriptors.to_vec());
             s.released = false;
+            if s.heal {
+                s.wedged = false;
+            }
             s.enables += 1;
             Ok(())
         })
