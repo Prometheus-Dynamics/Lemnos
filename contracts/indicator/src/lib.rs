@@ -15,20 +15,40 @@
 //! without ending the session.
 //!
 //! Progress is a fraction of the job the state belongs to, in per mille (0 to 1000), or
-//! [`NO_PROGRESS`] when the state has none.
+//! [`NO_PROGRESS`] when the state has none. Setting the state a device already shows, with a new
+//! progress, moves the progress on and keeps the look going where it is: a caller may send its
+//! progress as often as it likes (ten times a second is plenty). `write_failed` takes the last
+//! progress the write reached, so the look can show where it stopped; a caller always passes it.
+//!
+//! Working states and end states. `receiving`, `writing`, `verifying`, `waiting`, `connected`,
+//! `backing_up` and `erasing` are working states: a job is under way. When the caller that set a
+//! working state goes (its session ends), the device shows `link_lost` by itself; a caller never
+//! sets `link_lost`. The rest (`idle`, `done`, `failed`, `link_lost`, `write_failed`,
+//! `verify_mismatch`, `image_refused`) are end states, and stay when their caller goes.
+//!
+//! A device older than a state refuses its name `INVALID_ARGUMENT`; a caller asks `states` first.
 
 #![no_std]
 
 use lemnos_core::{Result, contract};
 
-/// The states an indicator accepts, in the order `states` lists them.
-pub const STATES: [&str; 6] = [
+/// The states an indicator accepts, in the order `states` lists them. New states are added at the
+/// end, so a state keeps its place.
+pub const STATES: [&str; 14] = [
     "idle",
     "receiving",
     "writing",
     "verifying",
     "done",
     "failed",
+    "waiting",
+    "connected",
+    "backing_up",
+    "erasing",
+    "link_lost",
+    "write_failed",
+    "verify_mismatch",
+    "image_refused",
 ];
 
 /// Passed as the progress when a state has none.
@@ -47,7 +67,8 @@ pub trait Indicator {
     #[method(1)]
     fn set(&mut self, state: &str, progress: u16) -> Result<()>;
     /// The states this device accepts, as text: their names, comma-separated, in [`STATES`]'s order.
-    /// Returns its length; `BUFFER_TOO_SMALL` when it doesn't fit.
+    /// Returns its length; `BUFFER_TOO_SMALL` when it doesn't fit. The whole list of [`STATES`] is
+    /// 134 bytes, so a 256-byte buffer holds the list with room for more.
     #[method(2)]
     fn states(&mut self, #[out(text)] into: &mut [u8]) -> Result<usize>;
     /// Shows the locate look for `seconds`, over anything else the device shows; 0 ends it now.
