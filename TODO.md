@@ -116,6 +116,15 @@ one thing it needs is named), **parked** (in `PARKED.md`).
   those two). `job_isp` was written before either block's memory-fed path ran on a board: where it is
   looser than the hardware, match the hardware; the consumer's tests follow. On landing, name the
   tests that must change.
+- [ ] `WEDGE-QUIET-HOST` (low): a stalled IN path with a host that is waiting on it. The
+  network watch (`USB-IN-STALL`) only judges a stall while the host sends on the NCM link, and
+  cannot see a wedge on another function's endpoints: the two seen on 2026-11-30 were on the
+  flasher's own bulk protocol during a backup read, with the host reading IN. There the host tool
+  is the party that knows it is waiting, so the host detects the stall and asks for the recovery
+  (the gadget taken down and enabled again, by a request the board serves on a path that still
+  works, or by the host resetting the port); the board never guesses. Agree the host half with the
+  flasher's and the link tool's owner before building; the board half is a request the gadget
+  driver serves, with the same record the network watch logs.
 - [ ] `TRIAL-ATTEMPTS` (next, after `JOB-BELL`; from Gaia's F15): the slot record is a generated
   `[[record]]` (layout v3), so these are the generator's: a trial-attempts counter, 0 to 3, and a
   first flash that writes no trial pending (the image comes up confirmed). Check first whether the
