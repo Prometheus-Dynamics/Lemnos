@@ -1,6 +1,6 @@
 //! Zero-allocation `#![no_std]` UDP diagnostic responder for `"PING"`, `"HLTH"`, `"PEER"`,
-//! `"STAT"`, `"LLDP"`, `"TIME"`, `"MDNS"`, `"ARPS"`, `"IGMP"`, `"SECU"`, `"BEAC"`, and `"DHCP"`
-//! probes.
+//! `"STAT"`, `"LLDP"`, `"TIME"`, `"MDNS"`, `"ARPS"`, `"IGMP"`, `"SECU"`, `"BEAC"`, `"DHCP"`,
+//! and `"SUMM"` probes.
 //!
 //! [`UdpDiagResponder`] inspects incoming Ethernet II + IPv4 + UDP frames addressed to a
 //! configured diagnostic port (default [`DEFAULT_UDP_DIAG_PORT`], `5811`) and writes unicast
@@ -29,6 +29,8 @@
 //!   optional fleet-beacon TX/RX summary (or fallback derived from [`LanHealthSnapshot`]).
 //! - `"DHCP"` (`4` bytes) -> 64-byte `"NLD1"` [`LanDhcpSummarySnapshot`] encoded from an
 //!   optional DHCPv4 / Auto-IP lease summary (or fallback derived from [`LanHealthSnapshot`]).
+//! - `"SUMM"` (`4` bytes) -> 64-byte `"NLSU"` [`LanFullSummarySnapshot`] encoded from an
+//!   optional unified node health summary (or fallback derived from [`LanHealthSnapshot`]).
 //!
 //! Uses no heap allocation, `core::fmt`, floating-point math, 64-bit division, variable 64-bit
 //! shifts, or `unsafe` code.
@@ -43,9 +45,10 @@ use crate::frame::{
 };
 use crate::health::{
     LAN_HEALTH_BEACON_LEN, LAN_SUBSYSTEM_ACD, LAN_SUBSYSTEM_ACL, LAN_SUBSYSTEM_ARP,
-    LAN_SUBSYSTEM_BEACON_RX, LAN_SUBSYSTEM_BEACON_TX, LAN_SUBSYSTEM_IGMP, LAN_SUBSYSTEM_MDNS,
-    LAN_SUBSYSTEM_PTP, LAN_SUBSYSTEM_SNTP, LAN_SUBSYSTEM_WOL, LanHealthSnapshot,
-    encode_lan_health_beacon,
+    LAN_SUBSYSTEM_BEACON_RX, LAN_SUBSYSTEM_BEACON_TX, LAN_SUBSYSTEM_HEALTH_PEERS,
+    LAN_SUBSYSTEM_IGMP, LAN_SUBSYSTEM_LLDP_RX, LAN_SUBSYSTEM_LLDP_TX, LAN_SUBSYSTEM_MDNS,
+    LAN_SUBSYSTEM_PTP, LAN_SUBSYSTEM_SNTP, LAN_SUBSYSTEM_UDP_DIAG, LAN_SUBSYSTEM_WOL,
+    LanHealthSnapshot, LanHealthVerdict, encode_lan_health_beacon,
 };
 use crate::health_peers::LanHealthFleetSummary;
 use crate::igmp::{IgmpV2Client, is_joinable_multicast_group};
@@ -105,6 +108,10 @@ pub const UDP_DIAG_CMD_BEAC: [u8; 4] = *b"BEAC";
 /// Four-byte ASCII command payload requesting a 64-byte `"NLD1"` DHCPv4 / Auto-IP lease summary
 /// reply.
 pub const UDP_DIAG_CMD_DHCP: [u8; 4] = *b"DHCP";
+
+/// Four-byte ASCII command payload requesting a 64-byte `"NLSU"` unified node health summary
+/// reply.
+pub const UDP_DIAG_CMD_SUMM: [u8; 4] = *b"SUMM";
 
 /// Four-byte magic prefix for compact binary LAN fleet-peer summary payloads (`"NLP1"`).
 pub const LAN_FLEET_PEERS_MAGIC: [u8; 4] = *b"NLP1";
@@ -343,6 +350,74 @@ const LAN_DHCP_SUMMARY_VALID_FLAGS: u8 = LAN_DHCP_SUMMARY_FLAG_LINK_UP
     | LAN_DHCP_SUMMARY_FLAG_HAS_DNS
     | LAN_DHCP_SUMMARY_FLAG_HAS_LEASE;
 
+/// Four-byte magic prefix for compact binary unified node health summary payloads (`"NLSU"`).
+pub const LAN_FULL_SUMMARY_MAGIC: [u8; 4] = *b"NLSU";
+
+/// Wire format version for `"NLSU"` unified node health summary payloads (`1`).
+pub const LAN_FULL_SUMMARY_VERSION: u8 = 1;
+
+/// Fixed wire length in bytes of an `"NLSU"` unified node health summary payload (`64`).
+pub const LAN_FULL_SUMMARY_WIRE_LEN: usize = 64;
+
+/// Flag bit indicating that the link carrier is up.
+pub const LAN_FULL_SUMMARY_FLAG_LINK_UP: u8 = 1 << 0;
+
+/// Flag bit indicating that graceful stack shutdown is in progress.
+pub const LAN_FULL_SUMMARY_FLAG_SHUTTING_DOWN: u8 = 1 << 1;
+
+/// Flag bit indicating that `active_ip` carries a valid non-zero IPv4 address.
+pub const LAN_FULL_SUMMARY_FLAG_HAS_ACTIVE_IP: u8 = 1 << 2;
+
+/// Flag bit indicating that the PTPv2 slave clock is locked.
+pub const LAN_FULL_SUMMARY_FLAG_PTP_LOCKED: u8 = 1 << 3;
+
+/// Flag bit indicating that RFC 5227 ACD is currently in conflict retreat.
+pub const LAN_FULL_SUMMARY_FLAG_ACD_CONFLICTED: u8 = 1 << 4;
+
+/// Bitmask of all defined `"NLSU"` flag bits (bits `0..=4`; bits `5..=7` must be zero).
+const LAN_FULL_SUMMARY_VALID_FLAGS: u8 = LAN_FULL_SUMMARY_FLAG_LINK_UP
+    | LAN_FULL_SUMMARY_FLAG_SHUTTING_DOWN
+    | LAN_FULL_SUMMARY_FLAG_HAS_ACTIVE_IP
+    | LAN_FULL_SUMMARY_FLAG_PTP_LOCKED
+    | LAN_FULL_SUMMARY_FLAG_ACD_CONFLICTED;
+
+/// Subsystem health bit indicating that the link carrier is up.
+pub const LAN_FULL_HEALTH_LINK: u32 = 1 << 0;
+
+/// Subsystem health bit indicating that IPv4 addressing has an active address.
+pub const LAN_FULL_HEALTH_DHCP: u32 = 1 << 1;
+
+/// Subsystem health bit indicating that ARP is active on an up link.
+pub const LAN_FULL_HEALTH_ARP: u32 = 1 << 2;
+
+/// Subsystem health bit indicating that fleet peer tracking is enabled with no faulted peers.
+pub const LAN_FULL_HEALTH_PEERS: u32 = 1 << 3;
+
+/// Subsystem health bit indicating that PTPv2 is locked or SNTP time sync is active.
+pub const LAN_FULL_HEALTH_TIME: u32 = 1 << 4;
+
+/// Subsystem health bit indicating that mDNS discovery is active and not shutting down.
+pub const LAN_FULL_HEALTH_MDNS: u32 = 1 << 5;
+
+/// Subsystem health bit indicating that IGMPv2 multicast management is enabled.
+pub const LAN_FULL_HEALTH_IGMP: u32 = 1 << 6;
+
+/// Subsystem health bit indicating that WoL, ACD, or ACL is active without an ACD conflict.
+pub const LAN_FULL_HEALTH_SECURITY: u32 = 1 << 7;
+
+/// Subsystem health bit indicating that fleet beacon TX or RX is enabled.
+pub const LAN_FULL_HEALTH_BEACON: u32 = 1 << 8;
+
+/// Subsystem health bit indicating that LLDP TX or RX is enabled.
+pub const LAN_FULL_HEALTH_LLDP: u32 = 1 << 9;
+
+/// Subsystem health bit indicating that the UDP diagnostic responder is enabled.
+pub const LAN_FULL_HEALTH_UDP_DIAG: u32 = 1 << 10;
+
+/// Bitmask of all defined `"NLSU"` subsystem health bits (bits `0..=10`; bits `11..=31` must be
+/// zero).
+const LAN_FULL_HEALTH_VALID_MASK: u32 = (1u32 << 11) - 1;
+
 /// Fixed wire length in bytes of an Ethernet II + IPv4 + UDP `"PONG"` reply frame (`46`).
 pub const UDP_DIAG_PING_REPLY_FRAME_LEN: usize = ETH_IPV4_UDP_HEADER_LEN + 4;
 
@@ -396,6 +471,11 @@ pub const UDP_DIAG_BEAC_REPLY_FRAME_LEN: usize =
 /// summary reply frame (`106`).
 pub const UDP_DIAG_DHCP_REPLY_FRAME_LEN: usize =
     ETH_IPV4_UDP_HEADER_LEN + LAN_DHCP_SUMMARY_WIRE_LEN;
+
+/// Fixed wire length in bytes of an Ethernet II + IPv4 + UDP `"NLSU"` unified node health summary
+/// reply frame (`106`).
+pub const UDP_DIAG_SUMM_REPLY_FRAME_LEN: usize =
+    ETH_IPV4_UDP_HEADER_LEN + LAN_FULL_SUMMARY_WIRE_LEN;
 
 /// Mask covering the IPv4 More Fragments (MF) bit and 13-bit fragment offset field.
 const IPV4_FRAG_MASK: u16 = 0x3FFF;
@@ -3351,12 +3431,401 @@ const fn fallback_dhcp_from_health(
     snap
 }
 
+/// Divides `n` by non-zero `d` using only 32-bit division and constant shifts so 32-bit targets
+/// emit no 64-bit division helpers (`__udivdi3` / `__umoddi3`).
+#[inline(always)]
+pub(crate) const fn div_u64_by_u16(n: u64, d: u16) -> u64 {
+    let d32 = d as u32;
+    let hi = (n >> 32) as u32;
+    let lo = n as u32;
+
+    let w3 = hi >> 16;
+    let w2 = hi & 0xFFFF;
+    let w1 = lo >> 16;
+    let w0 = lo & 0xFFFF;
+
+    let q3 = w3 / d32;
+    let r3 = w3 % d32;
+
+    let n2 = (r3 << 16) | w2;
+    let q2 = n2 / d32;
+    let r2 = n2 % d32;
+
+    let n1 = (r2 << 16) | w1;
+    let q1 = n1 / d32;
+    let r1 = n1 % d32;
+
+    let n0 = (r1 << 16) | w0;
+    let q0 = n0 / d32;
+
+    let q_hi = (q3 << 16) | q2;
+    let q_lo = (q1 << 16) | q0;
+    ((q_hi as u64) << 32) | (q_lo as u64)
+}
+
+/// Converts milliseconds to saturating whole seconds (`u32`) without 64-bit division.
+#[inline(always)]
+pub(crate) const fn ms_to_secs_u32(ms: u64) -> u32 {
+    let secs = div_u64_by_u16(ms, 1_000);
+    if secs > u32::MAX as u64 {
+        u32::MAX
+    } else {
+        secs as u32
+    }
+}
+
+/// Point-in-time `Copy` unified node health summary aggregating verdict, IPv4 mode, per-subsystem
+/// health bitmask, peer/neighbor gauges, and error counters into the fixed 64-byte `"NLSU"` wire
+/// payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct LanFullSummarySnapshot {
+    /// Overall operational health verdict.
+    pub verdict: LanHealthVerdict,
+    /// Active IPv4 provisioning mode.
+    pub ip_mode: LanIpModeCode,
+    /// `true` when the link carrier is up.
+    pub link_up: bool,
+    /// `true` when graceful stack shutdown is in progress.
+    pub shutting_down: bool,
+    /// `true` when the PTPv2 slave clock is locked.
+    pub ptp_locked: bool,
+    /// `true` when RFC 5227 ACD is currently in conflict retreat.
+    pub acd_conflicted: bool,
+    /// Sender-side monotonic timestamp in milliseconds when this summary was captured.
+    pub now_ms: u32,
+    /// Active unicast IPv4 address when assigned.
+    pub active_ip: Option<Ipv4Addr>,
+    /// Bitmask of healthy subsystems (`LAN_FULL_HEALTH_*`, bits `0..=10`).
+    pub subsystem_health_mask: u32,
+    /// Bitmask of installed subsystems (`LAN_SUBSYSTEM_*` zero-extended to `u32`).
+    pub active_subsystems: u32,
+    /// Accumulated link uptime in whole seconds.
+    pub uptime_secs: u32,
+    /// Total UDP diagnostic replies emitted by [`UdpDiagResponder`].
+    pub total_diag_replies_sent: u32,
+    /// Cumulative receive error and drop count across active subsystems.
+    pub rx_error_or_drop_count: u32,
+    /// Cumulative transmit drop and error count across active subsystems.
+    pub tx_drop_or_error_count: u32,
+    /// Number of active ARP neighbors at [`Self::now_ms`].
+    pub arp_neighbors: u16,
+    /// Number of active discovered mDNS peers at [`Self::now_ms`].
+    pub mdns_peers: u16,
+    /// Number of active tracked fleet health peers at [`Self::now_ms`].
+    pub health_peers_active: u16,
+    /// Number of joined IGMPv2 multicast groups.
+    pub igmp_groups: u16,
+    /// Number of active LLDP neighbors at [`Self::now_ms`].
+    pub lldp_neighbors: u16,
+    /// Cumulative link carrier transitions (`up + down`, clamped to `u16::MAX`).
+    pub link_flaps: u16,
+    /// Total frames denied by the installed ACL filter.
+    pub acl_denied: u32,
+    /// Total malformed frames recorded across active subsystems.
+    pub malformed_frames: u32,
+}
+
+impl Default for LanFullSummarySnapshot {
+    fn default() -> Self {
+        Self::zero()
+    }
+}
+
+impl LanFullSummarySnapshot {
+    /// Returns a zeroed faulted, link-down summary usable in `const` and `static` contexts.
+    pub const fn zero() -> Self {
+        Self {
+            verdict: LanHealthVerdict::Faulted,
+            ip_mode: LanIpModeCode::LinkDown,
+            link_up: false,
+            shutting_down: false,
+            ptp_locked: false,
+            acd_conflicted: false,
+            now_ms: 0,
+            active_ip: None,
+            subsystem_health_mask: 0,
+            active_subsystems: 0,
+            uptime_secs: 0,
+            total_diag_replies_sent: 0,
+            rx_error_or_drop_count: 0,
+            tx_drop_or_error_count: 0,
+            arp_neighbors: 0,
+            mdns_peers: 0,
+            health_peers_active: 0,
+            igmp_groups: 0,
+            lldp_neighbors: 0,
+            link_flaps: 0,
+            acl_denied: 0,
+            malformed_frames: 0,
+        }
+    }
+
+    /// Packs the boolean state and IP presence bits into the `"NLSU"` wire flag byte.
+    pub const fn flags(&self) -> u8 {
+        let mut flags = 0u8;
+        if self.link_up {
+            flags |= LAN_FULL_SUMMARY_FLAG_LINK_UP;
+        }
+        if self.shutting_down {
+            flags |= LAN_FULL_SUMMARY_FLAG_SHUTTING_DOWN;
+        }
+        if self.active_ip.is_some() {
+            flags |= LAN_FULL_SUMMARY_FLAG_HAS_ACTIVE_IP;
+        }
+        if self.ptp_locked {
+            flags |= LAN_FULL_SUMMARY_FLAG_PTP_LOCKED;
+        }
+        if self.acd_conflicted {
+            flags |= LAN_FULL_SUMMARY_FLAG_ACD_CONFLICTED;
+        }
+        flags
+    }
+
+    /// Derives a coherent unified summary from a [`LanHealthSnapshot`] without allocating.
+    pub const fn from_health(
+        health: &LanHealthSnapshot,
+        now_ms: u32,
+        uptime_secs: u32,
+        total_diag_replies_sent: u32,
+    ) -> Self {
+        let acd_conflicted = matches!(health.acd_state, Some(AcdState::Conflicted { .. }));
+        let active_ip = if health.link_up {
+            match health.active_ip {
+                Some(ip) if !ip.is_unspecified() => Some(ip),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let ip_mode = if health.link_up {
+            LanIpModeCode::from_auto_ip_mode(health.auto_ip_mode)
+        } else {
+            LanIpModeCode::LinkDown
+        };
+
+        let subs = health.active_subsystems;
+        let mut mask = 0u32;
+        if health.link_up {
+            mask |= LAN_FULL_HEALTH_LINK;
+        }
+        if active_ip.is_some() {
+            mask |= LAN_FULL_HEALTH_DHCP;
+        }
+        if health.link_up && (subs & LAN_SUBSYSTEM_ARP) != 0 {
+            mask |= LAN_FULL_HEALTH_ARP;
+        }
+        if (subs & LAN_SUBSYSTEM_HEALTH_PEERS) != 0 {
+            mask |= LAN_FULL_HEALTH_PEERS;
+        }
+        if health.ptp_locked || (subs & LAN_SUBSYSTEM_SNTP) != 0 {
+            mask |= LAN_FULL_HEALTH_TIME;
+        }
+        if health.link_up && !health.shutting_down && (subs & LAN_SUBSYSTEM_MDNS) != 0 {
+            mask |= LAN_FULL_HEALTH_MDNS;
+        }
+        if (subs & LAN_SUBSYSTEM_IGMP) != 0 {
+            mask |= LAN_FULL_HEALTH_IGMP;
+        }
+        if ((subs & (LAN_SUBSYSTEM_WOL | LAN_SUBSYSTEM_ACD | LAN_SUBSYSTEM_ACL)) != 0)
+            && !acd_conflicted
+        {
+            mask |= LAN_FULL_HEALTH_SECURITY;
+        }
+        if (subs & (LAN_SUBSYSTEM_BEACON_TX | LAN_SUBSYSTEM_BEACON_RX)) != 0 {
+            mask |= LAN_FULL_HEALTH_BEACON;
+        }
+        if (subs & (LAN_SUBSYSTEM_LLDP_TX | LAN_SUBSYSTEM_LLDP_RX)) != 0 {
+            mask |= LAN_FULL_HEALTH_LLDP;
+        }
+        if (subs & LAN_SUBSYSTEM_UDP_DIAG) != 0 {
+            mask |= LAN_FULL_HEALTH_UDP_DIAG;
+        }
+
+        Self {
+            verdict: health.verdict,
+            ip_mode,
+            link_up: health.link_up,
+            shutting_down: health.shutting_down,
+            ptp_locked: health.ptp_locked,
+            acd_conflicted,
+            now_ms,
+            active_ip,
+            subsystem_health_mask: mask,
+            active_subsystems: subs as u32,
+            uptime_secs,
+            total_diag_replies_sent,
+            rx_error_or_drop_count: health.acl_denied.saturating_add(health.malformed_frames),
+            tx_drop_or_error_count: health.acd_retreats,
+            arp_neighbors: health.arp_neighbors,
+            mdns_peers: health.mdns_peers,
+            health_peers_active: 0,
+            igmp_groups: health.igmp_groups,
+            lldp_neighbors: health.lldp_neighbors,
+            link_flaps: 0,
+            acl_denied: health.acl_denied,
+            malformed_frames: health.malformed_frames,
+        }
+    }
+}
+
+const fn validate_full_summary(summary: &LanFullSummarySnapshot) -> Result<()> {
+    if (summary.subsystem_health_mask & !LAN_FULL_HEALTH_VALID_MASK) != 0 {
+        return Err(Status::INVALID_ARGUMENT);
+    }
+    if let Some(ip) = summary.active_ip
+        && ip.is_unspecified()
+    {
+        return Err(Status::INVALID_ARGUMENT);
+    }
+    let link_bit_set = (summary.subsystem_health_mask & LAN_FULL_HEALTH_LINK) != 0;
+    if link_bit_set != summary.link_up {
+        return Err(Status::INVALID_ARGUMENT);
+    }
+    if !summary.link_up
+        && (!matches!(summary.ip_mode, LanIpModeCode::LinkDown) || summary.active_ip.is_some())
+    {
+        return Err(Status::INVALID_ARGUMENT);
+    }
+    if summary.acd_conflicted && (summary.subsystem_health_mask & LAN_FULL_HEALTH_SECURITY) != 0 {
+        return Err(Status::INVALID_ARGUMENT);
+    }
+    Ok(())
+}
+
+/// Encodes `summary` into a fixed 64-byte little-endian `"NLSU"` unified node health summary
+/// payload with a trailing Castagnoli CRC-32C checksum over `out[0..60]`.
+///
+/// Returns `Err(Status::BUFFER_TOO_SMALL)` when `out.len() < LAN_FULL_SUMMARY_WIRE_LEN`,
+/// `Err(Status::INVALID_ARGUMENT)` when `summary` fails coherence validation, or
+/// `Ok(LAN_FULL_SUMMARY_WIRE_LEN)` on success.
+pub fn encode_lan_full_summary(summary: &LanFullSummarySnapshot, out: &mut [u8]) -> Result<usize> {
+    if out.len() < LAN_FULL_SUMMARY_WIRE_LEN {
+        return Err(Status::BUFFER_TOO_SMALL);
+    }
+    validate_full_summary(summary)?;
+
+    let active_ip = match summary.active_ip {
+        Some(ip) => ip.octets(),
+        None => [0u8; 4],
+    };
+    let verdict_byte = match summary.verdict {
+        LanHealthVerdict::Ready => 0u8,
+        LanHealthVerdict::Degraded => 1u8,
+        LanHealthVerdict::Faulted => 2u8,
+    };
+
+    out[0..4].copy_from_slice(&LAN_FULL_SUMMARY_MAGIC);
+    out[4] = LAN_FULL_SUMMARY_VERSION;
+    out[5] = verdict_byte;
+    out[6] = summary.ip_mode.to_u8();
+    out[7] = summary.flags();
+    out[8..12].copy_from_slice(&summary.now_ms.to_le_bytes());
+    out[12..16].copy_from_slice(&active_ip);
+    out[16..20].copy_from_slice(&summary.subsystem_health_mask.to_le_bytes());
+    out[20..24].copy_from_slice(&summary.active_subsystems.to_le_bytes());
+    out[24..28].copy_from_slice(&summary.uptime_secs.to_le_bytes());
+    out[28..32].copy_from_slice(&summary.total_diag_replies_sent.to_le_bytes());
+    out[32..36].copy_from_slice(&summary.rx_error_or_drop_count.to_le_bytes());
+    out[36..40].copy_from_slice(&summary.tx_drop_or_error_count.to_le_bytes());
+    out[40..42].copy_from_slice(&summary.arp_neighbors.to_le_bytes());
+    out[42..44].copy_from_slice(&summary.mdns_peers.to_le_bytes());
+    out[44..46].copy_from_slice(&summary.health_peers_active.to_le_bytes());
+    out[46..48].copy_from_slice(&summary.igmp_groups.to_le_bytes());
+    out[48..50].copy_from_slice(&summary.lldp_neighbors.to_le_bytes());
+    out[50..52].copy_from_slice(&summary.link_flaps.to_le_bytes());
+    out[52..56].copy_from_slice(&summary.acl_denied.to_le_bytes());
+    out[56..60].copy_from_slice(&summary.malformed_frames.to_le_bytes());
+
+    let checksum = crc32c(&out[..60]);
+    out[60..64].copy_from_slice(&checksum.to_le_bytes());
+    Ok(LAN_FULL_SUMMARY_WIRE_LEN)
+}
+
+/// Decodes and validates an untrusted 64-byte `"NLSU"` unified node health summary payload
+/// fail-closed.
+///
+/// Returns `Err(Status::BUFFER_TOO_SMALL)` when `buf.len() < LAN_FULL_SUMMARY_WIRE_LEN`.
+/// Rejects trailing bytes, unknown magic or version, invalid `verdict` or `ip_mode`, unknown flag
+/// or subsystem health bits, incoherent state/address/mask fields, or Castagnoli CRC-32C
+/// mismatches with `Err(Status::INVALID_ARGUMENT)`.
+pub fn decode_lan_full_summary(buf: &[u8]) -> Result<LanFullSummarySnapshot> {
+    if buf.len() < LAN_FULL_SUMMARY_WIRE_LEN {
+        return Err(Status::BUFFER_TOO_SMALL);
+    }
+    if buf.len() != LAN_FULL_SUMMARY_WIRE_LEN {
+        return Err(Status::INVALID_ARGUMENT);
+    }
+    if buf[0..4] != LAN_FULL_SUMMARY_MAGIC || buf[4] != LAN_FULL_SUMMARY_VERSION {
+        return Err(Status::INVALID_ARGUMENT);
+    }
+
+    let verdict = match buf[5] {
+        0 => LanHealthVerdict::Ready,
+        1 => LanHealthVerdict::Degraded,
+        2 => LanHealthVerdict::Faulted,
+        _ => return Err(Status::INVALID_ARGUMENT),
+    };
+    let Some(ip_mode) = LanIpModeCode::from_u8(buf[6]) else {
+        return Err(Status::INVALID_ARGUMENT);
+    };
+    let flags = buf[7];
+    if (flags & !LAN_FULL_SUMMARY_VALID_FLAGS) != 0 {
+        return Err(Status::INVALID_ARGUMENT);
+    }
+
+    let expected_crc = u32::from_le_bytes([buf[60], buf[61], buf[62], buf[63]]);
+    if crc32c(&buf[..60]) != expected_crc {
+        return Err(Status::INVALID_ARGUMENT);
+    }
+
+    let raw_active_ip = Ipv4Addr::new(buf[12], buf[13], buf[14], buf[15]);
+    let active_ip = if (flags & LAN_FULL_SUMMARY_FLAG_HAS_ACTIVE_IP) != 0 {
+        if raw_active_ip.is_unspecified() {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+        Some(raw_active_ip)
+    } else {
+        if !raw_active_ip.is_unspecified() {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+        None
+    };
+
+    let summary = LanFullSummarySnapshot {
+        verdict,
+        ip_mode,
+        link_up: (flags & LAN_FULL_SUMMARY_FLAG_LINK_UP) != 0,
+        shutting_down: (flags & LAN_FULL_SUMMARY_FLAG_SHUTTING_DOWN) != 0,
+        ptp_locked: (flags & LAN_FULL_SUMMARY_FLAG_PTP_LOCKED) != 0,
+        acd_conflicted: (flags & LAN_FULL_SUMMARY_FLAG_ACD_CONFLICTED) != 0,
+        now_ms: u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]),
+        active_ip,
+        subsystem_health_mask: u32::from_le_bytes([buf[16], buf[17], buf[18], buf[19]]),
+        active_subsystems: u32::from_le_bytes([buf[20], buf[21], buf[22], buf[23]]),
+        uptime_secs: u32::from_le_bytes([buf[24], buf[25], buf[26], buf[27]]),
+        total_diag_replies_sent: u32::from_le_bytes([buf[28], buf[29], buf[30], buf[31]]),
+        rx_error_or_drop_count: u32::from_le_bytes([buf[32], buf[33], buf[34], buf[35]]),
+        tx_drop_or_error_count: u32::from_le_bytes([buf[36], buf[37], buf[38], buf[39]]),
+        arp_neighbors: u16::from_le_bytes([buf[40], buf[41]]),
+        mdns_peers: u16::from_le_bytes([buf[42], buf[43]]),
+        health_peers_active: u16::from_le_bytes([buf[44], buf[45]]),
+        igmp_groups: u16::from_le_bytes([buf[46], buf[47]]),
+        lldp_neighbors: u16::from_le_bytes([buf[48], buf[49]]),
+        link_flaps: u16::from_le_bytes([buf[50], buf[51]]),
+        acl_denied: u32::from_le_bytes([buf[52], buf[53], buf[54], buf[55]]),
+        malformed_frames: u32::from_le_bytes([buf[56], buf[57], buf[58], buf[59]]),
+    };
+
+    validate_full_summary(&summary)?;
+    Ok(summary)
+}
+
 /// Borrowed diagnostic context passed to
 /// [`UdpDiagResponder::handle_ethernet_frame_with_diag_context`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UdpDiagContext<'a> {
     /// Required node health snapshot used for `"HLTH"` replies and `"STAT"`/`"TIME"`/`"MDNS"`/
-    /// `"ARPS"`/`"IGMP"`/`"SECU"`/`"BEAC"`/`"DHCP"` fallbacks.
+    /// `"ARPS"`/`"IGMP"`/`"SECU"`/`"BEAC"`/`"DHCP"`/`"SUMM"` fallbacks.
     pub health: &'a LanHealthSnapshot,
     /// Optional fleet peer summary used for `"PEER"` replies.
     pub fleet: Option<&'a LanHealthFleetSummary>,
@@ -3378,6 +3847,8 @@ pub struct UdpDiagContext<'a> {
     pub beacon: Option<&'a LanBeaconSummarySnapshot>,
     /// Optional DHCPv4 / Auto-IP lease summary used for `"DHCP"` replies.
     pub dhcp: Option<&'a LanDhcpSummarySnapshot>,
+    /// Optional unified node health summary used for `"SUMM"` replies.
+    pub full_summary: Option<&'a LanFullSummarySnapshot>,
 }
 
 impl<'a> UdpDiagContext<'a> {
@@ -3395,6 +3866,7 @@ impl<'a> UdpDiagContext<'a> {
             secu: None,
             beacon: None,
             dhcp: None,
+            full_summary: None,
         }
     }
 
@@ -3457,6 +3929,12 @@ impl<'a> UdpDiagContext<'a> {
         self.dhcp = Some(dhcp);
         self
     }
+
+    /// Attaches a unified node health summary for `"SUMM"` replies.
+    pub const fn with_full_summary(mut self, summary: &'a LanFullSummarySnapshot) -> Self {
+        self.full_summary = Some(summary);
+        self
+    }
 }
 
 /// Saturating counters recorded by [`UdpDiagResponder`].
@@ -3493,6 +3971,9 @@ pub struct UdpDiagStats {
     /// Total `"NLD1"` DHCPv4 / Auto-IP lease summary reply frames emitted in response to `"DHCP"`
     /// probes.
     pub dhcp_replies_sent: u32,
+    /// Total `"NLSU"` unified node health summary reply frames emitted in response to `"SUMM"`
+    /// probes.
+    pub summ_replies_sent: u32,
     /// Total 4-byte requests carrying an unrecognized diagnostic command.
     pub unknown_commands: u32,
     /// Total requests rejected due to invalid headers, addresses, ports, or payload lengths.
@@ -3517,6 +3998,7 @@ impl UdpDiagStats {
             secu_replies_sent: 0,
             beac_replies_sent: 0,
             dhcp_replies_sent: 0,
+            summ_replies_sent: 0,
             unknown_commands: 0,
             malformed_requests: 0,
             buffer_too_small: 0,
@@ -3537,6 +4019,7 @@ impl UdpDiagStats {
             .saturating_add(self.secu_replies_sent)
             .saturating_add(self.beac_replies_sent)
             .saturating_add(self.dhcp_replies_sent)
+            .saturating_add(self.summ_replies_sent)
     }
 }
 
@@ -3582,6 +4065,9 @@ pub enum UdpDiagRxEvent {
     /// Encoded a unicast `"NLD1"` DHCPv4 / Auto-IP lease summary reply frame of `len` bytes into
     /// `out[..len]`.
     DhcpReply(usize),
+    /// Encoded a unicast `"NLSU"` unified node health summary reply frame of `len` bytes into
+    /// `out[..len]`.
+    SummReply(usize),
     /// Received a valid 4-byte request carrying an unknown command.
     UnknownCommand,
     /// Received a request on this responder's port with invalid IPv4/UDP fields or payload length.
@@ -3589,8 +4075,8 @@ pub enum UdpDiagRxEvent {
 }
 
 /// Zero-allocation `#![no_std]` UDP diagnostic responder answering `"PING"`, `"HLTH"`, `"PEER"`,
-/// `"STAT"`, `"LLDP"`, `"TIME"`, `"MDNS"`, `"ARPS"`, `"IGMP"`, `"SECU"`, `"BEAC"`, and `"DHCP"`
-/// requests.
+/// `"STAT"`, `"LLDP"`, `"TIME"`, `"MDNS"`, `"ARPS"`, `"IGMP"`, `"SECU"`, `"BEAC"`, `"DHCP"`,
+/// and `"SUMM"` requests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UdpDiagResponder {
     port: u16,
@@ -3706,6 +4192,7 @@ impl UdpDiagResponder {
             secu: None,
             beacon: None,
             dhcp: None,
+            full_summary: None,
         };
         self.handle_ethernet_frame_with_diag_context(frame, local_mac, local_ip, now_ms, &ctx, out)
     }
@@ -3738,6 +4225,7 @@ impl UdpDiagResponder {
             secu: None,
             beacon: None,
             dhcp: None,
+            full_summary: None,
         };
         self.handle_ethernet_frame_with_diag_context(frame, local_mac, local_ip, now_ms, &ctx, out)
     }
@@ -3747,8 +4235,8 @@ impl UdpDiagResponder {
     /// reply into `out`.
     ///
     /// Delegates to [`Self::handle_ethernet_frame_with_diag_context`] with `time_sync = None`,
-    /// `mdns = None`, `arp = None`, `igmp = None`, `secu = None`, `beacon = None`, and
-    /// `dhcp = None`.
+    /// `mdns = None`, `arp = None`, `igmp = None`, `secu = None`, `beacon = None`, `dhcp = None`,
+    /// and `full_summary = None`.
     #[allow(clippy::too_many_arguments)]
     pub fn handle_ethernet_frame_full(
         &mut self,
@@ -3774,6 +4262,7 @@ impl UdpDiagResponder {
             secu: None,
             beacon: None,
             dhcp: None,
+            full_summary: None,
         };
         self.handle_ethernet_frame_with_diag_context(frame, local_mac, local_ip, now_ms, &ctx, out)
     }
@@ -3807,9 +4296,11 @@ impl UdpDiagResponder {
     ///   was written to `out[..len]`.
     /// - `Ok(UdpDiagRxEvent::DhcpReply(len))` when an `"NLD1"` DHCPv4 / Auto-IP lease summary
     ///   reply was written to `out[..len]`.
+    /// - `Ok(UdpDiagRxEvent::SummReply(len))` when an `"NLSU"` unified node health summary reply
+    ///   was written to `out[..len]`.
     /// - `Ok(UdpDiagRxEvent::UnknownCommand)` for valid 4-byte payloads other than `"PING"`,
     ///   `"HLTH"`, `"PEER"`, `"STAT"`, `"LLDP"`, `"TIME"`, `"MDNS"`, `"ARPS"`, `"IGMP"`,
-    ///   `"SECU"`, `"BEAC"`, or `"DHCP"`.
+    ///   `"SECU"`, `"BEAC"`, `"DHCP"`, or `"SUMM"`.
     /// - `Ok(UdpDiagRxEvent::Malformed)` for fragmented packets, invalid source ports/IPs, or
     ///   non-4-byte payloads.
     /// - `Err(Status::BUFFER_TOO_SMALL)` when a valid reply does not fit in `out`.
@@ -4198,6 +4689,39 @@ impl UdpDiagResponder {
                     self.ip_id = self.ip_id.wrapping_add(1);
                     self.stats.dhcp_replies_sent = self.stats.dhcp_replies_sent.saturating_add(1);
                     Ok(UdpDiagRxEvent::DhcpReply(len))
+                }
+                Err(Status::BUFFER_TOO_SMALL) => {
+                    self.stats.buffer_too_small = self.stats.buffer_too_small.saturating_add(1);
+                    Err(Status::BUFFER_TOO_SMALL)
+                }
+                Err(err) => Err(err),
+            }
+        } else if parsed.payload == UDP_DIAG_CMD_SUMM {
+            let summary = match ctx.full_summary {
+                Some(s) => *s,
+                None => LanFullSummarySnapshot::from_health(
+                    health,
+                    now_ms,
+                    ms_to_secs_u32(health.captured_ms),
+                    self.stats.total_replies_sent(),
+                ),
+            };
+            let mut buf = [0u8; LAN_FULL_SUMMARY_WIRE_LEN];
+            let payload_len = encode_lan_full_summary(&summary, &mut buf)?;
+            let mut params = UdpFrameParams::new(
+                local_mac,
+                parsed.eth.src_mac,
+                local_ip,
+                parsed.ipv4.src_ip,
+                self.port,
+                parsed.udp.src_port,
+            );
+            params.identification = self.ip_id;
+            match build_eth_ipv4_udp(&params, &buf[..payload_len], out) {
+                Ok(len) => {
+                    self.ip_id = self.ip_id.wrapping_add(1);
+                    self.stats.summ_replies_sent = self.stats.summ_replies_sent.saturating_add(1);
+                    Ok(UdpDiagRxEvent::SummReply(len))
                 }
                 Err(Status::BUFFER_TOO_SMALL) => {
                     self.stats.buffer_too_small = self.stats.buffer_too_small.saturating_add(1);
@@ -10551,6 +11075,632 @@ mod tests {
         assert_eq!(resp.stats().secu_replies_sent, 1);
         assert_eq!(resp.stats().beac_replies_sent, 1);
         assert_eq!(resp.stats().dhcp_replies_sent, 5);
+        assert_eq!(resp.stats().total_replies_sent(), 16);
+    }
+
+    #[test]
+    fn lan_full_summary_round_trip_zero_healthy_degraded_and_conflicted() {
+        assert_eq!(LAN_FULL_SUMMARY_WIRE_LEN, 64);
+        assert_eq!(UDP_DIAG_SUMM_REPLY_FRAME_LEN, 106);
+
+        // 1. Zero / Default / LinkDown snapshot round-trip.
+        let zero = LanFullSummarySnapshot::zero();
+        assert_eq!(zero, LanFullSummarySnapshot::default());
+        assert_eq!(zero.verdict, LanHealthVerdict::Faulted);
+        assert_eq!(zero.ip_mode, LanIpModeCode::LinkDown);
+        assert_eq!(zero.flags(), 0);
+
+        let mut buf = [0xAAu8; LAN_FULL_SUMMARY_WIRE_LEN];
+        assert_eq!(
+            encode_lan_full_summary(&zero, &mut buf),
+            Ok(LAN_FULL_SUMMARY_WIRE_LEN)
+        );
+        assert_eq!(&buf[0..4], &LAN_FULL_SUMMARY_MAGIC);
+        assert_eq!(buf[4], LAN_FULL_SUMMARY_VERSION);
+        assert_eq!(buf[5], 2); // Faulted
+        assert_eq!(buf[6], 0); // LinkDown
+        assert_eq!(buf[7], 0); // flags
+        assert_eq!(decode_lan_full_summary(&buf), Ok(zero));
+
+        // 2. Healthy full-stack snapshot round-trip verifying every wire offset.
+        let all_health = LAN_FULL_HEALTH_LINK
+            | LAN_FULL_HEALTH_DHCP
+            | LAN_FULL_HEALTH_ARP
+            | LAN_FULL_HEALTH_PEERS
+            | LAN_FULL_HEALTH_TIME
+            | LAN_FULL_HEALTH_MDNS
+            | LAN_FULL_HEALTH_IGMP
+            | LAN_FULL_HEALTH_SECURITY
+            | LAN_FULL_HEALTH_BEACON
+            | LAN_FULL_HEALTH_LLDP
+            | LAN_FULL_HEALTH_UDP_DIAG;
+        let healthy = LanFullSummarySnapshot {
+            verdict: LanHealthVerdict::Ready,
+            ip_mode: LanIpModeCode::DhcpBound,
+            link_up: true,
+            shutting_down: false,
+            ptp_locked: true,
+            acd_conflicted: false,
+            now_ms: 0x1122_3344,
+            active_ip: Some(Ipv4Addr::new(192, 168, 50, 10)),
+            subsystem_health_mask: all_health,
+            active_subsystems: 0x0000_FFFF,
+            uptime_secs: 86_400,
+            total_diag_replies_sent: 123,
+            rx_error_or_drop_count: 4,
+            tx_drop_or_error_count: 2,
+            arp_neighbors: 7,
+            mdns_peers: 3,
+            health_peers_active: 5,
+            igmp_groups: 2,
+            lldp_neighbors: 1,
+            link_flaps: 6,
+            acl_denied: 3,
+            malformed_frames: 1,
+        };
+        assert_eq!(
+            healthy.flags(),
+            LAN_FULL_SUMMARY_FLAG_LINK_UP
+                | LAN_FULL_SUMMARY_FLAG_HAS_ACTIVE_IP
+                | LAN_FULL_SUMMARY_FLAG_PTP_LOCKED
+        );
+        assert_eq!(
+            encode_lan_full_summary(&healthy, &mut buf),
+            Ok(LAN_FULL_SUMMARY_WIRE_LEN)
+        );
+        assert_eq!(&buf[0..4], b"NLSU");
+        assert_eq!(buf[4], 1);
+        assert_eq!(buf[5], 0); // Ready
+        assert_eq!(buf[6], 3); // DhcpBound
+        assert_eq!(buf[7], healthy.flags());
+        assert_eq!(&buf[8..12], &0x1122_3344u32.to_le_bytes());
+        assert_eq!(&buf[12..16], &[192, 168, 50, 10]);
+        assert_eq!(&buf[16..20], &all_health.to_le_bytes());
+        assert_eq!(&buf[20..24], &0x0000_FFFFu32.to_le_bytes());
+        assert_eq!(&buf[24..28], &86_400u32.to_le_bytes());
+        assert_eq!(&buf[28..32], &123u32.to_le_bytes());
+        assert_eq!(&buf[32..36], &4u32.to_le_bytes());
+        assert_eq!(&buf[36..40], &2u32.to_le_bytes());
+        assert_eq!(&buf[40..42], &7u16.to_le_bytes());
+        assert_eq!(&buf[42..44], &3u16.to_le_bytes());
+        assert_eq!(&buf[44..46], &5u16.to_le_bytes());
+        assert_eq!(&buf[46..48], &2u16.to_le_bytes());
+        assert_eq!(&buf[48..50], &1u16.to_le_bytes());
+        assert_eq!(&buf[50..52], &6u16.to_le_bytes());
+        assert_eq!(&buf[52..56], &3u32.to_le_bytes());
+        assert_eq!(&buf[56..60], &1u32.to_le_bytes());
+        assert_eq!(&buf[60..64], &crc32c(&buf[..60]).to_le_bytes());
+        assert_eq!(decode_lan_full_summary(&buf), Ok(healthy));
+
+        // 3. Degraded / ACD-conflicted / shutting-down snapshot round-trip.
+        let conflicted = LanFullSummarySnapshot {
+            verdict: LanHealthVerdict::Degraded,
+            ip_mode: LanIpModeCode::LinkLocalActive,
+            link_up: true,
+            shutting_down: true,
+            ptp_locked: false,
+            acd_conflicted: true,
+            now_ms: 99_000,
+            active_ip: Some(Ipv4Addr::new(169, 254, 12, 34)),
+            subsystem_health_mask: LAN_FULL_HEALTH_LINK | LAN_FULL_HEALTH_DHCP,
+            active_subsystems: u32::from(LAN_SUBSYSTEM_ACD | LAN_SUBSYSTEM_ACL),
+            uptime_secs: 99,
+            total_diag_replies_sent: 10,
+            rx_error_or_drop_count: 9,
+            tx_drop_or_error_count: 3,
+            arp_neighbors: 1,
+            mdns_peers: 0,
+            health_peers_active: 0,
+            igmp_groups: 0,
+            lldp_neighbors: 0,
+            link_flaps: 2,
+            acl_denied: 5,
+            malformed_frames: 4,
+        };
+        assert_eq!(
+            conflicted.flags(),
+            LAN_FULL_SUMMARY_FLAG_LINK_UP
+                | LAN_FULL_SUMMARY_FLAG_SHUTTING_DOWN
+                | LAN_FULL_SUMMARY_FLAG_HAS_ACTIVE_IP
+                | LAN_FULL_SUMMARY_FLAG_ACD_CONFLICTED
+        );
+        assert_eq!(
+            encode_lan_full_summary(&conflicted, &mut buf),
+            Ok(LAN_FULL_SUMMARY_WIRE_LEN)
+        );
+        assert_eq!(buf[5], 1); // Degraded
+        assert_eq!(decode_lan_full_summary(&buf), Ok(conflicted));
+
+        // 4. from_health derivation and large 64-bit ms_to_secs_u32 conversion.
+        assert_eq!(
+            LanFullSummarySnapshot::from_health(&LanHealthSnapshot::zero(), 0, 0, 0),
+            LanFullSummarySnapshot::zero()
+        );
+        let big_ms = 5_000_000_000u64; // > u32::MAX
+        assert_eq!(div_u64_by_u16(big_ms, 1_000), 5_000_000);
+        assert_eq!(ms_to_secs_u32(big_ms), 5_000_000);
+        assert_eq!(ms_to_secs_u32(u64::MAX), u32::MAX);
+    }
+
+    #[test]
+    fn lan_full_summary_fail_closed_validation() {
+        let valid = LanFullSummarySnapshot {
+            verdict: LanHealthVerdict::Ready,
+            ip_mode: LanIpModeCode::DhcpBound,
+            link_up: true,
+            shutting_down: false,
+            ptp_locked: true,
+            acd_conflicted: false,
+            now_ms: 42_000,
+            active_ip: Some(LOCAL_IP),
+            subsystem_health_mask: LAN_FULL_HEALTH_LINK
+                | LAN_FULL_HEALTH_DHCP
+                | LAN_FULL_HEALTH_ARP
+                | LAN_FULL_HEALTH_SECURITY
+                | LAN_FULL_HEALTH_UDP_DIAG,
+            active_subsystems: u32::from(LAN_SUBSYSTEM_UDP_DIAG),
+            uptime_secs: 42,
+            total_diag_replies_sent: 7,
+            rx_error_or_drop_count: 0,
+            tx_drop_or_error_count: 0,
+            arp_neighbors: 2,
+            mdns_peers: 1,
+            health_peers_active: 1,
+            igmp_groups: 0,
+            lldp_neighbors: 1,
+            link_flaps: 1,
+            acl_denied: 0,
+            malformed_frames: 0,
+        };
+
+        // Short encode/decode buffer -> BUFFER_TOO_SMALL; trailing byte -> INVALID_ARGUMENT.
+        let mut short_out = [0u8; LAN_FULL_SUMMARY_WIRE_LEN - 1];
+        assert_eq!(
+            encode_lan_full_summary(&valid, &mut short_out),
+            Err(Status::BUFFER_TOO_SMALL)
+        );
+        assert_eq!(
+            decode_lan_full_summary(&short_out),
+            Err(Status::BUFFER_TOO_SMALL)
+        );
+
+        let mut base = [0u8; LAN_FULL_SUMMARY_WIRE_LEN];
+        assert_eq!(
+            encode_lan_full_summary(&valid, &mut base),
+            Ok(LAN_FULL_SUMMARY_WIRE_LEN)
+        );
+        let mut long_buf = [0u8; LAN_FULL_SUMMARY_WIRE_LEN + 1];
+        long_buf[..LAN_FULL_SUMMARY_WIRE_LEN].copy_from_slice(&base);
+        assert_eq!(
+            decode_lan_full_summary(&long_buf),
+            Err(Status::INVALID_ARGUMENT)
+        );
+
+        // Invalid snapshots rejected fail-closed on encode.
+        let invalid_snapshots = [
+            // Unknown subsystem_health_mask bits (11..31)
+            LanFullSummarySnapshot {
+                subsystem_health_mask: valid.subsystem_health_mask | (1 << 11),
+                ..valid
+            },
+            LanFullSummarySnapshot {
+                subsystem_health_mask: valid.subsystem_health_mask | (1 << 31),
+                ..valid
+            },
+            // Unspecified active_ip
+            LanFullSummarySnapshot {
+                active_ip: Some(Ipv4Addr::UNSPECIFIED),
+                ..valid
+            },
+            // !link_up with non-LinkDown ip_mode
+            LanFullSummarySnapshot {
+                link_up: false,
+                ip_mode: LanIpModeCode::DhcpDiscovering,
+                active_ip: None,
+                subsystem_health_mask: 0,
+                ..LanFullSummarySnapshot::zero()
+            },
+            // !link_up with active_ip set
+            LanFullSummarySnapshot {
+                link_up: false,
+                ip_mode: LanIpModeCode::LinkDown,
+                active_ip: Some(LOCAL_IP),
+                subsystem_health_mask: 0,
+                ..LanFullSummarySnapshot::zero()
+            },
+            // !link_up with LAN_FULL_HEALTH_LINK set
+            LanFullSummarySnapshot {
+                link_up: false,
+                ip_mode: LanIpModeCode::LinkDown,
+                active_ip: None,
+                subsystem_health_mask: LAN_FULL_HEALTH_LINK,
+                ..LanFullSummarySnapshot::zero()
+            },
+            // link_up with LAN_FULL_HEALTH_LINK clear
+            LanFullSummarySnapshot {
+                subsystem_health_mask: valid.subsystem_health_mask & !LAN_FULL_HEALTH_LINK,
+                ..valid
+            },
+            // acd_conflicted with LAN_FULL_HEALTH_SECURITY set
+            LanFullSummarySnapshot {
+                acd_conflicted: true,
+                subsystem_health_mask: valid.subsystem_health_mask | LAN_FULL_HEALTH_SECURITY,
+                ..valid
+            },
+        ];
+        let mut tmp_out = [0u8; LAN_FULL_SUMMARY_WIRE_LEN];
+        for bad in invalid_snapshots {
+            assert_eq!(
+                encode_lan_full_summary(&bad, &mut tmp_out),
+                Err(Status::INVALID_ARGUMENT)
+            );
+        }
+
+        let resign = |mut frame: [u8; LAN_FULL_SUMMARY_WIRE_LEN]| {
+            let crc = crc32c(&frame[..60]);
+            frame[60..64].copy_from_slice(&crc.to_le_bytes());
+            frame
+        };
+
+        // Bad magic, version, verdict, ip_mode, flags, health_mask, CRC.
+        let mut bad_magic = base;
+        bad_magic[3] = b'X';
+        assert_eq!(
+            decode_lan_full_summary(&resign(bad_magic)),
+            Err(Status::INVALID_ARGUMENT)
+        );
+
+        let mut bad_ver = base;
+        bad_ver[4] = 2;
+        assert_eq!(
+            decode_lan_full_summary(&resign(bad_ver)),
+            Err(Status::INVALID_ARGUMENT)
+        );
+
+        let mut bad_verdict = base;
+        bad_verdict[5] = 3;
+        assert_eq!(
+            decode_lan_full_summary(&resign(bad_verdict)),
+            Err(Status::INVALID_ARGUMENT)
+        );
+
+        let mut bad_ip_mode = base;
+        bad_ip_mode[6] = 6;
+        assert_eq!(
+            decode_lan_full_summary(&resign(bad_ip_mode)),
+            Err(Status::INVALID_ARGUMENT)
+        );
+
+        let mut bad_flags = base;
+        bad_flags[7] |= 1 << 5;
+        assert_eq!(
+            decode_lan_full_summary(&resign(bad_flags)),
+            Err(Status::INVALID_ARGUMENT)
+        );
+
+        let mut bad_mask = base;
+        let invalid_mask = valid.subsystem_health_mask | (1 << 11);
+        bad_mask[16..20].copy_from_slice(&invalid_mask.to_le_bytes());
+        assert_eq!(
+            decode_lan_full_summary(&resign(bad_mask)),
+            Err(Status::INVALID_ARGUMENT)
+        );
+
+        let mut bad_crc = base;
+        bad_crc[60] ^= 0xFF;
+        assert_eq!(
+            decode_lan_full_summary(&bad_crc),
+            Err(Status::INVALID_ARGUMENT)
+        );
+
+        // Wire coherence checks (resigned with valid CRC).
+        let mut has_ip_clear_nonzero = base;
+        has_ip_clear_nonzero[7] &= !LAN_FULL_SUMMARY_FLAG_HAS_ACTIVE_IP;
+        assert_eq!(
+            decode_lan_full_summary(&resign(has_ip_clear_nonzero)),
+            Err(Status::INVALID_ARGUMENT)
+        );
+
+        let mut has_ip_set_zero = base;
+        has_ip_set_zero[12..16].copy_from_slice(&[0; 4]);
+        assert_eq!(
+            decode_lan_full_summary(&resign(has_ip_set_zero)),
+            Err(Status::INVALID_ARGUMENT)
+        );
+
+        let mut link_down_with_bit = base;
+        link_down_with_bit[6] = 0; // LinkDown
+        link_down_with_bit[7] = 0; // link_up = false, no IP
+        link_down_with_bit[12..16].copy_from_slice(&[0; 4]);
+        link_down_with_bit[16..20].copy_from_slice(&LAN_FULL_HEALTH_LINK.to_le_bytes());
+        assert_eq!(
+            decode_lan_full_summary(&resign(link_down_with_bit)),
+            Err(Status::INVALID_ARGUMENT)
+        );
+
+        let mut acd_conflict_with_sec_bit = base;
+        acd_conflict_with_sec_bit[7] |= LAN_FULL_SUMMARY_FLAG_ACD_CONFLICTED;
+        assert_eq!(
+            decode_lan_full_summary(&resign(acd_conflict_with_sec_bit)),
+            Err(Status::INVALID_ARGUMENT)
+        );
+    }
+
+    #[test]
+    fn summ_command_unicast_broadcast_fallback_and_all_thirteen_commands() {
+        let mut resp = UdpDiagResponder::with_default_port();
+        let snap = sample_health();
+        let explicit_summ = LanFullSummarySnapshot {
+            verdict: LanHealthVerdict::Ready,
+            ip_mode: LanIpModeCode::DhcpBound,
+            link_up: true,
+            shutting_down: false,
+            ptp_locked: true,
+            acd_conflicted: false,
+            now_ms: 50_000,
+            active_ip: Some(LOCAL_IP),
+            subsystem_health_mask: LAN_FULL_HEALTH_LINK
+                | LAN_FULL_HEALTH_DHCP
+                | LAN_FULL_HEALTH_ARP
+                | LAN_FULL_HEALTH_TIME
+                | LAN_FULL_HEALTH_MDNS
+                | LAN_FULL_HEALTH_UDP_DIAG,
+            active_subsystems: u32::from(snap.active_subsystems),
+            uptime_secs: 50,
+            total_diag_replies_sent: 0,
+            rx_error_or_drop_count: 0,
+            tx_drop_or_error_count: 0,
+            arp_neighbors: 2,
+            mdns_peers: 1,
+            health_peers_active: 3,
+            igmp_groups: 0,
+            lldp_neighbors: 1,
+            link_flaps: 1,
+            acl_denied: 0,
+            malformed_frames: 0,
+        };
+
+        let mut req = [0u8; 128];
+        let mut out = [0u8; 256];
+
+        // 1. Unicast SUMM with explicit full_summary context.
+        let unicast_len = build_req(
+            PEER_MAC,
+            LOCAL_MAC,
+            PEER_IP,
+            LOCAL_IP,
+            49_200,
+            DEFAULT_UDP_DIAG_PORT,
+            &UDP_DIAG_CMD_SUMM,
+            &mut req,
+        );
+        let ctx_explicit = UdpDiagContext::new(&snap).with_full_summary(&explicit_summ);
+        let ev = resp
+            .handle_ethernet_frame_with_diag_context(
+                &req[..unicast_len],
+                LOCAL_MAC,
+                LOCAL_IP,
+                50_000,
+                &ctx_explicit,
+                &mut out,
+            )
+            .unwrap();
+        assert_eq!(ev, UdpDiagRxEvent::SummReply(UDP_DIAG_SUMM_REPLY_FRAME_LEN));
+        let parsed = parse_eth_ipv4_udp(&out[..UDP_DIAG_SUMM_REPLY_FRAME_LEN]).unwrap();
+        assert_eq!(parsed.eth.dst_mac, PEER_MAC);
+        assert_eq!(parsed.ipv4.dst_ip, PEER_IP);
+        assert_eq!(parsed.udp.dst_port, 49_200);
+        assert_eq!(decode_lan_full_summary(parsed.payload), Ok(explicit_summ));
+
+        // 2. Broadcast SUMM with fallback (ctx.full_summary == None).
+        let bcast_len = build_req(
+            PEER_MAC,
+            MacAddr::BROADCAST,
+            PEER_IP,
+            Ipv4Addr::BROADCAST,
+            49_201,
+            DEFAULT_UDP_DIAG_PORT,
+            &UDP_DIAG_CMD_SUMM,
+            &mut req,
+        );
+        let ctx_fallback = UdpDiagContext::new(&snap);
+        let ev_fb = resp
+            .handle_ethernet_frame_with_diag_context(
+                &req[..bcast_len],
+                LOCAL_MAC,
+                LOCAL_IP,
+                55_555,
+                &ctx_fallback,
+                &mut out,
+            )
+            .unwrap();
+        assert_eq!(
+            ev_fb,
+            UdpDiagRxEvent::SummReply(UDP_DIAG_SUMM_REPLY_FRAME_LEN)
+        );
+        let decoded_fb = decode_lan_full_summary(
+            parse_eth_ipv4_udp(&out[..UDP_DIAG_SUMM_REPLY_FRAME_LEN])
+                .unwrap()
+                .payload,
+        )
+        .unwrap();
+        assert_eq!(
+            decoded_fb,
+            LanFullSummarySnapshot::from_health(&snap, 55_555, ms_to_secs_u32(snap.captured_ms), 1)
+        );
+
+        // 3. Legacy handle_ethernet_frame fallback on link-down health snapshot.
+        let down_health = LanHealthSnapshot::zero();
+        let ev_down = resp
+            .handle_ethernet_frame(
+                &req[..unicast_len],
+                LOCAL_MAC,
+                LOCAL_IP,
+                &down_health,
+                &mut out,
+            )
+            .unwrap();
+        assert_eq!(
+            ev_down,
+            UdpDiagRxEvent::SummReply(UDP_DIAG_SUMM_REPLY_FRAME_LEN)
+        );
+        let decoded_down = decode_lan_full_summary(
+            parse_eth_ipv4_udp(&out[..UDP_DIAG_SUMM_REPLY_FRAME_LEN])
+                .unwrap()
+                .payload,
+        )
+        .unwrap();
+        assert_eq!(
+            decoded_down,
+            LanFullSummarySnapshot {
+                total_diag_replies_sent: 2,
+                ..LanFullSummarySnapshot::zero()
+            }
+        );
+
+        // 4. BUFFER_TOO_SMALL increments buffer_too_small without advancing summ_replies_sent.
+        let mut small = [0u8; UDP_DIAG_SUMM_REPLY_FRAME_LEN - 1];
+        assert_eq!(
+            resp.handle_ethernet_frame_with_diag_context(
+                &req[..unicast_len],
+                LOCAL_MAC,
+                LOCAL_IP,
+                60_000,
+                &ctx_explicit,
+                &mut small,
+            ),
+            Err(Status::BUFFER_TOO_SMALL)
+        );
+        assert_eq!(resp.stats().summ_replies_sent, 3);
+        assert_eq!(resp.stats().buffer_too_small, 1);
+
+        // 5. All 13 commands through UdpDiagContext builders verify stats and ip_id.
+        let fleet = LanHealthFleetSummary::zero();
+        let counters = LanStackCountersSnapshot::zero();
+        let lldp = LanLldpSummarySnapshot::zero();
+        let time_sync = LanTimeSyncSummarySnapshot::zero();
+        let mdns = LanMdnsSummarySnapshot::zero();
+        let arp = LanArpSummarySnapshot::zero();
+        let igmp = LanIgmpSummarySnapshot::zero();
+        let secu = LanSecuSummarySnapshot::zero();
+        let beacon = LanBeaconSummarySnapshot::zero();
+        let dhcp = LanDhcpSummarySnapshot::zero();
+        let ctx_all = UdpDiagContext::new(&snap)
+            .with_fleet(&fleet)
+            .with_counters(&counters)
+            .with_lldp(&lldp)
+            .with_time_sync(&time_sync)
+            .with_mdns(&mdns)
+            .with_arp(&arp)
+            .with_igmp(&igmp)
+            .with_secu(&secu)
+            .with_beacon(&beacon)
+            .with_dhcp(&dhcp)
+            .with_full_summary(&explicit_summ);
+        for (port_off, cmd, expected_ev) in [
+            (
+                100u16,
+                UDP_DIAG_CMD_PING,
+                UdpDiagRxEvent::PingReply(UDP_DIAG_PING_REPLY_FRAME_LEN),
+            ),
+            (
+                101u16,
+                UDP_DIAG_CMD_HEALTH,
+                UdpDiagRxEvent::HealthReply(UDP_DIAG_HEALTH_REPLY_FRAME_LEN),
+            ),
+            (
+                102u16,
+                UDP_DIAG_CMD_PEER,
+                UdpDiagRxEvent::PeerReply(UDP_DIAG_PEER_REPLY_FRAME_LEN),
+            ),
+            (
+                103u16,
+                UDP_DIAG_CMD_STAT,
+                UdpDiagRxEvent::StatReply(UDP_DIAG_STAT_REPLY_FRAME_LEN),
+            ),
+            (
+                104u16,
+                UDP_DIAG_CMD_LLDP,
+                UdpDiagRxEvent::LldpReply(UDP_DIAG_LLDP_REPLY_FRAME_LEN),
+            ),
+            (
+                105u16,
+                UDP_DIAG_CMD_TIME,
+                UdpDiagRxEvent::TimeReply(UDP_DIAG_TIME_REPLY_FRAME_LEN),
+            ),
+            (
+                106u16,
+                UDP_DIAG_CMD_MDNS,
+                UdpDiagRxEvent::MdnsReply(UDP_DIAG_MDNS_REPLY_FRAME_LEN),
+            ),
+            (
+                107u16,
+                UDP_DIAG_CMD_ARPS,
+                UdpDiagRxEvent::ArpsReply(UDP_DIAG_ARPS_REPLY_FRAME_LEN),
+            ),
+            (
+                108u16,
+                UDP_DIAG_CMD_IGMP,
+                UdpDiagRxEvent::IgmpReply(UDP_DIAG_IGMP_REPLY_FRAME_LEN),
+            ),
+            (
+                109u16,
+                UDP_DIAG_CMD_SECU,
+                UdpDiagRxEvent::SecuReply(UDP_DIAG_SECU_REPLY_FRAME_LEN),
+            ),
+            (
+                110u16,
+                UDP_DIAG_CMD_BEAC,
+                UdpDiagRxEvent::BeacReply(UDP_DIAG_BEAC_REPLY_FRAME_LEN),
+            ),
+            (
+                111u16,
+                UDP_DIAG_CMD_DHCP,
+                UdpDiagRxEvent::DhcpReply(UDP_DIAG_DHCP_REPLY_FRAME_LEN),
+            ),
+            (
+                112u16,
+                UDP_DIAG_CMD_SUMM,
+                UdpDiagRxEvent::SummReply(UDP_DIAG_SUMM_REPLY_FRAME_LEN),
+            ),
+        ] {
+            let len = build_req(
+                PEER_MAC,
+                LOCAL_MAC,
+                PEER_IP,
+                LOCAL_IP,
+                49_500 + port_off,
+                DEFAULT_UDP_DIAG_PORT,
+                &cmd,
+                &mut req,
+            );
+            assert_eq!(
+                resp.handle_ethernet_frame_with_diag_context(
+                    &req[..len],
+                    LOCAL_MAC,
+                    LOCAL_IP,
+                    62_000,
+                    &ctx_all,
+                    &mut out,
+                ),
+                Ok(expected_ev)
+            );
+        }
+        let parsed_last = parse_eth_ipv4_udp(&out[..UDP_DIAG_SUMM_REPLY_FRAME_LEN]).unwrap();
+        assert_eq!(parsed_last.ipv4.identification, 15);
+        assert_eq!(resp.stats().ping_replies_sent, 1);
+        assert_eq!(resp.stats().health_replies_sent, 1);
+        assert_eq!(resp.stats().peer_replies_sent, 1);
+        assert_eq!(resp.stats().stat_replies_sent, 1);
+        assert_eq!(resp.stats().lldp_replies_sent, 1);
+        assert_eq!(resp.stats().time_replies_sent, 1);
+        assert_eq!(resp.stats().mdns_replies_sent, 1);
+        assert_eq!(resp.stats().arps_replies_sent, 1);
+        assert_eq!(resp.stats().igmp_replies_sent, 1);
+        assert_eq!(resp.stats().secu_replies_sent, 1);
+        assert_eq!(resp.stats().beac_replies_sent, 1);
+        assert_eq!(resp.stats().dhcp_replies_sent, 1);
+        assert_eq!(resp.stats().summ_replies_sent, 4);
         assert_eq!(resp.stats().total_replies_sent(), 16);
     }
 }
