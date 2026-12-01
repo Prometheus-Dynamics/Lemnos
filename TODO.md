@@ -39,7 +39,7 @@ one thing it needs is named), **parked** (in `PARKED.md`).
 - [ ] `JOB-BELL` (next, after `SHARED-BE`; part 2 of `GADGET-WAIT-NOT-POLL`): a new wire part with a
   feature bit, and a new open frame. JobPoster rings the host doorbell. It is tested old consumer
   with new host and new consumer with old host, and lands on its own.
-- [ ] `USB-IN-STALL` (now; the 2026-11-30 reorder puts flashing first): the gadget's IN path can
+- [x] `USB-IN-STALL` (now; the 2026-11-30 reorder puts flashing first): the gadget's IN path can
   wedge with nothing said. The controller stays configured, no unbind comes, and nothing the board
   sends reaches the host. Seen twice on the reference board's dwc2 on 2026-11-30, and in the earlier
   image's stall watch. Today the driver re-enables only when an enable fails or the controller lets
@@ -54,7 +54,7 @@ one thing it needs is named), **parked** (in `PARKED.md`).
   - Proof: unit tests on the driver's fake function, and a QEMU stand-in that fails like dwc2 (a host
     side that claims the interface and never reads, so IN never completes while configured). Board
     check in `testing/board-runs/`.
-- [ ] `FLASH-INDICATOR` (after `USB-IN-STALL`): the ring shows the flash phases the PC side sends
+- [x] `FLASH-INDICATOR` (after `USB-IN-STALL`): the ring shows the flash phases the PC side sends
   over the link, with phase and percent, using the approved table. Waiting, connected, backing up,
   erasing, writing (the breathing rate rises with %), verifying, done, and the error looks (link
   lost, write failed, verify mismatch, image refused). Never off, no hard blinks. Size and the call
