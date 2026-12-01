@@ -440,9 +440,10 @@ impl Streams {
         device: u32,
         name: &str,
         caller: CallerId,
+        starts: bool,
     ) -> Result<Lease, Status> {
         let core = self.core(device, name).ok_or(Status::NOT_FOUND)?;
-        endpoint::lock(&core).attach(caller)
+        endpoint::lock(&core).attach(caller, starts)
     }
 
     /// As [`attach`](Self::attach), for a consumer that declares it holds `hold` buffers at once.
@@ -452,6 +453,7 @@ impl Streams {
         name: &str,
         caller: CallerId,
         hold: u32,
+        starts: bool,
     ) -> Result<Lease, TicketRefused> {
         let Some(core) = self.core(device, name) else {
             return Err(TicketRefused {
@@ -459,7 +461,7 @@ impl Streams {
                 text: format!("device {device} has no stream {name:?}"),
             });
         };
-        endpoint::lock(&core).attach_declared(caller, hold)
+        endpoint::lock(&core).attach_declared(caller, hold, starts)
     }
 
     /// Gives `caller`, the attached consumer of `device`'s stream `name`, a job doorbell (see

@@ -242,22 +242,27 @@ impl Client {
         }
         // A part the client and this build disagree on is refused by name in the client; here its
         // bit is cleared, so the client does not send its frames. The rest of the connection works.
+        // END belongs to the endpoints part: a client that refuses that part gets neither bit.
+        let features = (feature::EVERY
+            | lemnos_wire::ENDPOINTS_END
+            | lemnos_wire::BOARD_ID
+            | lemnos_wire::CALL_OUTCOME)
+            & !theirs.refused
+            & if theirs.refused & feature::ENDPOINTS != 0 {
+                !lemnos_wire::ENDPOINTS_END
+            } else {
+                !0
+            };
+        // A client that refused frame starts gets no start records on its streams.
+        self.conn
+            .starts
+            .store(features & feature::FRAME_STARTS != 0, Ordering::Relaxed);
         self.conn.answer(&Frame::Welcome {
             core: CORE_HASH,
             parts: Tail(&PART_BYTES[..]),
             lemnos: LemnosName(LEMNOS),
             version: VERSION,
-            // END belongs to the endpoints part: a client that refuses that part gets neither bit.
-            features: (feature::EVERY
-                | lemnos_wire::ENDPOINTS_END
-                | lemnos_wire::BOARD_ID
-                | lemnos_wire::CALL_OUTCOME)
-                & !theirs.refused
-                & if theirs.refused & feature::ENDPOINTS != 0 {
-                    !lemnos_wire::ENDPOINTS_END
-                } else {
-                    !0
-                },
+            features,
             host: self.core.host.board_id(),
         });
         true
@@ -706,18 +711,12 @@ impl Client {
                 "the stream's buffers are dma-bufs, which this client can't take",
             );
         }
-        let attached = match hold {
-            None => self
-                .core
-                .host
-                .stream_attach(device, name, self.conn.id)
-                .map_err(|status| (status, String::from("can't open the stream"))),
-            Some(hold) => self
-                .core
-                .host
-                .stream_attach_declared(device, name, self.conn.id, hold)
-                .map_err(|refused| (refused.status, refused.text)),
-        };
+        let starts = self.conn.starts.load(Ordering::Relaxed);
+        let attached = self
+            .core
+            .host
+            .stream_attach_with(device, name, self.conn.id, hold, starts)
+            .map_err(|refused| (refused.status, refused.text));
         let lease = match attached {
             Ok(lease) => lease,
             // A declared hold is refused with its reason, never as a bare status.

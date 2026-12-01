@@ -422,6 +422,9 @@ The rules a consumer can rely on:
   starts come only as frames. A consumer treats a frame that had no start as a plain frame.
 - Records the ring wrote over before they were read are counted and passed over
   (`StartReader::missed`). The backstop above ends any start whose end record was lost that way.
+- Only a client whose Hello agreed to `frame-starts` is sent them. A stream opened by a client
+  that did not agree gets no start records and no doorbell for a start, so it wakes once per
+  frame, as before the part (`engine/host/tests/stream_starts_agreed.rs`).
 
 On Linux the `rp1-csi2` receiver announces starts. It takes the buffer from the kernel module's
 frame-start word (`LEMNOS_RP1_CSI2_IOC_FRAME_STARTS`, `start_buffer`; see

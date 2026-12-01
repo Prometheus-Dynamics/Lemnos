@@ -68,6 +68,9 @@ pub(crate) struct Conn {
     pub(crate) id: CallerId,
     /// Drivers have been told this client has gone.
     pub(crate) gone: AtomicBool,
+    /// The client agreed to frame starts (`FRAME_STARTS` in the hello's answer): its streams get
+    /// start records. Off until the hello.
+    pub(crate) starts: AtomicBool,
 }
 
 /// The next client's number. Starts above [`CallerId::LOCAL`] and is never reused.
@@ -87,6 +90,7 @@ impl Conn {
             subscriptions: Mutex::new(Vec::new()),
             id: CallerId(NEXT_CALLER.fetch_add(1, Ordering::Relaxed)),
             gone: AtomicBool::new(false),
+            starts: AtomicBool::new(false),
         }
     }
 

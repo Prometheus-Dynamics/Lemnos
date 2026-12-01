@@ -53,13 +53,15 @@ use lemnos_core::{
     driver,
 };
 use lemnos_hal::ErrorKind;
-use lemnos_hal::blocks::StreamFrame;
+use lemnos_hal::blocks::{StartState, StreamFrame, StreamStart};
 use lemnos_hal::i2c::{ErrorType, I2c as HalI2c, Operation};
 use lemnos_host::{DriverEntry, entry};
 use lemnos_sim::SimBoard;
 
 pub use chain::{Chain, Control, Faults, Home, Meta, Pace, SensorFault};
-pub use sim::{ClockSource, Consumer, Event, Memory, Refusal, Sim, SimBuilder, SimFrame};
+pub use sim::{
+    ClockSource, Consumer, Event, Memory, Refusal, Sim, SimBuilder, SimFrame, StartOrFrame,
+};
 
 use chain::LEGACY;
 
@@ -493,6 +495,10 @@ const RKEYS: &[Key] = &[
     // Each frame's bytes depend on its sequence: frame n carries its height less n mod 4 lines
     // ([`VARY_LINES`]), so a reader that takes the buffer's size, not the frame's bytes, is caught.
     Key::optional("vary_bytes", Kind::Bool),
+    // Each frame's start is said before the frame, which comes one interval later; with
+    // `abandon_every` = n > 0, frames n-1, 2n-1, ... are abandoned after their start.
+    Key::optional("starts", Kind::Bool),
+    Key::optional("abandon_every", Kind::Int),
 ];
 
 /// With `vary_bytes`, frame `n` carries `height - (n mod VARY_LINES)` lines: its bytes are that many
@@ -548,7 +554,26 @@ pub struct SimReceiver {
     /// One row of a synthetic frame: its codes, and packed. Made once per layout.
     row: Vec<u16>,
     packed: Vec<u8>,
+    /// Frame starts are said (the board's `starts`), with every `abandon_every`th abandoned (0: none).
+    starts: bool,
+    abandon_every: u64,
+    /// Frames whose start was said and whose end is not yet: published, or abandoned, when due.
+    open: std::collections::VecDeque<Open>,
+    /// Buffers of abandoned frames, still the receiver's: the next frames take them first.
+    spare: Vec<u32>,
 }
+
+/// A frame begun and not yet ended ([`SimReceiver::open`]).
+struct Open {
+    frame: StreamFrame,
+    /// When it ends: sim ns on the clock the receiver steps by.
+    due_ns: u64,
+    abandon: bool,
+}
+
+/// The most frames a receiver keeps begun and not ended. Starts beyond it end the oldest first, as
+/// rp1-csi2's table of open starts does.
+const OPEN_STARTS: usize = 4;
 
 impl Lifecycle for SimReceiver {
     type Needs = SimReceiverNeeds;
@@ -579,6 +604,13 @@ impl Lifecycle for SimReceiver {
                 .map(|camera| std::sync::Arc::from(format!("{camera}-receiver"))),
             row: Vec::new(),
             packed: Vec::new(),
+            starts: cfg.bool("starts").unwrap_or(false),
+            abandon_every: cfg
+                .int("abandon_every")
+                .and_then(|n| u64::try_from(n).ok())
+                .unwrap_or(0),
+            open: std::collections::VecDeque::with_capacity(OPEN_STARTS + 1),
+            spare: Vec::with_capacity(OPEN_STARTS + 1),
         })
     }
     fn health(&self) -> Health {
@@ -645,6 +677,12 @@ impl SimReceiver {
         }
         match self.pace() {
             Pace::Real => {
+                let now = if chain.injected() {
+                    chain.clock.now()
+                } else {
+                    now_ns
+                };
+                self.end_due(now);
                 self.tick_real(&home, now_ns);
                 return again;
             }
@@ -799,6 +837,7 @@ impl Drop for SimReceiver {
 impl SimReceiver {
     /// Stops the receiver's running state, if it has one, and leaves the sensor steps' registry.
     fn halt(&mut self) {
+        self.abandon_open();
         if self.running {
             self.running = false;
             self.home.chain().receivers(false);
@@ -841,7 +880,22 @@ impl SimReceiver {
         if advance {
             chain.clock.advance_to(at_ns);
         }
-        let buffer = match frames.next_buffer() {
+        // An abandoned frame's buffer is still the receiver's: it is taken again first, while it is
+        // on the memory in place (a consumer that left took that memory with it).
+        let spare = loop {
+            match self.spare.pop() {
+                Some(buffer) if matches!(frames.buffer_current(buffer), Ok(true)) => {
+                    break Some(buffer);
+                }
+                Some(_) => {}
+                None => break None,
+            }
+        };
+        let taken = match spare {
+            Some(buffer) => Ok(Some(buffer)),
+            None => frames.next_buffer(),
+        };
+        let buffer = match taken {
             Ok(Some(buffer)) => buffer,
             Ok(None) if !wait => {
                 self.begin(chain, id);
@@ -904,10 +958,9 @@ impl SimReceiver {
                 Some(synth_meta(chain, id, at_ns, codes, line_time))
             }
         };
-        let frames = match self.frames.as_mut() {
-            Some(frames) => frames,
-            None => return true,
-        };
+        if self.frames.is_none() {
+            return true;
+        }
         let bytes = match (self.vary_bytes, self.layout) {
             (true, Some(layout)) => {
                 let short = u32::try_from(id % VARY_LINES).unwrap_or(0) * layout.stride;
@@ -923,14 +976,89 @@ impl SimReceiver {
             timestamp_ns: at_ns.max(1),
             end_ns: 0,
         };
+        let _ = meta;
+        self.emitted += 1;
+        self.latest_ns = at_ns;
+        if !self.starts {
+            self.publish(frame);
+            return true;
+        }
+        // The start is said now. In real time the frame ends one interval later, as on a board,
+        // where the frame start interrupt comes a frame's readout before its end. The stepped,
+        // lock-step and demand paces move their clock by frames, and a test there waits for a frame
+        // before it lets the next begin, so the frame ends right after its start.
+        let period = self.feed(chain).2;
+        let due_ns = match chain.pace() {
+            Pace::Real => at_ns.saturating_add(period),
+            _ => at_ns,
+        };
+        let abandon = self.abandon_every > 0 && (id + 1).is_multiple_of(self.abandon_every);
+        if self.open.len() >= OPEN_STARTS {
+            self.end_oldest(true);
+        }
+        let start = StreamStart {
+            buffer,
+            sequence: id,
+            start_ns: frame.timestamp_ns,
+            state: StartState::Started,
+        };
+        if let Some(frames) = self.frames.as_mut() {
+            let _ = frames.publish_start(start);
+        }
+        self.open.push_back(Open {
+            frame,
+            due_ns,
+            abandon,
+        });
+        self.end_due(at_ns);
+        true
+    }
+
+    /// Publishes `frame`, counting it.
+    fn publish(&mut self, frame: StreamFrame) {
+        let Some(frames) = self.frames.as_mut() else {
+            return;
+        };
         match frames.publish(frame) {
             Ok(()) => self.counters.frames += 1,
             Err(_) => self.counters.errors += 1,
         }
-        let _ = meta;
-        self.emitted += 1;
-        self.latest_ns = at_ns;
-        true
+    }
+
+    /// Ends every open frame due by `now_ns`, oldest first.
+    fn end_due(&mut self, now_ns: u64) {
+        while self.open.front().is_some_and(|open| open.due_ns <= now_ns) {
+            self.end_oldest(false);
+        }
+    }
+
+    /// Ends the oldest open frame: published, or abandoned when it was to be or `cut` says so. An
+    /// abandoned frame's start is ended as abandoned and its buffer kept for the next frame.
+    fn end_oldest(&mut self, cut: bool) {
+        let Some(open) = self.open.pop_front() else {
+            return;
+        };
+        if !(open.abandon || cut) {
+            self.publish(open.frame);
+            return;
+        }
+        if let Some(frames) = self.frames.as_mut() {
+            let _ = frames.publish_start(StreamStart {
+                buffer: open.frame.buffer,
+                sequence: open.frame.sequence,
+                start_ns: open.frame.timestamp_ns,
+                state: StartState::Abandoned,
+            });
+        }
+        self.spare.push(open.frame.buffer);
+    }
+
+    /// Ends every open frame as abandoned: the stream stops, and nothing begun is published after.
+    fn abandon_open(&mut self) {
+        while !self.open.is_empty() {
+            self.end_oldest(true);
+        }
+        self.spare.clear();
     }
 
     /// The process's own chain's frame: the shared scene with the test pattern on, else the level.
