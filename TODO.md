@@ -184,7 +184,10 @@ one thing it needs is named), **parked** (in `PARKED.md`).
       sha256, size, source board serial). `restore_stage` takes no hash of its own. It refuses
       ("no manifest: the upload is not finished") until `restore.json` is there, and refuses a tar
       whose size or sha256 differs from it. After staging it clears `incoming/`, tar and manifest,
-      so a partial or stale upload can never be staged.
+      so a partial or stale upload can never be staged. It also refuses ("an upload is still under
+      way or broke off") while `incoming/.orion/` holds a part file, and refuses a tar it does not
+      name. `restore_cancel` clears `incoming/` too, so no upload is kept that nobody staged. The
+      PC side removes `restore.json` before each upload.
     - `restore_stage` is one blocking call with a 10 s per GiB bound, at least 60 s. On expiry it
       refuses, saying so, and keeps nothing staged. No progress reports unless a board run measures
       over 30 s.
