@@ -96,7 +96,10 @@ impl Drop for Scratch {
 
 /// A scratch directory for one test's zone, with its name.
 fn scratch(name: &str) -> Scratch {
-    let dir = std::env::temp_dir().join(format!("fan-control-{}-{name}", std::process::id()));
+    // In RAM, as sysfs is: a fake attribute on a disk waits behind the disk's flushes, which a real
+    // attribute never does (see `caller_gone_hand_back.rs`).
+    let dir =
+        lemnos_scratch::ram_temp_dir().join(format!("fan-control-{}-{name}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(dir.join("zone")).unwrap();
     Scratch(dir)

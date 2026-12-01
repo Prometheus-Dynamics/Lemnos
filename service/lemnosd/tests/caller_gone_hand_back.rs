@@ -109,8 +109,22 @@ fn spawn_client(socket: &Path, device: &str) -> Killed {
 }
 
 /// Waits until `done` holds, and panics on `what` when it does not hold in time.
-fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(20);
+fn wait_for(what: &str, done: impl FnMut() -> bool) {
+    wait_up_to(Duration::from_secs(20), what, done);
+}
+
+/// How long a new controller takes to come down to its curve: it starts at full duty and slews
+/// down at its `slew_per_s` (50 per mille a second on these boards, so full to the floor of 300 is
+/// 14 s of the controller's own time), on top of [`wait_for`]'s bound for the start and the bind.
+const SETTLE: Duration = Duration::from_secs((1000 - 300) / 50 + 20);
+
+/// Waits for a new controller to settle at its curve.
+fn settled(what: &str, done: impl FnMut() -> bool) {
+    wait_up_to(SETTLE, what, done);
+}
+
+fn wait_up_to(bound: Duration, what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + bound;
     while !done() {
         assert!(Instant::now() < deadline, "timed out waiting for: {what}");
         std::thread::sleep(Duration::from_millis(5));
@@ -160,7 +174,11 @@ impl Sysfs {
 /// A scratch directory for one test, removed when the test starts.
 fn scratch(name: &str) -> lemnos_scratch::Scratch {
     let dir = lemnos_scratch::Scratch::adopt(
-        std::env::temp_dir().join(format!("fan-caller-gone-{}-{name}", std::process::id())),
+        // In RAM, as sysfs is: a fake attribute on a disk waits behind the disk's flushes, and a
+        // controller's tick that writes it then runs past its call deadline and is restarted, which
+        // real sysfs never makes it do.
+        lemnos_scratch::ram_temp_dir()
+            .join(format!("fan-caller-gone-{}-{name}", std::process::id())),
     );
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
@@ -316,7 +334,7 @@ fn a_killed_override_under_a_controller_leaves_the_controller_in_charge() {
 
     let sysfs = Sysfs::new(&fan_dir, &[("pwm1", "77"), ("pwm1_enable", "2")]);
     let read = |name: &str| sysfs.read(name);
-    wait_for("the controller holds the fan at its curve", || {
+    settled("the controller holds the fan at its curve", || {
         read("pwm1") == "115" && control.state().map(|s| s.duty) == Ok(450)
     });
 
@@ -444,7 +462,7 @@ fn a_client_killed_before_the_controllers_next_step_leaves_the_controller_in_cha
     let mut control = client.open::<dyn FanControl>("fan-control").unwrap();
     let sysfs = Sysfs::new(&fan_dir, &[("pwm1", "77"), ("pwm1_enable", "2")]);
     let read = |name: &str| sysfs.read(name);
-    wait_for("the controller holds the fan at its curve", || {
+    settled("the controller holds the fan at its curve", || {
         read("pwm1") == "115" && control.state().map(|s| s.duty) == Ok(450)
     });
 
@@ -506,7 +524,7 @@ fn a_pwm_channel_under_a_controller_keeps_the_controllers_duty_when_the_client_i
     let (running, lines) = logged(&board, drivers, sim);
     let client = Client::connect(&running.socket, "test").unwrap();
     let mut control = client.open::<dyn FanControl>("fan-control").unwrap();
-    wait_for("the controller holds the channel at its curve", || {
+    settled("the controller holds the channel at its curve", || {
         pwm.current().duty_ns == 18_000 && control.state().map(|s| s.duty) == Ok(450)
     });
 
