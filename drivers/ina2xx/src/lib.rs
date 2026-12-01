@@ -8,6 +8,13 @@
 //! - `shunt_micro_ohms` (integer) or `shunt_ohms` (number): the external shunt.
 //! - `max_current_micro_amps` (integer) or `max_current_a` (number): the largest
 //!   expected current, which sets the current resolution.
+//! - `bus_warn_below_v` (number, required): the bus voltage under which the rail is in trouble,
+//!   for the board to say from what its rail feeds. `bus_warn_above_v` and `current_warn_above_a`
+//!   (numbers, optional): the bus voltage and the current over which it is. The items carry them as
+//!   their warning limits, and the tick samples the bus and the current once a second against them:
+//!   health is `Degraded` while a reading is past its limit, naming which, with the reading and the
+//!   limit as figures (`bus_mv 4340, warn_mv 5000`), and clears once the readings have been back
+//!   inside for 3 s. A warning only: nothing is switched or throttled.
 //! - `self_test_bus_min_mv` and `self_test_bus_max_mv` (integers): the range the
 //!   `bus_voltage` self-test accepts, in millivolts. Without both, the test is skipped.
 //!
@@ -47,8 +54,9 @@ use lemnos_contract_self_test::{
     Bench, Flow, Measure, Record, Runner, Scratch, SelfTest, Spec, reason,
 };
 use lemnos_core::{
-    AddressWidth, CallerId, Config, ConfigError, Description, Health, I2c, Item, JobId, JobState,
-    Key, Kind, Lifecycle, MethodId, RefusalKind, Reply, Result, Status, Unit, driver, status_of,
+    AddressWidth, CallerId, Config, ConfigError, Description, Figures, Health, I2c, Item, JobId,
+    JobState, Key, Kind, Lifecycle, MethodId, RefusalKind, Reply, Result, Status, Unit, driver,
+    status_of,
 };
 use lemnos_hal::HalError;
 
@@ -57,6 +65,11 @@ const MAX_ADDRESS: u8 = 0x7f;
 /// A failed verification is retried after this, doubling each time, capped at 8 s.
 const RETRY_FIRST_NS: u64 = 100_000_000;
 const RETRY_CAP_NS: u64 = 8_000_000_000;
+/// The bus and the current are sampled on the tick this often, for the warning limits.
+const SAMPLE_NS: u64 = 1_000_000_000;
+/// A warning clears once the readings have been back inside their limits this long, so a reading
+/// on its limit does not flap the health.
+const CLEAR_NS: u64 = 3_000_000_000;
 
 const READ: MethodId = MethodId {
     contract: 0,
@@ -88,6 +101,8 @@ pub struct Ina2xx {
     host_owned: bool,
     /// The board's warning limits, in nano-units (the items' raw scale). Unset means none.
     warn: Warnings,
+    /// The tick's watch of the readings against the limits.
+    watch: Watch,
     /// The range the `bus_voltage` test accepts, in millivolts, from the board file.
     bus_range_mv: Option<(i64, i64)>,
     /// The self-test checks: their runs and the last result of each.
@@ -104,6 +119,64 @@ struct Warnings {
     bus_below_nv: Option<i64>,
     bus_above_nv: Option<i64>,
     current_above_na: Option<i64>,
+}
+
+/// Which limit a reading is past.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Past {
+    BusBelow,
+    BusAbove,
+    CurrentAbove,
+}
+
+impl Past {
+    const fn reason(self) -> &'static str {
+        match self {
+            Self::BusBelow => "the bus voltage is under its warning limit",
+            Self::BusAbove => "the bus voltage is over its warning limit",
+            Self::CurrentAbove => "the current is over its warning limit",
+        }
+    }
+}
+
+/// The tick's watch of the bus and the current against the board's limits: the reading past a
+/// limit (the latest one past it, with the limit), and since when every reading has been back
+/// inside. Allocates nothing.
+#[derive(Debug, Clone, Copy, Default)]
+struct Watch {
+    /// The next sample is due, host ns. `None`: at the next tick.
+    due: Option<u64>,
+    /// The warning that stands: which limit, the reading and the limit, in nano-units.
+    past: Option<(Past, i64, i64)>,
+    /// Every reading since this time (host ns) has been inside its limits. `None` while one is past.
+    inside_since: Option<u64>,
+}
+
+impl Watch {
+    /// Takes one sample's bus voltage and current (nano-units) at `now`.
+    fn sample(&mut self, warn: &Warnings, now: u64, bus_nv: i64, current_na: i64) {
+        let past = if let Some(low) = warn.bus_below_nv.filter(|&low| bus_nv < low) {
+            Some((Past::BusBelow, bus_nv, low))
+        } else if let Some(high) = warn.bus_above_nv.filter(|&high| bus_nv > high) {
+            Some((Past::BusAbove, bus_nv, high))
+        } else {
+            warn.current_above_na
+                .filter(|&high| current_na > high)
+                .map(|high| (Past::CurrentAbove, current_na, high))
+        };
+        match past {
+            Some(now_past) => {
+                self.past = Some(now_past);
+                self.inside_since = None;
+            }
+            None => {
+                let since = *self.inside_since.get_or_insert(now);
+                if self.past.is_some() && now.saturating_sub(since) >= CLEAR_NS {
+                    self.past = None;
+                }
+            }
+        }
+    }
 }
 
 /// A span in nano-units, as the item's real value (volts, amps or watts).
@@ -139,7 +212,7 @@ const KEYS: &[Key] = &[
     Key::optional("shunt_ohms", Kind::Float),
     Key::optional("max_current_micro_amps", Kind::Int),
     Key::optional("max_current_a", Kind::Float),
-    Key::optional("bus_warn_below_v", Kind::Float),
+    Key::required("bus_warn_below_v", Kind::Float),
     Key::optional("bus_warn_above_v", Kind::Float),
     Key::optional("current_warn_above_a", Kind::Float),
     Key::optional("self_test_bus_min_mv", Kind::Int),
@@ -216,6 +289,7 @@ impl Lifecycle for Ina2xx {
             retry_ns: 0,
             host_owned: cfg.host_owned(),
             warn: warnings(cfg)?,
+            watch: Watch::default(),
             bus_range_mv: bus_range_from_config(cfg)?,
             runner: Runner::new(SPECS),
             calling: CallerId::LOCAL,
@@ -224,6 +298,11 @@ impl Lifecycle for Ina2xx {
 
     fn tick(&mut self, now_ns: u64) -> Option<u64> {
         let verifying = self.verify_step(now_ns);
+        let sampling = self.sample_step(now_ns);
+        let verifying = match (verifying, sampling) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
         let mut bench = BusVoltage {
             chip: &self.chip,
             bus: &mut self.bus,
@@ -309,10 +388,65 @@ impl Lifecycle for Ina2xx {
     fn health(&self) -> Health {
         if !self.verified {
             Health::Degraded("chip not verified: retrying its ID check and configuration write")
+        } else if let Some((past, _, _)) = self.watch.past {
+            Health::Degraded(past.reason())
         } else if let Some(why) = self.runner.health() {
             Health::Degraded(why)
         } else {
             Health::Ok
+        }
+    }
+
+    fn figures(&self) -> Figures {
+        self.warning_figures()
+    }
+}
+
+impl Ina2xx {
+    /// The reading past its limit and the limit, as the health reason's figures: millivolts for the
+    /// bus, milliamps for the current.
+    fn warning_figures(&self) -> Figures {
+        let Some((past, reading, limit)) = self.watch.past else {
+            return Figures::NONE;
+        };
+        let milli = |nano: i64| nano / 1_000_000;
+        match past {
+            Past::BusBelow | Past::BusAbove => Figures::NONE
+                .with("bus_mv", milli(reading))
+                .with("warn_mv", milli(limit)),
+            Past::CurrentAbove => Figures::NONE
+                .with("current_ma", milli(reading))
+                .with("warn_ma", milli(limit)),
+        }
+    }
+
+    /// One sample of the bus and the current, once it is due, while the chip is verified: the
+    /// warning's watch. A read that fails makes the chip unverified, as a client's read does, so
+    /// the verification's retries take over. Returns when the next sample is due.
+    fn sample_step(&mut self, now: u64) -> Option<u64> {
+        if !self.verified {
+            self.watch.due = None;
+            return None;
+        }
+        if let Some(due) = self.watch.due
+            && now < due
+        {
+            return Some(due);
+        }
+        let due = now.saturating_add(SAMPLE_NS);
+        self.watch.due = Some(due);
+        match self.chip.read_fixed(&mut self.bus) {
+            Ok(raw) => {
+                let bus_nv = i64::from(raw.bus_voltage_uv).saturating_mul(1000);
+                self.watch.sample(&self.warn, now, bus_nv, raw.current_na);
+                Some(due)
+            }
+            Err(_) => {
+                self.verified = false;
+                self.watch.due = None;
+                // The verification's retry is due now: the tick after this one picks it up.
+                Some(now)
+            }
         }
     }
 }

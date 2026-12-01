@@ -44,17 +44,22 @@ fn set16(sim: &SimI2c, register: u8, value: u16) {
     sim.set_word(chip::DEFAULT_ADDRESS, register, &value.to_be_bytes());
 }
 
-const INA226: [(&str, ConfigValue<'static>); 3] = [
+const INA226: [(&str, ConfigValue<'static>); 4] = [
     ("chip", ConfigValue::Str("ina226")),
+    ("bus_warn_below_v", ConfigValue::Float(4.6)),
     ("shunt_ohms", ConfigValue::Float(0.01)),
     ("max_current_a", ConfigValue::Float(8.192)),
 ];
-const INA238: [(&str, ConfigValue<'static>); 3] = [
+const INA238: [(&str, ConfigValue<'static>); 4] = [
     ("chip", ConfigValue::Str("ina238")),
+    ("bus_warn_below_v", ConfigValue::Float(4.6)),
     ("shunt_ohms", ConfigValue::Float(0.01)),
     ("max_current_a", ConfigValue::Float(2.0)),
 ];
-const INA260: [(&str, ConfigValue<'static>); 1] = [("chip", ConfigValue::Str("ina260"))];
+const INA260: [(&str, ConfigValue<'static>); 2] = [
+    ("chip", ConfigValue::Str("ina260")),
+    ("bus_warn_below_v", ConfigValue::Float(4.6)),
+];
 
 /// Binds a driver whose `bus` need is the board's `bus` I2C.
 fn bind(board: &mut SimBoard, entries: &[(&str, ConfigValue<'_>)]) -> lemnos_core::Result<Ina2xx> {
@@ -289,6 +294,7 @@ fn ina238_keeps_wide_shunt_range_for_large_currents() {
         &mut board,
         &[
             ("chip", ConfigValue::Str("INA238")),
+            ("bus_warn_below_v", ConfigValue::Float(4.6)),
             ("shunt_ohms", ConfigValue::Float(0.01)),
             ("max_current_a", ConfigValue::Float(10.0)),
         ],
@@ -339,21 +345,25 @@ fn bad_config_is_invalid_argument() {
         &[("chip", ConfigValue::Str("ina219"))],
         &[
             ("chip", ConfigValue::Str("ina226")),
+            ("bus_warn_below_v", ConfigValue::Float(4.6)),
             ("address", ConfigValue::Int(0x80)),
             ("shunt_ohms", ConfigValue::Float(0.01)),
             ("max_current_a", ConfigValue::Float(1.0)),
         ],
         &[
             ("chip", ConfigValue::Str("ina226")),
+            ("bus_warn_below_v", ConfigValue::Float(4.6)),
             ("max_current_a", ConfigValue::Float(1.0)),
         ],
         &[
             ("chip", ConfigValue::Str("ina238")),
+            ("bus_warn_below_v", ConfigValue::Float(4.6)),
             ("shunt_ohms", ConfigValue::Float(0.01)),
             ("max_current_a", ConfigValue::Float(20.0)),
         ],
         &[
             ("chip", ConfigValue::Str("ina226")),
+            ("bus_warn_below_v", ConfigValue::Float(4.6)),
             ("shunt_micro_ohms", ConfigValue::Int(-1)),
             ("max_current_micro_amps", ConfigValue::Int(1_000_000)),
         ],
@@ -542,7 +552,7 @@ fn the_board_gives_the_rails_real_warning_limits_in_volts_and_amps() {
     let current = out.find("current").unwrap();
     assert_eq!(current.real_warn_low, None);
     assert!((current.real_warn_high.unwrap() - 2.0).abs() < 1e-9);
-    // Without them, no limit.
+    // Without the optional ones, no upper limit.
     let (mut board, sim) = board_with_bus();
     chip_bus(&sim, 0xfe, 0xff, 0x2260);
     let bare = bind(&mut board, &INA226).unwrap();
@@ -641,8 +651,9 @@ fn a_bus_register_of_1442_reads_as_4_50625_volts_with_no_scale() {
 }
 
 /// The INA226 with a bus-voltage range of 11 V to 13 V, from the board file.
-const RANGED: [(&str, ConfigValue<'static>); 5] = [
+const RANGED: [(&str, ConfigValue<'static>); 6] = [
     ("chip", ConfigValue::Str("ina226")),
+    ("bus_warn_below_v", ConfigValue::Float(4.6)),
     ("shunt_ohms", ConfigValue::Float(0.01)),
     ("max_current_a", ConfigValue::Float(8.192)),
     ("self_test_bus_min_mv", ConfigValue::Int(11000)),
@@ -742,6 +753,7 @@ fn a_range_with_its_bounds_reversed_is_refused_at_bind() {
     let (mut board, _sim) = board_with_bus();
     let reversed = [
         ("chip", ConfigValue::Str("ina226")),
+        ("bus_warn_below_v", ConfigValue::Float(4.6)),
         ("shunt_ohms", ConfigValue::Float(0.01)),
         ("max_current_a", ConfigValue::Float(8.192)),
         ("self_test_bus_min_mv", ConfigValue::Int(13000)),
@@ -791,6 +803,7 @@ fn check_config_accepts_a_full_config() {
 fn check_config_refuses_an_unknown_key_by_name_and_suggests_the_near_one() {
     let entries = [
         ("chip", ConfigValue::Str("ina226")),
+        ("bus_warn_below_v", ConfigValue::Float(4.6)),
         ("shunt_ohm", ConfigValue::Float(0.01)),
     ];
     let err = refusal(&entries).unwrap();
@@ -798,6 +811,7 @@ fn check_config_refuses_an_unknown_key_by_name_and_suggests_the_near_one() {
     assert_eq!(err.suggestion, Some("shunt_ohms"));
     let bogus = [
         ("chip", ConfigValue::Str("ina226")),
+        ("bus_warn_below_v", ConfigValue::Float(4.6)),
         ("bogus", ConfigValue::Int(1)),
     ];
     assert_eq!(refusal(&bogus).unwrap().key, "bogus");
@@ -807,6 +821,7 @@ fn check_config_refuses_an_unknown_key_by_name_and_suggests_the_near_one() {
 fn check_config_refuses_a_wrong_kind_and_a_missing_chip() {
     let wrong = [
         ("chip", ConfigValue::Str("ina226")),
+        ("bus_warn_below_v", ConfigValue::Float(4.6)),
         ("address", ConfigValue::Str("0x40")),
     ];
     assert_eq!(refusal(&wrong).unwrap().key, "address");
@@ -817,26 +832,27 @@ fn check_config_refuses_a_wrong_kind_and_a_missing_chip() {
 #[test]
 fn check_config_refuses_an_address_outside_seven_bits_and_accepts_the_edges() {
     let chip = ("chip", ConfigValue::Str("ina226"));
+    let warn = ("bus_warn_below_v", ConfigValue::Float(4.6));
     let shunt = ("shunt_ohms", ConfigValue::Float(0.01));
     let max = ("max_current_a", ConfigValue::Float(1.0));
     assert_eq!(
-        refusal(&[chip, shunt, max, ("address", ConfigValue::Int(128))])
+        refusal(&[chip, warn, shunt, max, ("address", ConfigValue::Int(128))])
             .unwrap()
             .key,
         "address"
     );
     assert_eq!(
-        refusal(&[chip, shunt, max, ("address", ConfigValue::Int(-1))])
+        refusal(&[chip, warn, shunt, max, ("address", ConfigValue::Int(-1))])
             .unwrap()
             .key,
         "address"
     );
     assert_eq!(
-        refusal(&[chip, shunt, max, ("address", ConfigValue::Int(0))]),
+        refusal(&[chip, warn, shunt, max, ("address", ConfigValue::Int(0))]),
         None
     );
     assert_eq!(
-        refusal(&[chip, shunt, max, ("address", ConfigValue::Int(127))]),
+        refusal(&[chip, warn, shunt, max, ("address", ConfigValue::Int(127))]),
         None
     );
 }
@@ -844,14 +860,17 @@ fn check_config_refuses_an_address_outside_seven_bits_and_accepts_the_edges() {
 #[test]
 fn check_config_refuses_a_calibration_the_chip_cannot_take() {
     let chip = ("chip", ConfigValue::Str("ina226"));
+    let warn = ("bus_warn_below_v", ConfigValue::Float(4.6));
     let zero_shunt = [
         chip,
+        warn,
         ("shunt_micro_ohms", ConfigValue::Int(-1)),
         ("max_current_micro_amps", ConfigValue::Int(1_000_000)),
     ];
     assert_eq!(refusal(&zero_shunt).unwrap().key, "shunt_micro_ohms");
     let fine = [
         chip,
+        warn,
         ("shunt_ohms", ConfigValue::Float(0.01)),
         ("max_current_a", ConfigValue::Float(1.0)),
     ];
@@ -862,6 +881,7 @@ fn check_config_refuses_a_calibration_the_chip_cannot_take() {
 fn check_config_refuses_a_warning_limit_that_is_not_a_number() {
     let entries = [
         ("chip", ConfigValue::Str("ina260")),
+        ("bus_warn_below_v", ConfigValue::Float(4.6)),
         ("bus_warn_above_v", ConfigValue::Float(f64::NAN)),
     ];
     assert_eq!(refusal(&entries).unwrap().key, "bus_warn_above_v");
@@ -870,16 +890,132 @@ fn check_config_refuses_a_warning_limit_that_is_not_a_number() {
 #[test]
 fn check_config_refuses_a_bus_range_that_is_backwards_and_accepts_equal() {
     let chip = ("chip", ConfigValue::Str("ina260"));
+    let warn = ("bus_warn_below_v", ConfigValue::Float(4.6));
     let backwards = [
         chip,
+        warn,
         ("self_test_bus_min_mv", ConfigValue::Int(13_000)),
         ("self_test_bus_max_mv", ConfigValue::Int(11_000)),
     ];
     assert_eq!(refusal(&backwards).unwrap().key, "self_test_bus_min_mv");
     let equal = [
         chip,
+        warn,
         ("self_test_bus_min_mv", ConfigValue::Int(12_000)),
         ("self_test_bus_max_mv", ConfigValue::Int(12_000)),
     ];
     assert_eq!(refusal(&equal), None);
+}
+
+/// The INA226 on a 5 V-class rail: warn under 4.6 V and over 1 A. Its bus counts 1.25 mV each and
+/// its current 0.25 mA each (8.192 A over 2^15).
+const WATCHED: [(&str, ConfigValue<'static>); 5] = [
+    ("chip", ConfigValue::Str("ina226")),
+    ("shunt_ohms", ConfigValue::Float(0.01)),
+    ("max_current_a", ConfigValue::Float(8.192)),
+    ("bus_warn_below_v", ConfigValue::Float(4.6)),
+    ("current_warn_above_a", ConfigValue::Float(1.0)),
+];
+const SECOND: u64 = 1_000_000_000;
+
+/// A bound, answering INA226 on the watched rail, at `bus` counts and `current` counts.
+fn watched(bus: u16, current: u16) -> (Ina2xx, SimI2c) {
+    let (mut board, sim) = board_with_bus();
+    chip_bus(&sim, 0xfe, 0xff, 0x2260);
+    let driver = bind(&mut board, &WATCHED).unwrap();
+    answering_chip(&sim);
+    set16(&sim, 0x02, bus);
+    set16(&sim, 0x04, current);
+    (driver, sim)
+}
+
+fn figures(driver: &Ina2xx) -> std::vec::Vec<(&'static str, i64)> {
+    Driver::figures(driver).iter().collect()
+}
+
+#[test]
+fn a_board_file_without_the_bus_floor_is_refused_by_name() {
+    let entries = [
+        ("chip", ConfigValue::Str("ina238")),
+        ("shunt_ohms", ConfigValue::Float(0.01)),
+        ("max_current_a", ConfigValue::Float(2.0)),
+    ];
+    assert_eq!(refusal(&entries).unwrap().key, "bus_warn_below_v");
+}
+
+#[test]
+fn a_bus_under_its_floor_degrades_naming_the_reading_and_clears_after_three_seconds_back() {
+    // 3472 counts: 4.340 V, under the 4.6 V floor.
+    let (mut driver, sim) = watched(3472, 0);
+    Driver::tick(&mut driver, 0);
+    assert_eq!(
+        Driver::health(&driver),
+        Health::Degraded("the bus voltage is under its warning limit")
+    );
+    assert_eq!(figures(&driver), [("bus_mv", 4340), ("warn_mv", 4600)]);
+
+    // Back at 5.000 V (4000 counts): the warning holds until three seconds of readings inside.
+    set16(&sim, 0x02, 4000);
+    for at in 1..=3 {
+        Driver::tick(&mut driver, at * SECOND);
+        assert!(
+            matches!(Driver::health(&driver), Health::Degraded(_)),
+            "at {at} s"
+        );
+    }
+    Driver::tick(&mut driver, 4 * SECOND);
+    assert_eq!(Driver::health(&driver), Health::Ok);
+    assert!(figures(&driver).is_empty());
+
+    // A dip between readings inside starts the three seconds again: it does not flap.
+    set16(&sim, 0x02, 3472);
+    Driver::tick(&mut driver, 5 * SECOND);
+    set16(&sim, 0x02, 4000);
+    Driver::tick(&mut driver, 6 * SECOND);
+    set16(&sim, 0x02, 3472);
+    Driver::tick(&mut driver, 7 * SECOND);
+    set16(&sim, 0x02, 4000);
+    Driver::tick(&mut driver, 8 * SECOND);
+    Driver::tick(&mut driver, 10 * SECOND);
+    assert!(matches!(Driver::health(&driver), Health::Degraded(_)));
+    Driver::tick(&mut driver, 11 * SECOND);
+    assert_eq!(Driver::health(&driver), Health::Ok);
+}
+
+#[test]
+fn a_current_over_its_limit_degrades_naming_the_current() {
+    // 8000 counts: 2.000 A, over the 1 A limit; the bus is fine at 5 V.
+    let (mut driver, _sim) = watched(4000, 8000);
+    Driver::tick(&mut driver, 0);
+    assert_eq!(
+        Driver::health(&driver),
+        Health::Degraded("the current is over its warning limit")
+    );
+    assert_eq!(figures(&driver), [("current_ma", 2000), ("warn_ma", 1000)]);
+}
+
+#[test]
+fn the_rail_is_sampled_once_a_second_and_a_reading_inside_says_nothing() {
+    let (mut driver, sim) = watched(4000, 0);
+    let next = Driver::tick(&mut driver, 0);
+    assert_eq!(Driver::health(&driver), Health::Ok);
+    assert_eq!(next, Some(SECOND), "the next sample is a second on");
+    let before = sim.transactions();
+    Driver::tick(&mut driver, SECOND / 2);
+    assert_eq!(sim.transactions(), before, "nothing read before the second");
+    Driver::tick(&mut driver, SECOND);
+    assert!(sim.transactions() > before, "read at the second");
+}
+
+#[test]
+fn a_sample_the_chip_does_not_answer_hands_it_back_to_the_verification() {
+    let (mut driver, sim) = watched(4000, 0);
+    Driver::tick(&mut driver, 0);
+    assert_eq!(Driver::health(&driver), Health::Ok);
+    sim.set_dead(chip::DEFAULT_ADDRESS, true);
+    Driver::tick(&mut driver, SECOND);
+    assert_eq!(
+        Driver::health(&driver),
+        Health::Degraded("chip not verified: retrying its ID check and configuration write")
+    );
 }

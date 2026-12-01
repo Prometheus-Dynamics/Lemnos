@@ -14,7 +14,7 @@ use lemnosd::{Config, Service};
 
 const DEVICES: &str = "\
 [[devices]]\nid = \"power\"\ndriver = \"ina2xx\"\nbus = \"i2c-1\"\nlabel = \"Board power\"\n\
-config = { chip = \"ina226\", shunt_ohms = 0.01, max_current_a = 8.192 }\n\
+config = { chip = \"ina226\", shunt_ohms = 0.01, max_current_a = 8.192, bus_warn_below_v = 5.0 }\n\
 [[devices]]\nid = \"imu\"\ndriver = \"bmi088\"\nbus = \"i2c-1\"\n\
 [[devices]]\nid = \"orientation\"\ndriver = \"orientation\"\nuses = { accel = \"imu\", gyro = \"imu\" }\n\
 [[devices]]\nid = \"switch\"\ndriver = \"gpio-power-switch\"\nbus = \"gpio-power\"\n\
@@ -113,7 +113,7 @@ fn a_device_prints_its_name_kind_bus_address_state_and_each_value() {
     // The INA226's bus span is 32767 counts of 1.25 mV.
     assert!(
         panel.contains(
-            "  bus_voltage  unit V  range 0..40.95875  step 0.00125  limit none  type number"
+            "  bus_voltage  unit V  range 0..40.95875  step 0.00125  limit below 5  type number"
         ),
         "{panel}"
     );

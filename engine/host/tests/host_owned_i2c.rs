@@ -122,7 +122,7 @@ id = "power"
 driver = "ina2xx"
 bus = "i2c"
 {owner}
-config = {{ chip = "ina226", shunt_ohms = 0.01, max_current_a = 8.192 }}
+config = {{ chip = "ina226", shunt_ohms = 0.01, max_current_a = 8.192, bus_warn_below_v = 5.0 }}
 
 [[devices]]
 id = "described"

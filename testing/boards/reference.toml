@@ -159,7 +159,7 @@ config = { address = 0x10 }
 id = "power"
 driver = "ina2xx"
 bus = "i2c-1"
-config = { chip = "ina238", address = 0x40, shunt_ohms = 0.010, max_current_a = 2.0 }
+config = { chip = "ina238", address = 0x40, shunt_ohms = 0.010, max_current_a = 2.0, bus_warn_below_v = 5.0 }
 
 # The camera: the sensor on the camera bus, linked to the receiver, which is linked to the PiSP
 # front end, which is linked to the back end. The power switch powers the sensor's regulator.

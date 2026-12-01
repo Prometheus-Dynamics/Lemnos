@@ -25,7 +25,7 @@ config = { accel_rate = 200, gyro_rate = 200, fifo = false }
 id = "power0"
 driver = "ina2xx"
 bus = "i2c-1"
-config = { chip = "ina238", address = 0x40, shunt_ohms = 0.010, max_current_a = 2.0 }
+config = { chip = "ina238", address = 0x40, shunt_ohms = 0.010, max_current_a = 2.0, bus_warn_below_v = 5.0 }
 
 # The fan through the kernel's hwmon node, and the SoC thermal zone.
 [[devices]]

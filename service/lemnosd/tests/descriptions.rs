@@ -21,7 +21,7 @@ fn drivers() -> Vec<DriverEntry> {
 
 const BUS_DEVICES: &str = "\
 [[devices]]\nid = \"power\"\ndriver = \"ina2xx\"\nbus = \"i2c-1\"\n\
-config = { chip = \"ina226\", shunt_ohms = 0.01, max_current_a = 8.192 }\n\
+config = { chip = \"ina226\", shunt_ohms = 0.01, max_current_a = 8.192, bus_warn_below_v = 5.0 }\n\
 [[devices]]\nid = \"imu\"\ndriver = \"bmi088\"\nbus = \"i2c-1\"\n\
 [[devices]]\nid = \"orientation\"\ndriver = \"orientation\"\nuses = { accel = \"imu\", gyro = \"imu\" }\n\
 [[devices]]\nid = \"switch\"\ndriver = \"gpio-power-switch\"\nbus = \"gpio-power\"\n\

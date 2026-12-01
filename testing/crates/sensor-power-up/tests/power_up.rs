@@ -33,7 +33,7 @@ config = { address = 0x10 }
 id = "power"
 driver = "ina2xx"
 bus = "i2c-1"
-config = { chip = "ina238", address = 0x40, shunt_ohms = 0.010, max_current_a = 2.0 }
+config = { chip = "ina238", address = 0x40, shunt_ohms = 0.010, max_current_a = 2.0, bus_warn_below_v = 5.0 }
 "#;
 
 const DEVICES: [&str; 3] = ["imu", "mag", "power"];
@@ -64,10 +64,12 @@ fn board() -> (Host, SimClock, SimI2c, SimI2c, FaultScript) {
     i2c1.set_bytes(0x10, 0x40, &[0x32]);
     i2c1.set_settle(0x10, 0x4b, Duration::from_millis(3));
 
-    // INA238 at 0x40: manufacturer ID 0x5449 at 0x3e, device ID 0x2381 at 0x3f.
+    // INA238 at 0x40: manufacturer ID 0x5449 at 0x3e, device ID 0x2381 at 0x3f,
+    // bus voltage at 0x05: 1640 × 3.125 mV = 5.125 V (above the 5.0 V warning floor).
     i2c1.attach(0x40, Layout::Words);
     i2c1.set_word(0x40, 0x3e, &[0x54, 0x49]);
     i2c1.set_word(0x40, 0x3f, &[0x23, 0x81]);
+    i2c1.set_word(0x40, 0x05, &1640u16.to_be_bytes());
 
     let host = Host::start(
         &parse(BOARD).unwrap(),

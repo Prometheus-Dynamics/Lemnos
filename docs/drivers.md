@@ -411,9 +411,9 @@ configuration, not an item.
 
 Limits without a board key, by design: no built-in driver gives a warning limit unless the board
 says so. The board keys are `max_rpm` and `warn_below_rpm` (`hwmon-fan`, `pwm-channel-fan`),
-`min_c`, `max_c`, `warn_below_c` and `warn_above_c` (`thermal-zone`), and `bus_warn_below_v`,
-`bus_warn_above_v` and `current_warn_above_a` (`ina2xx`). Each is optional; an absent key is no
-figure.
+`min_c`, `max_c`, `warn_below_c` and `warn_above_c` (`thermal-zone`), and `bus_warn_below_v`
+(required on `ina2xx`), `bus_warn_above_v` and `current_warn_above_a` (`ina2xx`). Every other key
+is optional; an absent optional key is no figure.
 ## Self-tests
 
 `self-test/1` (`contracts/self-test`) names checks a device runs on itself. A driver serves it beside
