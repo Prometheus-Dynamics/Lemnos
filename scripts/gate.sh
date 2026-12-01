@@ -389,6 +389,9 @@ side_lane() {
   cheap test-reach-tests 180 python3 -I scripts/test-reach.py --self-test
   cheap test-reach 180 python3 -I scripts/test-reach.py
   cheap test-reuse-tests 180 python3 -I scripts/test-reuse.py --self-test
+  # Which crates a prepush lints and tests: the change's and every crate that depends on them
+  # (scripts/prepush-crates.py; its cases, a dev-dependency among them).
+  cheap prepush-crates-tests 180 python3 -I scripts/prepush-crates.py --self-test
   # The bridge and Orion share one copy of each shm-* crate (the root Cargo.toml's patch of the Orion source).
   cheap orion-copies 180 scripts/check-orion-copies.sh
   # The consumer-lock checkers (scripts/check-lemnos-pin.sh, scripts/check-shm-one-source.sh) pass the pinned fixture lock

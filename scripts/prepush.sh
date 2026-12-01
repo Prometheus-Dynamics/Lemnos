@@ -5,6 +5,10 @@
 # the whole gate: the workspace tests, the doc tests, the feature, library and product sets, the other targets,
 # U-Boot, the QEMU guests and the consumers.
 #
+# The crates are chosen from the change, not by hand: every package the change touches and every package that
+# depends on one of those (scripts/prepush-crates.py, against the merge base with PREPUSH_BASE, default
+# origin/next). Crates named are added to them.
+#
 #   scripts/prepush.sh [CRATE...]
 #
 # Run from the tree to push. Prints the gate's lines, then one line per crate step, and ends
@@ -20,8 +24,11 @@ export JOBS CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-$JOBS}"
 cd "$(dirname "${BASH_SOURCE[0]}")/.." || exit 2
 failed=()
 GATE_PART=cheap ./scripts/gate.sh || failed+=(gate-cheap)
-if [ "$#" -gt 0 ]; then
-  packages=(); for crate in "$@"; do packages+=(-p "$crate"); done
+reached="$(python3 -I scripts/prepush-crates.py "${PREPUSH_BASE:-origin/next}")" || { echo "prepush: the change's crates could not be found"; exit 2; }
+crates=(); while read -r crate; do [ -n "$crate" ] && crates+=("$crate"); done < <(printf '%s\n' $reached "$@" | sort -u)
+echo "prepush: ${#crates[@]} crates (the change's, those that depend on them, and any named)"
+if [ "${#crates[@]}" -gt 0 ]; then
+  packages=(); for crate in "${crates[@]}"; do packages+=(-p "$crate"); done
   cargo clippy -q "${packages[@]}" --all-targets -- -D warnings || failed+=(clippy)
   scratch="$(mktemp -d "${TMPDIR:-/tmp}/prepush.XXXXXX")" || exit 2
   TMPDIR="$scratch" cargo test -q "${packages[@]}" --no-fail-fast || failed+=(tests)
