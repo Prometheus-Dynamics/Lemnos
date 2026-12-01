@@ -150,11 +150,12 @@ fn brightness_scales_every_colour() {
 #[test]
 fn the_states_are_listed_and_an_unknown_state_is_refused() {
     let mut indicator = driver(FakePixels::leak(2), &plain());
-    let mut buf = [0u8; 128];
+    let mut buf = [0u8; 256];
     let n = indicator.states(&mut buf).unwrap();
     assert_eq!(
         std::str::from_utf8(&buf[..n]).unwrap(),
-        "idle,receiving,writing,verifying,done,failed"
+        "idle,receiving,writing,verifying,done,failed,waiting,connected,backing_up,erasing,\
+         link_lost,write_failed,verify_mismatch,image_refused"
     );
     let mut small = [0u8; 4];
     assert_eq!(indicator.states(&mut small), Err(Status::BUFFER_TOO_SMALL));

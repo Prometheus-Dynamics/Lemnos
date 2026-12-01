@@ -1,5 +1,5 @@
-//! An indicator: named states (`idle`, `receiving`, `writing`, `verifying`, `done`, `failed`)
-//! shown on LEDs, as `indicator/1`. A caller sets the state; the board says what each state looks
+//! An indicator: named states (`idle`, `receiving`, `writing`, `done`, `link_lost` and the rest of
+//! [`STATES`]) shown on LEDs, as `indicator/1`. A caller sets the state; the board says what each state looks
 //! like.
 //!
 //! # One writer, in layers
@@ -15,9 +15,11 @@
 //!    what is under it shows. An application that only pauses shows a dark frame and stays the
 //!    owner; one that is done releases, so another program can draw. A frame is taken whole at
 //!    `show`, so a frame sent in several `set` calls is never shown half way.
-//! 3. A state set through `indicator/1`: `receiving`, `writing`, `verifying`, `failed`, and `done`
-//!    for `done_ms` after it is set, when it drops to `idle`. `failed` stays until another state
-//!    is set.
+//! 3. A state set through `indicator/1`. Each stays until another state is set, but `done`, which
+//!    drops to `idle` `done_ms` after it is set (unless `done_ms` is 0). The same state set again
+//!    with a new progress carries its pattern on where it is (a breath changes pace, it never
+//!    jumps); a different state starts its pattern from the beginning. When the caller that set a
+//!    working state goes, `link_lost` shows (the contract's rule).
 //! 4. The `lamp` self-test, for its two seconds.
 //! 5. Locate (`indicator/1` `locate`), for the seconds asked, ending by itself.
 //!
@@ -46,17 +48,22 @@
 //! | `state.<name>` | the built-in pattern | The pattern for that state: see [`pattern`]. |
 //! | `brightness` | 255 | Scales every pattern that sets no brightness of its own. |
 //! | `locate` | `blink #ffffff period=250` | The pattern locate shows. |
-//! | `done_ms` | 5000 | How long `done` shows before it drops to `idle`: 0 to 60000. |
+//! | `done_ms` | 5000 | How long `done` shows before it drops to `idle`: 1 to 60000, or 0 to keep it until another state is set. |
 //!
 //! The built-in patterns are `idle` off, `receiving` a blue blink, `writing` a green bar over a dim
-//! green, `verifying` a yellow chase, `done` solid green and `failed` a fast red blink.
+//! green, `verifying` a yellow chase, `done` solid green, `failed` a fast red blink, `waiting` a warm
+//! white breath, `connected` a warm white fade-up, `backing_up` a teal bar, `erasing` an amber
+//! comet, `link_lost` a red breath, `write_failed` a red bar, `verify_mismatch` red and violet
+//! halves cross-fading, and `image_refused` solid orange. A board names its own in `state.<name>`.
 //!
 //! # Time
 //!
 //! The driver has no clock of its own. It is ticked: after it starts, after each method call, and when
-//! the time it returned comes round. A state whose pattern never changes (`off`, `solid`, and a bar
-//! at a fixed progress) costs nothing after it is drawn: its tick returns `None`. A blink or chase
-//! returns the next instant its frame changes.
+//! the time it returned comes round. A state whose pattern never changes (`off`, `solid`, a bar at a
+//! fixed progress, and a fade or bloom once it has risen) costs nothing after it is drawn: its tick
+//! returns `None`. A blink, chase or comet returns the next instant its frame changes; a pattern
+//! that moves all the time (a breath, a cross-fade, a fade or bloom while it rises) is drawn every
+//! [`pattern::STEP_MS`].
 //!
 //! # Failure
 //!
@@ -102,7 +109,7 @@ use lemnos_core::{
     CallerId, Config, ConfigError, ConfigValue, Description, Dev, Health, Item, JobId, JobState,
     Key, Kind, Lifecycle, MethodId, Reply, Result, Status, driver,
 };
-use pattern::{Pattern, draw, next_change};
+use pattern::{Pattern, advance, draw, next_change};
 
 /// `self-test/1`'s `run`, the second contract the driver serves.
 const RUN: MethodId = MethodId {
@@ -125,9 +132,14 @@ const LOCATING: MethodId = MethodId {
 };
 /// The state the `lamp` test shows.
 const LAMP_STATE: &str = "receiving";
-/// `idle` and `done` in [`STATES`].
+/// `idle`, `done` and `link_lost` in [`STATES`].
 const IDLE: usize = 0;
 const DONE: usize = 4;
+const LINK_LOST: usize = 10;
+/// The working states in [`STATES`]: shown while a job is under way. When the caller that set one
+/// goes, the indicator shows `link_lost` (see [`lemnos_contract_indicator`]). The rest are end
+/// states, and stay.
+const WORKING: [usize; 7] = [1, 2, 3, 6, 7, 8, 9];
 /// What locate shows unless the board says.
 const LOCATE_DEFAULT: &str = "blink #ffffff period=250";
 /// How long `done` shows unless the board says, and the most it may say, in milliseconds.
@@ -169,6 +181,15 @@ pub struct Indicator {
     progress: u16,
     /// A method set the state since the last tick.
     changed: bool,
+    /// A method set a different state since the last tick: its pattern starts from the beginning.
+    /// The same state set again (a new progress) carries on where it is.
+    restart: bool,
+    /// Who set the state.
+    state_owner: CallerId,
+    /// How far the shown pattern's breath has gone (see [`pattern::advance`]), and when it was
+    /// last moved on.
+    phase: u32,
+    phase_at_ns: u64,
     /// When the state was set.
     state_at_ns: u64,
     /// The application's frame as its `set` calls leave it, and as its last `show` took it.
@@ -240,6 +261,14 @@ const KEYS: &[Key] = &[
     Key::optional("state.verifying", Kind::Str),
     Key::optional("state.done", Kind::Str),
     Key::optional("state.failed", Kind::Str),
+    Key::optional("state.waiting", Kind::Str),
+    Key::optional("state.connected", Kind::Str),
+    Key::optional("state.backing_up", Kind::Str),
+    Key::optional("state.erasing", Kind::Str),
+    Key::optional("state.link_lost", Kind::Str),
+    Key::optional("state.write_failed", Kind::Str),
+    Key::optional("state.verify_mismatch", Kind::Str),
+    Key::optional("state.image_refused", Kind::Str),
 ];
 
 impl Lifecycle for Indicator {
@@ -262,7 +291,10 @@ impl Lifecycle for Indicator {
         if let Some(ms) = cfg.int("done_ms")
             && !(0..=DONE_MS_MAX).contains(&ms)
         {
-            return Err(ConfigError::new("done_ms", "must be 0 to 60000"));
+            return Err(ConfigError::new(
+                "done_ms",
+                "must be 0 (done stays) to 60000",
+            ));
         }
         if let Some(text) = cfg.str("locate")
             && let Err(refused) = pattern::parse(text, 255)
@@ -313,6 +345,10 @@ impl Lifecycle for Indicator {
             progress: NO_PROGRESS,
             // The first tick draws idle, so the strip is never left as it was found.
             changed: true,
+            restart: true,
+            state_owner: CallerId::LOCAL,
+            phase: 0,
+            phase_at_ns: 0,
             state_at_ns: 0,
             app: alloc::vec![0; count * 4],
             app_shown: alloc::vec![0; count * 4],
@@ -377,6 +413,14 @@ impl Lifecycle for Indicator {
         // The application's layer goes with its owner, and what is under it shows.
         if self.app_owner == Some(caller) {
             self.drop_app();
+        }
+        // A working state set by the caller that went shows that its link was lost.
+        if self.state_owner == caller && WORKING.contains(&self.state) {
+            self.state = LINK_LOST;
+            self.progress = NO_PROGRESS;
+            self.state_owner = CallerId::LOCAL;
+            self.changed = true;
+            self.restart = true;
         }
         // So does a locate with the caller that asked for it.
         if self.locate_owner == caller
@@ -479,11 +523,14 @@ impl Indicator {
     /// layer's frame when it is due, and sends it.
     fn tick_frame(&mut self, now_ns: u64) -> Option<u64> {
         let set = core::mem::take(&mut self.changed);
+        let restart = core::mem::take(&mut self.restart);
         if set {
             self.state_at_ns = now_ns;
         }
-        // `done` is not a lasting layer: after its time whatever is under it shows.
-        let done_at = (self.state == DONE).then(|| self.state_at_ns.saturating_add(self.done_ns));
+        // `done` is not a lasting layer: after its time whatever is under it shows. A time of 0
+        // keeps it until another state is set.
+        let done_at = (self.state == DONE && self.done_ns > 0)
+            .then(|| self.state_at_ns.saturating_add(self.done_ns));
         if done_at.is_some_and(|at| now_ns >= at) {
             self.state = IDLE;
             self.progress = NO_PROGRESS;
@@ -499,14 +546,18 @@ impl Indicator {
         let shown = core::mem::take(&mut self.app_dirty);
 
         let top = self.top();
-        // A layer that came on top starts its pattern from the beginning. So does a state set
-        // again while it is on top, and an application's new frame is drawn when it is on top.
-        // What happens under the top layer changes nothing that is shown.
-        if top != self.top || (set && matches!(top, Top::State(_))) {
+        // A layer that came on top starts its pattern from the beginning. So does a different
+        // state set while it is on top; the same state set again (a new progress) is drawn again
+        // where its pattern is, so a breath carries on at its new pace. An application's new
+        // frame is drawn when it is on top. What happens under the top layer changes nothing that
+        // is shown.
+        if top != self.top || (restart && matches!(top, Top::State(_))) {
             self.top = top;
             self.since_ns = now_ns;
+            self.phase = 0;
+            self.phase_at_ns = now_ns;
             self.render_at = Some(now_ns);
-        } else if shown && top == Top::App {
+        } else if (set && matches!(top, Top::State(_))) || (shown && top == Top::App) {
             self.render_at = Some(now_ns);
         }
         if let Some(at) = self.render_at
@@ -514,8 +565,23 @@ impl Indicator {
         {
             match self.pattern_of(top) {
                 Some((pattern, progress)) => {
-                    let elapsed_ms = (now_ns - self.since_ns) / NS_PER_MS;
-                    draw(&pattern, self.count, progress, elapsed_ms, &mut self.frame);
+                    let elapsed_ms = now_ns.saturating_sub(self.since_ns) / NS_PER_MS;
+                    if let Some(breath) = pattern.breath() {
+                        self.phase = advance(
+                            self.phase,
+                            now_ns.saturating_sub(self.phase_at_ns),
+                            breath.period_at(progress),
+                        );
+                    }
+                    self.phase_at_ns = now_ns;
+                    draw(
+                        &pattern,
+                        self.count,
+                        progress,
+                        elapsed_ms,
+                        self.phase,
+                        &mut self.frame,
+                    );
                     self.render_at = next_change(&pattern, self.count, elapsed_ms)
                         .map(|ms| self.since_ns + ms * NS_PER_MS);
                 }
@@ -618,8 +684,10 @@ impl IndicatorContract for Indicator {
             return Err(Status::INVALID_ARGUMENT);
         }
         // Taken whatever is on top: under a locate or the lamp test it shows when they end.
+        self.restart |= index != self.state;
         self.state = index;
         self.progress = progress;
+        self.state_owner = self.calling;
         self.changed = true;
         Ok(())
     }
