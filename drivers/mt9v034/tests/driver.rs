@@ -331,3 +331,86 @@ fn generic_frame_rate_vts_control_dials_period_and_allocates_nothing() {
     });
     assert_eq!(allocs, 0);
 }
+
+#[test]
+fn sensor_timing_info_tracks_live_vts_and_allocates_nothing() {
+    use lemnos_driver_mt9v034::{
+        FrameRateVtsControl, MipiTimingError, MipiTimingValidator, SensorClockProfile,
+        SensorTimingInfo,
+    };
+
+    let mut cam = Mt9v034::with_default_address(MockMt9v034Bus::new(DEFAULT_ADDRESS));
+    let mut delay = MockDelay::new();
+    let rx_ok = MipiTimingValidator::new(300, 1_000, 1);
+    let rx_strict_vblank = MipiTimingValidator::new(300, 5_000, 1);
+    let rx_slow = MipiTimingValidator::new(200, 1_000, 1);
+
+    // Unconfigured sensor fails closed with ZeroXclk.
+    assert_eq!(cam.clock_profile(), SensorClockProfile::ZERO);
+    assert_eq!(cam.timing_metrics(), Err(MipiTimingError::ZeroXclk));
+    assert_eq!(cam.validate_timing(&rx_ok), Err(MipiTimingError::ZeroXclk));
+
+    // WVGA 752x480 10-bit monochrome at 26.6 MHz pclk (HTS = 846, VTS = 525, 1 lane).
+    cam.configure_mode(Mode::Wvga752x480, &mut delay).unwrap();
+    let m60 = cam.validate_timing(&rx_ok).unwrap();
+    assert_eq!(m60.pixel_clock_hz, 26_600_000);
+    assert_eq!(m60.line_time_ns, 31_805);
+    assert_eq!(m60.frame_period_us, 16_697);
+    assert_eq!(m60.fps_x10, 599);
+    assert_eq!(m60.vblank_lines, 45);
+    assert_eq!(m60.vblank_us, 1_431);
+    assert_eq!(m60.mipi_lane_mbps, 266);
+    assert_eq!(
+        cam.validate_timing(&rx_strict_vblank),
+        Err(MipiTimingError::VblankBelowRequired {
+            vblank_us: 1_431,
+            required_vblank_us: 5_000,
+        })
+    );
+    assert_eq!(
+        cam.validate_timing(&rx_slow),
+        Err(MipiTimingError::LaneRateExceedsMax {
+            lane_mbps: 266,
+            max_lane_mbps: 200,
+        })
+    );
+
+    // Lengthen VTS to 700: frame_period_us and vblank_us grow, lane rate stays fixed.
+    assert_eq!(FrameRateVtsControl::set_vts(&mut cam, 700), Ok(700));
+    assert_eq!(cam.clock_profile().vts, 700);
+    let m_long = cam.validate_timing(&rx_strict_vblank).unwrap();
+    assert_eq!(m_long.frame_period_us, 22_263);
+    assert!(m_long.frame_period_us > m60.frame_period_us);
+    assert_eq!(m_long.vblank_lines, 220);
+    assert_eq!(m_long.vblank_us, 6_997);
+    assert!(m_long.vblank_us > m60.vblank_us);
+    assert_eq!(m_long.mipi_lane_mbps, m60.mipi_lane_mbps);
+
+    // Shorten VTS back to 525: metrics revert immediately and strict vblank rejects.
+    assert_eq!(FrameRateVtsControl::set_vts(&mut cam, 525), Ok(525));
+    assert_eq!(cam.clock_profile().vts, 525);
+    assert_eq!(cam.timing_metrics(), Ok(m60));
+    assert!(cam.validate_timing(&rx_strict_vblank).is_err());
+
+    // 2x2-binned 376x240 reports HTS = 470, VTS = 285, ~198.6 fps.
+    cam.configure_mode(Mode::Binned376x240, &mut delay).unwrap();
+    let m_bin2 = cam.timing_metrics().unwrap();
+    assert_eq!(m_bin2.pixel_clock_hz, 26_600_000);
+    assert_eq!(m_bin2.line_time_ns, 17_669);
+    assert_eq!(m_bin2.frame_period_us, 5_036);
+    assert_eq!(m_bin2.fps_x10, 1_986);
+    assert_eq!(m_bin2.vblank_lines, 45);
+    assert_eq!(m_bin2.vblank_us, 795);
+    assert_eq!(m_bin2.mipi_lane_mbps, 266);
+
+    let rx_bin2 = MipiTimingValidator::new(300, 500, 1);
+    cam.bus_mut().record = false;
+    let ((), allocs) = allocations(|| {
+        let p = cam.clock_profile();
+        let m = cam.timing_metrics().unwrap();
+        let v = cam.validate_timing(&rx_bin2).unwrap();
+        assert_eq!(p.vts, 285);
+        assert_eq!(m, v);
+    });
+    assert_eq!(allocs, 0);
+}

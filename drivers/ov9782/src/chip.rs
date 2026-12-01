@@ -14,6 +14,9 @@ use lemnos_contract_camera_sensor::{
     BayerOrder, BudgetCappedExposure, CameraControl, EmbeddedData, FrameRateVtsControl, GainLaw,
     GainRange, LinkConfig, Mode, Rect, SensorInfo, fps_milli_of,
 };
+pub use lemnos_contract_camera_sensor::{
+    MipiTimingError, MipiTimingMetrics, MipiTimingValidator, SensorClockProfile, SensorTimingInfo,
+};
 use lemnos_core::{Result, Status, status_of};
 use lemnos_hal::ErrorKind;
 use lemnos_hal::i2c::{Error as I2cError, I2c};
@@ -921,6 +924,27 @@ impl<B> Ov9782I2c<B> {
                 .get(usize::from(pattern - 1))
                 .copied()
                 .ok_or(Status::INVALID_ARGUMENT)
+        }
+    }
+}
+
+impl<B> SensorTimingInfo for Ov9782I2c<B> {
+    fn clock_profile(&self) -> SensorClockProfile {
+        let Some(entry) = self.mode() else {
+            return SensorClockProfile::ZERO;
+        };
+        // System clock = 24 MHz / 3 * pll2_multiplier / 8; two pixels per system clock.
+        // Pixel clock = 24 MHz * pll2_multiplier / (3 * 4): 160 MHz (RAW10), 192 MHz (RAW8).
+        SensorClockProfile {
+            xclk_hz: 24_000_000,
+            pll_mult: u16::from(entry.depth.pll2_multiplier),
+            pll_prediv: 3,
+            pll_sysdiv: 4,
+            hts: (line_length(self.continuous_clock) * 2) as u16,
+            vts: self.frame_length.min(u16::MAX as u32) as u16,
+            active_height: entry.window.height,
+            bpp: entry.depth.bit_depth,
+            lanes: LANES,
         }
     }
 }

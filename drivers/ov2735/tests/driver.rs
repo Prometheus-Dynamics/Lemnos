@@ -303,3 +303,81 @@ fn generic_frame_rate_vts_control_dials_period_and_allocates_nothing() {
     });
     assert_eq!(allocs, 0);
 }
+
+#[test]
+fn sensor_timing_info_tracks_live_vts_and_allocates_nothing() {
+    use lemnos_driver_ov2735::{
+        MipiTimingError, MipiTimingValidator, SensorClockProfile, SensorTimingInfo,
+    };
+
+    let bus = PagedBus::new(DEFAULT_ADDRESS, 0x27, 0x35);
+    let mut cam = Ov2735::with_default_address(bus);
+    let mut delay = MockDelay::new();
+    let rx_ok = MipiTimingValidator::new(500, 4_000, 2);
+    let rx_strict_vblank = MipiTimingValidator::new(500, 6_000, 2);
+    let rx_slow = MipiTimingValidator::new(400, 4_000, 2);
+
+    // Unconfigured sensor fails closed with ZeroXclk.
+    assert_eq!(cam.clock_profile(), SensorClockProfile::ZERO);
+    assert_eq!(cam.timing_metrics(), Err(MipiTimingError::ZeroXclk));
+    assert_eq!(cam.validate_timing(&rx_ok), Err(MipiTimingError::ZeroXclk));
+
+    // 1080p RAW10 2-lane @ 30 fps (HTS = 2240, VTS = 1250, 84 MHz).
+    cam.configure_mode(Mode::Fhd1920x1080Fps30, &mut delay)
+        .unwrap();
+    let m30 = cam.validate_timing(&rx_ok).unwrap();
+    assert_eq!(m30.pixel_clock_hz, 84_000_000);
+    assert_eq!(m30.line_time_ns, 26_667);
+    assert_eq!(m30.frame_period_us, 33_333);
+    assert_eq!(m30.fps_x10, 300);
+    assert_eq!(m30.vblank_lines, 170);
+    assert_eq!(m30.vblank_us, 4_533);
+    assert_eq!(m30.mipi_lane_mbps, 420);
+    assert_eq!(
+        cam.validate_timing(&rx_strict_vblank),
+        Err(MipiTimingError::VblankBelowRequired {
+            vblank_us: 4_533,
+            required_vblank_us: 6_000,
+        })
+    );
+    assert_eq!(
+        cam.validate_timing(&rx_slow),
+        Err(MipiTimingError::LaneRateExceedsMax {
+            lane_mbps: 420,
+            max_lane_mbps: 400,
+        })
+    );
+
+    // Lengthen VTS to 1500: frame_period_us and vblank_us grow, lane rate stays fixed.
+    cam.set_vts(1_500).unwrap();
+    assert_eq!(cam.clock_profile().vts, 1_500);
+    let m_long = cam.validate_timing(&rx_strict_vblank).unwrap();
+    assert!(m_long.frame_period_us > m30.frame_period_us);
+    assert_eq!(m_long.vblank_lines, 420);
+    assert!(m_long.vblank_us > m30.vblank_us);
+    assert_eq!(m_long.mipi_lane_mbps, m30.mipi_lane_mbps);
+
+    // Shorten VTS back to 1250: metrics revert immediately and strict vblank rejects.
+    cam.set_vts(1_250).unwrap();
+    assert_eq!(cam.clock_profile().vts, 1_250);
+    assert_eq!(cam.timing_metrics(), Ok(m30));
+    assert!(cam.validate_timing(&rx_strict_vblank).is_err());
+
+    // 720p @ 60 fps keeps 84 MHz pixel clock and 420 Mbps per lane with VTS = 800.
+    cam.configure_mode(Mode::Hd1280x720Fps60, &mut delay)
+        .unwrap();
+    let rx_720 = MipiTimingValidator::new(500, 1_000, 2);
+    let m720 = cam.validate_timing(&rx_720).unwrap();
+    assert_eq!(m720.pixel_clock_hz, 84_000_000);
+    assert_eq!(m720.frame_period_us, 16_667);
+    assert_eq!(m720.mipi_lane_mbps, 420);
+
+    let ((), allocs) = allocations(|| {
+        let p = cam.clock_profile();
+        let m = cam.timing_metrics().unwrap();
+        let v = cam.validate_timing(&rx_720).unwrap();
+        assert_eq!(p.vts, 800);
+        assert_eq!(m, v);
+    });
+    assert_eq!(allocs, 0);
+}

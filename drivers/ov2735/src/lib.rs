@@ -30,7 +30,10 @@ use lemnos_hal::i2c::I2c;
 pub use lemnos_contract_camera_sensor::{
     AsyncBudgetCappedExposure, AsyncCameraControl, AsyncFrameRateVtsControl,
 };
-pub use lemnos_contract_camera_sensor::{BudgetCappedExposure, CameraControl, FrameRateVtsControl};
+pub use lemnos_contract_camera_sensor::{
+    BudgetCappedExposure, CameraControl, FrameRateVtsControl, MipiTimingError, MipiTimingMetrics,
+    MipiTimingValidator, SensorClockProfile, SensorTimingInfo,
+};
 pub use lemnos_core::{Result, Status};
 
 /// Default 7-bit I2C address of the OmniVision OV2735 (`0x3C`, 8-bit `0x78`/`0x79`).
@@ -449,6 +452,7 @@ impl SensorConfig {
 pub struct Ov2735<I> {
     bus: I,
     config: SensorConfig,
+    configured: bool,
     active_page: Option<u8>,
     mode: ModeInfo,
     vts: u16,
@@ -472,6 +476,7 @@ impl<I> Ov2735<I> {
         Ok(Self {
             bus,
             config,
+            configured: false,
             active_page: None,
             mode,
             vts: mode.default_vts,
@@ -504,6 +509,7 @@ impl<I> Ov2735<I> {
                 hflip: false,
                 vflip: false,
             },
+            configured: false,
             active_page: None,
             mode,
             vts: mode.default_vts,
@@ -618,6 +624,32 @@ impl<I> Ov2735<I> {
     }
 }
 
+impl<I> SensorTimingInfo for Ov2735<I> {
+    fn clock_profile(&self) -> SensorClockProfile {
+        if !self.configured {
+            return SensorClockProfile::ZERO;
+        }
+        let (xclk_hz, pll_mult, pll_prediv, pll_sysdiv) = match self.mode.pixel_rate_hz {
+            PIXEL_RATE_HZ => (24_000_000, 28, 2, 4),
+            rate => (rate, 1, 1, 1),
+        };
+        let bpp = match self.config.format {
+            PixelFormat::Raw10 => 10,
+        };
+        SensorClockProfile {
+            xclk_hz,
+            pll_mult,
+            pll_prediv,
+            pll_sysdiv,
+            hts: self.mode.hts,
+            vts: self.vts,
+            active_height: self.mode.height,
+            bpp,
+            lanes: 2,
+        }
+    }
+}
+
 impl<I: I2c> Ov2735<I> {
     /// Selects Page 0 and verifies the 16-bit chip ID (`0x02 == 0x27`, `0x03 == 0x35`).
     pub fn probe(&mut self) -> Result<u16> {
@@ -637,6 +669,7 @@ impl<I: I2c> Ov2735<I> {
         self.probe()?;
         self.select_page(reg::PAGE_SYSTEM)?;
         self.write_reg_raw(reg::P0_SOFT_RESET, 0x00)?;
+        self.configured = false;
         self.active_page = None;
         delay.delay_ms(SOFT_RESET_WAIT_MS);
         self.select_page(reg::PAGE_SYSTEM)?;
@@ -661,6 +694,7 @@ impl<I: I2c> Ov2735<I> {
         self.write_reg_raw(reg::P1_FLIP_MIRROR, self.flip_byte())?;
         self.write_reg_raw(reg::P1_TEST_PATTERN, TestPattern::Disabled.reg_code())?;
         self.write_reg_raw(reg::P1_SYNC_EN, 0x01)?;
+        self.configured = true;
         Ok(())
     }
 
@@ -675,6 +709,7 @@ impl<I: I2c> Ov2735<I> {
         self.probe()?;
         self.select_page(reg::PAGE_SYSTEM)?;
         self.write_reg_raw(reg::P0_SOFT_RESET, 0x00)?;
+        self.configured = false;
         self.active_page = None;
         delay.delay_ms(SOFT_RESET_WAIT_MS);
         self.select_page(reg::PAGE_SYSTEM)?;
@@ -694,6 +729,7 @@ impl<I: I2c> Ov2735<I> {
         self.write_reg_raw(reg::P1_FLIP_MIRROR, self.flip_byte())?;
         self.write_reg_raw(reg::P1_STREAM_CTRL, 0x00)?;
         self.write_reg_raw(reg::P1_SYNC_EN, 0x01)?;
+        self.configured = true;
         Ok(())
     }
 
@@ -980,6 +1016,7 @@ impl<I: lemnos_hal::asynch::i2c::I2c> Ov2735<I> {
         self.probe_async().await?;
         self.select_page_async(reg::PAGE_SYSTEM).await?;
         self.write_reg_raw_async(reg::P0_SOFT_RESET, 0x00).await?;
+        self.configured = false;
         self.active_page = None;
         delay.delay_ms(SOFT_RESET_WAIT_MS).await;
         self.select_page_async(reg::PAGE_SYSTEM).await?;
@@ -1011,6 +1048,7 @@ impl<I: lemnos_hal::asynch::i2c::I2c> Ov2735<I> {
         self.write_reg_raw_async(reg::P1_TEST_PATTERN, TestPattern::Disabled.reg_code())
             .await?;
         self.write_reg_raw_async(reg::P1_SYNC_EN, 0x01).await?;
+        self.configured = true;
         Ok(())
     }
 
@@ -1024,6 +1062,7 @@ impl<I: lemnos_hal::asynch::i2c::I2c> Ov2735<I> {
         self.probe_async().await?;
         self.select_page_async(reg::PAGE_SYSTEM).await?;
         self.write_reg_raw_async(reg::P0_SOFT_RESET, 0x00).await?;
+        self.configured = false;
         self.active_page = None;
         delay.delay_ms(SOFT_RESET_WAIT_MS).await;
         self.select_page_async(reg::PAGE_SYSTEM).await?;
@@ -1044,6 +1083,7 @@ impl<I: lemnos_hal::asynch::i2c::I2c> Ov2735<I> {
             .await?;
         self.write_reg_raw_async(reg::P1_STREAM_CTRL, 0x00).await?;
         self.write_reg_raw_async(reg::P1_SYNC_EN, 0x01).await?;
+        self.configured = true;
         Ok(())
     }
 

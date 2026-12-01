@@ -30,7 +30,10 @@ use lemnos_hal::i2c::I2c;
 pub use lemnos_contract_camera_sensor::{
     AsyncBudgetCappedExposure, AsyncCameraControl, AsyncFrameRateVtsControl,
 };
-pub use lemnos_contract_camera_sensor::{BudgetCappedExposure, CameraControl, FrameRateVtsControl};
+pub use lemnos_contract_camera_sensor::{
+    BudgetCappedExposure, CameraControl, FrameRateVtsControl, MipiTimingError, MipiTimingMetrics,
+    MipiTimingValidator, SensorClockProfile, SensorTimingInfo,
+};
 pub use lemnos_core::{Result, Status};
 
 /// Default 7-bit I2C slave address of the GC032A (`0x21`; 8-bit `0x42`/`0x43`).
@@ -636,6 +639,7 @@ pub const fn gain_reg_to_q8(code: u8) -> u16 {
 pub struct Gc032a<I> {
     bus: I,
     config: SensorConfig,
+    configured: bool,
     mode: ModeInfo,
     format: PixelFormat,
     active_page: Option<Page>,
@@ -662,6 +666,7 @@ impl<I> Gc032a<I> {
         Ok(Self {
             bus,
             config,
+            configured: false,
             mode,
             format: config.format,
             active_page: None,
@@ -689,6 +694,7 @@ impl<I> Gc032a<I> {
                 hflip: false,
                 vflip: false,
             },
+            configured: false,
             mode,
             format: PixelFormat::Rgb565,
             active_page: None,
@@ -814,6 +820,30 @@ impl<I> Gc032a<I> {
     }
 }
 
+impl<I> SensorTimingInfo for Gc032a<I> {
+    fn clock_profile(&self) -> SensorClockProfile {
+        if !self.configured {
+            return SensorClockProfile::ZERO;
+        }
+        let (xclk_hz, pll_mult, pll_prediv, pll_sysdiv) = match self.mode.pixel_rate_hz {
+            PIXEL_RATE_12MHZ_HZ => (24_000_000, 1, 1, 2),
+            PIXEL_RATE_24MHZ_HZ => (24_000_000, 1, 1, 1),
+            rate => (rate, 1, 1, 1),
+        };
+        SensorClockProfile {
+            xclk_hz,
+            pll_mult,
+            pll_prediv,
+            pll_sysdiv,
+            hts: self.mode.hts(),
+            vts: self.vts(),
+            active_height: self.mode.height,
+            bpp: 16,
+            lanes: 1,
+        }
+    }
+}
+
 impl<I: I2c> Gc032a<I> {
     /// Selects register bank `page` via `0xFE` when not already cached.
     pub fn select_page(&mut self, page: Page) -> Result<()> {
@@ -845,6 +875,7 @@ impl<I: I2c> Gc032a<I> {
     /// Issues software reset (`0xFE = 0x80`), waits 10 ms, and resets cached page to `Page::P0`.
     pub fn soft_reset<D: DelayNs>(&mut self, delay: &mut D) -> Result<()> {
         self.write_raw(reg::PAGE_SELECT, reg::SOFT_RESET)?;
+        self.configured = false;
         self.active_page = None;
         self.streaming = false;
         delay.delay_ms(SOFT_RESET_WAIT_MS);
@@ -884,6 +915,7 @@ impl<I: I2c> Gc032a<I> {
         self.select_page(Page::P3)?;
         self.write_raw(reg::P3_SPI_CTRL, self.config.interface.p3_spi_ctrl())?;
         self.select_page(Page::P0)?;
+        self.configured = true;
         Ok(())
     }
 
@@ -908,6 +940,7 @@ impl<I: I2c> Gc032a<I> {
         self.streaming = false;
         self.write_p0(reg::CISCTL_MODE1, self.cisctl_byte())?;
         self.write_p0(reg::PAD_OUTPUT_EN, reg::PAD_STANDBY)?;
+        self.configured = true;
         Ok(())
     }
 
@@ -1176,6 +1209,7 @@ impl<I: lemnos_hal::asynch::i2c::I2c> Gc032a<I> {
     ) -> Result<()> {
         self.write_raw_async(reg::PAGE_SELECT, reg::SOFT_RESET)
             .await?;
+        self.configured = false;
         self.active_page = None;
         self.streaming = false;
         delay.delay_ms(SOFT_RESET_WAIT_MS).await;
@@ -1226,6 +1260,7 @@ impl<I: lemnos_hal::asynch::i2c::I2c> Gc032a<I> {
         self.write_raw_async(reg::P3_SPI_CTRL, self.config.interface.p3_spi_ctrl())
             .await?;
         self.select_page_async(Page::P0).await?;
+        self.configured = true;
         Ok(())
     }
 
@@ -1251,6 +1286,7 @@ impl<I: lemnos_hal::asynch::i2c::I2c> Gc032a<I> {
             .await?;
         self.write_p0_async(reg::PAD_OUTPUT_EN, reg::PAD_STANDBY)
             .await?;
+        self.configured = true;
         Ok(())
     }
 

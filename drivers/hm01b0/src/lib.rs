@@ -15,7 +15,10 @@
 pub use lemnos_contract_camera_sensor::{
     AsyncBudgetCappedExposure, AsyncCameraControl, AsyncFrameRateVtsControl,
 };
-pub use lemnos_contract_camera_sensor::{BudgetCappedExposure, CameraControl, FrameRateVtsControl};
+pub use lemnos_contract_camera_sensor::{
+    BudgetCappedExposure, CameraControl, FrameRateVtsControl, MipiTimingError, MipiTimingMetrics,
+    MipiTimingValidator, SensorClockProfile, SensorTimingInfo,
+};
 use lemnos_core::{Result, Status};
 use lemnos_hal::delay::DelayNs;
 use lemnos_hal::i2c::{Error as I2cError, ErrorKind as I2cErrorKind, I2c};
@@ -441,6 +444,7 @@ impl Default for SensorConfig {
 pub struct Hm01b0<I> {
     i2c: I,
     addr: u8,
+    configured: bool,
     mode: Mode,
     bus_width: DataBusWidth,
     vts: u16,
@@ -461,6 +465,7 @@ impl<I> Hm01b0<I> {
         Self {
             i2c,
             addr,
+            configured: false,
             mode: default_mode,
             bus_width: DataBusWidth::Bits8,
             vts: default_mode.info().vts_default,
@@ -542,6 +547,33 @@ impl<I> Hm01b0<I> {
     }
 }
 
+impl<I> SensorTimingInfo for Hm01b0<I> {
+    fn clock_profile(&self) -> SensorClockProfile {
+        if !self.configured {
+            return SensorClockProfile::ZERO;
+        }
+        let info = self.mode.info();
+        // Exact pixel clock matching each mode's HTS and nominal 30.0 fps line time:
+        // QVGA 324x244: 4.200 MHz, HTS = 376 -> 89.5 us/line (~30.0 fps at VTS = 372).
+        // QQVGA 160x120: 1.712 MHz, HTS = 216 -> 126.2 us/line (~30.0 fps at VTS = 264).
+        let pixel_rate_hz = match self.mode {
+            Mode::Qvga324x244 => 4_200_000,
+            Mode::Qqvga160x120 => 1_712_000,
+        };
+        SensorClockProfile {
+            xclk_hz: pixel_rate_hz,
+            pll_mult: 1,
+            pll_prediv: 1,
+            pll_sysdiv: 1,
+            hts: info.hts,
+            vts: self.vts,
+            active_height: info.height,
+            bpp: 8,
+            lanes: 1,
+        }
+    }
+}
+
 fn i2c_status<E: I2cError>(err: E) -> Status {
     match err.kind() {
         I2cErrorKind::NoAcknowledge(_) => Status::NO_DEVICE,
@@ -576,6 +608,7 @@ impl<I: I2c> Hm01b0<I> {
     /// Issues a software reset (`0x0103 = 0x00`), waits for recovery, and leaves sensor in standby.
     pub fn soft_reset<D: DelayNs>(&mut self, delay: &mut D) -> Result<()> {
         self.write_reg(reg::SW_RESET, 0x00)?;
+        self.configured = false;
         self.streaming = false;
         delay.delay_ms(SOFT_RESET_WAIT_MS);
         self.write_reg(reg::MODE_SELECT, bits::MODE_STANDBY)
@@ -614,7 +647,9 @@ impl<I: I2c> Hm01b0<I> {
         self.write_u16_be(reg::LINE_LENGTH_PCK_H, info.hts)?;
         self.write_u16_be(reg::FRAME_LENGTH_LINES_H, info.vts_default)?;
         self.write_reg(reg::IMAGE_ORIENTATION, self.orientation_value())?;
-        self.commit_group_params()
+        self.commit_group_params()?;
+        self.configured = true;
+        Ok(())
     }
 
     /// Disables internal auto-exposure (`0x2100 = 0x00`) for manual exposure and gain control.
@@ -857,6 +892,7 @@ impl<I: lemnos_hal::asynch::i2c::I2c> Hm01b0<I> {
         delay: &mut D,
     ) -> Result<()> {
         self.write_reg_async(reg::SW_RESET, 0x00).await?;
+        self.configured = false;
         self.streaming = false;
         delay.delay_ms(SOFT_RESET_WAIT_MS).await;
         self.write_reg_async(reg::MODE_SELECT, bits::MODE_STANDBY)
@@ -904,7 +940,9 @@ impl<I: lemnos_hal::asynch::i2c::I2c> Hm01b0<I> {
             .await?;
         self.write_reg_async(reg::IMAGE_ORIENTATION, self.orientation_value())
             .await?;
-        self.commit_group_params_async().await
+        self.commit_group_params_async().await?;
+        self.configured = true;
+        Ok(())
     }
 
     /// Async twin of [`Hm01b0::set_manual_exposure_mode`].

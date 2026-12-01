@@ -15,7 +15,10 @@
 pub use lemnos_contract_camera_sensor::{
     AsyncBudgetCappedExposure, AsyncCameraControl, AsyncFrameRateVtsControl,
 };
-pub use lemnos_contract_camera_sensor::{BudgetCappedExposure, CameraControl, FrameRateVtsControl};
+pub use lemnos_contract_camera_sensor::{
+    BudgetCappedExposure, CameraControl, FrameRateVtsControl, MipiTimingError, MipiTimingMetrics,
+    MipiTimingValidator, SensorClockProfile, SensorTimingInfo,
+};
 use lemnos_core::{Result, Status};
 use lemnos_hal::delay::DelayNs;
 use lemnos_hal::i2c::{Error as I2cError, ErrorKind as I2cErrorKind, I2c};
@@ -551,6 +554,7 @@ impl Default for SensorConfig {
 pub struct Ov3660<I> {
     i2c: I,
     addr: u8,
+    configured: bool,
     mode: Mode,
     format: PixelFormat,
     bus: OutputBus,
@@ -572,6 +576,7 @@ impl<I> Ov3660<I> {
         Self {
             i2c,
             addr,
+            configured: false,
             mode: default_mode,
             format: PixelFormat::Rgb565,
             bus: OutputBus::Dvp,
@@ -672,6 +677,37 @@ impl<I> Ov3660<I> {
     }
 }
 
+impl<I> SensorTimingInfo for Ov3660<I> {
+    fn clock_profile(&self) -> SensorClockProfile {
+        if !self.configured {
+            return SensorClockProfile::ZERO;
+        }
+        let info = self.mode.info();
+        // Exact integer PLL ratios at 24 MHz XCLK matching each mode's HTS and nominal frame rate:
+        // QVGA/VGA/XGA: 24 MHz * 14 / (2 * 3) = 56 MHz, HTS = 1900 -> 33.9 us/line (~30.0 fps).
+        // QXGA:         24 MHz * 9  / (2 * 2) = 54 MHz, HTS = 2300 -> 42.6 us/line (~15.0 fps).
+        let (pll_mult, pll_prediv, pll_sysdiv) = match self.mode {
+            Mode::Qvga320x240 | Mode::Vga640x480 | Mode::Xga1024x768 => (14, 2, 3),
+            Mode::Qxga2048x1536 => (9, 2, 2),
+        };
+        let bpp = match self.format {
+            PixelFormat::Uyvy | PixelFormat::Yuyv | PixelFormat::Rgb565 => 16,
+            PixelFormat::Raw8 => 8,
+        };
+        SensorClockProfile {
+            xclk_hz: 24_000_000,
+            pll_mult,
+            pll_prediv,
+            pll_sysdiv,
+            hts: info.hts,
+            vts: self.vts,
+            active_height: info.height,
+            bpp,
+            lanes: 1,
+        }
+    }
+}
+
 fn i2c_status<E: I2cError>(err: E) -> Status {
     match err.kind() {
         I2cErrorKind::NoAcknowledge(_) => Status::NO_DEVICE,
@@ -701,6 +737,7 @@ impl<I: I2c> Ov3660<I> {
     /// Issues a software reset via `0x3008 = 0x82`, waits for recovery, and leaves sensor in standby.
     pub fn soft_reset<D: DelayNs>(&mut self, delay: &mut D) -> Result<()> {
         self.write_reg(reg::SYSTEM_CTROL0, bits::SYS_SOFT_RESET)?;
+        self.configured = false;
         self.streaming = false;
         delay.delay_ms(SOFT_RESET_WAIT_MS);
         self.write_reg(reg::SYSTEM_CTROL0, bits::SYS_STANDBY)
@@ -764,7 +801,9 @@ impl<I: I2c> Ov3660<I> {
 
         let (fmt_ctrl, fmt_mux) = format.reg_pair();
         self.write_reg(reg::FORMAT_CONTROL00, fmt_ctrl)?;
-        self.write_reg(reg::ISP_FORMAT_MUX, fmt_mux)
+        self.write_reg(reg::ISP_FORMAT_MUX, fmt_mux)?;
+        self.configured = true;
+        Ok(())
     }
 
     /// Switches AEC and AGC to manual control (`0x3503 = 0x03`).
@@ -999,6 +1038,7 @@ impl<I: lemnos_hal::asynch::i2c::I2c> Ov3660<I> {
     ) -> Result<()> {
         self.write_reg_async(reg::SYSTEM_CTROL0, bits::SYS_SOFT_RESET)
             .await?;
+        self.configured = false;
         self.streaming = false;
         delay.delay_ms(SOFT_RESET_WAIT_MS).await;
         self.write_reg_async(reg::SYSTEM_CTROL0, bits::SYS_STANDBY)
@@ -1077,7 +1117,9 @@ impl<I: lemnos_hal::asynch::i2c::I2c> Ov3660<I> {
         let (fmt_ctrl, fmt_mux) = format.reg_pair();
         self.write_reg_async(reg::FORMAT_CONTROL00, fmt_ctrl)
             .await?;
-        self.write_reg_async(reg::ISP_FORMAT_MUX, fmt_mux).await
+        self.write_reg_async(reg::ISP_FORMAT_MUX, fmt_mux).await?;
+        self.configured = true;
+        Ok(())
     }
 
     /// Async twin of [`Ov3660::set_manual_exposure_mode`].

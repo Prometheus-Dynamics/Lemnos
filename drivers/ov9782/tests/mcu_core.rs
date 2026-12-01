@@ -429,3 +429,84 @@ fn generic_async_frame_rate_vts_control_dials_period_and_allocates_nothing() {
     });
     assert_eq!(allocs, 0);
 }
+
+#[test]
+fn sensor_timing_info_tracks_live_vts_and_allocates_nothing() {
+    use lemnos_driver_ov9782::{
+        FrameRateVtsControl, MipiTimingError, MipiTimingValidator, SensorClockProfile,
+        SensorTimingInfo,
+    };
+
+    let bus = mock_ov9782();
+    let mut cam = Ov9782I2c::new(bus.clone(), DEFAULT_ADDRESS, true).unwrap();
+    let rx_ok = MipiTimingValidator::new(800, 1_000, 2);
+    let rx_strict_vblank = MipiTimingValidator::new(800, 2_000, 2);
+    let rx_slow = MipiTimingValidator::new(780, 1_000, 2);
+
+    // Unconfigured sensor fails closed with ZeroXclk.
+    assert_eq!(cam.clock_profile(), SensorClockProfile::ZERO);
+    assert_eq!(cam.timing_metrics(), Err(MipiTimingError::ZeroXclk));
+    assert_eq!(cam.validate_timing(&rx_ok), Err(MipiTimingError::ZeroXclk));
+
+    // Mode 0: 1280x800 RAW10, continuous clock (HTS = 1456, 160 MHz pixel clock).
+    let mode0 = cam.configure_mode(0).unwrap();
+    let min_vts = mode0.frame_length_min() as u16;
+    assert_eq!(min_vts, 910);
+    cam.set_vts(min_vts).unwrap();
+
+    let m120 = cam.validate_timing(&rx_ok).unwrap();
+    assert_eq!(m120.pixel_clock_hz, 160_000_000);
+    assert_eq!(m120.line_time_ns, 9_100);
+    assert_eq!(m120.frame_period_us, 8_281);
+    assert_eq!(m120.fps_x10, 1_208);
+    assert_eq!(m120.vblank_lines, 110);
+    assert_eq!(m120.vblank_us, 1_001);
+    assert_eq!(m120.mipi_lane_mbps, 800);
+    assert_eq!(
+        cam.validate_timing(&rx_strict_vblank),
+        Err(MipiTimingError::VblankBelowRequired {
+            vblank_us: 1_001,
+            required_vblank_us: 2_000,
+        })
+    );
+    assert_eq!(
+        cam.validate_timing(&rx_slow),
+        Err(MipiTimingError::LaneRateExceedsMax {
+            lane_mbps: 800,
+            max_lane_mbps: 780,
+        })
+    );
+
+    // Lengthen VTS to 1820: frame_period_us and vblank_us grow, lane rate stays fixed.
+    cam.set_vts(1_820).unwrap();
+    assert_eq!(cam.clock_profile().vts, 1_820);
+    let m60 = cam.validate_timing(&rx_strict_vblank).unwrap();
+    assert_eq!(m60.frame_period_us, 16_562);
+    assert!(m60.frame_period_us > m120.frame_period_us);
+    assert_eq!(m60.vblank_lines, 1_020);
+    assert_eq!(m60.vblank_us, 9_282);
+    assert!(m60.vblank_us > m120.vblank_us);
+    assert_eq!(m60.mipi_lane_mbps, m120.mipi_lane_mbps);
+
+    // Shorten VTS back to 910: metrics revert immediately and strict vblank rejects.
+    cam.set_vts(min_vts).unwrap();
+    assert_eq!(cam.clock_profile().vts, min_vts);
+    assert_eq!(cam.timing_metrics(), Ok(m120));
+    assert!(cam.validate_timing(&rx_strict_vblank).is_err());
+
+    // Mode 1: 1280x800 RAW8 uses 192 MHz pixel clock and 768 Mbps per lane, passing 780 Mbps.
+    cam.configure_mode(1).unwrap();
+    let m_raw8 = cam.validate_timing(&rx_slow).unwrap();
+    assert_eq!(m_raw8.pixel_clock_hz, 192_000_000);
+    assert_eq!(m_raw8.mipi_lane_mbps, 768);
+
+    bus.set_logging(false);
+    let ((), allocs) = allocations(|| {
+        let p = cam.clock_profile();
+        let m = cam.timing_metrics().unwrap();
+        let v = cam.validate_timing(&rx_slow).unwrap();
+        assert_eq!(p.vts, 1_822);
+        assert_eq!(m, v);
+    });
+    assert_eq!(allocs, 0);
+}

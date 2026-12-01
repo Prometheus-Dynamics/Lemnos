@@ -277,3 +277,90 @@ fn generic_frame_rate_vts_control_dials_period_and_allocates_nothing() {
     });
     assert_eq!(allocs, 0);
 }
+
+#[test]
+fn sensor_timing_info_tracks_live_vts_and_allocates_nothing() {
+    use lemnos_driver_ov5640::{
+        MipiTimingError, MipiTimingValidator, SensorClockProfile, SensorTimingInfo,
+    };
+
+    let bus = mock_ov5640(DEFAULT_ADDRESS);
+    let mut cam = Ov5640::with_default_address(bus.clone());
+    let mut delay = MockDelay::new();
+    let rx_ok = MipiTimingValidator::new(700, 400, 2);
+    let rx_strict_vblank = MipiTimingValidator::new(700, 1_500, 2);
+    let rx_slow = MipiTimingValidator::new(500, 400, 2);
+
+    // Unconfigured sensor fails closed with ZeroXclk.
+    assert_eq!(cam.clock_profile(), SensorClockProfile::ZERO);
+    assert_eq!(cam.timing_metrics(), Err(MipiTimingError::ZeroXclk));
+    assert_eq!(cam.validate_timing(&rx_ok), Err(MipiTimingError::ZeroXclk));
+
+    // 720p RGB565 2-lane MIPI @ 60 fps (HTS = 1892, VTS = 740, 84 MHz).
+    cam.configure_mode(Mode::Hd720p, &mut delay).unwrap();
+    let m60 = cam.validate_timing(&rx_ok).unwrap();
+    assert_eq!(m60.pixel_clock_hz, 84_000_000);
+    assert_eq!(m60.line_time_ns, 22_524);
+    assert_eq!(m60.frame_period_us, 16_668);
+    assert_eq!(m60.fps_x10, 600);
+    assert_eq!(m60.vblank_lines, 20);
+    assert_eq!(m60.vblank_us, 450);
+    assert_eq!(m60.mipi_lane_mbps, 672);
+    assert_eq!(
+        cam.validate_timing(&rx_strict_vblank),
+        Err(MipiTimingError::VblankBelowRequired {
+            vblank_us: 450,
+            required_vblank_us: 1_500,
+        })
+    );
+    assert_eq!(
+        cam.validate_timing(&rx_slow),
+        Err(MipiTimingError::LaneRateExceedsMax {
+            lane_mbps: 672,
+            max_lane_mbps: 500,
+        })
+    );
+
+    // Lengthen VTS to 1000: frame_period_us and vblank_us grow, lane rate stays fixed.
+    cam.set_vts(1_000).unwrap();
+    assert_eq!(cam.clock_profile().vts, 1_000);
+    let m_long = cam.validate_timing(&rx_strict_vblank).unwrap();
+    assert!(m_long.frame_period_us > m60.frame_period_us);
+    assert_eq!(m_long.vblank_lines, 280);
+    assert!(m_long.vblank_us > m60.vblank_us);
+    assert_eq!(m_long.mipi_lane_mbps, m60.mipi_lane_mbps);
+
+    // Shorten VTS back to 740: metrics revert immediately and strict vblank rejects.
+    cam.set_vts(740).unwrap();
+    assert_eq!(cam.clock_profile().vts, 740);
+    assert_eq!(cam.timing_metrics(), Ok(m60));
+    assert!(cam.validate_timing(&rx_strict_vblank).is_err());
+
+    // Switching to RAW8 halves bpp (8) and lane rate (336 Mbps), passing 500 Mbps ceiling.
+    cam.set_pixel_format(PixelFormat::Raw8).unwrap();
+    let m_raw8 = cam.validate_timing(&rx_slow).unwrap();
+    assert_eq!(m_raw8.mipi_lane_mbps, 336);
+
+    // DVP-configured OV5640 reports 1 lane and VGA 61.44 MHz pixel clock.
+    let dvp_bus = mock_ov5640(DEFAULT_ADDRESS);
+    let mut dvp_cam = Ov5640::new(
+        dvp_bus,
+        SensorConfig::default().with_interface_and_format(Interface::Dvp, PixelFormat::Raw8),
+    )
+    .unwrap();
+    dvp_cam
+        .configure_mode(Mode::Vga640x480, &mut delay)
+        .unwrap();
+    assert_eq!(dvp_cam.clock_profile().lanes, 1);
+    assert_eq!(dvp_cam.timing_metrics().unwrap().pixel_clock_hz, 61_440_000);
+
+    bus.set_logging(false);
+    let ((), allocs) = allocations(|| {
+        let p = cam.clock_profile();
+        let m = cam.timing_metrics().unwrap();
+        let v = cam.validate_timing(&rx_slow).unwrap();
+        assert_eq!(p.vts, 740);
+        assert_eq!(m, v);
+    });
+    assert_eq!(allocs, 0);
+}

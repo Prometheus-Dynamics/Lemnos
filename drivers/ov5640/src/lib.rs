@@ -29,7 +29,10 @@ use lemnos_hal::i2c::I2c;
 pub use lemnos_contract_camera_sensor::{
     AsyncBudgetCappedExposure, AsyncCameraControl, AsyncFrameRateVtsControl,
 };
-pub use lemnos_contract_camera_sensor::{BudgetCappedExposure, CameraControl, FrameRateVtsControl};
+pub use lemnos_contract_camera_sensor::{
+    BudgetCappedExposure, CameraControl, FrameRateVtsControl, MipiTimingError, MipiTimingMetrics,
+    MipiTimingValidator, SensorClockProfile, SensorTimingInfo,
+};
 pub use lemnos_core::{Result, Status};
 
 /// Default 7-bit I2C / SCCB address of the OmniVision OV5640 (`0x3C`; 8-bit `0x78`/`0x79`).
@@ -680,6 +683,7 @@ pub const fn gain_q8_to_code(gain_q8: u16) -> u16 {
 pub struct Ov5640<I> {
     bus: I,
     config: SensorConfig,
+    configured: bool,
     mode: ModeInfo,
     vts: u16,
     exposure_lines: u16,
@@ -702,6 +706,7 @@ impl<I> Ov5640<I> {
         Ok(Self {
             bus,
             config,
+            configured: false,
             mode,
             vts: mode.default_vts,
             exposure_lines: mode.default_vts.saturating_sub(EXPOSURE_MARGIN),
@@ -725,6 +730,7 @@ impl<I> Ov5640<I> {
                 hflip: false,
                 vflip: false,
             },
+            configured: false,
             mode,
             vts: mode.default_vts,
             exposure_lines: mode.default_vts - EXPOSURE_MARGIN,
@@ -824,6 +830,38 @@ impl<I> Ov5640<I> {
     }
 }
 
+impl<I> SensorTimingInfo for Ov5640<I> {
+    fn clock_profile(&self) -> SensorClockProfile {
+        if !self.configured {
+            return SensorClockProfile::ZERO;
+        }
+        let (xclk_hz, pll_mult, pll_prediv, pll_sysdiv) = match self.mode.pixel_rate_hz {
+            PIXEL_RATE_VGA60_HZ => (24_000_000, 64, 5, 5),
+            PIXEL_RATE_HD_HZ => (24_000_000, 28, 2, 4),
+            rate => (rate, 1, 1, 1),
+        };
+        let bpp = match self.config.pixel_format {
+            PixelFormat::Rgb565 | PixelFormat::Yuv422 | PixelFormat::Uyvy => 16,
+            PixelFormat::Raw8 | PixelFormat::Jpeg => 8,
+        };
+        let lanes = match self.config.interface {
+            Interface::Mipi2Lane => 2,
+            Interface::Dvp => 1,
+        };
+        SensorClockProfile {
+            xclk_hz,
+            pll_mult,
+            pll_prediv,
+            pll_sysdiv,
+            hts: self.mode.hts,
+            vts: self.vts,
+            active_height: self.mode.height,
+            bpp,
+            lanes,
+        }
+    }
+}
+
 impl<I: I2c> Ov5640<I> {
     /// Reads the 16-bit product ID (`0x300A`/`0x300B`).
     pub fn chip_id(&mut self) -> Result<u16> {
@@ -844,6 +882,7 @@ impl<I: I2c> Ov5640<I> {
     /// Issues a software reset (`SYSTEM_CTRL0 = 0x82`) and waits 10 ms.
     pub fn soft_reset<D: DelayNs>(&mut self, delay: &mut D) -> Result<()> {
         self.write_reg(reg::SYSTEM_CTRL0, reg::SYS_SW_RESET)?;
+        self.configured = false;
         self.streaming = false;
         delay.delay_ms(SOFT_RESET_WAIT_MS);
         Ok(())
@@ -865,6 +904,7 @@ impl<I: I2c> Ov5640<I> {
         self.write_reg(reg::AEC_PK_MANUAL, 0x03)?; // Manual exposure + manual gain
         self.apply_flips()?;
         self.write_reg(reg::SYSTEM_CTRL0, reg::SYS_STANDBY)?;
+        self.configured = true;
         self.streaming = false;
         Ok(())
     }
@@ -886,6 +926,7 @@ impl<I: I2c> Ov5640<I> {
         self.gain_code = AGAIN_MIN;
         self.apply_flips()?;
         self.write_reg(reg::SYSTEM_CTRL0, reg::SYS_STANDBY)?;
+        self.configured = true;
         self.streaming = false;
         Ok(())
     }
@@ -1161,6 +1202,7 @@ impl<I: lemnos_hal::asynch::i2c::I2c> Ov5640<I> {
     ) -> Result<()> {
         self.write_reg_async(reg::SYSTEM_CTRL0, reg::SYS_SW_RESET)
             .await?;
+        self.configured = false;
         self.streaming = false;
         delay.delay_ms(SOFT_RESET_WAIT_MS).await;
         Ok(())
@@ -1186,6 +1228,7 @@ impl<I: lemnos_hal::asynch::i2c::I2c> Ov5640<I> {
         self.apply_flips_async().await?;
         self.write_reg_async(reg::SYSTEM_CTRL0, reg::SYS_STANDBY)
             .await?;
+        self.configured = true;
         self.streaming = false;
         Ok(())
     }
@@ -1207,6 +1250,7 @@ impl<I: lemnos_hal::asynch::i2c::I2c> Ov5640<I> {
         self.apply_flips_async().await?;
         self.write_reg_async(reg::SYSTEM_CTRL0, reg::SYS_STANDBY)
             .await?;
+        self.configured = true;
         self.streaming = false;
         Ok(())
     }

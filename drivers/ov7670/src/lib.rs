@@ -31,7 +31,10 @@ use lemnos_hal::i2c::I2c;
 pub use lemnos_contract_camera_sensor::{
     AsyncBudgetCappedExposure, AsyncCameraControl, AsyncFrameRateVtsControl,
 };
-pub use lemnos_contract_camera_sensor::{BudgetCappedExposure, CameraControl, FrameRateVtsControl};
+pub use lemnos_contract_camera_sensor::{
+    BudgetCappedExposure, CameraControl, FrameRateVtsControl, MipiTimingError, MipiTimingMetrics,
+    MipiTimingValidator, SensorClockProfile, SensorTimingInfo,
+};
 pub use lemnos_core::{Result, Status};
 
 /// Default 7-bit SCCB / I2C address of the OV7670 (8-bit `0x42` write / `0x43` read).
@@ -644,6 +647,7 @@ pub const fn pack_exposure_lines(lines: u16) -> (u8, u8, u8) {
 pub struct Ov7670<I> {
     bus: I,
     config: SensorConfig,
+    configured: bool,
     mode: ModeInfo,
     format: PixelFormat,
     dummy_lines: u16,
@@ -671,6 +675,7 @@ impl<I> Ov7670<I> {
         Ok(Self {
             bus,
             config,
+            configured: false,
             mode,
             format: config.format,
             dummy_lines: 0,
@@ -699,6 +704,7 @@ impl<I> Ov7670<I> {
                 hflip: false,
                 vflip: false,
             },
+            configured: false,
             mode,
             format: PixelFormat::Rgb565,
             dummy_lines: 0,
@@ -880,6 +886,35 @@ impl<I> Ov7670<I> {
     }
 }
 
+impl<I> SensorTimingInfo for Ov7670<I> {
+    fn clock_profile(&self) -> SensorClockProfile {
+        if !self.configured {
+            return SensorClockProfile::ZERO;
+        }
+        let (xclk_hz, pll_mult, pll_prediv, pll_sysdiv) = match self.mode.pixel_rate_hz {
+            PIXEL_RATE_12MHZ_HZ => (24_000_000, 1, 1, 2),
+            PIXEL_RATE_24MHZ_HZ => (24_000_000, 1, 1, 1),
+            rate => (rate, 1, 1, 1),
+        };
+        let bpp = match self.format {
+            PixelFormat::Rgb565 | PixelFormat::Yuv422 => 16,
+            PixelFormat::Rgb444 => 12,
+            PixelFormat::RawBayer => 8,
+        };
+        SensorClockProfile {
+            xclk_hz,
+            pll_mult,
+            pll_prediv,
+            pll_sysdiv,
+            hts: self.mode.hts,
+            vts: self.vts(),
+            active_height: self.mode.height,
+            bpp,
+            lanes: 1,
+        }
+    }
+}
+
 impl<I: I2c> Ov7670<I> {
     /// Reads the 16-bit chip ID (`PID 0x0A`, `VER 0x0B`).
     pub fn chip_id(&mut self) -> Result<u16> {
@@ -900,6 +935,7 @@ impl<I: I2c> Ov7670<I> {
     /// Asserts SCCB soft reset (`COM7 = 0x80`) and waits 10 ms.
     pub fn soft_reset<D: DelayNs>(&mut self, delay: &mut D) -> Result<()> {
         self.write_reg(reg::COM7, reg::COM7_RESET)?;
+        self.configured = false;
         self.streaming = false;
         delay.delay_ms(SOFT_RESET_WAIT_MS);
         Ok(())
@@ -941,6 +977,7 @@ impl<I: I2c> Ov7670<I> {
         self.write_exposure_raw(self.exposure_lines)?;
         self.write_reg(reg::GAIN, self.gain_reg)?;
         self.write_reg(reg::COM2, reg::COM2_SOFT_SLEEP | reg::COM2_DRIVE_2X)?;
+        self.configured = true;
         Ok(())
     }
 
@@ -964,6 +1001,7 @@ impl<I: I2c> Ov7670<I> {
         self.streaming = false;
         self.write_reg(reg::MVFP, self.mvfp_byte())?;
         self.write_reg(reg::COM2, reg::COM2_SOFT_SLEEP | reg::COM2_DRIVE_2X)?;
+        self.configured = true;
         Ok(())
     }
 
@@ -1235,6 +1273,7 @@ impl<I: lemnos_hal::asynch::i2c::I2c> Ov7670<I> {
         delay: &mut D,
     ) -> Result<()> {
         self.write_reg_async(reg::COM7, reg::COM7_RESET).await?;
+        self.configured = false;
         self.streaming = false;
         delay.delay_ms(SOFT_RESET_WAIT_MS).await;
         Ok(())
@@ -1285,6 +1324,7 @@ impl<I: lemnos_hal::asynch::i2c::I2c> Ov7670<I> {
         self.write_reg_async(reg::GAIN, self.gain_reg).await?;
         self.write_reg_async(reg::COM2, reg::COM2_SOFT_SLEEP | reg::COM2_DRIVE_2X)
             .await?;
+        self.configured = true;
         Ok(())
     }
 
@@ -1308,6 +1348,7 @@ impl<I: lemnos_hal::asynch::i2c::I2c> Ov7670<I> {
         self.write_reg_async(reg::MVFP, self.mvfp_byte()).await?;
         self.write_reg_async(reg::COM2, reg::COM2_SOFT_SLEEP | reg::COM2_DRIVE_2X)
             .await?;
+        self.configured = true;
         Ok(())
     }
 

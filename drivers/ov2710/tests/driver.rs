@@ -259,3 +259,90 @@ fn generic_frame_rate_vts_control_dials_period_and_allocates_nothing() {
     });
     assert_eq!(allocs, 0);
 }
+
+#[test]
+fn sensor_timing_info_tracks_live_vts_and_allocates_nothing() {
+    use lemnos_driver_ov2710::{
+        MipiTimingError, MipiTimingValidator, SensorClockProfile, SensorTimingInfo,
+    };
+
+    let bus = ov2710_bus(DEFAULT_ADDRESS);
+    let mut cam = Ov2710::new(
+        bus.clone(),
+        SensorConfig::default().with_output(OutputInterface::Mipi, PixelFormat::Raw10),
+    )
+    .unwrap();
+    let mut delay = MockDelay::new();
+    let rx_ok = MipiTimingValidator::new(850, 900, 1);
+    let rx_strict_vblank = MipiTimingValidator::new(850, 2_000, 1);
+    let rx_slow = MipiTimingValidator::new(700, 900, 1);
+
+    // Unconfigured sensor fails closed with ZeroXclk.
+    assert_eq!(cam.clock_profile(), SensorClockProfile::ZERO);
+    assert_eq!(cam.timing_metrics(), Err(MipiTimingError::ZeroXclk));
+    assert_eq!(cam.validate_timing(&rx_ok), Err(MipiTimingError::ZeroXclk));
+
+    // 1080p RAW10 1-lane @ 30 fps (HTS = 2400, VTS = 1111, 80 MHz).
+    cam.configure_mode(Mode::Fhd1920x1080Fps30, &mut delay)
+        .unwrap();
+    let m30 = cam.validate_timing(&rx_ok).unwrap();
+    assert_eq!(m30.pixel_clock_hz, 80_000_000);
+    assert_eq!(m30.line_time_ns, 30_000);
+    assert_eq!(m30.frame_period_us, 33_330);
+    assert_eq!(m30.fps_x10, 300);
+    assert_eq!(m30.vblank_lines, 31);
+    assert_eq!(m30.vblank_us, 930);
+    assert_eq!(m30.mipi_lane_mbps, 800);
+    assert_eq!(
+        cam.validate_timing(&rx_strict_vblank),
+        Err(MipiTimingError::VblankBelowRequired {
+            vblank_us: 930,
+            required_vblank_us: 2_000,
+        })
+    );
+    assert_eq!(
+        cam.validate_timing(&rx_slow),
+        Err(MipiTimingError::LaneRateExceedsMax {
+            lane_mbps: 800,
+            max_lane_mbps: 700,
+        })
+    );
+
+    // Lengthen VTS to 1500: frame_period_us and vblank_us grow, lane rate stays fixed.
+    cam.set_vts(1_500).unwrap();
+    assert_eq!(cam.clock_profile().vts, 1_500);
+    let m_long = cam.validate_timing(&rx_strict_vblank).unwrap();
+    assert!(m_long.frame_period_us > m30.frame_period_us);
+    assert_eq!(m_long.vblank_lines, 420);
+    assert!(m_long.vblank_us > m30.vblank_us);
+    assert_eq!(m_long.mipi_lane_mbps, m30.mipi_lane_mbps);
+
+    // Shorten VTS back to 1111: metrics revert immediately and strict vblank rejects.
+    cam.set_vts(1_111).unwrap();
+    assert_eq!(cam.clock_profile().vts, 1_111);
+    assert_eq!(cam.timing_metrics(), Ok(m30));
+    assert!(cam.validate_timing(&rx_strict_vblank).is_err());
+
+    // RAW8 config drops lane rate to 640 Mbps and passes the 700 Mbps validator.
+    let bus_raw8 = ov2710_bus(DEFAULT_ADDRESS);
+    let mut cam_raw8 = Ov2710::new(
+        bus_raw8,
+        SensorConfig::default().with_output(OutputInterface::Mipi, PixelFormat::Raw8),
+    )
+    .unwrap();
+    cam_raw8
+        .configure_mode(Mode::Fhd1920x1080Fps30, &mut delay)
+        .unwrap();
+    let m_raw8 = cam_raw8.validate_timing(&rx_slow).unwrap();
+    assert_eq!(m_raw8.mipi_lane_mbps, 640);
+
+    bus.set_logging(false);
+    let ((), allocs) = allocations(|| {
+        let p = cam.clock_profile();
+        let m = cam.timing_metrics().unwrap();
+        let v = cam.validate_timing(&rx_ok).unwrap();
+        assert_eq!(p.vts, 1_111);
+        assert_eq!(m, v);
+    });
+    assert_eq!(allocs, 0);
+}

@@ -29,7 +29,10 @@ use lemnos_hal::i2c::I2c;
 pub use lemnos_contract_camera_sensor::{
     AsyncBudgetCappedExposure, AsyncCameraControl, AsyncFrameRateVtsControl,
 };
-pub use lemnos_contract_camera_sensor::{BudgetCappedExposure, CameraControl, FrameRateVtsControl};
+pub use lemnos_contract_camera_sensor::{
+    BudgetCappedExposure, CameraControl, FrameRateVtsControl, MipiTimingError, MipiTimingMetrics,
+    MipiTimingValidator, SensorClockProfile, SensorTimingInfo,
+};
 pub use lemnos_core::{Result, Status};
 
 /// Default 7-bit I2C address (`SADDR` low; 8-bit `0x20`/`0x21`).
@@ -524,6 +527,7 @@ pub const fn gain_code_to_q8(code: u16) -> u16 {
 pub struct Ar0144<I> {
     bus: I,
     config: SensorConfig,
+    configured: bool,
     mode: ModeInfo,
     vts: u16,
     exposure_lines: u16,
@@ -550,6 +554,7 @@ impl<I> Ar0144<I> {
         Ok(Self {
             bus,
             config,
+            configured: false,
             mode,
             vts: mode.default_vts,
             exposure_lines: mode.default_vts.saturating_sub(EXPOSURE_MARGIN),
@@ -574,6 +579,7 @@ impl<I> Ar0144<I> {
                 hflip: false,
                 vflip: false,
             },
+            configured: false,
             mode,
             vts: mode.default_vts,
             exposure_lines: mode.default_vts - EXPOSURE_MARGIN,
@@ -673,6 +679,35 @@ impl<I> Ar0144<I> {
     }
 }
 
+impl<I> SensorTimingInfo for Ar0144<I> {
+    fn clock_profile(&self) -> SensorClockProfile {
+        if !self.configured {
+            return SensorClockProfile::ZERO;
+        }
+        let (xclk_hz, pll_mult, pll_prediv, pll_sysdiv) = match self.mode.pixel_rate_hz {
+            PIXEL_RATE_60FPS_HZ => (24_000_000, 99, 2, 16),
+            PIXEL_RATE_120FPS_HZ => (24_000_000, 99, 2, 8),
+            rate => (rate, 1, 1, 1),
+        };
+        let bpp = match self.config.depth {
+            PixelDepth::Raw8 => 8,
+            PixelDepth::Raw10 => 10,
+            PixelDepth::Raw12 => 12,
+        };
+        SensorClockProfile {
+            xclk_hz,
+            pll_mult,
+            pll_prediv,
+            pll_sysdiv,
+            hts: self.mode.hts,
+            vts: self.vts,
+            active_height: self.mode.height,
+            bpp,
+            lanes: self.config.mipi_lanes,
+        }
+    }
+}
+
 impl<I: I2c> Ar0144<I> {
     /// Reads the 16-bit `CHIP_VERSION` register (`0x3000`).
     pub fn chip_id(&mut self) -> Result<u16> {
@@ -691,6 +726,7 @@ impl<I: I2c> Ar0144<I> {
     /// Asserts software reset (`RESET_REGISTER = 0x0001`) and waits 20 ms.
     pub fn soft_reset<D: DelayNs>(&mut self, delay: &mut D) -> Result<()> {
         self.write_u16(reg::RESET_REGISTER, reg::RESET_BIT)?;
+        self.configured = false;
         self.streaming = false;
         self.trigger_mode = TriggerMode::FreeRun;
         delay.delay_ms(SOFT_RESET_WAIT_MS);
@@ -722,6 +758,7 @@ impl<I: I2c> Ar0144<I> {
         self.write_u16(reg::ANALOG_GAIN, self.gain_code)?;
         self.write_u16(reg::GLOBAL_GAIN, 0x0080)?;
         self.write_u16(reg::READ_MODE, self.read_mode_value())?;
+        self.configured = true;
         self.streaming = false;
         Ok(())
     }
@@ -745,6 +782,7 @@ impl<I: I2c> Ar0144<I> {
         self.gain_code = AGAIN_MIN;
         self.write_u16(reg::READ_MODE, self.read_mode_value())?;
         self.write_u16(reg::RESET_REGISTER, reg::RESET_STANDBY_BASE)?;
+        self.configured = true;
         self.streaming = false;
         Ok(())
     }
@@ -1000,6 +1038,7 @@ impl<I: lemnos_hal::asynch::i2c::I2c> Ar0144<I> {
     ) -> Result<()> {
         self.write_u16_async(reg::RESET_REGISTER, reg::RESET_BIT)
             .await?;
+        self.configured = false;
         self.streaming = false;
         self.trigger_mode = TriggerMode::FreeRun;
         delay.delay_ms(SOFT_RESET_WAIT_MS).await;
@@ -1043,6 +1082,7 @@ impl<I: lemnos_hal::asynch::i2c::I2c> Ar0144<I> {
         self.write_u16_async(reg::GLOBAL_GAIN, 0x0080).await?;
         self.write_u16_async(reg::READ_MODE, self.read_mode_value())
             .await?;
+        self.configured = true;
         self.streaming = false;
         Ok(())
     }
@@ -1067,6 +1107,7 @@ impl<I: lemnos_hal::asynch::i2c::I2c> Ar0144<I> {
             .await?;
         self.write_u16_async(reg::RESET_REGISTER, reg::RESET_STANDBY_BASE)
             .await?;
+        self.configured = true;
         self.streaming = false;
         Ok(())
     }

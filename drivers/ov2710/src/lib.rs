@@ -29,7 +29,10 @@ use lemnos_hal::i2c::I2c;
 pub use lemnos_contract_camera_sensor::{
     AsyncBudgetCappedExposure, AsyncCameraControl, AsyncFrameRateVtsControl,
 };
-pub use lemnos_contract_camera_sensor::{BudgetCappedExposure, CameraControl, FrameRateVtsControl};
+pub use lemnos_contract_camera_sensor::{
+    BudgetCappedExposure, CameraControl, FrameRateVtsControl, MipiTimingError, MipiTimingMetrics,
+    MipiTimingValidator, SensorClockProfile, SensorTimingInfo,
+};
 pub use lemnos_core::{Result, Status};
 
 /// Default 7-bit SCCB / I2C address of the OmniVision OV2710 (`0x36`, 8-bit `0x6C`/`0x6D`).
@@ -579,6 +582,7 @@ impl SensorConfig {
 pub struct Ov2710<I> {
     bus: I,
     config: SensorConfig,
+    configured: bool,
     mode: ModeInfo,
     vts: u16,
     exposure_lines: u16,
@@ -601,6 +605,7 @@ impl<I> Ov2710<I> {
         Ok(Self {
             bus,
             config,
+            configured: false,
             mode,
             vts: mode.default_vts,
             exposure_lines: mode.default_vts - EXPOSURE_MARGIN,
@@ -624,6 +629,7 @@ impl<I> Ov2710<I> {
                 hflip: false,
                 vflip: false,
             },
+            configured: false,
             mode,
             vts: mode.default_vts,
             exposure_lines: mode.default_vts - EXPOSURE_MARGIN,
@@ -744,6 +750,33 @@ impl<I> Ov2710<I> {
     }
 }
 
+impl<I> SensorTimingInfo for Ov2710<I> {
+    fn clock_profile(&self) -> SensorClockProfile {
+        if !self.configured {
+            return SensorClockProfile::ZERO;
+        }
+        let (xclk_hz, pll_mult, pll_prediv, pll_sysdiv) = match self.mode.pixel_rate_hz {
+            PIXEL_RATE_HZ => (24_000_000, 40, 3, 4),
+            rate => (rate, 1, 1, 1),
+        };
+        let bpp = match self.config.format {
+            PixelFormat::Raw10 => 10,
+            PixelFormat::Raw8 => 8,
+        };
+        SensorClockProfile {
+            xclk_hz,
+            pll_mult,
+            pll_prediv,
+            pll_sysdiv,
+            hts: self.mode.hts,
+            vts: self.vts,
+            active_height: self.mode.height,
+            bpp,
+            lanes: 1,
+        }
+    }
+}
+
 impl<I: I2c> Ov2710<I> {
     /// Reads and verifies the 16-bit chip ID (`0x300A = 0x27`, `0x300B = 0x10`).
     pub fn probe(&mut self) -> Result<u16> {
@@ -760,6 +793,7 @@ impl<I: I2c> Ov2710<I> {
     pub fn configure_mode<D: DelayNs>(&mut self, mode: Mode, delay: &mut D) -> Result<()> {
         self.probe()?;
         self.write_reg(reg::SYS_CTRL0, SYS_CTRL0_SW_RESET)?;
+        self.configured = false;
         delay.delay_ms(SOFT_RESET_WAIT_MS);
         self.write_reg(reg::SYS_CTRL0, SYS_CTRL0_STANDBY)?;
 
@@ -792,6 +826,7 @@ impl<I: I2c> Ov2710<I> {
         self.write_reg(reg::TIMING_TC_REG18, self.tc18_byte())?;
         self.write_reg(reg::ANA_ARRAY_01, self.ana_array_byte())?;
         self.write_reg(reg::PRE_ISP_TEST, TestPattern::Disabled.reg_code())?;
+        self.configured = true;
         Ok(())
     }
 
@@ -805,6 +840,7 @@ impl<I: I2c> Ov2710<I> {
     ) -> Result<()> {
         self.probe()?;
         self.write_reg(reg::SYS_CTRL0, SYS_CTRL0_SW_RESET)?;
+        self.configured = false;
         delay.delay_ms(SOFT_RESET_WAIT_MS);
         self.write_reg(reg::SYS_CTRL0, SYS_CTRL0_STANDBY)?;
         for entry in table {
@@ -819,6 +855,7 @@ impl<I: I2c> Ov2710<I> {
         self.write_reg(reg::TIMING_TC_REG18, self.tc18_byte())?;
         self.write_reg(reg::ANA_ARRAY_01, self.ana_array_byte())?;
         self.write_reg(reg::SYS_CTRL0, SYS_CTRL0_STANDBY)?;
+        self.configured = true;
         Ok(())
     }
 
@@ -1094,6 +1131,7 @@ impl<I: lemnos_hal::asynch::i2c::I2c> Ov2710<I> {
         self.probe_async().await?;
         self.write_reg_async(reg::SYS_CTRL0, SYS_CTRL0_SW_RESET)
             .await?;
+        self.configured = false;
         delay.delay_ms(SOFT_RESET_WAIT_MS).await;
         self.write_reg_async(reg::SYS_CTRL0, SYS_CTRL0_STANDBY)
             .await?;
@@ -1140,6 +1178,7 @@ impl<I: lemnos_hal::asynch::i2c::I2c> Ov2710<I> {
             .await?;
         self.write_reg_async(reg::PRE_ISP_TEST, TestPattern::Disabled.reg_code())
             .await?;
+        self.configured = true;
         Ok(())
     }
 
@@ -1153,6 +1192,7 @@ impl<I: lemnos_hal::asynch::i2c::I2c> Ov2710<I> {
         self.probe_async().await?;
         self.write_reg_async(reg::SYS_CTRL0, SYS_CTRL0_SW_RESET)
             .await?;
+        self.configured = false;
         delay.delay_ms(SOFT_RESET_WAIT_MS).await;
         self.write_reg_async(reg::SYS_CTRL0, SYS_CTRL0_STANDBY)
             .await?;
@@ -1172,6 +1212,7 @@ impl<I: lemnos_hal::asynch::i2c::I2c> Ov2710<I> {
             .await?;
         self.write_reg_async(reg::SYS_CTRL0, SYS_CTRL0_STANDBY)
             .await?;
+        self.configured = true;
         Ok(())
     }
 

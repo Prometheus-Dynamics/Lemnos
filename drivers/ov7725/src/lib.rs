@@ -16,7 +16,10 @@
 pub use lemnos_contract_camera_sensor::{
     AsyncBudgetCappedExposure, AsyncCameraControl, AsyncFrameRateVtsControl,
 };
-pub use lemnos_contract_camera_sensor::{BudgetCappedExposure, CameraControl, FrameRateVtsControl};
+pub use lemnos_contract_camera_sensor::{
+    BudgetCappedExposure, CameraControl, FrameRateVtsControl, MipiTimingError, MipiTimingMetrics,
+    MipiTimingValidator, SensorClockProfile, SensorTimingInfo,
+};
 use lemnos_core::{Result, Status};
 use lemnos_hal::delay::DelayNs;
 use lemnos_hal::i2c::{Error as I2cError, ErrorKind as I2cErrorKind, I2c};
@@ -425,6 +428,7 @@ impl Default for SensorConfig {
 pub struct Ov7725<I> {
     i2c: I,
     addr: u8,
+    configured: bool,
     mode: Mode,
     format: PixelFormat,
     vts: u16,
@@ -445,6 +449,7 @@ impl<I> Ov7725<I> {
         Self {
             i2c,
             addr,
+            configured: false,
             mode: default_mode,
             format: PixelFormat::Rgb565,
             vts: default_mode.info().base_vts,
@@ -539,6 +544,33 @@ impl<I> Ov7725<I> {
     }
 }
 
+impl<I> SensorTimingInfo for Ov7725<I> {
+    fn clock_profile(&self) -> SensorClockProfile {
+        if !self.configured {
+            return SensorClockProfile::ZERO;
+        }
+        let info = self.mode.info();
+        // Exact integer PLL ratios at 24 MHz XCLK (COM4 = 4x PLL, CLKRC = /2 prescaler):
+        // VGA:  24 MHz * 4 / (2 * 2) = 24 MHz, HTS = 784 -> 32.7 us/line (~60.0 fps).
+        // QVGA: 24 MHz * 4 / (2 * 4) = 12 MHz, HTS = 719 -> 59.9 us/line (~60.0 fps).
+        let (pll_sysdiv, hts) = match self.mode {
+            Mode::Vga640x480 => (2, 784),
+            Mode::Qvga320x240 => (4, 719),
+        };
+        SensorClockProfile {
+            xclk_hz: 24_000_000,
+            pll_mult: 4,
+            pll_prediv: 2,
+            pll_sysdiv,
+            hts,
+            vts: self.vts,
+            active_height: info.height,
+            bpp: 16,
+            lanes: 1,
+        }
+    }
+}
+
 fn i2c_status<E: I2cError>(err: E) -> Status {
     match err.kind() {
         I2cErrorKind::NoAcknowledge(_) => Status::NO_DEVICE,
@@ -568,6 +600,7 @@ impl<I: I2c> Ov7725<I> {
     /// Issues an SCCB software reset (`COM7 = 0x80`), waits for recovery, and enters soft sleep.
     pub fn soft_reset<D: DelayNs>(&mut self, delay: &mut D) -> Result<()> {
         self.write_reg(reg::COM7, bits::COM7_RESET)?;
+        self.configured = false;
         self.streaming = false;
         delay.delay_ms(SOFT_RESET_WAIT_MS);
         self.write_reg(reg::COM2, bits::COM2_SOFT_SLEEP)
@@ -608,7 +641,9 @@ impl<I: I2c> Ov7725<I> {
         self.write_reg(reg::HOUTSIZE, (info.width >> 2) as u8)?;
         self.write_reg(reg::VOUTSIZE, (info.height >> 1) as u8)?;
         self.write_reg(reg::DM_LNL, 0x00)?;
-        self.write_reg(reg::DM_LNH, 0x00)
+        self.write_reg(reg::DM_LNH, 0x00)?;
+        self.configured = true;
+        Ok(())
     }
 
     /// Enables (`true`) or disables (`false`, manual mode) internal AEC and AGC in `COM8`.
@@ -817,6 +852,7 @@ impl<I: lemnos_hal::asynch::i2c::I2c> Ov7725<I> {
         delay: &mut D,
     ) -> Result<()> {
         self.write_reg_async(reg::COM7, bits::COM7_RESET).await?;
+        self.configured = false;
         self.streaming = false;
         delay.delay_ms(SOFT_RESET_WAIT_MS).await;
         self.write_reg_async(reg::COM2, bits::COM2_SOFT_SLEEP).await
@@ -864,7 +900,9 @@ impl<I: lemnos_hal::asynch::i2c::I2c> Ov7725<I> {
         self.write_reg_async(reg::VOUTSIZE, (info.height >> 1) as u8)
             .await?;
         self.write_reg_async(reg::DM_LNL, 0x00).await?;
-        self.write_reg_async(reg::DM_LNH, 0x00).await
+        self.write_reg_async(reg::DM_LNH, 0x00).await?;
+        self.configured = true;
+        Ok(())
     }
 
     /// Async twin of [`Ov7725::set_auto_exposure_gain`].

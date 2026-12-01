@@ -30,7 +30,10 @@ use lemnos_hal::i2c::I2c;
 pub use lemnos_contract_camera_sensor::{
     AsyncBudgetCappedExposure, AsyncCameraControl, AsyncFrameRateVtsControl,
 };
-pub use lemnos_contract_camera_sensor::{BudgetCappedExposure, CameraControl, FrameRateVtsControl};
+pub use lemnos_contract_camera_sensor::{
+    BudgetCappedExposure, CameraControl, FrameRateVtsControl, MipiTimingError, MipiTimingMetrics,
+    MipiTimingValidator, SensorClockProfile, SensorTimingInfo,
+};
 pub use lemnos_core::{Result, Status};
 
 /// Default 7-bit I2C address (`S_CTRL_ADR1 = 0, S_CTRL_ADR0 = 0`; 8-bit `0x90`/`0x91`).
@@ -643,6 +646,7 @@ pub const fn gain_code_to_q8(code: u16) -> u16 {
 pub struct Mt9v034<I> {
     bus: I,
     config: SensorConfig,
+    configured: bool,
     mode: ModeInfo,
     vblank: u16,
     exposure_lines: u16,
@@ -670,6 +674,7 @@ impl<I> Mt9v034<I> {
         Ok(Self {
             bus,
             config,
+            configured: false,
             mode,
             vblank: mode.default_vblank,
             exposure_lines: mode.output_height,
@@ -697,6 +702,7 @@ impl<I> Mt9v034<I> {
                 hflip: false,
                 vflip: false,
             },
+            configured: false,
             mode,
             vblank: mode.default_vblank,
             exposure_lines: mode.output_height,
@@ -829,6 +835,25 @@ impl<I> Mt9v034<I> {
     }
 }
 
+impl<I> SensorTimingInfo for Mt9v034<I> {
+    fn clock_profile(&self) -> SensorClockProfile {
+        if !self.configured {
+            return SensorClockProfile::ZERO;
+        }
+        SensorClockProfile {
+            xclk_hz: self.mode.pixel_rate_hz,
+            pll_mult: 1,
+            pll_prediv: 1,
+            pll_sysdiv: 1,
+            hts: self.mode.hts(),
+            vts: self.vts(),
+            active_height: self.mode.output_height,
+            bpp: 10,
+            lanes: 1,
+        }
+    }
+}
+
 impl<I: I2c> Mt9v034<I> {
     /// Reads the 16-bit `CHIP_VERSION` register (`0x00`).
     pub fn chip_id(&mut self) -> Result<u16> {
@@ -847,6 +872,7 @@ impl<I: I2c> Mt9v034<I> {
     /// Asserts software reset (`RESET = 0x0003`) and waits 10 ms.
     pub fn soft_reset<D: DelayNs>(&mut self, delay: &mut D) -> Result<()> {
         self.write_u16(reg::RESET, reg::RESET_SOFT | reg::RESET_AEC_AGC)?;
+        self.configured = false;
         self.streaming = false;
         self.trigger_mode = TriggerMode::Master;
         delay.delay_ms(SOFT_RESET_WAIT_MS);
@@ -887,6 +913,7 @@ impl<I: I2c> Mt9v034<I> {
         self.write_u16(reg::ANALOG_GAIN_A, self.gain_code)?;
         self.write_u16(reg::TEST_PATTERN, 0x0000)?;
         self.write_u16(reg::RESERVED_CORE_20, 0x03D5)?;
+        self.configured = true;
         Ok(())
     }
 
@@ -911,6 +938,7 @@ impl<I: I2c> Mt9v034<I> {
         self.trigger_mode = TriggerMode::Master;
         self.write_u16(reg::READ_MODE_A, self.read_mode_word())?;
         self.write_u16(reg::CHIP_CONTROL, self.chip_control_word())?;
+        self.configured = true;
         Ok(())
     }
 
@@ -1179,6 +1207,7 @@ impl<I: lemnos_hal::asynch::i2c::I2c> Mt9v034<I> {
     ) -> Result<()> {
         self.write_u16_async(reg::RESET, reg::RESET_SOFT | reg::RESET_AEC_AGC)
             .await?;
+        self.configured = false;
         self.streaming = false;
         self.trigger_mode = TriggerMode::Master;
         delay.delay_ms(SOFT_RESET_WAIT_MS).await;
@@ -1235,6 +1264,7 @@ impl<I: lemnos_hal::asynch::i2c::I2c> Mt9v034<I> {
             .await?;
         self.write_u16_async(reg::TEST_PATTERN, 0x0000).await?;
         self.write_u16_async(reg::RESERVED_CORE_20, 0x03D5).await?;
+        self.configured = true;
         Ok(())
     }
 
@@ -1260,6 +1290,7 @@ impl<I: lemnos_hal::asynch::i2c::I2c> Mt9v034<I> {
             .await?;
         self.write_u16_async(reg::CHIP_CONTROL, self.chip_control_word())
             .await?;
+        self.configured = true;
         Ok(())
     }
 

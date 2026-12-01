@@ -29,7 +29,10 @@ use lemnos_hal::i2c::I2c;
 pub use lemnos_contract_camera_sensor::{
     AsyncBudgetCappedExposure, AsyncCameraControl, AsyncFrameRateVtsControl,
 };
-pub use lemnos_contract_camera_sensor::{BudgetCappedExposure, CameraControl, FrameRateVtsControl};
+pub use lemnos_contract_camera_sensor::{
+    BudgetCappedExposure, CameraControl, FrameRateVtsControl, MipiTimingError, MipiTimingMetrics,
+    MipiTimingValidator, SensorClockProfile, SensorTimingInfo,
+};
 pub use lemnos_core::{Result, Status};
 
 /// Default 7-bit I2C / SCCB address of the SmartSens SC2210 (`0x30`).
@@ -571,6 +574,7 @@ impl SensorConfig {
 pub struct Sc2210<I> {
     bus: I,
     config: SensorConfig,
+    configured: bool,
     mode: ModeInfo,
     vts: u16,
     exposure_lines: u16,
@@ -593,6 +597,7 @@ impl<I> Sc2210<I> {
         Ok(Self {
             bus,
             config,
+            configured: false,
             mode,
             vts: mode.default_vts,
             exposure_lines: mode.default_vts - EXPOSURE_MARGIN,
@@ -624,6 +629,7 @@ impl<I> Sc2210<I> {
                 hflip: false,
                 vflip: false,
             },
+            configured: false,
             mode,
             vts: mode.default_vts,
             exposure_lines: mode.default_vts - EXPOSURE_MARGIN,
@@ -728,6 +734,33 @@ impl<I> Sc2210<I> {
     }
 }
 
+impl<I> SensorTimingInfo for Sc2210<I> {
+    fn clock_profile(&self) -> SensorClockProfile {
+        if !self.configured {
+            return SensorClockProfile::ZERO;
+        }
+        let (xclk_hz, pll_mult, pll_prediv, pll_sysdiv) = match self.mode.pixel_rate_hz {
+            PIXEL_RATE_30FPS_HZ => (24_000_000, 99, 2, 16),
+            PIXEL_RATE_60FPS_HZ => (24_000_000, 99, 2, 8),
+            rate => (rate, 1, 1, 1),
+        };
+        let bpp = match self.config.format {
+            PixelFormat::Raw10 => 10,
+        };
+        SensorClockProfile {
+            xclk_hz,
+            pll_mult,
+            pll_prediv,
+            pll_sysdiv,
+            hts: self.mode.hts,
+            vts: self.vts,
+            active_height: self.mode.height,
+            bpp,
+            lanes: 2,
+        }
+    }
+}
+
 impl<I: I2c> Sc2210<I> {
     /// Reads and verifies the 16-bit chip ID (`0x3107 == 0x22`, `0x3108 == 0x10`).
     pub fn probe(&mut self) -> Result<u16> {
@@ -743,6 +776,7 @@ impl<I: I2c> Sc2210<I> {
     pub fn configure_mode<D: DelayNs>(&mut self, mode: Mode, delay: &mut D) -> Result<()> {
         self.probe()?;
         self.write_reg(reg::SOFTWARE_RESET, 0x01)?;
+        self.configured = false;
         delay.delay_ms(SOFT_RESET_WAIT_MS);
         self.write_reg(reg::MODE_SELECT, 0x00)?;
 
@@ -762,6 +796,7 @@ impl<I: I2c> Sc2210<I> {
         self.write_gain_regs(self.gain)?;
         self.write_reg(reg::FLIP_MIRROR, self.flip_byte())?;
         self.write_reg(reg::TEST_PATTERN, TestPattern::Disabled.reg_code())?;
+        self.configured = true;
         Ok(())
     }
 
@@ -775,6 +810,7 @@ impl<I: I2c> Sc2210<I> {
     ) -> Result<()> {
         self.probe()?;
         self.write_reg(reg::SOFTWARE_RESET, 0x01)?;
+        self.configured = false;
         delay.delay_ms(SOFT_RESET_WAIT_MS);
         self.write_reg(reg::MODE_SELECT, 0x00)?;
         for entry in table {
@@ -787,6 +823,7 @@ impl<I: I2c> Sc2210<I> {
         self.streaming = false;
         self.write_reg(reg::FLIP_MIRROR, self.flip_byte())?;
         self.write_reg(reg::MODE_SELECT, 0x00)?;
+        self.configured = true;
         Ok(())
     }
 
@@ -1056,6 +1093,7 @@ impl<I: lemnos_hal::asynch::i2c::I2c> Sc2210<I> {
     ) -> Result<()> {
         self.probe_async().await?;
         self.write_reg_async(reg::SOFTWARE_RESET, 0x01).await?;
+        self.configured = false;
         delay.delay_ms(SOFT_RESET_WAIT_MS).await;
         self.write_reg_async(reg::MODE_SELECT, 0x00).await?;
 
@@ -1079,6 +1117,7 @@ impl<I: lemnos_hal::asynch::i2c::I2c> Sc2210<I> {
             .await?;
         self.write_reg_async(reg::TEST_PATTERN, TestPattern::Disabled.reg_code())
             .await?;
+        self.configured = true;
         Ok(())
     }
 
@@ -1091,6 +1130,7 @@ impl<I: lemnos_hal::asynch::i2c::I2c> Sc2210<I> {
     ) -> Result<()> {
         self.probe_async().await?;
         self.write_reg_async(reg::SOFTWARE_RESET, 0x01).await?;
+        self.configured = false;
         delay.delay_ms(SOFT_RESET_WAIT_MS).await;
         self.write_reg_async(reg::MODE_SELECT, 0x00).await?;
         for entry in table {
@@ -1104,6 +1144,7 @@ impl<I: lemnos_hal::asynch::i2c::I2c> Sc2210<I> {
         self.write_reg_async(reg::FLIP_MIRROR, self.flip_byte())
             .await?;
         self.write_reg_async(reg::MODE_SELECT, 0x00).await?;
+        self.configured = true;
         Ok(())
     }
 
