@@ -175,6 +175,22 @@ one thing it needs is named), **parked** (in `PARKED.md`).
   - **Tests:** stage refusals for each check; apply and rollback on a fixture data dir in the sim,
     with a power loss injected after each journal step; a fallback boot restores `prev/`; another
     board's calibrations held back. A board run under `testing/board-runs/DATA-RESTORE.md`.
+  - **Agreed with the PC side:**
+    - Orion writes only into a root the image names, so the image adds two lines:
+      `files.root.restore = /data/.restore/incoming rw` in orion.conf, and the dir as
+      `root:orion 2770`. `restore_stage` ignores the root's `.orion/` dir, where unfinished pushes
+      wait.
+    - `restore_stage` is one blocking call with a 10 s per GiB bound, at least 60 s. On expiry it
+      refuses, saying so, and keeps nothing staged. No progress reports unless a board run measures
+      over 30 s.
+    - Its reply says whether the tar holds `calibrations/`, so the app asks about another board's
+      calibrations only when there are some.
+    - One change per boot: `restore_stage` refuses while a slot install or trial is staged for the
+      next boot, and staging a slot refuses while a restore is staged.
+    - `restore_status` keeps the last outcome across boots until `restore_ack` clears it.
+    - A power cut during the apply is never a failure: the journal is renames of complete, checked
+      dirs, so the next boot finishes it ("applied, finished after a power cut"). It rolls back only
+      when a rename cannot be done, and then keeps the old data.
 - [ ] `THROTTLED-READ` (after the queue; asked for on 2026-11-30): a lemnosd method that
   reads the firmware's throttled word (mailbox tag `0x00030046`, through the `/dev/vcio` hold the
   firmware driver already has), so a program on an image with no hwmon can see
