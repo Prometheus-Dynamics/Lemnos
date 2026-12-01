@@ -599,6 +599,53 @@ fn has_device_needs(slot: &Slot) -> bool {
     })
 }
 
+/// Why a running driver was let go, as the restart warning names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Cause {
+    /// A call or tick ran past the call deadline.
+    Deadline,
+    Panic,
+    /// Calls failed as a device that is gone does, [`Options::error_limit`] in a row.
+    NotAnswering,
+    /// The driver said what it was bound with is gone ([`Health::Gone`]).
+    Gone,
+}
+
+impl Cause {
+    /// The health reason of a device restarted again and again, the last time for this cause.
+    const fn reason(self) -> &'static str {
+        match self {
+            Self::Deadline => "restarted again and again: a call ran past its deadline",
+            Self::Panic => "restarted again and again: its driver panicked",
+            Self::NotAnswering => "restarted again and again: the device stopped answering",
+            Self::Gone => "restarted again and again: its driver said its device is gone",
+        }
+    }
+}
+
+/// The most restart times one device keeps. More than any `restart_warn` a board may set, so the
+/// warning is always reached; a loop faster than this in one window shows this many.
+const MAX_RESTARTS_KEPT: usize = crate::board::MAX_RESTART_WARN as usize + 1;
+
+/// The restarts of one device's running driver within the last window (see
+/// [`Inner::count_restart`]).
+#[derive(Default)]
+struct Restarts {
+    /// When each restart was, on the host's clock, oldest first.
+    times: VecDeque<u64>,
+    last: Option<Cause>,
+    /// The count went past `restart_warn`, and a whole window has not passed since the last one.
+    warned: bool,
+}
+
+impl Restarts {
+    fn forget_before(&mut self, since_ns: u64) {
+        while self.times.front().is_some_and(|&at| at < since_ns) {
+            self.times.pop_front();
+        }
+    }
+}
+
 struct Slot {
     index: u32,
     /// Which lane runs this device: its bus, or itself when it has none.
@@ -645,6 +692,9 @@ struct Slot {
     /// Runs in a row that ended sooner than the retry cap after their bind. A driver that fails
     /// straight after each bind waits longer each time, as a bind that fails does.
     short_runs: AtomicU32,
+    /// The restarts of this device's running driver in the last window, and whether they made a
+    /// warning (see [`Inner::count_restart`]).
+    restarts: Mutex<Restarts>,
     /// The driver's own health last said failed (its streams read retrying for that reason), so a
     /// tick only tells the streams when it changes.
     stalled: AtomicBool,
@@ -988,6 +1038,7 @@ impl Slot {
             running_ok_ns: AtomicU64::new(0),
             first_tick_traced: AtomicBool::new(false),
             short_runs: AtomicU32::new(0),
+            restarts: Mutex::new(Restarts::default()),
             stalled: AtomicBool::new(false),
             last_stall: Mutex::new(None),
             hinted: AtomicBool::new(false),
@@ -2221,7 +2272,9 @@ impl Inner {
     /// The wait starts again from the shortest only once a driver has run for as long as the
     /// retry cap. One that fails sooner than that after each bind waits twice as long each time,
     /// up to the cap, so no driver can keep the host binding it.
-    fn fault(&self, slot: &Slot, reason: &str) {
+    ///
+    /// A driver that was running is counted as restarted (see [`Inner::count_restart`]).
+    fn fault(&self, slot: &Slot, reason: &str, cause: Cause) {
         slot.stop_wait();
         // Whatever the driver was doing for its callers went with it, and the job's end says why.
         let jobs = self.open_job_ids(slot);
@@ -2237,6 +2290,7 @@ impl Inner {
         }
         self.end_jobs_because(slot, Status::INTERRUPTED, reason.as_bytes());
         let mut state = lock(&slot.state);
+        let running = matches!(*state, DeviceState::Running);
         let attempts = match &*state {
             DeviceState::Off(_) => return,
             DeviceState::Backoff { attempts, .. } => *attempts,
@@ -2257,8 +2311,93 @@ impl Inner {
         let next = self.next_state(slot, attempts, reason, None);
         *state = next.clone();
         drop(state);
+        if running {
+            self.count_restart(slot, reason, cause);
+        }
         self.moved(slot);
         self.streams_follow(slot, &next);
+    }
+
+    /// Counts a restart of `slot`'s running driver. The one that makes more than
+    /// [`Options::restart_warn`] in [`Options::restart_window`] sets the warning, and says so once
+    /// in the journal; the restarts after it in the same loop say nothing more. Not a steady-state
+    /// path: it runs once per restart.
+    fn count_restart(&self, slot: &Slot, reason: &str, cause: Cause) {
+        let now = self.clock.now_ns();
+        let window = self.options.restart_window;
+        let mut restarts = lock(&slot.restarts);
+        restarts.forget_before(now.saturating_sub(window.as_nanos() as u64));
+        if restarts.times.len() == MAX_RESTARTS_KEPT {
+            restarts.times.pop_front();
+        }
+        restarts.times.push_back(now);
+        restarts.last = Some(cause);
+        let count = restarts.times.len();
+        if restarts.warned || count <= self.options.restart_warn as usize {
+            return;
+        }
+        restarts.warned = true;
+        drop(restarts);
+        let deadline = self.options.call_deadline.as_millis();
+        warn(|| {
+            format!(
+                "device {} (driver {}): restarted {count} times in {} s, the last because {}; it reads as degraded until {} s pass without a restart",
+                slot.spec.id,
+                slot.spec.driver,
+                window.as_secs(),
+                match cause {
+                    Cause::Deadline => format!("a call ran past its {deadline} ms deadline"),
+                    _ => reason.to_string(),
+                },
+                window.as_secs(),
+            )
+        });
+    }
+
+    /// The restart warning on `slot`, if it stands: the cause of the last restart and how many
+    /// restarts the window holds. A warning whose last restart is a whole window old clears here,
+    /// and says so once in the journal. Allocates nothing unless it clears.
+    fn restart_warning(&self, slot: &Slot) -> Option<(Cause, usize)> {
+        let mut restarts = lock(&slot.restarts);
+        if !restarts.warned {
+            return None;
+        }
+        let now = self.clock.now_ns();
+        let window = self.options.restart_window;
+        let last = restarts.times.back().copied().unwrap_or(0);
+        if now.saturating_sub(last) < window.as_nanos() as u64 {
+            restarts.forget_before(now.saturating_sub(window.as_nanos() as u64));
+            return Some((restarts.last?, restarts.times.len()));
+        }
+        restarts.warned = false;
+        restarts.times.clear();
+        drop(restarts);
+        warn(|| {
+            format!(
+                "device {} (driver {}): no restart in {} s; the restart warning clears",
+                slot.spec.id,
+                slot.spec.driver,
+                window.as_secs(),
+            )
+        });
+        None
+    }
+
+    /// The figures the restart warning shows after its reason.
+    fn restart_figures(&self, cause: Cause, count: usize) -> Figures {
+        let figures = Figures::NONE
+            .with("restarts", i64::try_from(count).unwrap_or(i64::MAX))
+            .with(
+                "window_s",
+                i64::try_from(self.options.restart_window.as_secs()).unwrap_or(i64::MAX),
+            );
+        match cause {
+            Cause::Deadline => figures.with(
+                "deadline_ms",
+                i64::try_from(self.options.call_deadline.as_millis()).unwrap_or(i64::MAX),
+            ),
+            _ => figures,
+        }
     }
 
     /// What a device's failure means to the consumers of its streams. Retrying: the stream stays
@@ -2397,7 +2536,7 @@ impl Inner {
         {
             drop(catch_unwind(AssertUnwindSafe(move || drop(dead))));
         }
-        self.fault(slot, why);
+        self.fault(slot, why, Cause::Gone);
         // A device the failure rule's policy turned off keeps nothing for a bind that won't come.
         if matches!(*lock(&slot.state), DeviceState::Off(_)) {
             slot.drop_kept("the device is off");
@@ -2616,7 +2755,7 @@ impl Inner {
                 let dead = guard.take();
                 drop(catch_unwind(AssertUnwindSafe(move || drop(dead))));
                 drop(guard);
-                self.fault(slot, "the driver panicked");
+                self.fault(slot, "the driver panicked", Cause::Panic);
             }
         }
     }
@@ -2773,7 +2912,7 @@ impl Inner {
                 let dead = guard.take();
                 drop(catch_unwind(AssertUnwindSafe(move || drop(dead))));
                 drop(guard);
-                self.fault(slot, "the driver panicked");
+                self.fault(slot, "the driver panicked", Cause::Panic);
                 return Err(Status::PANIC);
             }
         };
@@ -2788,7 +2927,7 @@ impl Inner {
             let dead = guard.take();
             drop(catch_unwind(AssertUnwindSafe(move || drop(dead))));
             drop(guard);
-            self.fault(slot, "the device stopped answering");
+            self.fault(slot, "the device stopped answering", Cause::NotAnswering);
         }
         Err(status)
     }
@@ -2843,7 +2982,7 @@ impl Inner {
                 jobs_text(&jobs),
             )
         });
-        self.fault(slot, "a call did not finish in time");
+        self.fault(slot, "a call did not finish in time", Cause::Deadline);
     }
 
     /// What ran, in words: `its tick`, `the call usb.function.control_in from caller 7
@@ -2936,7 +3075,7 @@ impl Inner {
                     let dead = guard.take();
                     drop(catch_unwind(AssertUnwindSafe(move || drop(dead))));
                     drop(guard);
-                    self.fault(&target, "the driver panicked");
+                    self.fault(&target, "the driver panicked", Cause::Panic);
                 }
             }
             Ok(0)
@@ -3013,7 +3152,7 @@ impl Inner {
                     let dead = guard.take();
                     drop(catch_unwind(AssertUnwindSafe(move || drop(dead))));
                     drop(guard);
-                    self.fault(&target, "the driver panicked");
+                    self.fault(&target, "the driver panicked", Cause::Panic);
                     *lock(&cell) = Some(Err(Status::PANIC));
                 }
             }
@@ -3414,10 +3553,15 @@ impl Inner {
     /// now, so its own health is not known until the call returns. An unsettled device reads as
     /// [`Health::Ok`], as it always has, and its needs are read as they are. Allocates nothing.
     /// The figures of a device's driver, read only while it is running and not in a call. A driver
-    /// that panics, or is in a call, has none to give, so it has none.
+    /// that panics, or is in a call, has none to give, so it has none. While the restart warning
+    /// stands they are the warning's: the restarts in the window, the window, and the deadline when
+    /// a deadline was the last cause.
     fn device_figures(&self, slot: &Slot) -> Figures {
         if !matches!(*lock(&slot.state), DeviceState::Running) {
             return Figures::NONE;
+        }
+        if let Some((cause, count)) = self.restart_warning(slot) {
+            return self.restart_figures(cause, count);
         }
         match slot.instance.try_lock() {
             Ok(guard) => match guard.as_ref() {
@@ -3455,6 +3599,13 @@ impl Inner {
                 // In a call right now, so it's alive, and what it reports is not known yet.
                 Err(_) => (Health::Ok, false),
             },
+        };
+        // A driver restarted again and again is degraded while it runs, whatever it says itself.
+        let own = match (own, self.restart_warning(slot)) {
+            (Health::Ok | Health::Degraded(_), Some((cause, _))) => {
+                Health::Degraded(cause.reason())
+            }
+            (own, _) => own,
         };
         if depth == 0 || matches!(own, Health::Failed(_) | Health::Gone(_)) {
             return (own, settled);

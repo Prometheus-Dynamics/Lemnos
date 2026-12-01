@@ -116,7 +116,19 @@ pub struct HostSpec {
     /// milliseconds: 1 to [`MAX_READ_FLOOR_MS`]. A subscriber that asks for less is granted this.
     #[serde(default)]
     pub read_floor_ms: Option<u64>,
+    /// How many restarts of one running driver in `restart_window_s` are taken as a loop: one
+    /// more degrades the device and says so once in the journal. 1 to [`MAX_RESTART_WARN`].
+    #[serde(default)]
+    pub restart_warn: Option<u32>,
+    /// The window restarts are counted in, in seconds: 1 to [`MAX_RESTART_WINDOW_S`].
+    #[serde(default)]
+    pub restart_window_s: Option<u64>,
 }
+
+/// The most `restart_warn` a board file may set.
+pub const MAX_RESTART_WARN: u32 = 1000;
+/// The longest `restart_window_s` a board file may set: an hour.
+pub const MAX_RESTART_WINDOW_S: u64 = 3600;
 
 /// The longest `read_floor_ms` a board file may set.
 pub const MAX_READ_FLOOR_MS: u64 = 60_000;
@@ -134,6 +146,10 @@ impl HostSpec {
             retry_first: self.retry_first_ms.map_or(options.retry_first, ms),
             retry_cap: self.retry_cap_ms.map_or(options.retry_cap, ms),
             read_floor: self.read_floor_ms.map_or(options.read_floor, ms),
+            restart_warn: self.restart_warn.unwrap_or(options.restart_warn),
+            restart_window: self
+                .restart_window_s
+                .map_or(options.restart_window, Duration::from_secs),
             ..options
         }
     }
@@ -169,6 +185,22 @@ impl HostSpec {
                     "{floor} is not from 1 to {MAX_READ_FLOOR_MS}: under 1 ms a subscriber could \
                      make the service read in a loop"
                 ),
+            );
+        }
+        if let Some(warn) = self.restart_warn
+            && !(1..=MAX_RESTART_WARN).contains(&warn)
+        {
+            return out(
+                "restart_warn",
+                &format!("{warn} is not from 1 to {MAX_RESTART_WARN}"),
+            );
+        }
+        if let Some(window) = self.restart_window_s
+            && !(1..=MAX_RESTART_WINDOW_S).contains(&window)
+        {
+            return out(
+                "restart_window_s",
+                &format!("{window} is not from 1 to {MAX_RESTART_WINDOW_S}"),
             );
         }
         let cap = self.retry_cap_ms.unwrap_or(MAX_RETRY_CAP_MS);
@@ -1977,6 +2009,58 @@ mod tests {
             let error = host(&format!("read_floor_ms = {bad}\n")).unwrap_err();
             assert!(
                 matches!(error, BoardError::Host("read_floor_ms", _)),
+                "{bad}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_restart_warning_keys_are_in_range_and_left_out_keep_five_in_sixty_seconds() {
+        let options = host("").unwrap().host.apply(Options::default());
+        assert_eq!(options.restart_warn, 5);
+        assert_eq!(options.restart_window, Duration::from_secs(60));
+        let set = host(
+            "restart_warn = 2
+restart_window_s = 10
+",
+        )
+        .unwrap();
+        let options = set.host.apply(Options::default());
+        assert_eq!(options.restart_warn, 2);
+        assert_eq!(options.restart_window, Duration::from_secs(10));
+        assert!(
+            host(&format!(
+                "restart_warn = {MAX_RESTART_WARN}
+"
+            ))
+            .is_ok()
+        );
+        assert!(
+            host(&format!(
+                "restart_window_s = {MAX_RESTART_WINDOW_S}
+"
+            ))
+            .is_ok()
+        );
+        for bad in [0, MAX_RESTART_WARN + 1] {
+            let error = host(&format!(
+                "restart_warn = {bad}
+"
+            ))
+            .unwrap_err();
+            assert!(
+                matches!(error, BoardError::Host("restart_warn", _)),
+                "{bad}: {error}"
+            );
+        }
+        for bad in [0, MAX_RESTART_WINDOW_S + 1] {
+            let error = host(&format!(
+                "restart_window_s = {bad}
+"
+            ))
+            .unwrap_err();
+            assert!(
+                matches!(error, BoardError::Host("restart_window_s", _)),
                 "{bad}: {error}"
             );
         }

@@ -1037,6 +1037,14 @@ fn validate_settings(
             options.read_floor().as_millis(),
         ),
     )?;
+    line(
+        out,
+        format_args!(
+            "restarts: degraded past {} in {} s",
+            options.restart_warn,
+            options.restart_window.as_secs(),
+        ),
+    )?;
     let opted: Vec<String> = board
         .devices
         .iter()
