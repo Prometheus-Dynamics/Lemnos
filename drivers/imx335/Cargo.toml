@@ -3,6 +3,7 @@ name = "lemnos-driver-imx335"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish = false
 rust-version.workspace = true
 description = "Generic no_std + async Sony IMX335 5 MP STARVIS 2-lane/4-lane MIPI-CSI camera driver"
 

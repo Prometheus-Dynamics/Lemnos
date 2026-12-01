@@ -3,6 +3,7 @@ name = "lemnos-driver-ov13850"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish = false
 rust-version.workspace = true
 description = "Generic no_std + async OmniVision OV13850 13 MP 2-lane/4-lane MIPI-CSI camera driver"
 

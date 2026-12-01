@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+publish = false
 description = "Generic no_std + async Sony IMX290 / IMX327 STARVIS 2 MP MIPI-CSI camera driver"
 
 [dependencies]

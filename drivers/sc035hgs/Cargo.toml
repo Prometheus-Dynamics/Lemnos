@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+publish = false
 description = "Generic no_std + async SmartSens SC035HGS VGA global-shutter MIPI-CSI camera driver"
 
 [dependencies]

@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+publish = false
 description = "Generic no_std + async onsemi AR0234CS 2.3 MP global-shutter MIPI-CSI camera driver"
 
 [dependencies]
