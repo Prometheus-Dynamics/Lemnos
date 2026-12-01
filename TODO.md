@@ -39,7 +39,31 @@ one thing it needs is named), **parked** (in `PARKED.md`).
 - [ ] `JOB-BELL` (next, after `SHARED-BE`; part 2 of `GADGET-WAIT-NOT-POLL`): a new wire part with a
   feature bit, and a new open frame. JobPoster rings the host doorbell. It is tested old consumer
   with new host and new consumer with old host, and lands on its own.
-- [ ] `FAKE-CSI2-NO-ADDR` (next, after `SIM-FAULTS`; ahead of `G3/G6/G7/G8`): the QEMU fake receiver
+- [ ] `USB-IN-STALL` (now; the 2026-11-30 reorder puts flashing first): the gadget's IN path can
+  wedge with nothing said. The controller stays configured, no unbind comes, and nothing the board
+  sends reaches the host. Seen twice on the reference board's dwc2 on 2026-11-30, and in the earlier
+  image's stall watch. Today the driver re-enables only when an enable fails or the controller lets
+  go (`drivers/usb-gadget`). The fix:
+  - While configured and with carrier, the driver checks the NCM interface. Output is waiting or a
+    probe was sent, and its transmit count does not move: that is a strike. Three strikes in a row
+    disable and enable the gadget under the existing backoff (8 s cap, never gives up; no per-boot
+    cap).
+  - The evidence the daemon's user can read is logged and named in health: the interface counters,
+    the controller's state, and its interrupt line from two checks apart. The root-only dwc2
+    debugfs stays out.
+  - Proof: unit tests on the driver's fake function, and a QEMU stand-in that fails like dwc2 (a host
+    side that claims the interface and never reads, so IN never completes while configured). Board
+    check in `testing/board-runs/`.
+- [ ] `FLASH-INDICATOR` (after `USB-IN-STALL`): the ring shows the flash phases the PC side sends
+  over the link, with phase and percent, using the approved table. Waiting, connected, backing up,
+  erasing, writing (the breathing rate rises with %), verifying, done, and the error looks (link
+  lost, write failed, verify mismatch, image refused). Never off, no hard blinks. Size and the call
+  shape go to the coordinator first.
+- [ ] `GADGET-ENDPOINT-BUDGET` (after `FAKE-CSI2-NO-ADDR`): the composition's endpoints are counted
+  against the controller's when the board file is read, and an over-budget composition is refused by
+  name. The earlier image instead fell back to a composition without its second ACM; here the board
+  file stays the authority.
+- [ ] `FAKE-CSI2-NO-ADDR` (after `FLASH-INDICATOR`; ahead of `GADGET-ENDPOINT-BUDGET`): the QEMU fake receiver
   (`testing/qemu/test_block/block_csi2.rs`) raises a frame start whatever ADDR0 holds. The board raises
   none while ADDR0 is 0, and its frame counter does not move (`testing/board-runs/D5.md`, "Nothing armed,
   nothing seen"). So the fake shows a dropped start (the driver counts `dropped` and `frames`, and the
@@ -51,7 +75,7 @@ one thing it needs is named), **parked** (in `PARKED.md`).
   see it another way, for example a gap between frame-start times of more than 1.5 frame intervals,
   and count it as `dropped_no_buffer`? If it can, that goes in with the fake fix. If it cannot, the
   documents say that `dropped` undercounts on hardware.
-- [ ] `STREAM-DROP-CLOSE` (next, after `SIM-FAULTS` (G1+G2)): a `FrameStream` that is dropped and
+- [ ] `STREAM-DROP-CLOSE` (after `GADGET-ENDPOINT-BUDGET`; then G3/G6/G7/G8, G5, G4): a `FrameStream` that is dropped and
   not closed is closed only with its client's next write (`engine/client/src/holds.rs`). A client
   that drops a stream and goes quiet holds it BUSY for as long as it stays connected, and a second
   client's open is refused. The drop sends the close at once when the client's session is free
