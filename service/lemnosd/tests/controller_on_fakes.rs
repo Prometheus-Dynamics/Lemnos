@@ -643,8 +643,10 @@ fn case_3_writes_and_reads_both_fail_the_duty_is_absent_and_control_resumes_when
     wait_up_to(60, "the fan is bound again", || {
         health_of(&client, "fan") == DeviceHealth::Ok
     });
+    // As long as a settle from full duty takes: a loaded run saw the controller's first ok 22.6 s
+    // after its bind.
     wait_up_to(
-        20,
+        60,
         "the controller's write takes, and control is back",
         || health_of(&client, "fan-control") == DeviceHealth::Ok,
     );

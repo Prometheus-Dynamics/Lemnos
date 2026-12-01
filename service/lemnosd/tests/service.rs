@@ -16,8 +16,10 @@ use lemnos_wire::{Frame, VERSION, append, decode};
 const GET: u16 = 1;
 const PEEK: u16 = 7;
 
+/// Waits for `done`. The bound allows a loaded machine: a driver's retry 1 s after a panic was not
+/// seen within 8 s in a run alongside other gates.
 fn eventually(mut done: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(8);
+    let deadline = Instant::now() + Duration::from_secs(30);
     while !done() {
         assert!(Instant::now() < deadline, "timed out");
         std::thread::sleep(Duration::from_millis(10));
