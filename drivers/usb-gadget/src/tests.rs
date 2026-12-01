@@ -1803,3 +1803,240 @@ fn a_function_without_a_wait_is_polled_as_before() {
     assert_eq!(rig.step(), POLL_NS);
     assert!(rig.driver.configured());
 }
+
+/// The IN path's stall watch: a rig whose host has the device configured, with a network function
+/// that has carrier.
+fn watched(probe_sends: bool) -> Rig {
+    let mut rig = Rig::new();
+    rig.host.set_net(
+        Some(lemnos_hal::NetCounters {
+            carrier: true,
+            ..Default::default()
+        }),
+        probe_sends,
+    );
+    rig.host.set_controller_interrupts(Some(100));
+    rig.step();
+    rig.host.event(UsbFunctionEvent::Configured);
+    rig.step();
+    assert!(rig.driver.configured());
+    rig
+}
+
+/// Steps the rig until `ns` later, calling `each` at every step.
+fn run_for(rig: &mut Rig, ns: u64, mut each: impl FnMut(&mut Rig)) {
+    let until = rig.now + ns;
+    while rig.now < until {
+        each(rig);
+        rig.step();
+    }
+}
+
+fn said(rig: &mut Rig) -> Vec<(&'static str, Option<u32>)> {
+    let mut said = Vec::new();
+    if let Some(notes) = Driver::notes(&mut rig.driver) {
+        while let Some(note) = notes.pop() {
+            said.push((note.text, note.value));
+        }
+    }
+    said
+}
+
+#[test]
+fn a_link_whose_probes_are_sent_is_never_taken_down() {
+    let mut rig = watched(true);
+    run_for(&mut rig, 60 * SECOND, |_| {});
+    assert!(
+        rig.host.probes() >= 10,
+        "a probe each check: {}",
+        rig.host.probes()
+    );
+    assert_eq!(rig.host.enables(), 1, "never enabled again");
+    assert_eq!(rig.health(), Health::Ok);
+}
+
+#[test]
+fn an_in_path_that_stops_under_a_host_that_sends_is_taken_down_after_3_checks_with_its_record_and_enabled_again()
+ {
+    let mut rig = watched(true);
+    run_for(&mut rig, 12 * SECOND, |_| {});
+    assert_eq!(rig.host.enables(), 1);
+    rig.host.wedge_in(true, true);
+    let probes = rig.host.probes();
+    // The first check after the wedge sends a probe that never goes; the next three see the count
+    // stand still. It takes at most four checks and never fewer than three.
+    let mut irqs = 100;
+    let mut down_at = None;
+    while down_at.is_none() && rig.now < 60 * SECOND {
+        irqs += 7;
+        rig.host.set_controller_interrupts(Some(irqs));
+        // The host sends (its interface is up); nothing of the board's reaches it.
+        rig.host.net_traffic(0, 1);
+        rig.step();
+        if rig.health() == Health::Failed(STALLED) {
+            down_at = Some(rig.now);
+        }
+    }
+    assert!(down_at.is_some(), "never taken down");
+    let probes = rig.host.probes() - probes;
+    assert!(
+        (3..=4).contains(&probes),
+        "probes before the rebind: {probes}"
+    );
+    assert_eq!(
+        rig.host.descriptors(),
+        None,
+        "taken down before the next attempt"
+    );
+    let said = said(&mut rig);
+    for text in [
+        STALL_TX,
+        STALL_RX,
+        STALL_TX_ERRORS,
+        STALL_TX_DROPPED,
+        STALL_PROBE,
+        STALL_IRQS,
+    ] {
+        assert!(
+            said.iter().any(|(t, _)| *t == text),
+            "{text} not said: {said:?}"
+        );
+    }
+    assert!(said.contains(&(STALL_COUNT, Some(1))), "{said:?}");
+    // Enabled again after the backoff's first wait; the rebind healed the path.
+    rig.step();
+    assert_eq!(rig.host.enables(), 2);
+    assert_eq!(rig.health(), Health::Ok);
+    rig.host.event(UsbFunctionEvent::Configured);
+    run_for(&mut rig, 60 * SECOND, |_| {});
+    assert_eq!(rig.host.enables(), 2, "a healed path stays up");
+}
+
+#[test]
+fn an_in_path_that_stays_stopped_is_enabled_again_and_again_never_given_up() {
+    let mut rig = watched(true);
+    rig.host.wedge_in(true, false);
+    let mut stalls = 0;
+    let until = rig.now + 300 * SECOND;
+    while rig.now < until {
+        let was = rig.health();
+        rig.host.net_traffic(0, 1);
+        rig.step();
+        if rig.health() == Health::Failed(STALLED) && was != Health::Failed(STALLED) {
+            stalls += 1;
+        }
+        if rig.health() == Health::Ok && !rig.driver.configured() {
+            rig.host.event(UsbFunctionEvent::Configured);
+        }
+    }
+    assert!(stalls >= 10, "stalls in 300 s: {stalls}");
+    assert_eq!(rig.host.enables(), stalls + 1);
+}
+
+#[test]
+fn a_host_with_its_interface_down_is_never_taken_down_until_it_sends() {
+    // The host's driver is bound (carrier) but its interface is down: it reads nothing and sends
+    // nothing. The probes go unsent, as on a stopped IN path, and the gadget stays up: taking it
+    // down would cost the console and the link for nothing.
+    let mut rig = watched(true);
+    rig.host.wedge_in(true, true);
+    run_for(&mut rig, 120 * SECOND, |_| {});
+    assert_eq!(
+        rig.host.enables(),
+        1,
+        "never taken down while the host is quiet"
+    );
+    assert_eq!(rig.health(), Health::Ok);
+    assert!(
+        rig.host.probes() >= 20,
+        "the checks ran: {}",
+        rig.host.probes()
+    );
+    // The host sends, and still nothing reaches it: the next check takes the gadget down.
+    rig.host.net_traffic(0, 1);
+    let mut down = false;
+    run_for(&mut rig, 6 * SECOND, |rig| {
+        down |= rig.health() == Health::Failed(STALLED);
+    });
+    down |= rig.health() == Health::Failed(STALLED);
+    assert!(
+        down || rig.host.enables() >= 2,
+        "taken down at the next check"
+    );
+    assert!(
+        said(&mut rig).contains(&(STALL_COUNT, Some(1))),
+        "with its record"
+    );
+}
+
+#[test]
+fn nothing_is_judged_without_carrier_or_a_configuration_or_on_a_suspended_bus() {
+    // No carrier: the host has not selected the network function.
+    let mut rig = watched(true);
+    rig.host
+        .set_net(Some(lemnos_hal::NetCounters::default()), true);
+    rig.host.wedge_in(true, false);
+    run_for(&mut rig, 60 * SECOND, |_| {});
+    assert_eq!(rig.host.enables(), 1);
+
+    // Suspended: the host is not polling, by its choice.
+    let mut rig = watched(true);
+    rig.host.wedge_in(true, false);
+    rig.host.event(UsbFunctionEvent::Suspended);
+    run_for(&mut rig, 60 * SECOND, |_| {});
+    assert_eq!(rig.host.enables(), 1);
+    assert_eq!(rig.host.probes(), 0, "no probe while suspended");
+
+    // Not configured.
+    let mut rig = Rig::new();
+    rig.host.set_net(
+        Some(lemnos_hal::NetCounters {
+            carrier: true,
+            ..Default::default()
+        }),
+        true,
+    );
+    rig.host.wedge_in(true, false);
+    run_for(&mut rig, 60 * SECOND, |_| {});
+    assert_eq!(rig.host.enables(), 1);
+    assert_eq!(rig.host.probes(), 0);
+
+    // No network function at all.
+    let mut rig = Rig::new();
+    rig.step();
+    rig.host.event(UsbFunctionEvent::Configured);
+    run_for(&mut rig, 60 * SECOND, |_| {});
+    assert_eq!(rig.host.enables(), 1);
+}
+
+#[test]
+fn without_a_probe_received_packets_with_none_sent_are_the_sign_and_an_idle_link_is_not() {
+    // Idle: nothing comes and nothing goes. Not a stall.
+    let mut rig = watched(false);
+    run_for(&mut rig, 60 * SECOND, |_| {});
+    assert_eq!(rig.host.enables(), 1);
+    assert!(
+        said(&mut rig).iter().any(|(t, _)| *t == NO_PROBE),
+        "the missing probe is said once"
+    );
+
+    // The host sends and the board answers: not a stall.
+    let mut rig = watched(false);
+    run_for(&mut rig, 60 * SECOND, |rig| rig.host.net_traffic(1, 1));
+    assert_eq!(rig.host.enables(), 1);
+
+    // The host sends and nothing goes out: a stall.
+    let mut rig = watched(false);
+    run_for(&mut rig, 30 * SECOND, |rig| rig.host.net_traffic(0, 1));
+    assert!(rig.host.enables() >= 2 || rig.health() == Health::Failed(STALLED));
+}
+
+#[test]
+fn the_watch_allocates_nothing() {
+    let mut rig = watched(true);
+    run_for(&mut rig, 12 * SECOND, |_| {});
+    let probes = rig.host.probes();
+    let ((), count) = allocations(|| run_for(&mut rig, 30 * SECOND, |_| {}));
+    assert!(rig.host.probes() >= probes + 5, "the checks ran");
+    assert_eq!(count, 0, "allocations while watching");
+}
