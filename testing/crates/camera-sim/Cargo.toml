@@ -20,7 +20,7 @@ lemnos-client = { path = "../../../engine/client" }
 lemnos-linux-stream = { path = "../../../backends/linux-stream" }
 lemnos-contract-camera-sensor = { path = "../../../contracts/camera-sensor" }
 lemnos-test-options = { path = "../test-options" }
-lemnosd = { path = "../../../service/lemnosd" }
+lemnosd = { path = "../../../service/lemnosd", default-features = false }
 toml = { workspace = true }
 lemnos-contract-camera-isp = { path = "../../../contracts/camera-isp" }
 lemnos-contract-camera-receiver = { path = "../../../contracts/camera-receiver" }
