@@ -59,7 +59,13 @@
 //!   controller took it, and makes no writes until it is enabled. A failed hand-back is tried again
 //!   each second.
 //! - Dropping the driver (the daemon stops, its device stops or is rebound, or a call into it panics)
-//!   hands the fan back the same way. A killed process runs no code, so the fan keeps its last duty.
+//!   hands the fan back the same way, unless an input has failed: then it releases the fan to full
+//!   duty, since a baseline may be a low fixed duty and nothing knows the board is cool. A killed
+//!   process runs no code, so the fan keeps its last duty.
+//! - The inputs bind whether or not they run (`#[needs(may_be_down)]`): a sensor that is off or has
+//!   failed when the controller binds is a failed input (full duty), never a controller left unbound.
+//! - A controller that starts (at boot, or bound again after a rebind) knows nothing of the board:
+//!   it starts at full duty and slews down to its curve at `slew_per_s`.
 //! - A client's override of the fan lasts until this controller's next step (a second): the controller
 //!   writes its duty at every step. If that client goes after a step, the controller is the last writer and
 //!   nothing is handed back. If it goes between two steps, the fan goes back to its baseline (the fan
@@ -146,13 +152,16 @@ const DEFAULT_CURVE: [Point; 3] = [
 pub struct FanController {
     #[needs]
     fan: Dev<dyn Fan>,
-    #[needs]
+    // The inputs bind whether or not they run: a sensor that is off or failed at bind is a failed
+    // input, which is full duty, rather than a controller that does not bind and leaves the fan
+    // where the last one handed it back.
+    #[needs(may_be_down)]
     t0: Dev<dyn Temperature>,
-    #[needs(optional)]
+    #[needs(optional, may_be_down)]
     t1: Option<Dev<dyn Temperature>>,
-    #[needs(optional)]
+    #[needs(optional, may_be_down)]
     t2: Option<Dev<dyn Temperature>>,
-    #[needs(optional)]
+    #[needs(optional, may_be_down)]
     t3: Option<Dev<dyn Temperature>>,
     control: Control,
 }
@@ -202,8 +211,13 @@ impl Lifecycle for FanController {
             }
         }
         let control = Control::new(settings, max_age_ms, curves)?;
+        let mut fan = needs.fan;
+        // A controller starts at full duty and slews down to its curve. The write is made here, not at the
+        // first tick: a controller stopped and started again has just handed the fan back to its baseline,
+        // which may be below the curve. A refused write is the first tick's to handle, as any other.
+        let _ = u16::try_from(law::FULL).map(|full| fan.set_duty(full));
         Ok(Self {
-            fan: needs.fan,
+            fan,
             t0: needs.t0,
             t1: needs.t1,
             t2: needs.t2,
@@ -335,9 +349,15 @@ impl FanController {
 
 impl Drop for FanController {
     fn drop(&mut self) {
-        // Stopping hands the fan back to its baseline. Nothing can report an error from here: a
-        // hand-back that fails leaves the fan's own drop to put it at full duty.
-        let _ = self.fan.hand_back();
+        // Stopping hands the fan back to its baseline, unless an input has failed: then nothing
+        // knows the board is cool, and the fan is released to full duty, its safe state (a
+        // baseline may be a low fixed duty). Nothing can report an error from here: a hand-back
+        // that fails leaves the fan's own drop to put it at full duty.
+        if self.control.inputs_failed() {
+            let _ = self.fan.release();
+        } else {
+            let _ = self.fan.hand_back();
+        }
     }
 }
 

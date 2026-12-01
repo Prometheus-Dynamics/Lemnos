@@ -61,6 +61,12 @@ pub struct Need {
     pub name: &'static str,
     pub kind: NeedKind,
     pub optional: bool,
+    /// A needed device the driver binds to whether or not it is running (`#[needs(may_be_down)]`):
+    /// the route is handed over at bind, and a call on it answers `NO_DEVICE` while the device is
+    /// not running. For a driver that watches the device and has a safe answer when it is gone, so
+    /// that it binds and acts on its own; any other need waits for its device. Device needs only;
+    /// not carried in a package's table, where a need always waits.
+    pub may_be_down: bool,
     /// The kind a stream need declares. `Some` for exactly the stream needs, see
     /// [`checked_stream`].
     pub stream: Option<StreamKind>,

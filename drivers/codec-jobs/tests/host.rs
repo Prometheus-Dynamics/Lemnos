@@ -46,6 +46,7 @@ impl Driver for JobDriver {
             name: "jobs",
             kind: NeedKind::Bus(BusKind::Stream),
             optional: true,
+            may_be_down: false,
             stream: Some(StreamKind::JobDriven),
         }],
         provides: &[],

@@ -201,6 +201,21 @@ fallback for a wake that never came, and the rp1 receiver uses one frame period 
 the frames a deadline tick finds (`lost_wakes`). `tick` must still not block: the host waits on the descriptor,
 not the driver.
 
+A field marked `#[link]` takes the device the board's `link` names, as `Option<Dev<dyn Contract>>`:
+`None` when the board names no link. It is not a need: the manifest doesn't list it and no `uses`
+entry names it. A linked device that isn't running fails the bind, which is retried, as a needed
+device does; one with no such contract fails it too. The check a driver makes with it is the
+driver's: the camera sensors ask their receiver's `source` (see [Drivers and contracts](drivers.md#contracts)).
+
+A needed device that isn't running fails the bind too, which is retried. A driver that watches a
+device and has a safe answer when it is gone marks the need `#[needs(may_be_down)]` (with
+`optional` when it is an `Option`): the bind gets the route whether or not the device runs, and a
+call on it answers `NO_DEVICE` until it does. The fan controller's temperature inputs are such
+needs, so a sensor that is off when the controller binds is a failed input (full duty), never a
+controller that doesn't bind. A device such a need names that is off or failed degrades the
+driver at most, never fails it. The mark is not in a package's table: a packaged driver's need
+always waits for its device.
+
 ### Bring-up on the host's ticks
 
 A driver must reach its steady state from bind on its own ticks, with no caller's read. The host
@@ -600,12 +615,6 @@ resets, USB devices, USB functions and frame streams. The `#[needs]` fields are 
 the driver uses them through the same traits, so a driver crate that is built into the service
 becomes a package with nothing changed but the export line. `engine/package/tests/ws2812-package`
 is that: its whole source is
-
-A field marked `#[link]` takes the device the board's `link` names, as `Option<Dev<dyn Contract>>`:
-`None` when the board names no link. It is not a need: the manifest doesn't list it and no `uses`
-entry names it. A linked device that isn't running fails the bind, which is retried, as a needed
-device does; one with no such contract fails it too. The check a driver makes with it is the
-driver's: the camera sensors ask their receiver's `source` (see [Drivers and contracts](drivers.md#contracts)).
 
 ```rust
 lemnos_core::export_package!(lemnos_driver_ws2812::Ws2812);

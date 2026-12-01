@@ -41,6 +41,7 @@ impl Driver for Fake {
             name: "bus",
             kind: NeedKind::Bus(BusKind::I2c),
             optional: false,
+            may_be_down: false,
             stream: None,
         }],
         provides: &[INFO],
@@ -239,6 +240,7 @@ mod package {
                 name: "bus",
                 kind: NeedKind::Bus(BusKind::Stream),
                 optional: false,
+                may_be_down: false,
                 // A package's table does not carry a stream's kind yet: it crosses as none.
                 stream: None,
             },
@@ -246,6 +248,7 @@ mod package {
                 name: "other",
                 kind: NeedKind::Device(Tag::new("example.thing/1")),
                 optional: true,
+                may_be_down: false,
                 stream: None,
             },
         ],
