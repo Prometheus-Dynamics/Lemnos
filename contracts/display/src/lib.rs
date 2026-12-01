@@ -10,9 +10,11 @@
 #![forbid(unsafe_code)]
 
 pub mod bands;
+pub mod flush_budget;
 pub mod timing;
 
 pub use bands::{BandPlanError, DirtyBand, DirtyBandIter, DirtyRectBandPlanner};
+pub use flush_budget::{BandFlushPlanSummary, DisplayFlushBudget, FlushBudgetError, FlushVerdict};
 pub use timing::{
     DisplayBusKind, DisplayTimingError, DisplayTimingInfo, DisplayTimingMetrics,
     DisplayTimingProfile, PanelBusValidator,
