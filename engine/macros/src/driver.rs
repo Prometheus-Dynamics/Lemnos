@@ -51,6 +51,7 @@ pub fn expand(args: TokenStream, item: TokenStream) -> Result<TokenStream> {
     // The stream kind each need declares, `None` for a need that is not a stream. A stream need
     // must declare one: `checked_stream` refuses a manifest without it at compile time.
     let mut need_streams: Vec<TokenStream> = Vec::new();
+    let mut need_down: Vec<bool> = Vec::new();
     // A `#[link]` field takes the device the board's `link` names. It is not a need: the board
     // gives it no name to `uses`, so it is not in the manifest.
     let mut link_idents = Vec::new();
@@ -69,7 +70,8 @@ pub fn expand(args: TokenStream, item: TokenStream) -> Result<TokenStream> {
             continue;
         };
         let attr = field.attrs.remove(position);
-        // `#[needs]`, or a comma-separated list of: `optional`; and for a stream, `job` (each
+        // `#[needs]`, or a comma-separated list of: `optional`; `may_be_down` (a device bound to
+        // whether or not it runs); and for a stream, `job` (each
         // frame is the result of a job the consumer posted) or `free` (the frames arrive on their
         // own).
         let words: Vec<Ident> = match &attr.meta {
@@ -80,10 +82,12 @@ pub fn expand(args: TokenStream, item: TokenStream) -> Result<TokenStream> {
                 .collect(),
         };
         let mut optional = false;
+        let mut may_be_down = false;
         let mut stream = None;
         for word in &words {
             match word.to_string().as_str() {
                 "optional" => optional = true,
+                "may_be_down" => may_be_down = true,
                 "job" | "free" if stream.is_none() => {
                     stream = Some(if word == "job" {
                         quote!(::core::option::Option::Some(
@@ -101,7 +105,7 @@ pub fn expand(args: TokenStream, item: TokenStream) -> Result<TokenStream> {
                 _ => {
                     return Err(Error::new(
                         word.span(),
-                        "expected #[needs], #[needs(optional)], or a stream's #[needs(job)] or #[needs(free)]",
+                        "expected #[needs], #[needs(optional)], #[needs(may_be_down)], or a stream's #[needs(job)] or #[needs(free)]",
                     ));
                 }
             }
@@ -115,6 +119,7 @@ pub fn expand(args: TokenStream, item: TokenStream) -> Result<TokenStream> {
         need_idents.push(field.ident.clone());
         need_types.push(field.ty.clone());
         need_streams.push(stream.unwrap_or_else(|| quote!(::core::option::Option::None)));
+        need_down.push(may_be_down);
     }
 
     let name = input.ident.clone();
@@ -148,6 +153,7 @@ pub fn expand(args: TokenStream, item: TokenStream) -> Result<TokenStream> {
                     name: #need_labels,
                     kind: <#need_types as ::lemnos_core::Resource>::KIND,
                     optional: <#need_types as ::lemnos_core::Resource>::OPTIONAL,
+                    may_be_down: #need_down,
                     stream: ::lemnos_core::checked_stream(
                         <#need_types as ::lemnos_core::Resource>::KIND,
                         #need_streams,

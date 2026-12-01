@@ -30,6 +30,7 @@ macro_rules! source {
                     name: "frames",
                     kind: NeedKind::Bus(BusKind::Stream),
                     optional: true,
+                    may_be_down: false,
                     stream: $stream,
                 }],
                 provides: &[],

@@ -3482,6 +3482,13 @@ impl Inner {
             };
             let named = slot.spec.uses.contains_key(need.name);
             match (child_health, need.optional) {
+                // A device the driver binds to whether or not it runs: the driver carries its
+                // absence, and says so in its own health. Down, it degrades the driver at most.
+                (Health::Failed(_) | Health::Gone(_), _) if need.may_be_down && named => {
+                    if combined == Health::Ok {
+                        combined = Health::Degraded("a device it runs without is down");
+                    }
+                }
                 (Health::Failed(_) | Health::Gone(_), false) => {
                     return (Health::Failed("a required device failed"), settled);
                 }
@@ -3655,7 +3662,24 @@ impl Binding<'_> {
 
     /// A call route to `target`'s contract `tag`: refused while it is not running.
     fn caller_of(&self, target: &Slot, tag: Tag) -> Result<LocalCaller> {
-        if !target.is_running() {
+        self.route_to(target, tag, false)
+    }
+
+    /// Whether the driver declares `need` as a device it binds to whether or not it runs.
+    fn may_be_down(&self, need: &str) -> bool {
+        self.slot.entry.is_some_and(|entry| {
+            entry.manifest.needs.iter().any(|declared| {
+                declared.name == need
+                    && declared.may_be_down
+                    && matches!(declared.kind, NeedKind::Device(_))
+            })
+        })
+    }
+
+    /// As [`caller_of`](Self::caller_of); `down_ok` hands the route over while `target` is not
+    /// running too (its calls are answered NO_DEVICE until it is).
+    fn route_to(&self, target: &Slot, tag: Tag, down_ok: bool) -> Result<LocalCaller> {
+        if !down_ok && !target.is_running() {
             return Err(Status::NO_DEVICE);
         }
         let contract = target.contract_index(tag).ok_or(Status::INVALID_ARGUMENT)?;
@@ -3746,6 +3770,11 @@ impl Provider for Binding<'_> {
             return self.slot.spec.lend.is_some();
         }
         if self.slot.spec.uses.contains_key(need) && self.bus_is_absent(need) {
+            // A need the driver binds to whether or not its device runs is there once the device is
+            // on the board: its route answers NO_DEVICE until it runs.
+            if self.may_be_down(need) {
+                return self.target(need).is_some();
+            }
             let running = self.target(need).is_some_and(|target| target.is_running());
             if !running {
                 self.missing.borrow_mut().push(need.to_string());
@@ -3772,7 +3801,10 @@ impl Provider for Binding<'_> {
 
     fn device(&mut self, need: &str, tag: Tag) -> Result<LocalCaller> {
         let target = self.target(need).ok_or(Status::NOT_FOUND)?;
-        self.caller_of(&target, tag)
+        // A need the driver binds to whether or not its device runs: the route is handed over
+        // now, and a call on it answers NO_DEVICE until the device is running.
+        let down_ok = self.may_be_down(need);
+        self.route_to(&target, tag, down_ok)
             .map_err(|status| self.not_running(status, &target.spec.id))
     }
 

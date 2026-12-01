@@ -1189,6 +1189,7 @@ impl lemnos_core::Driver for StatsSource {
             name: "statistics",
             kind: NeedKind::Bus(BusKind::Stream),
             optional: true,
+            may_be_down: false,
             stream: Some(StreamKind::JobDriven),
         }],
         provides: &[],

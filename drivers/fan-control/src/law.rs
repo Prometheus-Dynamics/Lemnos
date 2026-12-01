@@ -237,7 +237,9 @@ impl Control {
                 peak: None,
             }),
             enabled: true,
-            duty: 0,
+            // A controller that starts knows nothing of the board: it starts at full duty and
+            // slews down to its curve, never colder than the curve and never a sudden drop.
+            duty: FULL,
             demand: 0,
             source: None,
             degraded: false,
@@ -256,6 +258,11 @@ impl Control {
             readback: Readback::Unread,
             rebound: false,
         })
+    }
+
+    /// Whether an input had no fresh reading at the last step (the fan is at full duty for it).
+    pub fn inputs_failed(&self) -> bool {
+        self.degraded
     }
 
     /// Whether temperature input `slot` is wired in.

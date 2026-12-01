@@ -52,9 +52,10 @@ const BASELINE: u16 = 702;
 /// The board file of the rehearsal's shape: a fan, a zone at `zone`, and the controller wired to
 /// both with the B14 curve. The fan starts at [`BASELINE`] and keeps its duty in `fan` beside the
 /// zone's directory, so a test can read it once the daemon has stopped. `fan_extra` and `zone_extra`
-/// add settings to the two fakes. The host's call deadline is a minute: these tests follow the curve
-/// and the slew, and on a loaded machine the default 2 s took a working controller for hung and
-/// bound it again, which starts a new controller at the curve with no slew from the old duty.
+/// add settings to the two fakes. The host's call deadline is 2 s: on a loaded machine it can take a
+/// working controller for hung and bind it again, which drops the old one (handing the fan back, or
+/// releasing it to full duty with an input failed) and starts a new one at full duty, slewing down.
+/// A test that follows the slew counts the host's rebinds and starts again from one.
 fn board(zone: &Path, fan_extra: &str, zone_extra: &str, max_age_ms: u32) -> String {
     let fan = zone.parent().unwrap().join("fan");
     let fan = fan.display();
@@ -109,7 +110,9 @@ fn set_temp(zone: &Path, millidegrees: i32) {
 /// Waits until `done` holds, with the step each second on the controller in view. Panics on
 /// `what` when it does not hold in time.
 fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(20);
+    // A controller starts at full duty and slews down at 50 a second: 14 s from full to the floor,
+    // longer on a loaded machine.
+    let deadline = Instant::now() + Duration::from_secs(60);
     while !done() {
         assert!(Instant::now() < deadline, "timed out waiting for: {what}");
         std::thread::sleep(Duration::from_millis(100));
@@ -192,10 +195,19 @@ fn the_controller_binds_to_the_fakes_and_follows_its_curve() {
     set_temp(&zone, 30_000);
     let mut before_last = not_yet;
     let mut reading = (Instant::now(), state(&mut control).duty);
+    let mut seen_rebinds = rebinds();
     wait_for("cooled to the floor of 300", || {
         let now = Instant::now();
         let duty = state(&mut control).duty;
         let (before, from) = reading;
+        if rebinds() != seen_rebinds {
+            // Bound again: the new controller starts at full duty and slews down from there. The
+            // bound starts again from this reading.
+            seen_rebinds = rebinds();
+            before_last = now;
+            reading = (now, duty);
+            return false;
+        }
         assert!(
             duty <= from,
             "the duty rose from {from} to {duty} while cooling"
@@ -287,6 +299,102 @@ fn switching_the_zone_off_on_the_host_is_a_failed_sensor_until_it_is_back() {
     wait_for("the zone on comes back on its curve", || {
         let state = state(&mut control);
         !state.degraded && state.duty == 450
+    });
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_controller_bound_again_while_its_zone_is_off_binds_and_keeps_the_fan_at_full_duty() {
+    // The board's fan baseline is a fixed duty below full (702). With the zone off nothing knows
+    // the board is cool: the controller's drop releases the fan to full duty rather than handing it
+    // back, and the controller binds again with its input down, as a failed input, at full duty.
+    host_warnings();
+    let dir = scratch("rebind-zone-off");
+    let zone = dir.join("zone");
+    set_temp(&zone, 45_000);
+    let running = start_board(
+        &board(&zone, "", "", 3000),
+        drivers(),
+        SimBoard::new(),
+        None,
+    );
+    let client = Client::connect(&running.socket, "t").unwrap();
+    let mut control = client.open::<dyn FanControl>("fan-control").unwrap();
+    let mut fan = client.open::<dyn Fan>("fan").unwrap();
+    wait_for("45 C at 450", || state(&mut control).duty == 450);
+
+    let zone_index = index_of(&client, "cpu-thermal");
+    let control_index = index_of(&client, "fan-control");
+    client.set_power(zone_index, false).unwrap();
+    wait_for("the zone off takes the fan to full duty", || {
+        let state = state(&mut control);
+        state.degraded && state.duty == 1000
+    });
+
+    // The controller dropped with its input failed: the fan is released, not handed back.
+    client.set_power(control_index, false).unwrap();
+    assert_eq!(
+        fan.duty().unwrap(),
+        1000,
+        "a controller dropped with an input failed leaves the fan at full duty, not its baseline"
+    );
+
+    // Bound again with the zone still off: it binds, its input failed, the fan at full duty.
+    client.set_power(control_index, true).unwrap();
+    wait_up_to(10, "the controller binds with its zone off", || {
+        health_of(&client, "fan-control") == DeviceHealth::Degraded
+    });
+    let bound = state(&mut control);
+    assert!(
+        bound.degraded && bound.duty == 1000,
+        "bound with its zone off: degraded at full duty, got {bound:?}"
+    );
+    assert_eq!(fan.duty().unwrap(), 1000);
+
+    // The zone back: the curve again, slewing down from full.
+    client.set_power(zone_index, true).unwrap();
+    wait_for("the zone on comes back on its curve", || {
+        let state = state(&mut control);
+        !state.degraded && state.duty == 450
+    });
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_controller_bound_again_at_70_c_starts_at_full_duty_and_never_runs_the_fan_below_its_curve() {
+    host_warnings();
+    let dir = scratch("rebind-hot");
+    let zone = dir.join("zone");
+    set_temp(&zone, 70_000);
+    let running = start_board(
+        &board(&zone, "", "", 3000),
+        drivers(),
+        SimBoard::new(),
+        None,
+    );
+    let client = Client::connect(&running.socket, "t").unwrap();
+    let mut control = client.open::<dyn FanControl>("fan-control").unwrap();
+    let mut fan = client.open::<dyn Fan>("fan").unwrap();
+    wait_for("70 C near 867", || {
+        (866..=867).contains(&state(&mut control).duty)
+    });
+
+    let control_index = index_of(&client, "fan-control");
+    client.set_power(control_index, false).unwrap();
+    client.set_power(control_index, true).unwrap();
+    // From the rebind on, the fan never runs below the curve's 866: the new controller starts at
+    // full duty and slews down to it.
+    let mut highest = 0;
+    wait_for("back at 70 C near 867", || {
+        let duty = state(&mut control).duty;
+        let at = fan.duty().unwrap();
+        assert!(
+            duty >= 866 && at >= 866,
+            "after a rebind at 70 C the duty went below the curve: controller {duty}, fan {at}"
+        );
+        highest = highest.max(duty);
+        // Seen above the curve first: it started at full duty and slewed down.
+        (866..=867).contains(&duty) && highest > 867
     });
     let _ = fs::remove_dir_all(&dir);
 }

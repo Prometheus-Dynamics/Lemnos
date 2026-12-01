@@ -27,6 +27,7 @@ impl Driver for JobSource {
             name: "frames",
             kind: NeedKind::Bus(BusKind::Stream),
             optional: true,
+            may_be_down: false,
             stream: Some(StreamKind::JobDriven),
         }],
         provides: &[],

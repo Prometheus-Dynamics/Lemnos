@@ -41,10 +41,31 @@ fn tuned() -> Settings {
     settings(700, 3_000, 50, 0)
 }
 
-/// A controller with the CPU curve on input 0 and nothing else.
+/// A controller with the CPU curve on input 0 and nothing else, started again from a stopped fan
+/// (disabled and enabled, as `set_enabled` does): the law's tests start from duty 0. A new one
+/// starts at full duty instead (`a_new_controller_starts_at_full_duty_and_slews_down_to_its_curve`).
 fn one(settings: Settings) -> Control {
     let cpu = Curve::new(&CPU).unwrap();
-    Control::new(settings, 3_000, [Some(cpu), None, None, None]).unwrap()
+    stopped(Control::new(settings, 3_000, [Some(cpu), None, None, None]).unwrap())
+}
+
+fn stopped(mut c: Control) -> Control {
+    c.set_enabled(false);
+    c.set_enabled(true);
+    c
+}
+
+#[test]
+fn a_new_controller_starts_at_full_duty_and_slews_down_to_its_curve() {
+    let cpu = Curve::new(&CPU).unwrap();
+    let mut c = Control::new(tuned(), 3_000, [Some(cpu), None, None, None]).unwrap();
+    // 30 degrees asks 700 (the floor): the first step stays at full, then 50 a second down.
+    assert_eq!(step_with(&mut c, 0, 30_000), Some(FULL));
+    assert_eq!(step_with(&mut c, S, 30_000), Some(950));
+    assert_eq!(step_with(&mut c, 2 * S, 30_000), Some(900));
+    assert_eq!(step_with(&mut c, 8 * S, 30_000), Some(700));
+    // Never below the curve on the way: hotter asks more, and that is taken at once.
+    assert_eq!(step_with(&mut c, 9 * S, 80_000), Some(FULL));
 }
 
 /// Reads `value` (millidegrees) at `now`, steps, and returns the duty written.
@@ -182,7 +203,8 @@ fn the_hottest_input_wins_and_is_reported() {
         },
     ])
     .unwrap();
-    let mut c = Control::new(tuned(), 3_000, [Some(cpu()), Some(board), None, None]).unwrap();
+    let mut c =
+        stopped(Control::new(tuned(), 3_000, [Some(cpu()), Some(board), None, None]).unwrap());
     c.observe(0, Some(50_000), 0);
     c.observe(1, Some(9_000), 0);
     assert_eq!(c.step(0), Some(900));
