@@ -15,13 +15,33 @@
 //! `drivers/gpu/drm/panel/panel-sitronix-st7701.c`.
 
 #![no_std]
+#![forbid(unsafe_code)]
 
 use lemnos_core::status_of;
 use lemnos_hal::delay::DelayNs;
 use lemnos_hal::digital::{Error as DigitalError, OutputPin};
 use lemnos_hal::{CommandBus, ErrorKind, HalError};
 
+pub use lemnos_contract_display::{
+    DisplayBusKind, DisplayTimingError, DisplayTimingInfo, DisplayTimingMetrics,
+    DisplayTimingProfile, PanelBusValidator,
+};
 pub use lemnos_core::{Result, Status};
+
+/// Default parallel RGB timing profile (480x480 ~60 Hz RGB565 at 16 MHz pixel clock).
+pub const DEFAULT_TIMING: DisplayTimingProfile = DisplayTimingProfile::video(
+    DisplayBusKind::RgbParallel,
+    480,
+    480,
+    20,
+    20,
+    10,
+    12,
+    12,
+    4,
+    16_000,
+    16,
+);
 
 /// Reset timing constants (milliseconds), per ST7701S datasheet (`tRT <= 120 ms`).
 const RESET_PRE_HIGH_MS: u32 = 1;
@@ -132,6 +152,15 @@ impl RgbFormat {
     pub const fn colmod(self) -> u8 {
         self as u8
     }
+
+    /// Bits per pixel for this RGB interface format (`16`, `18`, or `24`).
+    pub const fn bpp(self) -> u8 {
+        match self {
+            Self::Rgb565 => 16,
+            Self::Rgb666 => 18,
+            Self::Rgb888 => 24,
+        }
+    }
 }
 
 /// Panel configuration passed to [`St7701::new`].
@@ -152,12 +181,30 @@ pub struct PanelConfig {
 pub struct St7701<B> {
     bus: B,
     config: PanelConfig,
+    timing: DisplayTimingProfile,
 }
 
 impl<B> St7701<B> {
     /// Creates a new driver wrapping `bus` with `config`. Does not touch the bus yet.
     pub const fn new(bus: B, config: PanelConfig) -> Self {
-        Self { bus, config }
+        let mut timing = DEFAULT_TIMING;
+        timing.bpp = config.format.bpp();
+        Self {
+            bus,
+            config,
+            timing,
+        }
+    }
+
+    /// Overrides the [`DisplayTimingProfile`] reported by [`DisplayTimingInfo`].
+    pub const fn with_timing(mut self, timing: DisplayTimingProfile) -> Self {
+        self.timing = timing;
+        self
+    }
+
+    /// Updates the [`DisplayTimingProfile`] reported by [`DisplayTimingInfo`].
+    pub fn set_timing(&mut self, timing: DisplayTimingProfile) {
+        self.timing = timing;
     }
 
     /// Returns the active panel configuration.
@@ -204,6 +251,12 @@ impl<B> St7701<B> {
         rst.set_high().map_err(pin_status)?;
         delay.delay_ms(RESET_POST_HIGH_MS).await;
         Ok(())
+    }
+}
+
+impl<B> DisplayTimingInfo for St7701<B> {
+    fn display_timing(&self) -> DisplayTimingProfile {
+        self.timing
     }
 }
 
@@ -278,6 +331,14 @@ impl<B: CommandBus> St7701<B> {
     pub fn set_all_pixels(&mut self, on: bool) -> Result<()> {
         let opcode = if on { cmd::ALLPON } else { cmd::ALLPOFF };
         self.write_command(opcode, &[])
+    }
+
+    /// Writes `COLMOD` (`0x3A`) to change the RGB pixel format and updates the active timing depth.
+    pub fn set_pixel_format(&mut self, format: RgbFormat) -> Result<()> {
+        self.write_command(cmd::COLMOD, &[format.colmod()])?;
+        self.config.format = format;
+        self.timing.bpp = format.bpp();
+        Ok(())
     }
 
     /// Sends one raw command and its parameter bytes over the underlying [`CommandBus`].
@@ -364,6 +425,15 @@ impl<B: lemnos_hal::AsyncCommandBus> St7701<B> {
     pub async fn set_all_pixels_async(&mut self, on: bool) -> Result<()> {
         let opcode = if on { cmd::ALLPON } else { cmd::ALLPOFF };
         self.write_command_async(opcode, &[]).await
+    }
+
+    /// Async twin of [`set_pixel_format`](Self::set_pixel_format).
+    pub async fn set_pixel_format_async(&mut self, format: RgbFormat) -> Result<()> {
+        self.write_command_async(cmd::COLMOD, &[format.colmod()])
+            .await?;
+        self.config.format = format;
+        self.timing.bpp = format.bpp();
+        Ok(())
     }
 
     /// Async twin of [`write_command`](Self::write_command).

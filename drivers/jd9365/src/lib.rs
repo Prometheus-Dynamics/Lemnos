@@ -16,16 +16,36 @@
 //! `drivers/gpu/drm/panel/panel-jadard-jd9365da-h3.c`.
 
 #![no_std]
+#![forbid(unsafe_code)]
 
 use lemnos_core::status_of;
 use lemnos_hal::delay::DelayNs;
 use lemnos_hal::digital::{Error as DigitalError, OutputPin};
 use lemnos_hal::{DsiCommandBus, ErrorKind, HalError};
 
+pub use lemnos_contract_display::{
+    DisplayBusKind, DisplayTimingError, DisplayTimingInfo, DisplayTimingMetrics,
+    DisplayTimingProfile, PanelBusValidator,
+};
 pub use lemnos_core::{Result, Status};
 
 /// Expected 3-byte `RDDID` (`0x04`) response for a JD9365DA controller.
 pub const EXPECTED_ID: [u8; 3] = [0x93, 0x65, 0x04];
+
+/// Default MIPI-DSI timing profile (800x1280 ~60 Hz RGB888 at 68 MHz pixel clock).
+pub const DEFAULT_TIMING: DisplayTimingProfile = DisplayTimingProfile::video(
+    DisplayBusKind::MipiDsi,
+    800,
+    1280,
+    20,
+    20,
+    20,
+    12,
+    20,
+    4,
+    68_000,
+    24,
+);
 
 /// Page 0 extended-register unlock password (`0xE1`, `0xE2`, `0xE3`).
 const PASSWD_BYTES: [u8; 3] = [0x93, 0x65, 0xF8];
@@ -150,6 +170,15 @@ impl ColorFormat {
     pub const fn colmod(self) -> u8 {
         self as u8
     }
+
+    /// Bits per pixel for this interface format (`16`, `18`, or `24`).
+    pub const fn bpp(self) -> u8 {
+        match self {
+            Self::Rgb565 => 16,
+            Self::Rgb666 => 18,
+            Self::Rgb888 => 24,
+        }
+    }
 }
 
 /// Decoded `RDDPM` (`0x0A`) Display Power Mode status byte (MIPI DCS section 6.4.6).
@@ -224,12 +253,30 @@ impl Default for PanelConfig {
 pub struct Jd9365<B> {
     bus: B,
     config: PanelConfig,
+    timing: DisplayTimingProfile,
 }
 
 impl<B> Jd9365<B> {
     /// Creates a new driver wrapping `bus` with `config`. Does not touch the link yet.
     pub const fn new(bus: B, config: PanelConfig) -> Self {
-        Self { bus, config }
+        let mut timing = DEFAULT_TIMING;
+        timing.bpp = config.format.bpp();
+        Self {
+            bus,
+            config,
+            timing,
+        }
+    }
+
+    /// Overrides the [`DisplayTimingProfile`] reported by [`DisplayTimingInfo`].
+    pub const fn with_timing(mut self, timing: DisplayTimingProfile) -> Self {
+        self.timing = timing;
+        self
+    }
+
+    /// Updates the [`DisplayTimingProfile`] reported by [`DisplayTimingInfo`].
+    pub fn set_timing(&mut self, timing: DisplayTimingProfile) {
+        self.timing = timing;
     }
 
     /// Returns the active panel configuration.
@@ -276,6 +323,12 @@ impl<B> Jd9365<B> {
         rst.set_high().map_err(pin_status)?;
         delay.delay_ms(RESET_POST_HIGH_MS).await;
         Ok(())
+    }
+}
+
+impl<B> DisplayTimingInfo for Jd9365<B> {
+    fn display_timing(&self) -> DisplayTimingProfile {
+        self.timing
     }
 }
 
@@ -377,6 +430,15 @@ impl<B: DsiCommandBus> Jd9365<B> {
             Some(m) => self.dcs_write(cmd::TEON, &[m]),
             None => self.dcs_write(cmd::TEOFF, &[]),
         }
+    }
+
+    /// Writes `COLMOD` (`0x3A`) to change the interface pixel format and updates the active timing
+    /// depth.
+    pub fn set_pixel_format(&mut self, format: ColorFormat) -> Result<()> {
+        self.dcs_write(cmd::COLMOD, &[format.colmod()])?;
+        self.config.format = format;
+        self.timing.bpp = format.bpp();
+        Ok(())
     }
 
     /// Sends one raw DCS write packet.
@@ -490,6 +552,15 @@ impl<B: lemnos_hal::AsyncDsiCommandBus> Jd9365<B> {
             Some(m) => self.dcs_write_async(cmd::TEON, &[m]).await,
             None => self.dcs_write_async(cmd::TEOFF, &[]).await,
         }
+    }
+
+    /// Async twin of [`set_pixel_format`](Self::set_pixel_format).
+    pub async fn set_pixel_format_async(&mut self, format: ColorFormat) -> Result<()> {
+        self.dcs_write_async(cmd::COLMOD, &[format.colmod()])
+            .await?;
+        self.config.format = format;
+        self.timing.bpp = format.bpp();
+        Ok(())
     }
 
     /// Async twin of [`dcs_write`](Self::dcs_write).

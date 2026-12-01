@@ -15,13 +15,33 @@
 //! `espressif/esp_lcd_ek79007`.
 
 #![no_std]
+#![forbid(unsafe_code)]
 
 use lemnos_core::status_of;
 use lemnos_hal::delay::DelayNs;
 use lemnos_hal::digital::{Error as DigitalError, OutputPin};
 use lemnos_hal::{DsiCommandBus, ErrorKind, HalError};
 
+pub use lemnos_contract_display::{
+    DisplayBusKind, DisplayTimingError, DisplayTimingInfo, DisplayTimingMetrics,
+    DisplayTimingProfile, PanelBusValidator,
+};
 pub use lemnos_core::{Result, Status};
+
+/// Default MIPI-DSI timing profile (1024x600 ~60 Hz RGB888 at 51.2 MHz pixel clock).
+pub const DEFAULT_TIMING: DisplayTimingProfile = DisplayTimingProfile::video(
+    DisplayBusKind::MipiDsi,
+    1024,
+    600,
+    160,
+    160,
+    10,
+    23,
+    12,
+    1,
+    51_200,
+    24,
+);
 
 /// Reset timing constants (milliseconds), per EK79007 datasheet and `esp_lcd_ek79007`.
 const RESET_PRE_HIGH_MS: u32 = 5;
@@ -145,6 +165,15 @@ impl ColorFormat {
     pub const fn colmod(self) -> u8 {
         self as u8
     }
+
+    /// Bits per pixel for this interface format (`16`, `18`, or `24`).
+    pub const fn bpp(self) -> u8 {
+        match self {
+            Self::Rgb565 => 16,
+            Self::Rgb666 => 18,
+            Self::Rgb888 => 24,
+        }
+    }
 }
 
 /// Decoded `RDDPM` (`0x0A`) Display Power Mode status byte (MIPI DCS section 6.4.6).
@@ -208,12 +237,30 @@ pub struct PanelConfig {
 pub struct Ek79007<B> {
     bus: B,
     config: PanelConfig,
+    timing: DisplayTimingProfile,
 }
 
 impl<B> Ek79007<B> {
     /// Creates a new driver wrapping `bus` with `config`. Does not touch the link yet.
     pub const fn new(bus: B, config: PanelConfig) -> Self {
-        Self { bus, config }
+        let mut timing = DEFAULT_TIMING;
+        timing.bpp = config.format.bpp();
+        Self {
+            bus,
+            config,
+            timing,
+        }
+    }
+
+    /// Overrides the [`DisplayTimingProfile`] reported by [`DisplayTimingInfo`].
+    pub const fn with_timing(mut self, timing: DisplayTimingProfile) -> Self {
+        self.timing = timing;
+        self
+    }
+
+    /// Updates the [`DisplayTimingProfile`] reported by [`DisplayTimingInfo`].
+    pub fn set_timing(&mut self, timing: DisplayTimingProfile) {
+        self.timing = timing;
     }
 
     /// Returns the active panel configuration.
@@ -260,6 +307,12 @@ impl<B> Ek79007<B> {
         rst.set_high().map_err(pin_status)?;
         delay.delay_ms(RESET_POST_HIGH_MS).await;
         Ok(())
+    }
+}
+
+impl<B> DisplayTimingInfo for Ek79007<B> {
+    fn display_timing(&self) -> DisplayTimingProfile {
+        self.timing
     }
 }
 
@@ -372,9 +425,18 @@ impl<B: DsiCommandBus> Ek79007<B> {
         self.dcs_write(cmd::MADCTL, &[madctl])
     }
 
-    /// Writes `COLMOD` (`0x3A`) interface pixel format.
+    /// Writes `COLMOD` (`0x3A`) interface pixel format and updates the active timing depth.
     pub fn set_color_format(&mut self, format: ColorFormat) -> Result<()> {
-        self.dcs_write(cmd::COLMOD, &[format.colmod()])
+        self.dcs_write(cmd::COLMOD, &[format.colmod()])?;
+        self.config.format = format;
+        self.timing.bpp = format.bpp();
+        Ok(())
+    }
+
+    /// Writes `COLMOD` (`0x3A`) interface pixel format and updates the active timing depth
+    /// (alias for [`set_color_format`](Self::set_color_format)).
+    pub fn set_pixel_format(&mut self, format: ColorFormat) -> Result<()> {
+        self.set_color_format(format)
     }
 
     /// Sends one raw DCS write packet.
@@ -503,7 +565,16 @@ impl<B: lemnos_hal::AsyncDsiCommandBus> Ek79007<B> {
 
     /// Async twin of [`set_color_format`](Self::set_color_format).
     pub async fn set_color_format_async(&mut self, format: ColorFormat) -> Result<()> {
-        self.dcs_write_async(cmd::COLMOD, &[format.colmod()]).await
+        self.dcs_write_async(cmd::COLMOD, &[format.colmod()])
+            .await?;
+        self.config.format = format;
+        self.timing.bpp = format.bpp();
+        Ok(())
+    }
+
+    /// Async twin of [`set_pixel_format`](Self::set_pixel_format).
+    pub async fn set_pixel_format_async(&mut self, format: ColorFormat) -> Result<()> {
+        self.set_color_format_async(format).await
     }
 
     /// Async twin of [`dcs_write`](Self::dcs_write).

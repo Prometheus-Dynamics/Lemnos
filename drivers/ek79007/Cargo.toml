@@ -15,6 +15,7 @@ default = []
 async = ["lemnos-hal/async"]
 
 [dependencies]
+lemnos-contract-display = { path = "../../contracts/display" }
 lemnos-core = { path = "../../engine/core", default-features = false }
 lemnos-hal = { path = "../../engine/hal", default-features = false }
 

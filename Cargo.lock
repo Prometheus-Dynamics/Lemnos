@@ -1958,6 +1958,7 @@ dependencies = [
 name = "lemnos-driver-ek79007"
 version = "2.0.1-dev"
 dependencies = [
+ "lemnos-contract-display",
  "lemnos-core",
  "lemnos-hal",
  "lemnos-measure",
@@ -2196,6 +2197,7 @@ dependencies = [
 name = "lemnos-driver-ili9881c"
 version = "2.0.1-dev"
 dependencies = [
+ "lemnos-contract-display",
  "lemnos-core",
  "lemnos-hal",
  "lemnos-measure",
@@ -2413,6 +2415,7 @@ dependencies = [
 name = "lemnos-driver-jd9365"
 version = "2.0.1-dev"
 dependencies = [
+ "lemnos-contract-display",
  "lemnos-core",
  "lemnos-hal",
  "lemnos-measure",
@@ -3416,6 +3419,7 @@ dependencies = [
 name = "lemnos-driver-st7701"
 version = "2.0.1-dev"
 dependencies = [
+ "lemnos-contract-display",
  "lemnos-core",
  "lemnos-hal",
  "lemnos-measure",

@@ -446,6 +446,41 @@ impl PanelBusValidator {
     }
 }
 
+/// Generic `#![no_std]` timing query trait for display panel drivers.
+///
+/// Returns the live [`DisplayTimingProfile`] reflecting the panel's active bus type,
+/// geometry, orientation, pixel depth, and clock, or [`DisplayTimingProfile::ZERO`]
+/// when unconfigured.
+pub trait DisplayTimingInfo {
+    /// Returns the active [`DisplayTimingProfile`].
+    fn display_timing(&self) -> DisplayTimingProfile;
+
+    /// Computes derived [`DisplayTimingMetrics`] for the active [`DisplayTimingProfile`].
+    fn timing_metrics(&self) -> core::result::Result<DisplayTimingMetrics, DisplayTimingError> {
+        self.display_timing().compute()
+    }
+
+    /// Validates the active [`DisplayTimingProfile`] against `validator`.
+    fn validate_bus(
+        &self,
+        validator: &PanelBusValidator,
+    ) -> core::result::Result<DisplayTimingMetrics, DisplayTimingError> {
+        validator.validate(&self.display_timing())
+    }
+}
+
+impl<T: DisplayTimingInfo + ?Sized> DisplayTimingInfo for &T {
+    fn display_timing(&self) -> DisplayTimingProfile {
+        (**self).display_timing()
+    }
+}
+
+impl<T: DisplayTimingInfo + ?Sized> DisplayTimingInfo for &mut T {
+    fn display_timing(&self) -> DisplayTimingProfile {
+        (**self).display_timing()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -817,5 +852,72 @@ mod tests {
                 );
             }
         }
+    }
+
+    struct StubPanel(DisplayTimingProfile);
+
+    impl DisplayTimingInfo for StubPanel {
+        fn display_timing(&self) -> DisplayTimingProfile {
+            self.0
+        }
+    }
+
+    fn query_generic<P: DisplayTimingInfo>(
+        panel: P,
+        validator: &PanelBusValidator,
+    ) -> (
+        DisplayTimingProfile,
+        core::result::Result<DisplayTimingMetrics, DisplayTimingError>,
+        core::result::Result<DisplayTimingMetrics, DisplayTimingError>,
+    ) {
+        (
+            panel.display_timing(),
+            panel.timing_metrics(),
+            panel.validate_bus(validator),
+        )
+    }
+
+    #[test]
+    fn display_timing_info_defaults_and_blanket_refs() {
+        let mut panel = StubPanel(MIPI_DSI_720X1280_60);
+        let ok_host = PanelBusValidator::new(200_000, 80_000, 400);
+        let tight_host = PanelBusValidator::new(150_000, 80_000, 400);
+
+        let expected_metrics = MIPI_DSI_720X1280_60.compute();
+        assert_eq!(panel.display_timing(), MIPI_DSI_720X1280_60);
+        assert_eq!(panel.timing_metrics(), expected_metrics);
+        assert_eq!(panel.validate_bus(&ok_host), expected_metrics);
+        assert_eq!(
+            panel.validate_bus(&tight_host),
+            Err(DisplayTimingError::ScanoutExceedsMax {
+                scanout_kb_s: 165_581,
+                max_scanout_kb_s: 150_000,
+            })
+        );
+
+        // Blanket impls for &T and &mut T forward display_timing, timing_metrics, and validate_bus.
+        let (p_ref, m_ref, v_ref) = query_generic(&panel, &ok_host);
+        assert_eq!(p_ref, MIPI_DSI_720X1280_60);
+        assert_eq!(m_ref, expected_metrics);
+        assert_eq!(v_ref, expected_metrics);
+
+        let (p_mut, m_mut, v_mut) = query_generic(&mut panel, &ok_host);
+        assert_eq!(p_mut, MIPI_DSI_720X1280_60);
+        assert_eq!(m_mut, expected_metrics);
+        assert_eq!(v_mut, expected_metrics);
+
+        // Unsized trait objects also work through &T / &mut T.
+        let dyn_ref: &dyn DisplayTimingInfo = &panel;
+        assert_eq!(dyn_ref.timing_metrics(), expected_metrics);
+        assert_eq!(dyn_ref.validate_bus(&ok_host), expected_metrics);
+
+        // Unconfigured ZERO panel fails closed.
+        let zero = StubPanel(DisplayTimingProfile::ZERO);
+        assert_eq!(zero.display_timing(), DisplayTimingProfile::ZERO);
+        assert_eq!(zero.timing_metrics(), Err(DisplayTimingError::ZeroGeometry));
+        assert_eq!(
+            zero.validate_bus(&ok_host),
+            Err(DisplayTimingError::ZeroGeometry)
+        );
     }
 }

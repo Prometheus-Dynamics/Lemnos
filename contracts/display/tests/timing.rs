@@ -1,6 +1,6 @@
 use lemnos_contract_display::{
-    DisplayBusKind, DisplayTimingError, DisplayTimingMetrics, DisplayTimingProfile,
-    PanelBusValidator,
+    DisplayBusKind, DisplayTimingError, DisplayTimingInfo, DisplayTimingMetrics,
+    DisplayTimingProfile, PanelBusValidator,
 };
 use lemnos_measure::test_alloc::{Counting, allocations};
 
@@ -184,4 +184,64 @@ fn const_validation_works_at_compile_time() {
             max_pclk_khz: 70_000,
         })
     );
+}
+
+struct MockPanel {
+    timing: DisplayTimingProfile,
+}
+
+impl DisplayTimingInfo for MockPanel {
+    fn display_timing(&self) -> DisplayTimingProfile {
+        self.timing
+    }
+}
+
+fn check_panel<P: DisplayTimingInfo>(
+    panel: P,
+    validator: &PanelBusValidator,
+) -> (
+    DisplayTimingProfile,
+    Result<DisplayTimingMetrics, DisplayTimingError>,
+    Result<DisplayTimingMetrics, DisplayTimingError>,
+) {
+    (
+        panel.display_timing(),
+        panel.timing_metrics(),
+        panel.validate_bus(validator),
+    )
+}
+
+#[test]
+fn display_timing_info_trait_forwards_refs_and_allocates_nothing() {
+    let mut panel = MockPanel {
+        timing: RGB565_800X480_60,
+    };
+    let host_ok = PanelBusValidator::new(60_000, 40_000, 1_000);
+    let host_tight = PanelBusValidator::new(40_000, 40_000, 1_000);
+    let unconfigured = MockPanel {
+        timing: DisplayTimingProfile::ZERO,
+    };
+
+    let (results, allocs) = allocations(|| {
+        let via_ref = check_panel(&panel, &host_ok);
+        let via_mut = check_panel(&mut panel, &host_ok);
+        let (_, _, rejected) = check_panel(&panel, &host_tight);
+        let (_, _, zero_err) = check_panel(&unconfigured, &host_ok);
+        (via_ref, via_mut, rejected, zero_err)
+    });
+
+    assert_eq!(allocs, 0);
+
+    let (via_ref, via_mut, rejected, zero_err) = results;
+    let expected = RGB565_800X480_60.compute();
+    assert_eq!(via_ref, (RGB565_800X480_60, expected, expected));
+    assert_eq!(via_mut, (RGB565_800X480_60, expected, expected));
+    assert_eq!(
+        rejected,
+        Err(DisplayTimingError::ScanoutExceedsMax {
+            scanout_kb_s: 46_082,
+            max_scanout_kb_s: 40_000,
+        })
+    );
+    assert_eq!(zero_err, Err(DisplayTimingError::ZeroGeometry));
 }

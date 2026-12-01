@@ -12,8 +12,8 @@
 pub mod timing;
 
 pub use timing::{
-    DisplayBusKind, DisplayTimingError, DisplayTimingMetrics, DisplayTimingProfile,
-    PanelBusValidator,
+    DisplayBusKind, DisplayTimingError, DisplayTimingInfo, DisplayTimingMetrics,
+    DisplayTimingProfile, PanelBusValidator,
 };
 
 use lemnos_core::{Decode, Encode, Reader, Shape, Writer, contract};

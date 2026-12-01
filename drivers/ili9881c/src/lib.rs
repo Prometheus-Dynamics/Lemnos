@@ -14,16 +14,36 @@
 //! specification, and Linux v6.12 `drivers/gpu/drm/panel/panel-ilitek-ili9881c.c`.
 
 #![no_std]
+#![forbid(unsafe_code)]
 
 use lemnos_core::status_of;
 use lemnos_hal::delay::DelayNs;
 use lemnos_hal::digital::{Error as DigitalError, OutputPin};
 use lemnos_hal::{DsiCommandBus, ErrorKind, HalError};
 
+pub use lemnos_contract_display::{
+    DisplayBusKind, DisplayTimingError, DisplayTimingInfo, DisplayTimingMetrics,
+    DisplayTimingProfile, PanelBusValidator,
+};
 pub use lemnos_core::{Result, Status};
 
 /// Fixed 2-byte prefix of the ILI9881C page-switch command (`0xFF [0x98, 0x81, page]`).
 pub const PAGE_MAGIC: [u8; 2] = [0x98, 0x81];
+
+/// Default MIPI-DSI timing profile (720x1280 ~60 Hz RGB888 at 64.627 MHz pixel clock).
+pub const DEFAULT_TIMING: DisplayTimingProfile = DisplayTimingProfile::video(
+    DisplayBusKind::MipiDsi,
+    720,
+    1280,
+    40,
+    40,
+    20,
+    16,
+    16,
+    4,
+    64_627,
+    24,
+);
 
 /// Reset timing constants (milliseconds), per ILI9881C datasheet and Linux
 /// `panel-ilitek-ili9881c.c`.
@@ -122,6 +142,15 @@ impl ColorFormat {
     pub const fn colmod(self) -> u8 {
         self as u8
     }
+
+    /// Bits per pixel for this interface format (`16`, `18`, or `24`).
+    pub const fn bpp(self) -> u8 {
+        match self {
+            Self::Rgb565 => 16,
+            Self::Rgb666 => 18,
+            Self::Rgb888 => 24,
+        }
+    }
 }
 
 /// Decoded `RDDPM` (`0x0A`) Display Power Mode status byte (MIPI DCS section 6.4.6).
@@ -184,12 +213,30 @@ pub struct PanelConfig {
 pub struct Ili9881c<B> {
     bus: B,
     config: PanelConfig,
+    timing: DisplayTimingProfile,
 }
 
 impl<B> Ili9881c<B> {
     /// Creates a new driver wrapping `bus` with `config`. Does not touch the link yet.
     pub const fn new(bus: B, config: PanelConfig) -> Self {
-        Self { bus, config }
+        let mut timing = DEFAULT_TIMING;
+        timing.bpp = config.format.bpp();
+        Self {
+            bus,
+            config,
+            timing,
+        }
+    }
+
+    /// Overrides the [`DisplayTimingProfile`] reported by [`DisplayTimingInfo`].
+    pub const fn with_timing(mut self, timing: DisplayTimingProfile) -> Self {
+        self.timing = timing;
+        self
+    }
+
+    /// Updates the [`DisplayTimingProfile`] reported by [`DisplayTimingInfo`].
+    pub fn set_timing(&mut self, timing: DisplayTimingProfile) {
+        self.timing = timing;
     }
 
     /// Returns the active panel configuration.
@@ -236,6 +283,12 @@ impl<B> Ili9881c<B> {
         rst.set_high().map_err(pin_status)?;
         delay.delay_ms(RESET_POST_HIGH_MS).await;
         Ok(())
+    }
+}
+
+impl<B> DisplayTimingInfo for Ili9881c<B> {
+    fn display_timing(&self) -> DisplayTimingProfile {
+        self.timing
     }
 }
 
@@ -344,9 +397,19 @@ impl<B: DsiCommandBus> Ili9881c<B> {
         self.dcs_write(cmd::MADCTL, &[madctl])
     }
 
-    /// Writes `COLMOD` (`0x3A`) interface pixel format on Page 0.
+    /// Writes `COLMOD` (`0x3A`) interface pixel format on Page 0 and updates the active timing
+    /// depth.
     pub fn set_color_format(&mut self, format: ColorFormat) -> Result<()> {
-        self.dcs_write(cmd::COLMOD, &[format.colmod()])
+        self.dcs_write(cmd::COLMOD, &[format.colmod()])?;
+        self.config.format = format;
+        self.timing.bpp = format.bpp();
+        Ok(())
+    }
+
+    /// Writes `COLMOD` (`0x3A`) interface pixel format on Page 0 and updates the active timing
+    /// depth (alias for [`set_color_format`](Self::set_color_format)).
+    pub fn set_pixel_format(&mut self, format: ColorFormat) -> Result<()> {
+        self.set_color_format(format)
     }
 
     /// Sends one raw DCS write packet.
@@ -470,7 +533,16 @@ impl<B: lemnos_hal::AsyncDsiCommandBus> Ili9881c<B> {
 
     /// Async twin of [`set_color_format`](Self::set_color_format).
     pub async fn set_color_format_async(&mut self, format: ColorFormat) -> Result<()> {
-        self.dcs_write_async(cmd::COLMOD, &[format.colmod()]).await
+        self.dcs_write_async(cmd::COLMOD, &[format.colmod()])
+            .await?;
+        self.config.format = format;
+        self.timing.bpp = format.bpp();
+        Ok(())
+    }
+
+    /// Async twin of [`set_pixel_format`](Self::set_pixel_format).
+    pub async fn set_pixel_format_async(&mut self, format: ColorFormat) -> Result<()> {
+        self.set_color_format_async(format).await
     }
 
     /// Async twin of [`dcs_write`](Self::dcs_write).

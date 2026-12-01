@@ -1,5 +1,8 @@
 use lemnos_contract_display::{Display, DisplayInfo, PixelFormat, Status, Window};
-use lemnos_driver_st7789::{ColorOrder, PanelConfig, Rotation, St7789, cmd};
+use lemnos_driver_st7789::{
+    ColorOrder, DEFAULT_SPI_CLOCK_MHZ, DisplayBusKind, DisplayTimingError, DisplayTimingInfo,
+    DisplayTimingProfile, PanelBusValidator, PanelConfig, Rotation, St7789, cmd,
+};
 use lemnos_hal::ErrorKind;
 use lemnos_hal::digital::{ErrorType as PinErrorType, OutputPin};
 use lemnos_hal::mock::{CommandRecord, MockCommandBus, MockDelay};
@@ -407,4 +410,90 @@ fn blit_window_strided_streams_only_dirty_rows_and_validates_bounds() {
         Err(Status::INVALID_ARGUMENT)
     );
     assert!(bus.records().is_empty());
+}
+
+#[test]
+fn display_timing_info_validates_bus_and_allocates_nothing() {
+    let bus = MockCommandBus::new();
+    bus.set_logging(false);
+    let mut panel = St7789::new(bus, PanelConfig::new(240, 320)).unwrap();
+
+    // Default SPI clock is 40 MHz on 240x320 RGB565 portrait.
+    assert_eq!(panel.spi_clock_mhz(), DEFAULT_SPI_CLOCK_MHZ);
+    assert_eq!(
+        panel.display_timing(),
+        DisplayTimingProfile::spi(240, 320, 40, 16)
+    );
+    assert_eq!(panel.display_timing().bus, DisplayBusKind::Spi);
+
+    let host_40 = PanelBusValidator::new(5_000, 40_000, 0);
+    let m40 = panel.validate_bus(&host_40).unwrap();
+    assert_eq!(m40.htotal, 240);
+    assert_eq!(m40.vtotal, 320);
+    assert_eq!(m40.refresh_mhz, 32_552);
+    assert_eq!(m40.frame_period_us, 30_720);
+    assert_eq!(m40.vblank_us, 0);
+    assert_eq!(m40.scanout_kb_s, 5_000);
+
+    // Rotation swaps active width and height immediately.
+    panel.set_rotation(Rotation::Deg90).unwrap();
+    let rotated = panel.display_timing();
+    assert_eq!(rotated.width, 320);
+    assert_eq!(rotated.height, 240);
+
+    // Raising SPI clock to 80 MHz updates refresh, frame period, and scanout bandwidth.
+    panel.set_spi_clock_mhz(80);
+    assert_eq!(panel.spi_clock_mhz(), 80);
+    let host_80 = PanelBusValidator::new(10_000, 80_000, 0);
+    let m80 = panel.validate_bus(&host_80).unwrap();
+    assert_eq!(m80.htotal, 320);
+    assert_eq!(m80.vtotal, 240);
+    assert_eq!(m80.refresh_mhz, 65_104);
+    assert_eq!(m80.frame_period_us, 15_360);
+    assert_eq!(m80.vblank_us, 0);
+    assert_eq!(m80.scanout_kb_s, 10_000);
+
+    // Builder sets SPI clock at construction time.
+    let builder_panel = St7789::new(MockCommandBus::new(), PanelConfig::new(240, 320))
+        .unwrap()
+        .with_spi_clock_mhz(80);
+    assert_eq!(builder_panel.timing_metrics().unwrap().refresh_mhz, 65_104);
+
+    // Tight validators reject clock, scanout, and non-zero vblank floor.
+    let tight_pclk = PanelBusValidator::new(20_000, 40_000, 0);
+    assert_eq!(
+        panel.validate_bus(&tight_pclk),
+        Err(DisplayTimingError::PclkExceedsMax {
+            pclk_khz: 80_000,
+            max_pclk_khz: 40_000,
+        })
+    );
+    let tight_scanout = PanelBusValidator::new(8_000, 80_000, 0);
+    assert_eq!(
+        panel.validate_bus(&tight_scanout),
+        Err(DisplayTimingError::ScanoutExceedsMax {
+            scanout_kb_s: 10_000,
+            max_scanout_kb_s: 8_000,
+        })
+    );
+    let require_vblank = PanelBusValidator::new(20_000, 80_000, 1);
+    assert_eq!(
+        panel.validate_bus(&require_vblank),
+        Err(DisplayTimingError::VblankBelowRequired {
+            vblank_us: 0,
+            required_vblank_us: 1,
+        })
+    );
+
+    // Zero heap allocations across display_timing, timing_metrics, and validate_bus.
+    let (metrics, allocs) = allocations(|| {
+        let profile = panel.display_timing();
+        let computed = panel.timing_metrics().unwrap();
+        let validated = panel.validate_bus(&host_80).unwrap();
+        (profile, computed, validated)
+    });
+    assert_eq!(allocs, 0);
+    assert_eq!(metrics.0, DisplayTimingProfile::spi(320, 240, 80, 16));
+    assert_eq!(metrics.1, m80);
+    assert_eq!(metrics.2, m80);
 }

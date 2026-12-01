@@ -1,6 +1,7 @@
 use lemnos_driver_ili9881c::{
-    ColorFormat, Ili9881c, InitCmd, PAGE_MAGIC, PanelConfig, PowerMode, Status, cmd,
-    page_switch_params,
+    ColorFormat, DEFAULT_TIMING, DisplayBusKind, DisplayTimingError, DisplayTimingInfo,
+    DisplayTimingProfile, Ili9881c, InitCmd, PAGE_MAGIC, PanelBusValidator, PanelConfig, PowerMode,
+    Status, cmd, page_switch_params,
 };
 use lemnos_hal::ErrorKind;
 use lemnos_hal::digital::{ErrorType as PinErrorType, OutputPin};
@@ -234,4 +235,104 @@ fn steady_state_operations_allocate_nothing() {
         panel.set_display_on(true).unwrap();
     });
     assert_eq!(allocs, 0);
+}
+
+#[test]
+fn display_timing_info_validates_bus_and_allocates_nothing() {
+    let bus = ili9881c_bus();
+    bus.set_logging(false);
+    let mut panel = Ili9881c::new(bus.clone(), PanelConfig::default());
+
+    // Default timing: 720x1280 ~60 Hz RGB888 MIPI-DSI at 64.627 MHz pclk.
+    assert_eq!(panel.display_timing(), DEFAULT_TIMING);
+    assert_eq!(panel.display_timing().bus, DisplayBusKind::MipiDsi);
+
+    let host_ok = PanelBusValidator::new(180_000, 70_000, 400);
+    let m24 = panel.validate_bus(&host_ok).unwrap();
+    assert_eq!(m24.htotal, 820);
+    assert_eq!(m24.vtotal, 1_316);
+    assert_eq!(m24.refresh_mhz, 59_889);
+    assert_eq!(m24.frame_period_us, 16_698);
+    assert_eq!(m24.vblank_us, 457);
+    assert_eq!(m24.scanout_kb_s, 165_581);
+
+    // Tight scanout validator rejects RGB888.
+    let tight_scanout = PanelBusValidator::new(120_000, 70_000, 400);
+    assert_eq!(
+        panel.validate_bus(&tight_scanout),
+        Err(DisplayTimingError::ScanoutExceedsMax {
+            scanout_kb_s: 165_581,
+            max_scanout_kb_s: 120_000,
+        })
+    );
+
+    // Failed bus write leaves timing bpp unchanged.
+    bus.fail_next(ErrorKind::Timeout);
+    assert_eq!(
+        panel.set_pixel_format(ColorFormat::Rgb565),
+        Err(Status::TIMED_OUT)
+    );
+    assert_eq!(panel.display_timing().bpp, 24);
+
+    // Switching pixel format to RGB565 reduces scanout bandwidth and passes the tight host budget.
+    panel.set_pixel_format(ColorFormat::Rgb565).unwrap();
+    assert_eq!(panel.display_timing().bpp, 16);
+    let m16 = panel.validate_bus(&tight_scanout).unwrap();
+    assert_eq!(m16.refresh_mhz, 59_889);
+    assert_eq!(m16.scanout_kb_s, 110_387);
+
+    // Switching back to RGB888 via set_color_format restores 24-bit scanout.
+    panel.set_color_format(ColorFormat::Rgb888).unwrap();
+    assert_eq!(panel.display_timing().bpp, 24);
+    assert_eq!(panel.timing_metrics(), Ok(m24));
+
+    // Custom timing via with_timing / set_timing updates refresh and triggers pclk/vblank checks.
+    let custom = DisplayTimingProfile::video(
+        DisplayBusKind::MipiDsi,
+        720,
+        1280,
+        40,
+        40,
+        20,
+        16,
+        16,
+        4,
+        54_000,
+        16,
+    );
+    let built = Ili9881c::new(ili9881c_bus(), PanelConfig::default()).with_timing(custom);
+    assert_eq!(built.display_timing(), custom);
+
+    panel.set_timing(custom);
+    let m_custom = panel.timing_metrics().unwrap();
+    assert_eq!(m_custom.refresh_mhz, 50_041);
+
+    let tight_pclk = PanelBusValidator::new(180_000, 50_000, 0);
+    assert_eq!(
+        panel.validate_bus(&tight_pclk),
+        Err(DisplayTimingError::PclkExceedsMax {
+            pclk_khz: 54_000,
+            max_pclk_khz: 50_000,
+        })
+    );
+    let tight_vblank = PanelBusValidator::new(180_000, 70_000, 600);
+    assert_eq!(
+        panel.validate_bus(&tight_vblank),
+        Err(DisplayTimingError::VblankBelowRequired {
+            vblank_us: m_custom.vblank_us,
+            required_vblank_us: 600,
+        })
+    );
+
+    // Zero heap allocations across display_timing, timing_metrics, and validate_bus.
+    let (res, allocs) = allocations(|| {
+        let profile = panel.display_timing();
+        let computed = panel.timing_metrics().unwrap();
+        let validated = panel.validate_bus(&host_ok).unwrap();
+        (profile, computed, validated)
+    });
+    assert_eq!(allocs, 0);
+    assert_eq!(res.0, custom);
+    assert_eq!(res.1, m_custom);
+    assert_eq!(res.2, m_custom);
 }

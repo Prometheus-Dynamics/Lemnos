@@ -12,13 +12,18 @@
 //! datasheets and MIPI DCS.
 
 #![no_std]
+#![forbid(unsafe_code)]
 
 use lemnos_core::status_of;
 use lemnos_hal::delay::DelayNs;
 use lemnos_hal::digital::OutputPin;
 use lemnos_hal::{CommandBus, ErrorKind, HalError};
 
-pub use lemnos_contract_display::{Display, DisplayInfo, PixelFormat, Result, Status, Window};
+pub use lemnos_contract_display::{
+    Display, DisplayBusKind, DisplayInfo, DisplayTimingError, DisplayTimingInfo,
+    DisplayTimingMetrics, DisplayTimingProfile, PanelBusValidator, PixelFormat, Result, Status,
+    Window,
+};
 
 /// Native GRAM width of the ST7789 controller in pixels.
 pub const GRAM_WIDTH: u16 = 240;
@@ -28,6 +33,9 @@ pub const GRAM_HEIGHT: u16 = 320;
 
 /// Default stack scratch size used by [`St7789::fill_color`] (256 RGB565 pixels per bus write).
 pub const FILL_CHUNK_BYTES: usize = 512;
+
+/// Default SPI bus clock in MHz reported by [`DisplayTimingInfo`] until overridden.
+pub const DEFAULT_SPI_CLOCK_MHZ: u32 = 40;
 
 /// Standard Sitronix ST7789 / MIPI DCS command opcodes.
 pub mod cmd {
@@ -270,6 +278,8 @@ pub struct St7789<B> {
     config: PanelConfig,
     /// Remaining pixel bytes expected in the active `RAMWR` window.
     remaining_bytes: usize,
+    /// Configured SPI serial clock in MHz reported by [`DisplayTimingInfo`].
+    spi_clock_mhz: u32,
 }
 
 impl<B> St7789<B> {
@@ -285,7 +295,24 @@ impl<B> St7789<B> {
             bus,
             config,
             remaining_bytes: 0,
+            spi_clock_mhz: DEFAULT_SPI_CLOCK_MHZ,
         })
+    }
+
+    /// Sets the SPI serial clock in MHz reported by [`DisplayTimingInfo`].
+    pub const fn with_spi_clock_mhz(mut self, mhz: u32) -> Self {
+        self.spi_clock_mhz = mhz;
+        self
+    }
+
+    /// Returns the configured SPI serial clock in MHz.
+    pub const fn spi_clock_mhz(&self) -> u32 {
+        self.spi_clock_mhz
+    }
+
+    /// Updates the SPI serial clock in MHz reported by [`DisplayTimingInfo`].
+    pub fn set_spi_clock_mhz(&mut self, mhz: u32) {
+        self.spi_clock_mhz = mhz;
     }
 
     /// The current panel configuration.
@@ -617,6 +644,17 @@ impl<B: CommandBus> St7789<B> {
             self.write_pixels(&framebuffer[start..start + layout.row_bytes])?;
         }
         Ok(())
+    }
+}
+
+impl<B> DisplayTimingInfo for St7789<B> {
+    fn display_timing(&self) -> DisplayTimingProfile {
+        let info = self.display_info();
+        let bpp = match info.format {
+            PixelFormat::Rgb565Be | PixelFormat::Rgb565Le => 16,
+            PixelFormat::Rgb888 => 24,
+        };
+        DisplayTimingProfile::spi(info.width, info.height, self.spi_clock_mhz, bpp)
     }
 }
 
