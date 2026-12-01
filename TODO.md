@@ -145,6 +145,36 @@ one thing it needs is named), **parked** (in `PARKED.md`).
   past its limit, naming the reading and the limit ("bus 4.34 V, under its warning of 4.60 V"),
   cleared after a few seconds back inside so it does not flap. A warning only: nothing is switched or
   throttled. Same keys, so a board file that sets them now needs no change. Tests on the sim chip.
+- [ ] `DATA-RESTORE` (after `CONTROLLER-FAKES-STARVED`; the PC side drives it, the board side is
+  ours): put a backup of the board's app data back, taken earlier as a tar of `data/` through
+  Orion's `offers.file` and kept on the PC. Only on a user's ask.
+  - **What is restored:** `/data/app`, `/data/calibrations`, and `/data/orion` when the backup has
+    it. Never the slots state, boot history, boot dirs or machine identity: a tar member outside
+    the three is refused, not skipped, and the refusal names it.
+  - **Stage (board running, its slot unchanged):** Orion writes the tar into
+    `/data/.restore/incoming/` (a dir the unit grants it). A `system.slots` call `restore_stage`
+    checks it and unpacks it to `/data/.restore/staged/`. The check covers: regular files and dirs
+    only (no links, devices or fifos), no `..` or absolute paths, its size against the free space
+    with the current copy kept, and the tar's sha256 against the one the call names. It then writes
+    `staged/RESTORE` (source board serial, sha256, member count, bytes) and fsyncs it. A second
+    stage replaces the first; `restore_cancel` drops it. Nothing under the live dirs is touched.
+  - **Apply (next boot, in slot-init, before `switch_root`):** nothing else runs yet, so no app
+    writes during it. slot-init only renames, all on the one ext4. It writes a journal
+    `/data/.restore/journal`, moves each live dir to `/data/.restore/prev/`, moves each staged dir
+    into place, then marks the journal done. A power loss mid-way is finished or rolled back from
+    the journal at the next boot, so the set lands whole or not at all. No tar code goes in the
+    initramfs. lemnosd with apps stopped was the alternative. It is not cleaner: lemnosd does not
+    own the apps' lifecycle, and slot-init already mounts the data partition first.
+  - **Kept or dropped as one unit:** `prev/` is kept until the boot is marked good. A boot that
+    falls back drops the restore: slot-init moves `prev/` back. The outcome (applied, rolled back,
+    refused and why) goes in the boot's history, and `restore_status` reports it.
+  - **Another board's backup:** the serial in `RESTORE` differs from this board's. `/data/app` and
+    `/data/orion` are applied. `/data/calibrations` is per board (its sensors, its optics), so it
+    is staged but not applied unless the call names `other_board_calibrations = true`. The status
+    says which was done.
+  - **Tests:** stage refusals for each check; apply and rollback on a fixture data dir in the sim,
+    with a power loss injected after each journal step; a fallback boot restores `prev/`; another
+    board's calibrations held back. A board run under `testing/board-runs/DATA-RESTORE.md`.
 - [ ] `THROTTLED-READ` (after the queue; asked for on 2026-11-30): a lemnosd method that
   reads the firmware's throttled word (mailbox tag `0x00030046`, through the `/dev/vcio` hold the
   firmware driver already has), so a program on an image with no hwmon can see
