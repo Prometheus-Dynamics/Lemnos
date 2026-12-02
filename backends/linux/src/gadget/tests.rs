@@ -3290,3 +3290,20 @@ fn a_stage_that_ends_rings_the_bell() {
     );
     drop(reader);
 }
+
+#[test]
+fn same_namespace_enable_refusal_on_esrch_or_ebadfd_says_still_held() {
+    assert_eq!(
+        held_enable_errno(&io::Error::from_raw_os_error(libc::ESRCH)),
+        Some(libc::ESRCH)
+    );
+    assert_eq!(
+        held_enable_errno(&io::Error::from_raw_os_error(libc::EBADFD)),
+        Some(libc::EBADFD)
+    );
+    assert_eq!(
+        held_enable_errno(&io::Error::from_raw_os_error(libc::EIO)),
+        None
+    );
+    assert!(STILL_HELD.contains("still held"), "{STILL_HELD}");
+}

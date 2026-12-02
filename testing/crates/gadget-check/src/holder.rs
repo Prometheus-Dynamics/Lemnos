@@ -482,9 +482,12 @@ fn cases(
     // in the gadget's health (failed, retrying). Waited for that, bounded; a daemon that bound the
     // gadget anyway reads healthy throughout and fails the check below.
     let _ = daemon::wait_until(Duration::from_secs(10), || gadget_failed(daemon));
+    let reason = gadget_reason(daemon).unwrap_or_default();
     check(
         !gadget_ok(daemon),
-        "6 a new daemon does not bind the gadget while the holder keeps its copies",
+        &format!(
+            "6 a new daemon does not bind the gadget while the holder keeps its copies (health reason: {reason:?})"
+        ),
     );
     drop(hold);
     hold = Hold::take(daemon)?;
@@ -650,6 +653,15 @@ fn gadget_failed(daemon: &Lemnosd) -> bool {
         .and_then(|mut session| session.list().ok())
         .and_then(|list| list.into_iter().find(|e| e.name == "gadget"))
         .is_some_and(|e| e.health == lemnos_client::DeviceHealth::Failed)
+}
+
+fn gadget_reason(daemon: &Lemnosd) -> Option<String> {
+    daemon
+        .connect()
+        .ok()
+        .and_then(|mut session| session.list().ok())
+        .and_then(|list| list.into_iter().find(|e| e.name == "gadget"))
+        .map(|e| e.reason)
 }
 
 fn gadget_ok(daemon: &Lemnosd) -> bool {

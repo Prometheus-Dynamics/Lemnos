@@ -1061,7 +1061,9 @@ default composition or an `interfaces` text whose first interface is the link; a
 `/etc/lemnos/lemnos-orion.env`, `LEMNOS_ORION_LINKS=<the gadget's device id>=<the link name>`, which is
 `LEMNOS_ORION_LINKS=gadget=orion-link` for a gadget called `gadget` on the default composition. The link's name
 is the composition's own: the name on its first `interface` line. `lemnos-ctl tree BOARD --bridge-env FILE`
-writes that line from the board file, so an image takes it from there instead of typing it; a board with no
+writes a fragment containing only the board-derived settings (`LEMNOS_ORION_LINKS`, `LEMNOS_ORION_FILES` and
+`LEMNOS_ORION_STREAMS`), to assemble after `packaging/systemd/lemnos-orion.env.example` when building
+`/etc/lemnos/lemnos-orion.env`; a board with no
 gadget gets a file holding a comment and no line, and a gadget whose first interface has no name is refused by
 device. Without the line the bridge offers nothing and says so once in its log: `no USB link is configured
 (LEMNOS_ORION_LINKS is unset): none is offered`. The comm core must know a USB link by the same name, so its

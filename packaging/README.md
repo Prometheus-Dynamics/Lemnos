@@ -409,9 +409,9 @@ The bridge writes files only into the directories `LEMNOS_ORION_FILES` names (`s
 files sent through Orion to a device that takes them (see [docs/daemon.md](../docs/daemon.md#lemnos-orion)).
 The group `lemnos` gives it a slot device's `.incoming`, which the driver keeps mode 0770. Under systemd,
 `ProtectSystem=strict` makes the filesystem read-only, so each directory goes into a drop-in as
-`ReadWritePaths=<dir>`. Both come from the board file: `lemnos-ctl tree BOARD --bridge-env FILE` writes
-the `LEMNOS_ORION_FILES` and `LEMNOS_ORION_STREAMS` lines (with `LEMNOS_ORION_LINKS`) for
-`/etc/lemnos/lemnos-orion.env`, and `--bridge-dropin FILE` writes
+`ReadWritePaths=<dir>`. Both come from the board file: `lemnos-ctl tree BOARD --bridge-env FILE` writes a fragment containing only the board-derived lines
+(`LEMNOS_ORION_LINKS`, `LEMNOS_ORION_FILES` and `LEMNOS_ORION_STREAMS`), to assemble after
+`packaging/systemd/lemnos-orion.env.example` into `/etc/lemnos/lemnos-orion.env`, and `--bridge-dropin FILE` writes
 `/etc/systemd/system/lemnos-orion.service.d/files.conf`, granting exactly those directories, each
 optional (`-`). `packaging/systemd/lemnos-orion.service.d/files.conf` is that drop-in for the reference
 board (a slot device, `/data/slots/.incoming`); its test checks it against the generator. A flash device's

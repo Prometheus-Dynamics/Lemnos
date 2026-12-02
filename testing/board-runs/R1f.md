@@ -63,7 +63,8 @@ daemon's client switches the device off (case 5) and when the daemon's process i
 daemon on the same mount does not bind the gadget while the holder keeps its copies, and lends the pair and
 END again once the holder closes them. Negative runs: with the write end of END kept open on a switch-off,
 case 5 fails on END; with END hung up while the gadget is down, case 4 fails on END. Still for the board:
-the errno of each row on a real controller, and the daemon's new-enable refusal (EBADFD on the descriptors)
+the errno of each row on a real controller, and the daemon's new-enable refusal (`ESRCH` seen on active
+FunctionFS descriptors, `EBADFD` on other ep0 states; same-namespace refusal reports `still held`)
 on a real controller's FunctionFS.
 
 Case 6 on the board: kill the daemon's own PID (started by the check, never by name) with the pair held

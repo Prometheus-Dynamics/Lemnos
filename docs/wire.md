@@ -662,9 +662,11 @@ call while the function is down gets EAGAIN.
 | 6 the daemon's process dies with the pair held | keeps waiting, no code; then takes the host's bytes and writes them back | not measured | waits (write), not measured as an errno | waits, then takes the host's bytes | keeps its copies. END hangs up at once. A new daemon does not bind the gadget while the copies are open; once the holder closes them, it lends the pair and END again |
 
 Notes on case 6: the endpoints stay enabled while the holder's copies are open, so the host still sees
-the device and the reads and writes wait for it rather than failing. The new daemon's enable reads ep0
-again, and the kernel refuses the descriptors while the endpoint files are open (EBADFD, the daemon
-reports `could not be enabled: retrying`). END is the only signal that the old daemon is gone.
+the device and the reads and writes wait for it rather than failing. On a same-namespace mount, the
+new daemon's enable opens `ep0` again and the kernel refuses the descriptors while the endpoint files
+are open (`ESRCH` is seen on active FunctionFS mounts; `EBADFD` on other ep0 states), so the daemon
+logs the errno and reports the instance as `still held` while retrying. END is the only signal that
+the old daemon is gone.
 
 Two things can mislead. `ENODEV` never reaches a holder that keeps a file open: the function stays
 enabled while any copy is open, so the code alone cannot tell case 1 (host away) from case 4 (gadget

@@ -1710,6 +1710,17 @@ pub const SETTING_UP: &str = "being set up and bound, off the caller's thread";
 /// sent again.
 pub const SETTING_UP_SLOW: &str = "still being set up: the gadget helper or the kernel has not finished for over 10 s; waiting for it, not asking again";
 
+/// What a gadget says when a same-namespace enable is refused by FunctionFS (`ESRCH` or `EBADFD`
+/// on `ep0` descriptor write) because an earlier holder still holds endpoint files open.
+pub const STILL_HELD: &str = "the FunctionFS instance is still held: ep0 refused descriptors while endpoint files stay open; retrying";
+
+/// Returns the kernel errno when `attach` fails because FunctionFS endpoints are still held open
+/// (`ESRCH` when `f_fs` is still active on the same mount, or `EBADFD` on other ep0 states).
+fn held_enable_errno(error: &io::Error) -> Option<i32> {
+    let code = error.raw_os_error()?;
+    matches!(code, libc::ESRCH | libc::EBADFD).then_some(code)
+}
+
 impl WorkShared {
     fn lock(&self) -> MutexGuard<'_, WorkState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
@@ -1963,6 +1974,18 @@ impl Wired {
             }),
             Err(error) => {
                 self.unbind_now();
+                if let Some(errno) = held_enable_errno(&error) {
+                    say(
+                        &self.paths.name,
+                        &format!(
+                            "ep0 descriptor write refused (errno {errno}): FunctionFS instance is still held"
+                        ),
+                    );
+                    return Err(Failed {
+                        kind: ErrorKind::Busy,
+                        note: Some(STILL_HELD),
+                    });
+                }
                 Err(setup_kind(&error).into())
             }
         }

@@ -1351,8 +1351,10 @@ gone. Each receiver has its own Orion session: a session hands each kind of file
 receiver, so two receivers on one session would leave the second unanswered (the pinned Orion
 172054f4, `crates/client/connect/src/client.rs`). Tests: `service/orion/tests/pushes.rs`.
 
-`lemnos-ctl tree BOARD --bridge-env FILE` writes the `LEMNOS_ORION_FILES` and `LEMNOS_ORION_STREAMS`
-lines from the board file, and `--bridge-dropin FILE` the unit drop-in that grants those directories
+`lemnos-ctl tree BOARD --bridge-env FILE` writes a fragment containing only the board-derived lines
+(`LEMNOS_ORION_LINKS`, `LEMNOS_ORION_FILES` and `LEMNOS_ORION_STREAMS`), to assemble after
+`packaging/systemd/lemnos-orion.env.example` into `/etc/lemnos/lemnos-orion.env`, and `--bridge-dropin FILE`
+writes the unit drop-in that grants those directories
 (see [building](building.md)), so an image that generates both from its board file can't leave one
 out.
 

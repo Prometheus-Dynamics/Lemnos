@@ -502,3 +502,34 @@ fn a_node_without_the_switch_record_is_an_error_not_off() {
         "a node with no SECURE.REC reads as an error, which the device reads as on"
     );
 }
+
+#[test]
+fn the_built_image_starts_confirmed_with_no_pending_trial_and_attempts_bounded_0_to_3() {
+    use crate::boot_raw::{Boot, BootRaw};
+    use crate::records::{MAX_ATTEMPTS, attempts};
+
+    // Trial attempts counter is strictly 0..=3.
+    assert_eq!(MAX_ATTEMPTS, 3);
+    for n in 0..=3u8 {
+        assert_eq!(attempts(&n.to_string()), Some(n));
+    }
+    assert_eq!(attempts("4"), None);
+    assert_eq!(attempts("-1"), None);
+    assert_eq!(attempts(""), None);
+
+    // A freshly built boot image writes empty trial.rec, so pending_trial() is Ok(None)
+    // (the first flash comes up confirmed with no trial pending).
+    let parts = tryboot_parts();
+    let total = 161_792u64 * 512;
+    let image = build(&parts, total, "a", &refs(&payloads())).unwrap();
+    let dir = lemnos_scratch::Scratch::adopt(
+        std::env::temp_dir().join(format!("lemnos-trial-attempts-{}", std::process::id())),
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let node = dir.join("boot.img");
+    std::fs::write(&node, &image).unwrap();
+
+    let mut boot = Boot::open(&node).unwrap();
+    assert_eq!(boot.trial().unwrap(), None);
+}

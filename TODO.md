@@ -23,13 +23,16 @@ one thing it needs is named), **parked** (in `PARKED.md`).
 - [ ] `USB-LINK-WEDGE` (next, real USB only): the 10-run off-board QEMU reproduction ran with no wedge
       (`notes/USB-LINK-WEDGE.md`). That is `dummy_udc` and an emulated host: QEMU evidence only, not a
       close. Open for real USB, the October hub and supply stall on board #2.
-- [ ] `FFS-HELD-ERRNO` (next): case 6 prints the errno; `docs/wire.md` and `R1f.md` name EBADFD where
-      `ESRCH` was seen; a same-namespace enable refusal says "still held".
+- [x] `FFS-HELD-ERRNO`: case 6 prints the gadget health reason/errno; `docs/wire.md` and `R1f.md`
+      note `ESRCH` (seen on active FunctionFS descriptor writes) and `EBADFD`; same-namespace enable
+      refusal logs the errno and reports `STILL_HELD` ("still held").
 - [ ] `HEALTH-UP` (next): the scope is not written down; name it when it is picked up.
 - [ ] `SAMPLE-RETRY` (next): the scope is not written down; name it when it is picked up.
-- [ ] `BRIDGE-ENV-DOC` (next): `lemnos-ctl --bridge-env` writes only LINKS, FILES and STREAMS. The docs
-      say it is a fragment to assemble after the env example, or the tool writes the whole file.
-- [ ] `validate --root` (next): the validate step gains a root option.
+- [x] `BRIDGE-ENV-DOC`: `docs/boards.md`, `docs/building.md`, `docs/daemon.md` and `packaging/README.md`
+      all state that `lemnos-ctl tree BOARD --bridge-env FILE` writes a fragment (`LEMNOS_ORION_LINKS`,
+      `LEMNOS_ORION_FILES`, `LEMNOS_ORION_STREAMS`) to assemble after `lemnos-orion.env.example`.
+- [x] `validate --root`: `lemnos-ctl validate` accepts `--root DIR` (tested in
+      `service/ctl/tests/validate_root.rs`).
 - [ ] `LOG-LEVEL` (next).
 - [ ] `SIM-CAMERA-CONTRACT` (in progress): `sim.camera/1` puts the camera simulation's switches on
   the socket. The switches are per camera. The law table goes in `docs/testing.md`.
@@ -78,31 +81,11 @@ one thing it needs is named), **parked** (in `PARKED.md`).
     the max with at least 4x margin, and write the numbers and the margin in `docs/daemon.md`. A
     board run under `testing/board-runs/RESTART-LOOP.md`. Until it runs, this part is "untested on
     board".
-- [ ] `SIM-STARTS` (after `FLASH-INDICATOR`; first of the four sim rows, then `SIM-BUFFERS`,
-  `SIM-IDENTITY`, `SIM-UNLINKED`, each its own small landing; a consumer's move off its own sim
-  waits on all four): `lemnos-camera-sim`'s receiver stand-in never calls
-  `StreamEndpoint::publish_start`. A real receiver raises a frame start (rp1-csi2's FRAME_SYNC) and
-  then the frame or its failure. Add a `SimBuilder` switch, per camera, that publishes a start at each
-  frame's start and the frame one interval later, and an abandon switch (`n`: sequences `n-1`,
-  `2n-1`, ... fail after their start). Consumer test: `crates/core/lemnos/tests/starts.rs` at its
-  `d90b1e47`. Same landing, the host side: `publish_start` (engine/host stream endpoint) writes start
-  records and rings the doorbell whether or not the attached client negotiated `FRAME_STARTS`.
-  Gate both on the negotiated bit: a client that didn't ask gets no start records and no extra
-  wake. Test: a client without the bit wakes once per frame.
-- [ ] `SIM-BUFFERS` (after `SIM-STARTS`): the receiver's frame stream buffer count per instance
-  (`SimBuilder::receiver_buffers(n)` or per camera), as a board's stream `buffers` setting is.
-  Consumer tests use 12 to check hold limits (`crates/core/lemnos/tests/hold.rs`).
-- [ ] `SIM-IDENTITY` (after `SIM-BUFFERS`): the synth sensor's `identity` (the name the kernel gives
-  it) and the receiver's `source` (the sensor wired to it; empty: nothing wired), both optional and
-  `NOT_SUPPORTED` when not set, as rp1-csi2 answers `source`. Consumer test:
-  `crates/camera/native/tests/discovery.rs` (match, mismatch, empty source, identity not supported).
-- [ ] `SIM-UNLINKED` (after `SIM-IDENTITY`): a camera's sensor left unlinked (it gives no chain),
-  and an extra unlinked receiver listed before the linked one, so a tool that takes the first
-  receiver is caught. Consumer tests: `discovery.rs` and the native tests.
-- [ ] `GADGET-ENDPOINT-BUDGET` (after `FAKE-CSI2-NO-ADDR`): the composition's endpoints are counted
-  against the controller's when the board file is read, and an over-budget composition is refused by
-  name. The earlier image instead fell back to a composition without its second ACM; here the board
-  file stays the authority.
+- [x] `SIM-STARTS` (`bf64e0c4`): `SimBuilder` frame-start & abandon switches and host `FRAME_STARTS` gating.
+- [x] `SIM-BUFFERS` (`96a9d143`): `SimBuilder::receiver_buffers` per camera.
+- [x] `SIM-IDENTITY` (`1b01d824`): synth sensor `identity` and receiver `source` (`testing/crates/camera-sim/tests/identity.rs`).
+- [x] `SIM-UNLINKED` (`1e308b48`): unlinked sensor and prepended unlinked receiver (`testing/crates/camera-sim/tests/unlinked.rs`).
+- [x] `GADGET-ENDPOINT-BUDGET` (`8ee7ba6c`): `usb-gadget` endpoint counting, SoC `endpoints_in`/`endpoints_out`, and `lemnos-ctl validate` refusal by device and controller name.
 - [ ] `FAKE-CSI2-NO-ADDR` (after `SIM-UNLINKED`; ahead of `GADGET-ENDPOINT-BUDGET`): the QEMU fake receiver
   (`testing/qemu/test_block/block_csi2.rs`) raises a frame start whatever ADDR0 holds. The board raises
   none while ADDR0 is 0, and its frame counter does not move (`testing/board-runs/D5.md`, "Nothing armed,
@@ -115,19 +98,9 @@ one thing it needs is named), **parked** (in `PARKED.md`).
   see it another way, for example a gap between frame-start times of more than 1.5 frame intervals,
   and count it as `dropped_no_buffer`? If it can, that goes in with the fake fix. If it cannot, the
   documents say that `dropped` undercounts on hardware.
-- [ ] `STREAM-DROP-CLOSE` (after `GADGET-ENDPOINT-BUDGET`; then G3/G6/G7/G8, G5, G4): a `FrameStream` that is dropped and
-  not closed is closed only with its client's next write (`engine/client/src/holds.rs`). A client
-  that drops a stream and goes quiet holds it BUSY for as long as it stays connected, and a second
-  client's open is refused. The drop sends the close at once when the client's session is free
-  (try-lock, never blocking). A call that waits while it holds the session sends queued closes each
-  time it wakes. A test against an in-process lemnosd: client A drops a stream and stays connected
-  and idle, client B opens it (BUSY before the fix, granted after). Also the drop while another
-  thread waits on client A. Size: small, client-only, no wire change. Risk: lock ordering and
-  re-entry from a callback. Approved with conditions, all part of this landing:
-  (1) a test that drops a stream inside a callback the session calls, or, if there is no such
-  callback, the commit says so;
-  (2) a wait path that holds the session across its sleep is fixed here, covered by the second case;
-  (3) `docs/client.md` says a bare `Session`'s owner is its only writer, so it closes explicitly.
+- [x] `STREAM-DROP-CLOSE` (`2f83c0ec`): `Hold::drop` flushes immediately on free session (`try_lock`),
+  blocking waits flush queued closes on every turn wake, documented in `docs/client.md`, tested in
+  `service/lemnosd/tests/stream_close.rs`.
 - [ ] `SIM-MEMORY-ISP` (low; after the current list, G4 last): memory-fed ISP sims for K230 and
   RK (rkisp) in `lemnos-camera-sim`, built like `SimBuilder::pisp()`. A consumer's camera tests move
   onto `lemnos-camera-sim`; its own `job_isp` (memory-fed ISP sims for those two) has no Lemnos
@@ -138,94 +111,11 @@ one thing it needs is named), **parked** (in `PARKED.md`).
   those two). `job_isp` was written before either block's memory-fed path ran on a board: where it is
   looser than the hardware, match the hardware; the consumer's tests follow. On landing, name the
   tests that must change.
-- [ ] `COMPAT-PER-METHOD` (next after `TRIAL-GIVE-BACK`, ahead of `CONTROLLER-FAKES-STARVED`; found
-  on a board run 2026-12-01): the client's bind check (`engine/client/src/bind.rs`) refuses the whole
-  contract when one method, or one added field of one method, is missing on the device, so a newer
-  client cannot open a device on an older daemon even for the methods both have (the stream replay's
-  open of `camera.isp/1` was refused for `lent_sources` of `info`, which it never calls). Keep the
-  base hash check at open; record per method whether it is there with the same shape and every added
-  field, and refuse only a call to a method that is not, with the same named error
-  (`MethodMissing`, `MethodShape`, `FieldMissing`) at the call. Blocking, async and polled clients
-  alike, and the generated stubs. Tests: a client with a method and a field the device lacks opens
-  it, calls the shared methods, and gets the named refusal on the others; docs/writing-a-driver.md's
-  compatibility section says so.
-- [ ] `CONTROLLER-FAKES-STARVED` (after `COMPAT-PER-METHOD`): a fan controller rebound while a
-  temperature input is off did not bind (a need whose device is not running refuses the bind) and
-  the drop had handed the fan back to its baseline, a fixed duty on the board (pwm1 255 manual on
-  B12); a rebind at 70 C dropped the duty to the curve at once. Approved: `#[needs(may_be_down)]`
-  (the route is handed over at bind, calls answer `NO_DEVICE` until the device runs; not carried in
-  a package's table), the controller's inputs marked so; a controller starts at full duty and slews
-  down; a drop with an input failed releases the fan (full duty) instead of handing it back. Tests in
-  `service/lemnosd/tests/controller_on_fakes.rs` that fail before.
-- [ ] `INA-BUS-HEALTH` (after `CONTROLLER-FAKES-STARVED`; from a board's supply sagging to a reset
-  under load on 2026-12-01): the ina2xx driver's `bus_warn_below_v`, `bus_warn_above_v` and
-  `current_warn_above_a` only set the items' warning limits, and the chip is read only when asked.
-  Sample the bus and current once a second on the host's tick; health `Degraded` while a reading is
-  past its limit, naming the reading and the limit ("bus 4.34 V, under its warning of 4.60 V"),
-  cleared after a few seconds back inside so it does not flap. A warning only: nothing is switched or
-  throttled. Same keys, so a board file that sets them now needs no change. Tests on the sim chip.
-- [ ] `DATA-RESTORE` (after `CONTROLLER-FAKES-STARVED`; the PC side drives it, the board side is
-  ours): put a backup of the board's app data back, taken earlier as a tar of `data/` through
-  Orion's `offers.file` and kept on the PC. Only on a user's ask.
-  - **What is restored:** `/data/app`, `/data/calibrations`, and `/data/orion` when the backup has
-    it. Never the slots state, boot history, boot dirs or machine identity: a tar member outside
-    the three is refused, not skipped, and the refusal names it.
-  - **Stage (board running, its slot unchanged):** Orion writes the tar into
-    `/data/.restore/incoming/` (a dir the unit grants it). A `system.slots` call `restore_stage`
-    checks it and unpacks it to `/data/.restore/staged/`. The check covers: regular files and dirs
-    only (no links, devices or fifos), no `..` or absolute paths, its size against the free space
-    with the current copy kept, and the tar's sha256 against the one the call names. It then writes
-    `staged/RESTORE` (source board serial, sha256, member count, bytes) and fsyncs it. A second
-    stage replaces the first; `restore_cancel` drops it. Nothing under the live dirs is touched.
-  - **Apply (next boot, in slot-init, before `switch_root`):** nothing else runs yet, so no app
-    writes during it. slot-init only renames, all on the one ext4. It writes a journal
-    `/data/.restore/journal`, moves each live dir to `/data/.restore/prev/`, moves each staged dir
-    into place, then marks the journal done. A power loss mid-way is finished or rolled back from
-    the journal at the next boot, so the set lands whole or not at all. No tar code goes in the
-    initramfs. lemnosd with apps stopped was the alternative. It is not cleaner: lemnosd does not
-    own the apps' lifecycle, and slot-init already mounts the data partition first.
-  - **Kept or dropped as one unit:** `prev/` is kept until the boot is marked good. A boot that
-    falls back drops the restore: slot-init moves `prev/` back. The outcome (applied, rolled back,
-    refused and why) goes in the boot's history, and `restore_status` reports it.
-  - **Another board's backup:** the serial in `RESTORE` differs from this board's. `/data/app` and
-    `/data/orion` are applied. `/data/calibrations` is per board (its sensors, its optics), so it
-    is staged but not applied unless the call names `other_board_calibrations = true`. The status
-    says which was done.
-  - **Tests:** stage refusals for each check; apply and rollback on a fixture data dir in the sim,
-    with a power loss injected after each journal step; a fallback boot restores `prev/`; another
-    board's calibrations held back. A board run under `testing/board-runs/DATA-RESTORE.md`.
-  - **Agreed with the PC side:**
-    - Orion writes only into a root the image names, so the image adds two lines:
-      `files.root.restore = /data/.restore/incoming rw` in orion.conf, and the dir as
-      `root:orion 2770`. `restore_stage` ignores the root's `.orion/` dir, where unfinished pushes
-      wait.
-    - The upload is two pushes to `roots/restore/`: the tar, then last `restore.json` (tar name,
-      sha256, size, source board serial). `restore_stage` takes no hash of its own. It refuses
-      ("no manifest: the upload is not finished") until `restore.json` is there, and refuses a tar
-      whose size or sha256 differs from it. After staging it clears `incoming/`, tar and manifest,
-      so a partial or stale upload can never be staged. It also refuses ("an upload is still under
-      way or broke off") while `incoming/.orion/` holds a part file, and refuses a tar it does not
-      name. `restore_cancel` clears `incoming/` too, so no upload is kept that nobody staged. The
-      PC side removes `restore.json` before each upload.
-    - `restore_stage` is one blocking call with a 10 s per GiB bound, at least 60 s. On expiry it
-      refuses, saying so, and keeps nothing staged. No progress reports unless a board run measures
-      over 30 s.
-    - Its reply says whether the tar holds `calibrations/`, so the app asks about another board's
-      calibrations only when there are some.
-    - One change per boot: `restore_stage` refuses while a slot install or trial is staged for the
-      next boot, and staging a slot refuses while a restore is staged.
-    - `restore_status` keeps the last outcome across boots until `restore_ack` clears it.
-    - A power cut during the apply is never a failure: the journal is renames of complete, checked
-      dirs, so the next boot finishes it ("applied, finished after a power cut"). It rolls back only
-      when a rename cannot be done, and then keeps the old data.
-- [ ] `THROTTLED-READ` (after the queue; asked for on 2026-11-30): a lemnosd method that
-  reads the firmware's throttled word (mailbox tag `0x00030046`, through the `/dev/vcio` hold the
-  firmware driver already has), so a program on an image with no hwmon can see
-  under-voltage, frequency capping and throttling, now and since boot. Read with 0 so the sticky bits
-  stay (hwmon asks with `0xffff`, which clears them); say in the contract that a reader never
-  clears them. A contract with the word and its named bits, the driver over the hold, a sim with a
-  settable word, `lemnos-ctl` printing it. The bit names and the read are in
-  `drivers/rpi-firmware-sys` (`Throttled`, `Mailbox::throttled`) from STREAM-HANG-RUN.
+- [x] `COMPAT-PER-METHOD` (`07d6f06b`): per-method compatibility checks at call time, base hash at open.
+- [x] `CONTROLLER-FAKES-STARVED` (`94eab68f`, `e3a1b8e3`): `#[needs(may_be_down)]`, full-duty start/slew, release on failed input.
+- [x] `INA-BUS-HEALTH` (`3eaf33e0`): required `bus_warn_below_v`, 1 Hz tick watch with 3 s hysteresis, zero-alloc proof (`drivers/ina2xx/tests/watch_alloc.rs`).
+- [x] `DATA-RESTORE` (`7c3837f9`): board data restore (`restore_stage`, `restore_cancel`, `restore_status`, `restore_ack` on `system.slots/1`; journaled rename-only `slot-init` apply/rollback; 23-point power-cut sweep; board run in `testing/board-runs/DATA-RESTORE.md`).
+- [x] `THROTTLED-READ` (`1683f515`): `system.throttled/1` contract and `rpi-throttled` driver over `/dev/vcio` hold without clearing sticky bits, 0-alloc proof, `lemnos-ctl` test, board run in `testing/board-runs/THROTTLED-READ.md`.
 - [ ] `WEDGE-QUIET-HOST` (low): a stalled IN path with a host that is waiting on it. The
   network watch (`USB-IN-STALL`) only judges a stall while the host sends on the NCM link, and
   cannot see a wedge on another function's endpoints: the two seen on 2026-11-30 were on the
@@ -235,10 +125,11 @@ one thing it needs is named), **parked** (in `PARKED.md`).
   works, or by the host resetting the port); the board never guesses. Agree the host half with the
   flasher's and the link tool's owner before building; the board half is a request the gadget
   driver serves, with the same record the network watch logs.
-- [ ] `TRIAL-ATTEMPTS` (next, after `JOB-BELL`; from Gaia's F15): the slot record is a generated
-  `[[record]]` (layout v3), so these are the generator's: a trial-attempts counter, 0 to 3, and a
-  first flash that writes no trial pending (the image comes up confirmed). Check first whether the
-  generator does both already. If it does, name where and the test, and close the row.
+- [x] `TRIAL-ATTEMPTS`: confirmed already implemented in `drivers/slot-store/src/records.rs`
+  (`MAX_ATTEMPTS = 3`, `attempts()` parses `0..=3`), `drivers/slot-store/src/boot_raw.rs`
+  (`decode_trial`), and `drivers/slot-store/src/bootimage.rs` (`bays::write_empty_records` creates
+  empty `trial.rec` so first flash starts confirmed); explicitly tested in
+  `drivers/slot-store/src/bootimage_tests.rs::the_built_image_starts_confirmed_with_no_pending_trial_and_attempts_bounded_0_to_3`.
 
 - [ ] `FE-RETURN-RACE` shipped images (open until an image built at or after `7b68d512` replaces
   them): images built before the fix carry the front-end race (a job naming an output 0 buffer given

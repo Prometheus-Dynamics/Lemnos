@@ -62,9 +62,10 @@ lemnos-ctl [--socket PATH] COMMAND
   packages                       driver packages: which loaded, which were refused and why
   files DEVICE [NAME [FILE]]     the named files a node serves (`lemnos/`): its index, or one
                                  file to stdout, or to FILE, which must not exist yet
-  validate [--socs DIR] [--no-live] BOARD
+  validate [--socs DIR] [--root DIR] [--no-live] BOARD
                                  check a board file and show the host settings it gives, with no
                                  daemon; with a `soc`, also check the live device tree against it
+                                 (reading /dev, /proc and /sys under DIR when --root is given)
   boot-partition --layout-of BOARD [--socs DIR] [--slot ID --payload DIR --size BYTES --out FILE]
                  | --min-size [--payload DIR] | --verify FILE [--dtmerge TOOL]
                  | --add-to DUMP --layout-of BOARD [--socs DIR] --slot ID --payload DIR
@@ -293,8 +294,9 @@ pub fn run_with_stderr(args: &[String], out: &mut dyn Write, err: &mut dyn Write
         return Err(USAGE.to_string());
     };
     if command == "validate" {
-        // `--socs DIR` and `--no-live` in either order, then the board file.
+        // `--socs DIR`, `--root DIR` and `--no-live` in any order, then the board file.
         let mut socs = None;
+        let mut root = None;
         let mut live = true;
         let mut board = None;
         let mut i = 0;
@@ -304,6 +306,10 @@ pub fn run_with_stderr(args: &[String], out: &mut dyn Write, err: &mut dyn Write
                     socs = Some(tail.get(i + 1).ok_or_else(|| USAGE.to_string())?.as_str());
                     i += 1;
                 }
+                "--root" if root.is_none() => {
+                    root = Some(tail.get(i + 1).ok_or_else(|| USAGE.to_string())?.as_str());
+                    i += 1;
+                }
                 "--no-live" => live = false,
                 flag if board.is_none() && !flag.starts_with('-') => board = Some(flag),
                 _ => return Err(USAGE.to_string()),
@@ -311,7 +317,7 @@ pub fn run_with_stderr(args: &[String], out: &mut dyn Write, err: &mut dyn Write
             i += 1;
         }
         let board = board.ok_or_else(|| USAGE.to_string())?;
-        return validate(board, socs, live, out);
+        return validate(board, socs, root, live, out);
     }
     if command == "tree" {
         return tree(tail, out);
@@ -390,7 +396,13 @@ pub fn run_with_stderr(args: &[String], out: &mut dyn Write, err: &mut dyn Write
 
 /// Reads and checks the board file at `path` as `lemnosd` would, and prints what the host will
 /// run with: its settings, defaults filled in, and the devices that opted in to auto-off.
-fn validate(path: &str, socs: Option<&str>, live: bool, out: &mut dyn Write) -> Outcome {
+fn validate(
+    path: &str,
+    socs: Option<&str>,
+    root: Option<&str>,
+    live: bool,
+    out: &mut dyn Write,
+) -> Outcome {
     let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
     let board = lemnos_host::board::parse(&text).map_err(|e| format!("{path}: {e}"))?;
     // A gadget whose `identity` names no device of this board, or one that is not the identity
@@ -537,7 +549,7 @@ fn validate(path: &str, socs: Option<&str>, live: bool, out: &mut dyn Write) -> 
         }
     }
     let findings = match (&board.board.soc, live) {
-        (Some(_), true) => live_problems(&board, socs)?,
+        (Some(_), true) => live_problems(&board, socs, root)?,
         _ => lemnos_devtree::check::Findings::default(),
     };
     let problems = findings.problems;
@@ -584,9 +596,17 @@ pub fn driver_manifests() -> Vec<lemnos_core::Manifest> {
 fn live_problems(
     board: &lemnos_host::board::BoardFile,
     socs: Option<&str>,
+    root: Option<&str>,
 ) -> Result<lemnos_devtree::check::Findings, String> {
     let map = load_map(board, socs)?;
-    let chips: Vec<(String, u32)> = lemnos_linux::gpio_chips(std::path::Path::new("/dev"))
+    let base = std::path::Path::new(root.unwrap_or("/"));
+    let dev = base.join("dev");
+    let tree = base.join("proc/device-tree");
+    let sys = base.join("sys/bus/platform/devices");
+    let udc = base.join("sys/class/udc");
+    let gpio_debug = base.join("sys/kernel/debug/gpio");
+    let regulators = base.join("sys/class/regulator");
+    let chips: Vec<(String, u32)> = lemnos_linux::gpio_chips(&dev)
         .into_iter()
         .map(|chip| (chip.label, chip.lines))
         .collect();
@@ -594,12 +614,12 @@ fn live_problems(
         board,
         &map,
         &lemnos_devtree::check::Live {
-            tree: std::path::Path::new("/proc/device-tree"),
-            sys: std::path::Path::new("/sys/bus/platform/devices"),
+            tree: &tree,
+            sys: &sys,
             gpio_chips: &chips,
-            udc: std::path::Path::new("/sys/class/udc"),
-            gpio_debug: std::path::Path::new("/sys/kernel/debug/gpio"),
-            regulators: std::path::Path::new("/sys/class/regulator"),
+            udc: &udc,
+            gpio_debug: &gpio_debug,
+            regulators: &regulators,
         },
     ))
 }
@@ -1769,13 +1789,13 @@ mod watchdog_bound_tests {
     #[test]
     fn a_board_whose_watchdog_period_is_outside_the_bound_is_refused_by_name() {
         let path = board_with_timeout("60", "long");
-        let result = validate(path.to_str().unwrap(), None, false, &mut Vec::new());
+        let result = validate(path.to_str().unwrap(), None, None, false, &mut Vec::new());
         let error = result.expect_err("a period above the bound is refused");
         assert!(error.contains("watchdog-period-outside-bound"), "{error}");
         assert!(error.contains("timeout_s is 60 s"), "{error}");
 
         let path = board_with_timeout("0", "zero");
-        let result = validate(path.to_str().unwrap(), None, false, &mut Vec::new());
+        let result = validate(path.to_str().unwrap(), None, None, false, &mut Vec::new());
         let error = result.expect_err("a period of 0 is refused");
         assert!(error.contains("timeout_s"), "{error}");
     }
@@ -1783,7 +1803,7 @@ mod watchdog_bound_tests {
     #[test]
     fn a_board_whose_watchdog_period_is_inside_the_bound_passes_that_check() {
         let path = board_with_timeout("15", "inside");
-        let result = validate(path.to_str().unwrap(), None, false, &mut Vec::new());
+        let result = validate(path.to_str().unwrap(), None, None, false, &mut Vec::new());
         assert_eq!(result, Ok(()));
     }
 
