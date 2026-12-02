@@ -249,6 +249,8 @@ pub struct SynthSensor {
     /// The receiver's optional source (`CameraReceiver::source`); `None` answers `NOT_SUPPORTED`,
     /// `Some("")` answers empty (nothing wired).
     receiver_source: Option<String>,
+    /// Leave the sensor unlinked from any receiver (gives no chain in discovery).
+    unlinked: bool,
 }
 
 impl Default for SynthSensor {
@@ -274,6 +276,7 @@ impl Default for SynthSensor {
             starts: None,
             identity: None,
             receiver_source: None,
+            unlinked: false,
         }
     }
 }
@@ -307,6 +310,13 @@ impl SynthSensor {
         self
     }
 
+    /// Leaves this sensor unlinked from any receiver, so walking links from it produces no chain.
+    #[must_use]
+    pub fn unlinked(mut self) -> Self {
+        self.unlinked = true;
+        self
+    }
+
     /// The receiver settings [`SynthSensor::starts`] asks for: `None` when it was not called.
     pub(crate) fn starts_setting(&self) -> Option<u32> {
         self.starts
@@ -315,6 +325,11 @@ impl SynthSensor {
     /// The receiver's `source` setting, if [`SynthSensor::receiver_source`] set one.
     pub(crate) fn receiver_source_setting(&self) -> Option<&str> {
         self.receiver_source.as_deref()
+    }
+
+    /// Whether [`SynthSensor::unlinked`] left this sensor without a receiver link.
+    pub(crate) fn is_unlinked(&self) -> bool {
+        self.unlinked
     }
 
     /// Replaces the modes.

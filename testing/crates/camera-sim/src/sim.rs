@@ -84,6 +84,9 @@ pub struct SimBuilder {
     shared_back_end: bool,
     vary_bytes: bool,
     receiver_buffers: Option<u32>,
+    /// Extra unlinked receivers prepended before the linked cameras (`unlinked0-receiver`, ...),
+    /// each with an optional `CameraReceiver::source` value.
+    unlinked_receivers: Vec<Option<String>>,
 }
 
 impl Default for SimBuilder {
@@ -100,6 +103,7 @@ impl Default for SimBuilder {
             shared_back_end: false,
             vary_bytes: false,
             receiver_buffers: None,
+            unlinked_receivers: Vec::new(),
         }
     }
 }
@@ -193,6 +197,23 @@ impl SimBuilder {
         self
     }
 
+    /// Prepends an unlinked receiver (`unlinkedN-receiver`) ahead of the linked cameras, with no
+    /// sensor linking to it and `source` answering `NOT_SUPPORTED`, so a consumer that blindly
+    /// picks the first receiver is caught.
+    #[must_use]
+    pub fn unlinked_receiver(mut self) -> Self {
+        self.unlinked_receivers.push(None);
+        self
+    }
+
+    /// Like [`SimBuilder::unlinked_receiver`], with `CameraReceiver::source` answering `source`
+    /// (`""` for nothing wired).
+    #[must_use]
+    pub fn unlinked_receiver_with_source(mut self, source: impl Into<String>) -> Self {
+        self.unlinked_receivers.push(Some(source.into()));
+        self
+    }
+
     /// Starts the instance: the service on a socket in a new temporary directory.
     ///
     /// # Errors
@@ -248,8 +269,33 @@ impl SimBuilder {
         if !pisp {
             board.hardware.retain(|h| h.controller != "pisp-be");
         }
+        let receiver_template = board
+            .devices
+            .iter()
+            .find(|d| d.id == "cam0-receiver")
+            .cloned()
+            .ok_or("the reference board has no cam0-receiver")?;
         if !self.synth.is_empty() {
             synth_devices(&mut board, &chain, self.synth, pisp, self.shared_back_end)?;
+        }
+        if !self.unlinked_receivers.is_empty() {
+            let mut leading = Vec::with_capacity(self.unlinked_receivers.len());
+            for (n, source) in self.unlinked_receivers.into_iter().enumerate() {
+                let mut r = receiver_template.clone();
+                r.id = format!("unlinked{n}-receiver");
+                r.link = None;
+                r.config.insert(
+                    "device".into(),
+                    toml::Value::String(format!("sim-unlinked{n}")),
+                );
+                if let Some(source) = source {
+                    r.config
+                        .insert("source".into(), toml::Value::String(source));
+                }
+                leading.push(r);
+            }
+            leading.append(&mut board.devices);
+            board.devices = leading;
         }
         // Every receiver's frame stream, the reference one and each synthetic camera's copy.
         if let Some(buffers) = self.receiver_buffers {
@@ -627,7 +673,11 @@ fn synth_devices(
         s.bus = None;
         s.uses.clear();
         s.streams.clear();
-        s.link = Some(r.id.clone());
+        s.link = if data.is_unlinked() {
+            None
+        } else {
+            Some(r.id.clone())
+        };
         s.config = toml::Table::new();
         s.config
             .insert("camera".into(), toml::Value::String(camera.clone()));
