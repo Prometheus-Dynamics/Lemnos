@@ -127,8 +127,72 @@ fn payload(dir: &Path, board: &str, slot: &str) -> String {
     p.display().to_string()
 }
 
-/// One first slot, made from the reference board: its bundle, its final payloads, the boot image
-/// built from them, and the keys file that names the test key.
+/// Immutable first-slot inputs built once per test binary and shared across tests. Each test gets
+/// its own scratch `dir` via [`slot_in`] and copies `image` locally before mutating it.
+struct BaseSlot {
+    board: String,
+    payload: String,
+    rootfs: String,
+    table: String,
+    bundle: String,
+    payloads: String,
+    image: String,
+    keys: String,
+}
+
+fn base_slot() -> &'static BaseSlot {
+    static BASE: std::sync::OnceLock<BaseSlot> = std::sync::OnceLock::new();
+    BASE.get_or_init(|| {
+        let dir = scratch("base-slot");
+        let board = board(&dir, None);
+        let payload = payload(&dir, &board, "a1");
+        let (rootfs, table) = rootfs(&dir, 300);
+        let seed = file_with_mode(&dir, "signing.seed", &SEED7, 0o600);
+        let payloads = dir.join("final").display().to_string();
+        let bundle = dir.join("a1.bundle").display().to_string();
+        let (r, out) = run(&[
+            "bundle",
+            "--layout-of",
+            &board,
+            "--socs",
+            &socs(),
+            "--slot",
+            "a1",
+            "--payload",
+            &payload,
+            "--rootfs",
+            &rootfs,
+            "--verity-table",
+            &table,
+            "--product",
+            "an-os",
+            "--version",
+            "1.0",
+            "--key-file",
+            &seed,
+            "--payload-out",
+            &payloads,
+            "--out",
+            &bundle,
+        ]);
+        r.unwrap_or_else(|e| panic!("{e}\n{out}"));
+        let keys = file_with_mode(&dir, "keys", PUBKEY7.as_bytes(), 0o644);
+        let image = boot_image(&dir, &board, "a1", &payloads);
+        BaseSlot {
+            board,
+            payload,
+            rootfs,
+            table,
+            bundle,
+            payloads,
+            image,
+            keys,
+        }
+    })
+}
+
+/// One first slot, made from the reference board: a per-test scratch directory paired with the
+/// shared immutable bundle, final payloads, boot image and keys file.
 struct Slot {
     dir: PathBuf,
     board: String,
@@ -139,49 +203,22 @@ struct Slot {
 }
 
 fn slot_in(name: &str) -> Slot {
-    let dir = scratch(name);
-    let board = board(&dir, None);
-    let payload = payload(&dir, &board, "a1");
-    let (rootfs, table) = rootfs(&dir, 300);
-    let seed = file_with_mode(&dir, "signing.seed", &SEED7, 0o600);
-    let payloads = dir.join("final").display().to_string();
-    let bundle = dir.join("a1.bundle").display().to_string();
-    let (r, out) = run(&[
-        "bundle",
-        "--layout-of",
-        &board,
-        "--socs",
-        &socs(),
-        "--slot",
-        "a1",
-        "--payload",
-        &payload,
-        "--rootfs",
-        &rootfs,
-        "--verity-table",
-        &table,
-        "--product",
-        "an-os",
-        "--version",
-        "1.0",
-        "--key-file",
-        &seed,
-        "--payload-out",
-        &payloads,
-        "--out",
-        &bundle,
-    ]);
-    r.unwrap_or_else(|e| panic!("{e}\n{out}"));
-    let keys = file_with_mode(&dir, "keys", PUBKEY7.as_bytes(), 0o644);
-    let image = boot_image(&dir, &board, "a1", &payloads);
+    let base = base_slot();
     Slot {
-        dir,
-        board,
-        bundle,
-        payloads,
-        image,
-        keys,
+        dir: scratch(name),
+        board: base.board.clone(),
+        bundle: base.bundle.clone(),
+        payloads: base.payloads.clone(),
+        image: base.image.clone(),
+        keys: base.keys.clone(),
     }
+}
+
+/// A private writable copy of `slot.image` inside `slot.dir`, for tests that modify the boot image.
+fn writable_image(slot: &Slot) -> String {
+    let copy = slot.dir.join("boot-a1.img");
+    std::fs::copy(&slot.image, &copy).unwrap();
+    copy.display().to_string()
 }
 
 /// The boot partition for `slot`, built from `payloads`, at the smallest whole MiB that holds it.
@@ -338,24 +375,24 @@ fn slot_sig(bundle: &str) -> Vec<u8> {
 
 /// The slot's bundle again, signed with `seed` or unsigned (`None`), named `name` in its directory.
 fn bundle_with(slot: &Slot, name: &str, seed: Option<[u8; 32]>) -> String {
+    let base = base_slot();
     let out = slot.dir.join(name).display().to_string();
-    let (rootfs, table) = rootfs(&slot.dir, 300);
-    let payload = slot.dir.join("payload").display().to_string();
+    let socs = socs();
     let seed_file;
     let mut args = vec![
         "bundle",
         "--layout-of",
         &slot.board,
         "--socs",
-        Box::leak(socs().into_boxed_str()),
+        &socs,
         "--slot",
         "a1",
         "--payload",
-        &payload,
+        &base.payload,
         "--rootfs",
-        &rootfs,
+        &base.rootfs,
         "--verity-table",
-        &table,
+        &base.table,
         "--product",
         "an-os",
         "--version",
@@ -881,7 +918,7 @@ fn security_run(args: &[&str]) -> (Result<(), String>, String) {
 #[test]
 fn security_render_reads_a_fresh_image_as_off_and_a_set_round_trips_through_it() {
     let slot = slot_in("security-image");
-    let image = slot.image.clone();
+    let image = writable_image(&slot);
     let view = slot.dir.join("view");
     std::fs::create_dir_all(&view).unwrap();
     let view_path = view.display().to_string();
@@ -1007,16 +1044,35 @@ fn verify_refuses_a_boot_image_without_secure_rec_and_names_the_builder_fix() {
     let name = lemnos_slot_store::twocopy::Kind::SECURITY
         .file_name()
         .unwrap();
-    let mut bytes = std::fs::read(&bare).unwrap();
-    let hits: Vec<usize> = bytes
-        .windows(name.len())
-        .enumerate()
-        .filter(|(_, w)| *w == name)
-        .map(|(at, _)| at)
-        .collect();
-    assert_eq!(hits.len(), 1, "one directory entry names SECURE.REC");
-    bytes[hits[0]] = b'X';
-    std::fs::write(&bare, &bytes).unwrap();
+    {
+        use std::os::unix::fs::FileExt;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&bare)
+            .unwrap();
+        let mut bpb = [0u8; 512];
+        file.read_exact_at(&mut bpb, 0).unwrap();
+        let bps = u64::from(u16::from_le_bytes([bpb[11], bpb[12]]));
+        let reserved = u64::from(u16::from_le_bytes([bpb[14], bpb[15]]));
+        let fats = u64::from(bpb[16]);
+        let root_entries = usize::from(u16::from_le_bytes([bpb[17], bpb[18]]));
+        let spf = u64::from(u16::from_le_bytes([bpb[22], bpb[23]]));
+        let root_offset = (reserved + fats * spf) * bps;
+        let mut root_dir = vec![0u8; root_entries * 32];
+        file.read_exact_at(&mut root_dir, root_offset).unwrap();
+        let hits: Vec<usize> = root_dir
+            .as_chunks::<32>()
+            .0
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| &entry[..name.len()] == name)
+            .map(|(idx, _)| idx * 32)
+            .collect();
+        assert_eq!(hits.len(), 1, "one directory entry names SECURE.REC");
+        file.write_all_at(b"X", root_offset + hits[0] as u64)
+            .unwrap();
+    }
 
     let (r, report) = verify_against(&slot, &out, &bare);
     let why = r.unwrap_err();
@@ -1042,11 +1098,12 @@ fn verify_refuses_a_boot_image_without_secure_rec_and_names_the_builder_fix() {
 #[test]
 fn verify_accepts_a_good_off_and_a_good_on_record_with_both_copies_good() {
     let slot = slot_in("secure-good");
+    let image = writable_image(&slot);
     let out = slot.dir.join("data");
     let (r, text) = write_partition(&slot, &out, &[]);
     r.unwrap_or_else(|e| panic!("{e}\n{text}"));
 
-    let (r, report) = verify_against(&slot, &out, &slot.image);
+    let (r, report) = verify_against(&slot, &out, &image);
     r.unwrap_or_else(|e| panic!("{e}\n{report}"));
     assert!(
         report.contains(
@@ -1056,9 +1113,9 @@ fn verify_accepts_a_good_off_and_a_good_on_record_with_both_copies_good() {
     );
     assert_eq!(report.lines().last(), Some("ok"), "{report}");
 
-    let (r, out_set) = run(&["security", "set", "--boot-image", &slot.image, "on"]);
+    let (r, out_set) = run(&["security", "set", "--boot-image", &image, "on"]);
     r.unwrap_or_else(|e| panic!("{e}\n{out_set}"));
-    let (r, report) = verify_against(&slot, &out, &slot.image);
+    let (r, report) = verify_against(&slot, &out, &image);
     r.unwrap_or_else(|e| panic!("{e}\n{report}"));
     assert!(
         report.contains(
@@ -1073,14 +1130,15 @@ fn verify_accepts_a_good_off_and_a_good_on_record_with_both_copies_good() {
 /// `2` both), verified: the refusal text, and the report.
 fn verify_with_copies_damaged(name: &str, which: &[u64]) -> (Result<(), String>, String) {
     let slot = slot_in(name);
+    let image = writable_image(&slot);
     let out = slot.dir.join("data");
     let (r, text) = write_partition(&slot, &out, &[]);
     r.unwrap_or_else(|e| panic!("{e}\n{text}"));
-    let copies = secure_copies(&slot.image);
+    let copies = secure_copies(&image);
     for copy in which {
-        damage(&slot.image, copies + copy, 9);
+        damage(&image, copies + copy, 9);
     }
-    let (r, report) = verify_against(&slot, &out, &slot.image);
+    let (r, report) = verify_against(&slot, &out, &image);
     (r, report)
 }
 

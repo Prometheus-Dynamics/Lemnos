@@ -426,6 +426,7 @@ fn validate(
     // The board's `[[hardware]]` is checked against the same map: each entry's controller is one the
     // SoC has, and each bus a device names (`i2c-N`, `spidevB.C`, `udc:`) is one an entry declares by
     // its name, so a renamed or mistyped entry is refused here, not when the device tree is made.
+    let mut loaded_map = None;
     if board.board.soc.is_some()
         && (lemnos_devtree::resources::any_checkable(&board) || !board.hardware.is_empty())
     {
@@ -438,6 +439,7 @@ fn validate(
             return Err(format!("{path}: {refusal}"));
         }
         check_gadget_endpoint_budgets(&board, &map).map_err(|e| format!("{path}: {e}"))?;
+        loaded_map = Some(map);
     }
     // Each driver's own check of its settings, the one the daemon's start runs before it makes a
     // device: a setting a driver refuses is refused here, by device and key.
@@ -549,7 +551,7 @@ fn validate(
         }
     }
     let findings = match (&board.board.soc, live) {
-        (Some(_), true) => live_problems(&board, socs, root)?,
+        (Some(_), true) => live_problems(&board, socs, loaded_map.as_ref(), root)?,
         _ => lemnos_devtree::check::Findings::default(),
     };
     let problems = findings.problems;
@@ -596,9 +598,17 @@ pub fn driver_manifests() -> Vec<lemnos_core::Manifest> {
 fn live_problems(
     board: &lemnos_host::board::BoardFile,
     socs: Option<&str>,
+    cached_map: Option<&lemnos_devtree::SocMap>,
     root: Option<&str>,
 ) -> Result<lemnos_devtree::check::Findings, String> {
-    let map = load_map(board, socs)?;
+    let owned_map;
+    let map = match cached_map {
+        Some(map) => map,
+        None => {
+            owned_map = load_map(board, socs)?;
+            &owned_map
+        }
+    };
     let base = std::path::Path::new(root.unwrap_or("/"));
     let dev = base.join("dev");
     let tree = base.join("proc/device-tree");
@@ -612,7 +622,7 @@ fn live_problems(
         .collect();
     Ok(lemnos_devtree::check(
         board,
-        &map,
+        map,
         &lemnos_devtree::check::Live {
             tree: &tree,
             sys: &sys,
