@@ -174,10 +174,9 @@ pub enum Kind {
 
 /// What the bridge says of one of its topics: its name (a device's topics are named within its
 /// resource, a fact's with `hello.`), its kind, and `expiry_ms`, how long a sample stays valid
-/// after it is sent: zero for always, that is until the bridge changes it or withdraws the topic.
-/// Orion's device topics are declared with an expiry of zero whatever is given, so the device
-/// classes say zero: a device's state is served as current until the bridge publishes a change
-/// or withdraws the device's topics. The table is documented in `docs/daemon.md`.
+/// after it is sent: zero for always (until the bridge changes it or withdraws the topic), or
+/// [`VALUES_EXPIRY_MS`] for `values` topics, which are only read from `lemnosd` while watched.
+/// The table is documented in `docs/daemon.md`.
 #[derive(Clone, Copy, Debug)]
 pub struct Class {
     pub name: &'static str,
@@ -188,11 +187,18 @@ pub struct Class {
     pub history: u32,
 }
 
-/// A device's readings: the last reading is the value, published as the driver reads a change.
+/// Expiry time for a device's `values` topic (5 s). Values are only read from `lemnosd` while a
+/// subscriber is watching; while watched, steady readings are refreshed before half this interval.
+pub const VALUES_EXPIRY_MS: u32 = 5_000;
+/// Refresh interval for live watched `values` topics so a steady sensor never expires while watched.
+const VALUES_REFRESH: Duration = Duration::from_millis((VALUES_EXPIRY_MS / 2) as u64);
+
+/// A device's readings: the last reading is the value, published while a subscriber watches its
+/// topic (`expiry_ms` = [`VALUES_EXPIRY_MS`]).
 pub const VALUES: Class = Class {
     name: "values",
     kind: Kind::State,
-    expiry_ms: 0,
+    expiry_ms: VALUES_EXPIRY_MS,
     history: LATEST,
 };
 /// A device's state, health and reason: current until it changes; the bridge says `gone` when
@@ -649,10 +655,16 @@ fn flag_sample(field: usize, value: bool) -> Sample {
 }
 
 struct Published {
+    /// `lemnosd`'s device index, used to report watched `values` topics back to `source`.
+    device_index: u32,
     resource: Resource,
     values: Option<Publisher>,
     /// Where each value item's samples go, by the item's index in the mirror.
     layout: Vec<Layout>,
+    /// Last reading published for each item, re-emitted before `VALUES_EXPIRY_MS` while watched.
+    last_readings: Vec<Option<Reading>>,
+    /// When a live reading was last written to `values` (for expiry refresh while watched).
+    last_values_at: Option<Instant>,
     /// The `live` flag of the values topic, and whether it last said true: it is true only once a
     /// real reading has been published, and false again whenever the device is said gone.
     live_field: usize,
@@ -896,6 +908,7 @@ impl Session {
         let mut progress = Vec::new();
         loop {
             if shared.stopping() {
+                shared.clear_watched();
                 return End::Stopped;
             }
             shared.take_done(done);
@@ -906,9 +919,14 @@ impl Session {
                     shared.with(|mirror| mirror.take(changes));
                     self.publish(changes)
                 })
+                .and_then(|()| {
+                    self.sync_watched(shared);
+                    self.refresh_watched()
+                })
                 .and_then(|()| self.retry_states());
             if let Err(error) = turned {
                 if error.is_lost() {
+                    shared.clear_watched();
                     return End::Lost(format!("Orion lost ({error}); connecting again"));
                 }
                 log(&format!("Orion refused: {error}"));
@@ -1224,9 +1242,68 @@ impl Session {
                 sample(values, device.live_field, time, &[1])?;
                 device.live = true;
             }
+            if let Some(slot_reading) = device.last_readings.get_mut(item) {
+                *slot_reading = Some(reading);
+            }
+            device.last_values_at = Some(Instant::now());
             for (field, bytes, len) in samples(layout, reading).into_iter().flatten() {
                 sample(values, field, time, &bytes[..len])?;
             }
+        }
+        Ok(())
+    }
+
+    /// Tells `source` which `lemnosd` devices currently have at least one Orion subscriber on
+    /// their `values` topic, and clears `live` when a topic drops to zero subscribers so the next
+    /// subscriber waits for a fresh reading.
+    fn sync_watched(&mut self, shared: &Shared) {
+        let mut watched = Vec::new();
+        for device in self.devices.values_mut() {
+            let has_watchers = device
+                .values
+                .as_ref()
+                .is_some_and(|publisher| publisher.subscribers() > 0);
+            if has_watchers {
+                watched.push(device.device_index);
+            } else if device.live || device.last_values_at.is_some() {
+                device.live = false;
+                device.last_values_at = None;
+                device.last_readings.fill(None);
+            }
+        }
+        shared.set_watched(watched);
+    }
+
+    /// Refreshes live watched `values` topics before half of [`VALUES_EXPIRY_MS`] elapses so a
+    /// steady sensor never expires while actively watched.
+    fn refresh_watched(&mut self) -> Result<(), Error> {
+        let now_instant = Instant::now();
+        let time = now();
+        for device in self.devices.values_mut() {
+            if !device.live {
+                continue;
+            }
+            let Some(values) = device.values.as_mut() else {
+                continue;
+            };
+            if values.subscribers() == 0 {
+                continue;
+            }
+            let due = device
+                .last_values_at
+                .is_some_and(|at| now_instant.saturating_duration_since(at) >= VALUES_REFRESH);
+            if !due {
+                continue;
+            }
+            sample(values, device.live_field, time, &[1])?;
+            for (layout, reading) in device.layout.iter().copied().zip(&device.last_readings) {
+                if let Some(reading) = *reading {
+                    for (field, bytes, len) in samples(layout, reading).into_iter().flatten() {
+                        sample(values, field, time, &bytes[..len])?;
+                    }
+                }
+            }
+            device.last_values_at = Some(now_instant);
         }
         Ok(())
     }
@@ -1327,6 +1404,16 @@ impl Session {
             .max(Duration::from_millis(10));
         if let Some(at) = self.retry_at {
             wait = wait.min(at.saturating_duration_since(Instant::now()));
+        }
+        let now_instant = Instant::now();
+        for device in self.devices.values() {
+            if device.live
+                && device.values.as_ref().is_some_and(|v| v.subscribers() > 0)
+                && let Some(at) = device.last_values_at
+            {
+                let until = (at + VALUES_REFRESH).saturating_duration_since(now_instant);
+                wait = wait.min(until);
+            }
         }
         let timeout = timespec(wait);
         self.orion.client().session(|session| {
@@ -1537,10 +1624,14 @@ fn describe(
     let resource = describing
         .publish(state)
         .map_err(|e| client_refused(e.error))?;
+    let last_readings = vec![None; layout.len()];
     let mut published = Published {
+        device_index: spec.index,
         resource,
         values,
         layout,
+        last_readings,
+        last_values_at: None,
         live_field,
         live: false,
         status,
@@ -1749,7 +1840,12 @@ mod tests {
         );
         for class in CLASSES {
             assert_eq!(class.kind, Kind::State, "{}", class.name);
-            assert_eq!(class.expiry_ms, 0, "{}", class.name);
+            let expected_expiry = if class.name == "values" {
+                VALUES_EXPIRY_MS
+            } else {
+                0
+            };
+            assert_eq!(class.expiry_ms, expected_expiry, "{}", class.name);
             assert_eq!(class.history, 2, "{}: a latest-value topic", class.name);
         }
     }

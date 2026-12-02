@@ -34,10 +34,11 @@ pub mod source;
 pub mod stream;
 pub mod values;
 
+use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::net::UnixStream;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::Instant;
 
@@ -75,6 +76,11 @@ pub struct Shared {
     bell: UnixStream,
     /// What the publisher waits on.
     woken: UnixStream,
+    /// `lemnosd` device indices whose Orion `values` topic currently has at least one subscriber.
+    /// `source` subscribes to a device's value methods only while its index is in this set.
+    watched: Mutex<HashSet<u32>>,
+    /// Monotonic generation bumped whenever [`Self::watched`] changes.
+    watched_version: AtomicU64,
     stop: AtomicBool,
 }
 
@@ -95,6 +101,8 @@ impl Shared {
             named_files: Mutex::new(String::from("not started")),
             bell,
             woken,
+            watched: Mutex::new(HashSet::new()),
+            watched_version: AtomicU64::new(0),
             stop: AtomicBool::new(false),
         })
     }
@@ -201,6 +209,35 @@ impl Shared {
         let mut sink = [0u8; 64];
         // `WouldBlock` ends them; any other error is the same as no wake-up.
         while matches!((&self.woken).read(&mut sink), Ok(n) if n > 0) {}
+    }
+
+    /// Replaces the set of `lemnosd` device indices whose Orion `values` topics have subscribers.
+    /// Bumps [`Self::watched_version`] only when the set changes.
+    pub fn set_watched(&self, indices: impl IntoIterator<Item = u32>) {
+        let next: HashSet<u32> = indices.into_iter().collect();
+        let mut guard = self.watched.lock().unwrap_or_else(PoisonError::into_inner);
+        if *guard != next {
+            *guard = next;
+            self.watched_version.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    /// Clears the watched set (for example when the Orion session ends).
+    pub fn clear_watched(&self) {
+        self.set_watched(std::iter::empty());
+    }
+
+    /// Current generation of [`Self::watched`].
+    pub fn watched_version(&self) -> u64 {
+        self.watched_version.load(Ordering::Acquire)
+    }
+
+    /// Snapshot of currently watched `lemnosd` device indices.
+    pub fn watched(&self) -> HashSet<u32> {
+        self.watched
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     pub fn stopping(&self) -> bool {

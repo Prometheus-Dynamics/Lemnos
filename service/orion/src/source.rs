@@ -31,6 +31,21 @@ const BUSY_BOUND: Duration = Duration::from_secs(1);
 /// so a change of the running slot reaches Orion within this time.
 const FACTS_EVERY: Duration = Duration::from_secs(2);
 
+/// A value item planned at discovery, subscribed on `lemnosd` only while its Orion `values` topic
+/// has at least one subscriber (`READ-WHEN-WATCHED`).
+#[derive(Debug, Clone)]
+struct PlannedItem {
+    device: u32,
+    device_name: String,
+    item: usize,
+    item_name: String,
+    tag: String,
+    method_id: u16,
+    shape: OwnedShape,
+    field: Option<String>,
+    exponent: i8,
+}
+
 /// How to turn one subscription's reply into a value for one item.
 #[derive(Debug)]
 struct Route {
@@ -147,7 +162,10 @@ fn session(
     backoff: &mut Backoff,
     period: Duration,
 ) -> Result<Ended, Error> {
-    let (specs, mut routes, undescribed, identity_device) = discover(client, period)?;
+    let (specs, planned, undescribed, identity_device) = discover(client)?;
+    let mut routes: HashMap<u64, Route> = HashMap::new();
+    let mut active: HashMap<u32, Vec<u64>> = HashMap::new();
+    let mut seen_watched = u64::MAX;
     let mut reply = vec![0; REPLY_MAX];
     // The identity device's facts are read before the list is published, so the first list
     // Orion sees already carries them.
@@ -165,6 +183,11 @@ fn session(
     while !shared.stopping() {
         if !client.is_connected() {
             return Err(Error::Disconnected);
+        }
+        let version = shared.watched_version();
+        if version != seen_watched {
+            seen_watched = version;
+            sync_subscriptions(client, shared, period, &planned, &mut active, &mut routes)?;
         }
         while let Some(event) = client.next_event() {
             if event.state == DeviceState::Running && undescribed.contains(&event.device) {
@@ -208,7 +231,76 @@ fn session(
     Ok(Ended::Stopped)
 }
 
-/// Every device lemnosd has, with the value items that can be published and a route for each.
+/// Brings `lemnosd` value subscriptions in step with `shared.watched()`: subscribes each planned
+/// value item of a newly watched device, and unsubscribes all items of a device that no longer has
+/// any Orion subscribers.
+fn sync_subscriptions(
+    client: &Client,
+    shared: &Shared,
+    period: Duration,
+    planned: &HashMap<u32, Vec<PlannedItem>>,
+    active: &mut HashMap<u32, Vec<u64>>,
+    routes: &mut HashMap<u64, Route>,
+) -> Result<(), Error> {
+    let watched = shared.watched();
+    let drop_devices: Vec<u32> = active
+        .keys()
+        .copied()
+        .filter(|device| !watched.contains(device))
+        .collect();
+    for device in drop_devices {
+        if let Some(subs) = active.remove(&device) {
+            for sub in subs {
+                routes.remove(&sub);
+                if let Err(error) = client.unsubscribe(sub)
+                    && transient(&error)
+                {
+                    return Err(error);
+                }
+            }
+        }
+        shared.with(|mirror| mirror.clear_readings(device));
+    }
+    for device in watched {
+        if active.contains_key(&device) {
+            continue;
+        }
+        let Some(items) = planned.get(&device) else {
+            continue;
+        };
+        let mut subs = Vec::with_capacity(items.len());
+        for item in items {
+            match subscribe(client, &item.device_name, &item.tag, item.method_id, period) {
+                Ok(subscription) => {
+                    routes.insert(
+                        subscription,
+                        Route {
+                            device: item.device,
+                            item: item.item,
+                            shape: item.shape.clone(),
+                            field: item.field.clone(),
+                            exponent: item.exponent,
+                            reported: false,
+                        },
+                    );
+                    subs.push(subscription);
+                }
+                Err(error) if transient(&error) => return Err(error),
+                Err(error) => {
+                    log(&format!(
+                        "{}: {} not subscribed: {error}",
+                        item.device_name, item.item_name
+                    ));
+                }
+            }
+        }
+        active.insert(device, subs);
+    }
+    Ok(())
+}
+
+/// Every device lemnosd has, with the value items that can be published and their subscription
+/// plans (subscribed lazily only while an Orion subscriber watches the device's `values` topic).
 ///
 /// Only a failure to list the devices, or a lost connection, fails the whole discovery. Any
 /// other error on one device or item leaves that item out and logs why, so one bad device does
@@ -220,24 +312,24 @@ fn session(
 #[allow(clippy::type_complexity)]
 fn discover(
     client: &Client,
-    period: Duration,
 ) -> Result<
     (
         Vec<DeviceSpec>,
-        HashMap<u64, Route>,
+        HashMap<u32, Vec<PlannedItem>>,
         Vec<u32>,
         Option<(String, u16)>,
     ),
     Error,
 > {
     let mut specs = Vec::new();
-    let mut routes = HashMap::new();
+    let mut planned: HashMap<u32, Vec<PlannedItem>> = HashMap::new();
     let mut undescribed = Vec::new();
     let mut identity = None;
     for entry in client.list()? {
         let mut items = Vec::new();
         let mut unpublished = Vec::new();
         let mut controls = Vec::new();
+        let mut device_planned = Vec::new();
         match describe(client, entry.index) {
             // Not live: lemnosd describes a device that does not run from its manifest alone, with
             // no items. It is asked again when it runs, as one that could not be described.
@@ -263,32 +355,23 @@ fn discover(
                             continue;
                         }
                     };
-                    match subscribe(client, &entry, tag, method, period) {
-                        Ok(subscription) => {
-                            routes.insert(
-                                subscription,
-                                Route {
-                                    device: entry.index,
-                                    item: items.len(),
-                                    shape: method.returns.clone(),
-                                    field: item.field.clone(),
-                                    exponent: item.exponent,
-                                    reported: false,
-                                },
-                            );
-                            items.push(ItemSpec {
-                                name: item.name.clone(),
-                                unit: item.unit.clone(),
-                                plain,
-                            });
-                        }
-                        Err(error) if transient(&error) => return Err(error),
-                        Err(error) => {
-                            let reason = format!("not subscribed: {error}");
-                            log(&format!("{}: {} {reason}", entry.name, item.name));
-                            unpublished.push((item.name.clone(), reason));
-                        }
-                    }
+                    let item_index = items.len();
+                    device_planned.push(PlannedItem {
+                        device: entry.index,
+                        device_name: entry.name.clone(),
+                        item: item_index,
+                        item_name: item.name.clone(),
+                        tag: tag.to_owned(),
+                        method_id: method.id,
+                        shape: method.returns.clone(),
+                        field: item.field.clone(),
+                        exponent: item.exponent,
+                    });
+                    items.push(ItemSpec {
+                        name: item.name.clone(),
+                        unit: item.unit.clone(),
+                        plain,
+                    });
                 }
             }
             Err(error) if transient(&error) => return Err(error),
@@ -296,6 +379,9 @@ fn discover(
                 log(&format!("{}: not described: {error}", entry.name));
                 undescribed.push(entry.index);
             }
+        }
+        if !device_planned.is_empty() {
+            planned.insert(entry.index, device_planned);
         }
         let status = status_of(&entry);
         specs.push(DeviceSpec {
@@ -309,7 +395,7 @@ fn discover(
             controls,
         });
     }
-    Ok((specs, routes, undescribed, identity))
+    Ok((specs, planned, undescribed, identity))
 }
 
 /// A status change from lemnosd's event, into the mirror. The refusal is passed on as the wire
@@ -424,17 +510,17 @@ fn controls_of(description: &DeviceDescription) -> Vec<ControlSpec> {
 
 fn subscribe(
     client: &Client,
-    entry: &DeviceEntry,
+    device_name: &str,
     tag: &str,
-    method: &OwnedMethod,
+    method_id: u16,
     period: Duration,
 ) -> Result<u64, Error> {
-    let mut handle = client.open_tag(&entry.name, tag)?;
+    let mut handle = client.open_tag(device_name, tag)?;
     // The reading is read every `period`, and with `only_changes` the service sends a value only
     // when its bytes differ from the last. Never "as fast as it can be read": that has the
     // service read every published reading of the board in a loop.
     let period_us = u64::try_from(period.as_micros()).unwrap_or(u64::MAX).max(1);
-    let subscription = client.subscribe(&mut handle, method.id, period_us, true)?;
+    let subscription = client.subscribe(&mut handle, method_id, period_us, true)?;
     Ok(subscription.id)
 }
 

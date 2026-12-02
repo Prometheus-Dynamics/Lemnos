@@ -431,8 +431,20 @@ fn the_bridge_reads_each_published_value_at_its_period_and_no_faster() {
     });
     let client = lemnos_client::Client::connect(&lemnosd, "test").expect("lemnosd");
     let mut counter = client.open::<dyn Counter>("thing").expect("the counter");
-    // The bridge's subscription is under way once the count moves; `peek` reads without counting.
+    // READ-WHEN-WATCHED: with zero Orion subscribers on `lemnos.thing.values`, the bridge does
+    // not subscribe on lemnosd and makes zero reads.
     let start = counter.peek().expect("peek");
+    std::thread::sleep(Duration::from_millis(600));
+    assert_eq!(
+        counter.peek().expect("peek"),
+        start,
+        "bridge must not read a device while its values topic has no subscribers"
+    );
+
+    // Once a subscriber watches `lemnos.thing.values`, the bridge subscribes and reads at its period.
+    let sub = dashboard
+        .subscribe("lemnos.thing.values")
+        .expect("subscribe");
     wait_for("the bridge's first reads", || {
         (counter.peek().ok()? > start + 1).then_some(())
     });
@@ -447,6 +459,15 @@ fn the_bridge_reads_each_published_value_at_its_period_and_no_faster() {
         (2..=most).contains(&reads),
         "{reads} reads in {elapsed:?}: want about one each {period} ms, at most {most}"
     );
+
+    // Once the last subscriber goes away, the bridge unsubscribes and stops reading.
+    drop(sub);
+    wait_for("reads stop once unwatched", || {
+        let a = counter.peek().ok()?;
+        std::thread::sleep(Duration::from_millis(450));
+        let b = counter.peek().ok()?;
+        (a == b).then_some(())
+    });
 }
 
 #[test]
@@ -459,18 +480,18 @@ fn a_device_state_topic_is_declared_latest_so_a_late_subscriber_is_given_it() {
     let _bridge = start_bridge(&lemnosd, board.socket(), None);
     let dashboard = dashboard(board.socket());
     wait_for("the imu's resource", || resource(&dashboard, "lemnos.imu"));
-    for topic in [
-        "lemnos.imu.values",
-        "lemnos.imu.status",
-        "lemnos.imu.description",
+    for (topic, expected_expiry) in [
+        ("lemnos.imu.values", publish::VALUES_EXPIRY_MS),
+        ("lemnos.imu.status", 0),
+        ("lemnos.imu.description", 0),
     ] {
         let subscriber = dashboard.subscribe(topic).expect("subscribe");
-        let mode = subscriber.with_declaration(|declaration| {
-            Declare::decode(declaration.expect("declared"))
-                .expect("a declaration")
-                .on_subscribe
+        let (mode, expiry_ms) = subscriber.with_declaration(|declaration| {
+            let decl = Declare::decode(declaration.expect("declared")).expect("a declaration");
+            (decl.on_subscribe, decl.expiry_ms)
         });
         assert_eq!(mode, OnSubscribe::Latest, "{topic}");
+        assert_eq!(expiry_ms, expected_expiry, "{topic}");
     }
 }
 

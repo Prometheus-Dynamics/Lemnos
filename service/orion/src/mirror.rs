@@ -441,6 +441,18 @@ impl Mirror {
         }
     }
 
+    /// Drops cached readings for `index` when its Orion `values` topic has no subscribers, so a
+    /// future subscriber receives a fresh reading even if the value equals what it was before.
+    pub fn clear_readings(&mut self, index: u32) {
+        let Some(device) = self.devices.iter_mut().find(|d| d.spec.index == index) else {
+            return;
+        };
+        for item in &mut device.items {
+            item.value = None;
+            item.dirty = false;
+        }
+    }
+
     /// Everything the mirror holds is due again: a new Orion session has none of it.
     pub fn mark_all(&mut self) {
         for device in &mut self.devices {
