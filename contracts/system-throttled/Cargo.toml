@@ -1,0 +1,13 @@
+[package]
+name = "lemnos-contract-system-throttled"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "The system.throttled/1 contract: firmware under-voltage, frequency-cap, and throttling flags without clearing sticky bits"
+
+[lints]
+workspace = true
+
+[dependencies]
+lemnos-core = { path = "../../engine/core" }

@@ -20,6 +20,7 @@ const CONTRACTS: &[ContractInfo] = &[
     <dyn lemnos_contract_camera_receiver::CameraReceiver as Contract>::INFO,
     <dyn lemnos_contract_camera_sensor::CameraSensor as Contract>::INFO,
     <dyn lemnos_contract_codec_block::CodecBlock as Contract>::INFO,
+    <dyn lemnos_contract_display::Display as Contract>::INFO,
     <dyn lemnos_contract_fan::Fan as Contract>::INFO,
     <dyn lemnos_contract_fan_control::FanControl as Contract>::INFO,
     <dyn lemnos_contract_gpu_lease::GpuLease as Contract>::INFO,
@@ -48,6 +49,7 @@ const CONTRACTS: &[ContractInfo] = &[
     <dyn lemnos_contract_system_identity::SystemIdentity as Contract>::INFO,
     <dyn lemnos_contract_system_reboot::Reboot as Contract>::INFO,
     <dyn lemnos_contract_system_slots::Slots as Contract>::INFO,
+    <dyn lemnos_contract_system_throttled::SystemThrottled as Contract>::INFO,
     <dyn lemnos_contract_temperature::Temperature as Contract>::INFO,
     <dyn lemnos_contract_usb_function::UsbFunction as Contract>::INFO,
 ];
@@ -60,6 +62,7 @@ const PINNED: &[(&str, u64)] = &[
     ("camera.receiver/1", 0x95aaa7c9d0ce1d60),
     ("camera.sensor/1", 0x4d6f4b4bddf78636),
     ("codec.block/1", 0xd2f2f17fc8dbe36a),
+    ("display/1", 0x22160383a1612cc7),
     ("fan-control/1", 0xdc53417ac6ad2dff),
     ("fan/1", 0x5dab136ed5227ce1),
     ("gpu-lease/1", 0xa91d6e77e9cd9ccd),
@@ -88,6 +91,7 @@ const PINNED: &[(&str, u64)] = &[
     ("system.security-precondition/1", 0x436bdf18d866e921),
     ("system.security/1", 0xe060a86af2d91c75),
     ("system.slots/1", 0xab19a1e7d0b755c6),
+    ("system.throttled/1", 0x997345d4e9dfce6b),
     ("temperature/1", 0xc77f0ded2da1235c),
     ("usb.function/1", 0x16930250d8e9aeaf),
 ];

@@ -99,7 +99,7 @@ grant = [
   {path = "/dev/mpp_service", kind = "device", access = "rw", how = "image", drivers = ["drivers/rk-iep", "drivers/rk-mpp-codec"], reason = "the Rockchip MPP service node; the image adds it"},
   {path = "/dev/rga", kind = "device", access = "rw", how = "image", drivers = ["drivers/rga"], reason = "the Rockchip RGA node; the image adds it"},
   {path = "/dev/dri", kind = "path", access = "rw", how = "image", drivers = ["drivers/rknpu"], reason = "the DRM render nodes the NPU uses; the image adds them"},
-  {path = "/dev/vcio", kind = "device", access = "rw", how = "image", drivers = ["drivers/rpi-firmware-sys"], reason = "the Raspberry Pi firmware mailbox node; the image adds it"},
+  {path = "/dev/vcio", kind = "device", access = "rw", how = "image", drivers = ["drivers/rpi-firmware-sys", "drivers/rpi-throttled"], reason = "the Raspberry Pi firmware mailbox node; the image adds it"},
   {path = "/dev/vg_lite", kind = "device", access = "rw", how = "image", drivers = ["drivers/vglite-sys"], reason = "the VGLite node; the image adds it"},
   {path = "/dev/vipcore", kind = "device", access = "rw", how = "image", drivers = ["drivers/vip9000"], reason = "the VIP9000 NPU node; the image adds it"},
   {path = "/dev/console", kind = "device", access = "rw", how = "image", drivers = ["backends/linux-sys"], reason = "the console a guest child is given (guest.rs); the packaged unit grants nothing for it"},

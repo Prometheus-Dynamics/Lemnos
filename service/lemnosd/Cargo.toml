@@ -75,6 +75,7 @@ lemnos-driver-rkisp = { path = "../../drivers/rkisp" }
 lemnos-driver-rknpu = { path = "../../drivers/rknpu" }
 lemnos-driver-rkvpss = { path = "../../drivers/rkvpss" }
 lemnos-driver-rp1-csi2 = { path = "../../drivers/rp1-csi2" }
+lemnos-driver-rpi-throttled = { path = "../../drivers/rpi-throttled" }
 lemnos-driver-status-light = { path = "../../drivers/status-light" }
 lemnos-driver-sunxi-vin = { path = "../../drivers/sunxi-vin" }
 lemnos-driver-system-flash = { path = "../../drivers/system-flash" }

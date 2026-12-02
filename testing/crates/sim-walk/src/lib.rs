@@ -44,6 +44,7 @@ pub const SIMULATED: &[&str] = &[
     "fan-control",
     "host-clock",
     "hw-watchdog",
+    "rpi-throttled",
 ];
 
 /// The built-in drivers the simulator cannot host, each with the reason: their hardware is a kernel
@@ -337,7 +338,8 @@ config = {{ device = \"watchdog0\", sys_root = \"{}\", dev_root = \"{}\" }}\n\
 [[devices]]\nid = \"gyro\"\ndriver = \"generic-gyroscope\"\nbus = \"i2c-1\"\nconfig = {{ address = 0x6a, description = {} }}\n\
 [[devices]]\nid = \"mag\"\ndriver = \"generic-magnetometer\"\nbus = \"i2c-1\"\nconfig = {{ address = 0x2c, description = {} }}\n\
 [[devices]]\nid = \"temp\"\ndriver = \"generic-temperature\"\nbus = \"i2c-1\"\nconfig = {{ address = 0x48, description = {} }}\n\
-[[devices]]\nid = \"power-generic\"\ndriver = \"generic-power-monitor\"\nbus = \"i2c-1\"\nconfig = {{ address = 0x44, description = {} }}\n",
+[[devices]]\nid = \"power-generic\"\ndriver = \"generic-power-monitor\"\nbus = \"i2c-1\"\nconfig = {{ address = 0x44, description = {} }}\n\
+[[devices]]\nid = \"throttled\"\ndriver = \"rpi-throttled\"\nconfig = {{ sim_word = 0 }}\n",
         sys.display(),
         sys.display(),
         dev.display(),

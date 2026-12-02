@@ -69,6 +69,7 @@ python3 scripts/generate-builtins.py --check
 | `orion-precheck` | `system.security-precondition/1` | `address` (an Orion socket or `unix:<path>`; unset, the board's own socket). Holds its own Orion session on a worker thread, reconnects on a backoff (1 s to 8 s), and never gives up. Serves `security_precheck` for the switch (`docs/slots.md`, "The Orion precheck") |
 | `system-identity` | `system.identity/1` | nothing; `serial` source, `name`, `revision`, `data` in `config`; the family is the board's `[board] id` | Serves the board's identity facts: `serial`, `family`, `model` and the running slot's `version.slot`, `version.product`, `version.os`. Binds fail when a serial source cannot be read, so the host retries. Untested on board (`P1.md`) |
 | `system-reboot` | `system.reboot/1` | `data` (the data partition, `/data` by default) | Serves its contract. Leaves the caller's request for the boot history, then asks the restart helper (`restart_socket`, `/run/lemnos-restart.sock` by default; packaging/README.md, "The restart helper"). `reboot_to("rpiboot")` restarts into the board's way back when the board file declares it (`[boot] loop_return`, given by the host): refused by name while the security switch is on, the firmware's one-shot set through the mailbox its root phase holds (`vcio`), then the same restart. See docs/slots.md, "The way back on request" |
+| `rpi-throttled` | `system.throttled/1` | nothing; optional `vcio` (default `/dev/vcio`) or `sim_word` in `config` | Reads the firmware's throttled word (mailbox tag `0x00030046` with value 0) over the held `/dev/vcio` mailbox without clearing sticky bits, decoding the four current and four sticky flags. Simulated boards use `sim_word`. Untested on board (`THROTTLED-READ.md`) |
 | `named-files` | `lemnos.files/1` | `data`, `boot`, `sys_block`, `module`, and the image's `tree_overlay`, `tree_boot`, `tree_modprobe` paths (all optional, with the defaults `docs/daemon.md` gives) | Serves the `lemnos/` names (`docs/daemon.md`, "Named files"): each is a snapshot taken when a reader opens it, read in pieces, and closed. Lists what it serves in `lemnos/index` |
 
 ## USB
@@ -287,6 +288,7 @@ One crate each under `contracts/`. The numbers are the method numbers on the wir
 | `system.security/1` | 1 state, 2 precheck, 3 set | `system-security` |
 | `system.security-precondition/1` | 1 precondition, 2 apply (the boot mark) | `system-slots`, `system-flash` |
 | `system.reboot/1` | 1 reboot, 2 reboot_to (added) | `system-reboot` |
+| `system.throttled/1` | 1 read | `rpi-throttled` |
 | `lemnos.files/1` | 1 index, 2 open, 3 size, 4 read, 5 close | `named-files` |
 | `sim.camera/1` | 1 info, 2 set_pace, 3 now, 4 advance_to, 5 grant, 6 latched, 7 pause, 8 stalled_from, 9 fail_starts, 10 receiver_gone, 11 sensor_fault, 12 fault_consumer, 13 frame_codes, 14 last_written, 15 writes, 16 take_log | `camera-sim-control` (the camera simulation only; see `docs/testing.md`) |
 

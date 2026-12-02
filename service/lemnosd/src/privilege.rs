@@ -182,6 +182,7 @@ pub const ROOT_PHASES: &[(&str, RootPhase)] = &[
         "system-reboot",
         lemnos_driver_system_slots::reboot_root_phase,
     ),
+    ("rpi-throttled", lemnos_driver_rpi_throttled::root_phase),
 ];
 
 /// Runs [`ROOT_PHASES`] for every device of the board whose driver has one, in the board's order.
