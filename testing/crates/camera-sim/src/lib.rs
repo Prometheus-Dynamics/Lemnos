@@ -499,6 +499,9 @@ const RKEYS: &[Key] = &[
     // `abandon_every` = n > 0, frames n-1, 2n-1, ... are abandoned after their start.
     Key::optional("starts", Kind::Bool),
     Key::optional("abandon_every", Kind::Int),
+    // Optional sensor identity wired to this receiver (`CameraReceiver::source`); empty means
+    // nothing wired, absent means `NOT_SUPPORTED` (as `rp1-csi2` answers).
+    Key::optional("source", Kind::Str),
 ];
 
 /// With `vary_bytes`, frame `n` carries `height - (n mod VARY_LINES)` lines: its bytes are that many
@@ -561,6 +564,8 @@ pub struct SimReceiver {
     open: std::collections::VecDeque<Open>,
     /// Buffers of abandoned frames, still the receiver's: the next frames take them first.
     spare: Vec<u32>,
+    /// Optional wired sensor identity (`CameraReceiver::source`); `None` is `NOT_SUPPORTED`.
+    source: Option<String>,
 }
 
 /// A frame begun and not yet ended ([`SimReceiver::open`]).
@@ -611,6 +616,7 @@ impl Lifecycle for SimReceiver {
                 .unwrap_or(0),
             open: std::collections::VecDeque::with_capacity(OPEN_STARTS + 1),
             spare: Vec::with_capacity(OPEN_STARTS + 1),
+            source: cfg.str("source").map(str::to_string),
         })
     }
     fn health(&self) -> Health {
@@ -1245,10 +1251,15 @@ impl CameraReceiver for SimReceiver {
         let _ = &self.embedded;
         Ok(0)
     }
-    /// As `drivers/rp1-csi2/src/lib.rs:679`: the module knows the block, not which sensor feeds it.
-    fn source(&mut self, _into: &mut [u8]) -> Result<usize> {
+    /// As `drivers/rp1-csi2/src/lib.rs`: `NOT_SUPPORTED` when unset; otherwise the configured
+    /// wired source name (empty string for nothing wired).
+    fn source(&mut self, into: &mut [u8]) -> Result<usize> {
         self.log_call("source");
-        Err(Status::NOT_SUPPORTED)
+        let name = self.source.as_deref().ok_or(Status::NOT_SUPPORTED)?;
+        into.get_mut(..name.len())
+            .ok_or(Status::BUFFER_TOO_SMALL)?
+            .copy_from_slice(name.as_bytes());
+        Ok(name.len())
     }
     fn layout(&mut self) -> Result<Option<FrameLayout>> {
         self.log_call("layout");

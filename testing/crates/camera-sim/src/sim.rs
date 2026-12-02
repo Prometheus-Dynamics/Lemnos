@@ -605,6 +605,10 @@ fn synth_devices(
                 toml::Value::Integer(i64::from(abandon_every)),
             );
         }
+        if let Some(source) = data.receiver_source_setting() {
+            r.config
+                .insert("source".into(), toml::Value::String(source.to_string()));
+        }
         r.link = None;
         if let (true, Some(front_end)) = (pisp, front_end.as_ref()) {
             let mut fe = front_end.clone();

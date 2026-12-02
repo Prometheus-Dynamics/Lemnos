@@ -243,6 +243,12 @@ pub struct SynthSensor {
     /// The receiver says each frame's start and publishes the frame one interval later
     /// ([`SynthSensor::starts`]); `Some(n)` with `n > 0` abandons every `n`th start.
     starts: Option<u32>,
+    /// The sensor's optional kernel identity (`CameraSensor::identity`); `None` answers
+    /// `NOT_SUPPORTED`.
+    identity: Option<String>,
+    /// The receiver's optional source (`CameraReceiver::source`); `None` answers `NOT_SUPPORTED`,
+    /// `Some("")` answers empty (nothing wired).
+    receiver_source: Option<String>,
 }
 
 impl Default for SynthSensor {
@@ -266,6 +272,8 @@ impl Default for SynthSensor {
             sensitivity: [0.9, 1.0, 0.8],
             scene: SynthScene::Pattern,
             starts: None,
+            identity: None,
+            receiver_source: None,
         }
     }
 }
@@ -282,9 +290,31 @@ impl SynthSensor {
         self
     }
 
+    /// Sets the name `CameraSensor::identity` answers for this sensor. Left unset, `identity`
+    /// answers `NOT_SUPPORTED`.
+    #[must_use]
+    pub fn identity(mut self, name: impl Into<String>) -> Self {
+        self.identity = Some(name.into());
+        self
+    }
+
+    /// Sets the name `CameraReceiver::source` answers for this camera's receiver. Pass `""` for
+    /// a receiver with nothing wired to it; left unset, `source` answers `NOT_SUPPORTED`, as
+    /// `rp1-csi2` does.
+    #[must_use]
+    pub fn receiver_source(mut self, source: impl Into<String>) -> Self {
+        self.receiver_source = Some(source.into());
+        self
+    }
+
     /// The receiver settings [`SynthSensor::starts`] asks for: `None` when it was not called.
     pub(crate) fn starts_setting(&self) -> Option<u32> {
         self.starts
+    }
+
+    /// The receiver's `source` setting, if [`SynthSensor::receiver_source`] set one.
+    pub(crate) fn receiver_source_setting(&self) -> Option<&str> {
+        self.receiver_source.as_deref()
     }
 
     /// Replaces the modes.
@@ -350,7 +380,7 @@ impl SynthSensor {
             SynthScene::Flat(light) => format!("flat:{}", (light * 1000.0).round() as i64),
         };
         let list = |v: Vec<String>| SettingValue::List(v);
-        vec![
+        let mut out = vec![
             ("scene", SettingValue::Str(scene)),
             (
                 "delays",
@@ -381,7 +411,11 @@ impl SynthSensor {
                         .collect(),
                 ),
             ),
-        ]
+        ];
+        if let Some(identity) = &self.identity {
+            out.push(("identity", SettingValue::Str(identity.clone())));
+        }
+        out
     }
 
     /// The sensor a device's settings describe ([`SynthSensor::settings`]): the default for each
@@ -452,6 +486,9 @@ impl SynthSensor {
                 })
                 .collect::<std::result::Result<Vec<_>, String>>()?;
             sensor = sensor.modes(modes)?;
+        }
+        if let Some(identity) = cfg.str("identity") {
+            sensor = sensor.identity(identity);
         }
         Ok(sensor)
     }
@@ -753,6 +790,7 @@ const KEYS: &[Key] = &[
     Key::optional("delays", Kind::List),
     Key::optional("sensitivity", Kind::List),
     Key::optional("modes", Kind::List),
+    Key::optional("identity", Kind::Str),
 ];
 
 /// Which way the receiver's count was read.
@@ -789,6 +827,8 @@ pub struct SynthDriver {
     held: HeldPosts,
     applied: Option<FrameValues>,
     last: Option<(FrameValues, Outcome)>,
+    /// Optional kernel identity answered by `CameraSensor::identity`; `None` is `NOT_SUPPORTED`.
+    identity: Option<String>,
 }
 
 impl Lifecycle for SynthDriver {
@@ -842,6 +882,7 @@ impl Lifecycle for SynthDriver {
             held: HeldPosts::new(),
             applied: None,
             last: None,
+            identity: cfg.str("identity").map(str::to_string),
         })
     }
     /// A gone sensor stays gone until its fault is cleared, as hardware that has left its bus does:
@@ -1235,10 +1276,13 @@ impl CameraSensor for SynthDriver {
             .ok_or(Status::NO_DEVICE)
     }
 
-    fn identity(&mut self, _into: &mut [u8]) -> Result<usize> {
+    fn identity(&mut self, into: &mut [u8]) -> Result<usize> {
         self.log_call("identity");
-        // No kernel names a synthetic sensor.
-        Err(Status::NOT_SUPPORTED)
+        let name = self.identity.as_deref().ok_or(Status::NOT_SUPPORTED)?;
+        into.get_mut(..name.len())
+            .ok_or(Status::BUFFER_TOO_SMALL)?
+            .copy_from_slice(name.as_bytes());
+        Ok(name.len())
     }
 
     fn post_values_at(&mut self, values: FrameValues) -> Result<Landing> {
