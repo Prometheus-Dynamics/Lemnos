@@ -153,4 +153,52 @@ pub trait Slots {
     /// documentation). Returns its length; `BUFFER_TOO_SMALL` when it doesn't fit.
     #[method(14)]
     fn info(&mut self, #[out(text)] into: &mut [u8]) -> Result<usize>;
+
+    /// Stages a data backup uploaded to `<data>/.restore/incoming/` (`<tar>` and `restore.json`)
+    /// into `<data>/.restore/staged/` for application at the next boot, and writes its JSON
+    /// summary into `into` (including `has_calibrations`, `other_board`, `dirs`, `members`,
+    /// `bytes`, `sha256`, `source_serial`).
+    ///
+    /// Refuses while a slot install or trial is staged (`BUSY`), while `incoming/.orion/` holds a
+    /// part file (`BUSY`), when `restore.json` is absent (`NOT_FOUND`), when the tar is unnamed,
+    /// missing, fails size/SHA-256 or member checks (regular files and dirs only, no `..` or
+    /// absolute paths, strictly under `app/`, `calibrations/` or `orion/`), when unpacked bytes do
+    /// not fit free space with the current copy kept (`NO_SPACE`), or when the 10 s/GiB (min 60 s)
+    /// bound expires (`TIMED_OUT`). Clears `incoming/` once staged. A second stage replaces the
+    /// first. `other_board_calibrations` opts in to applying `calibrations/` when the backup's
+    /// source serial differs from this board's.
+    ///
+    /// Marked `#[added]`: the contract's base hash does not move.
+    #[method(15)]
+    #[added]
+    fn restore_stage(
+        &mut self,
+        other_board_calibrations: bool,
+        #[out(text)] into: &mut [u8],
+    ) -> Result<usize>;
+
+    /// Drops any staged data restore (`<data>/.restore/staged/`) and clears
+    /// `<data>/.restore/incoming/`.
+    ///
+    /// Marked `#[added]`: the contract's base hash does not move.
+    #[method(16)]
+    #[added]
+    fn restore_cancel(&mut self) -> Result<()>;
+
+    /// The last data restore outcome (`none`, `staged`, `applied`, `rolled-back` or `refused`),
+    /// persisted across boots until [`Slots::restore_ack`] clears it, as JSON. Returns its length;
+    /// `BUFFER_TOO_SMALL` when it doesn't fit.
+    ///
+    /// Marked `#[added]`: the contract's base hash does not move.
+    #[method(17)]
+    #[added]
+    fn restore_status(&mut self, #[out(text)] into: &mut [u8]) -> Result<usize>;
+
+    /// Clears a terminal data restore status (`applied`, `rolled-back` or `refused`) so
+    /// [`Slots::restore_status`] returns `none`. Refuses with `BUSY` while a restore is staged.
+    ///
+    /// Marked `#[added]`: the contract's base hash does not move.
+    #[method(18)]
+    #[added]
+    fn restore_ack(&mut self) -> Result<()>;
 }

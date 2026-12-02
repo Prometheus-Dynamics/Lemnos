@@ -70,6 +70,7 @@ F2b) also gave the PIO I2C bus a module route.
 | [`F2h-judge.py`](../testing/board-runs/F2h-judge.py) | Judges the F2h board step: the intercepts of the frame-period candidates and the 0x382C/D write, from the rate-proof logs; checked on synthetic B1 and A logs, not run on a board |
 | [`lemnos-check.sh`](../testing/board-runs/scripts/lemnos-check.sh) | Runs the checks that stop lemnosd or the comm core (B20, E25, E36, H4a, V1g) detached on the board, each stop behind a timed restore that outlives the check; rehearsed on the PC against the stand-in in `scripts/rehearse/`, not run on a board |
 | [`FLAKE-CSI2.md`](../testing/board-runs/FLAKE-CSI2.md) | Untested on board. The receiver's line counter during STOP at the reference board's mode (10 us lines), against the stop window that rests on it; the QEMU checks run the window, not the hardware |
+| [`DATA-RESTORE.md`](../testing/board-runs/DATA-RESTORE.md) | Untested on board. Board data restore (`restore_stage`, `restore_cancel`, `restore_status`, `restore_ack` and `slot-init` journaled rename apply/rollback): host, fixture, and 23-point power-cut sweep tests pass |
 
 ## What has been shown, and how
 

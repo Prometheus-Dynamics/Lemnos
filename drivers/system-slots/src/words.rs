@@ -29,3 +29,7 @@ pub const STATE_UNWRITABLE: &str = "the slots state can't be written";
 pub const NO_TRIALS: &str = "the board can't start a trial now";
 /// `trial` IO: the restart the trial needs is refused; the reason follows.
 pub const RESTART_REFUSED: &str = "the restart the trial needs is refused";
+/// `install`, `accept` or `trial` BUSY: a data restore is staged for the next boot.
+pub const RESTORE_STAGED: &str = "a data restore is staged for the next boot";
+/// `restore_stage` BUSY: a slot install or trial is staged for the next boot.
+pub const SLOT_STAGED_FOR_NEXT_BOOT: &str = "a slot install or trial is staged for the next boot";

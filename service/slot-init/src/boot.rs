@@ -47,6 +47,7 @@ use lemnos_slot_store::firmware::{Since, since_good};
 use lemnos_slot_store::grow;
 use lemnos_slot_store::manifest::Manifest;
 use lemnos_slot_store::records::{KERNEL_GAP, MAX_ATTEMPTS, attempts, file, tryboot, uboot};
+use lemnos_slot_store::restore;
 use lemnos_slot_store::signing::{self, BOOT_UNVERIFIED};
 use lemnos_slot_store::store::{self, Layout, Meta, State, read_line, valid_id};
 use lemnos_slot_store::ubi::{self, Ubi};
@@ -400,6 +401,42 @@ impl Boot<'_> {
                     dir.display(),
                     root_check::USER
                 )),
+            }
+        }
+        // If `.restore` is present on `<data>`, give `.restore` itself to lemnos so the daemon
+        // can manage `staged/`, `status` and `prev/`, leaving `incoming/` untouched (`root:orion`).
+        let restore_root = restore::Paths::new(&self.layout.data).root();
+        if restore_root.is_dir()
+            && let Err(error) =
+                lemnos_slot_store::owner::give_dir(&restore_root, uid, gid, |d, u, g| {
+                    self.ops.chown_dir(d, u, g)
+                })
+        {
+            self.log(&format!(
+                "couldn't give {} to {} ({uid}:{gid}): {error}",
+                restore_root.display(),
+                root_check::USER
+            ));
+        }
+    }
+
+    /// Runs the staged data restore / journal recovery / fallback rollback pass before
+    /// `switch_root` (`DATA-RESTORE`). Only renames directories on `<data>`; links no tar code.
+    fn apply_data_restore(&self) {
+        if !self.state_writable() {
+            return;
+        }
+        let this_serial = self.serial.get().and_then(|r| r.as_deref().ok());
+        match restore::apply_at_boot(&self.layout.data, this_serial, &mut restore::RealBootOps) {
+            restore::BootAction::Nothing | restore::BootAction::PowerCut => {}
+            restore::BootAction::Applied(status) => {
+                self.log(&format!("data restore: {}", status.detail));
+            }
+            restore::BootAction::RolledBack(status) => {
+                self.log(&format!("data restore: {}", status.detail));
+            }
+            restore::BootAction::Refused(status) => {
+                self.log(&format!("data restore: {}", status.detail));
             }
         }
     }
@@ -1788,6 +1825,7 @@ impl Boot<'_> {
             }
         }
         self.grow_data(&args);
+        self.apply_data_restore();
         self.give_state_dirs(&new_root);
         let moved_data = new_root.join("data");
         if let Err(error) = self.ops.move_mount(&self.layout.data, &moved_data) {
@@ -1800,6 +1838,11 @@ impl Boot<'_> {
         // From here the data partition is inside the new root.
         self.layout.data = moved_data;
         self.mark("booted", &format!("{slot}\n"));
+        if let Some(Ok(serial)) = self.serial.get()
+            && !serial.is_empty()
+        {
+            self.mark("board-serial", &format!("{serial}\n"));
+        }
         if self.trial {
             self.mark("trial-started", &format!("{slot}\n"));
         }

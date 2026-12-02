@@ -23,9 +23,23 @@ fn the_tag_and_numbers_are_stable() {
             ("boots", 12, false),
             ("list_page", 13, false),
             ("info", 14, false),
+            ("restore_stage", 15, false),
+            ("restore_cancel", 16, false),
+            ("restore_status", 17, false),
+            ("restore_ack", 18, false),
         ]
     );
     let method = |name: &str| info.methods.iter().find(|m| m.name == name).unwrap();
+    for added in [
+        "restore_stage",
+        "restore_cancel",
+        "restore_status",
+        "restore_ack",
+    ] {
+        assert!(method(added).added, "{added} must be #[added]");
+    }
+    assert!(method("restore_stage").has_out_buffer);
+    assert!(method("restore_status").has_out_buffer);
     assert!(method("list").has_out_buffer);
     assert!(method("boots").has_out_buffer, "boots writes into a buffer");
     let page = method("list_page");

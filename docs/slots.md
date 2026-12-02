@@ -1006,6 +1006,10 @@ copy that is never written back. `--verify DIR --layout-of BOARD` reads the tree
 | `pin(id, pinned)` | Keeps a slot from housekeeping and from `remove` |
 | `set_keep(n)` | How many slots housekeeping keeps; 0 keeps every slot |
 | `boots` | The boot history: one line per boot kept, oldest first (see [Boot history](#boot-history)). `lemnos-ctl call DEVICE boots --json` prints it as a JSON array |
+| `restore_stage(other_board_calibrations)` (added) | Verifies and unpacks the backup in `<data>/.restore/incoming/` (`restore.json` + tar) into `<data>/.restore/staged/`, clears `incoming/`, and returns its summary JSON (see [Data restore](#data-restore)) |
+| `restore_cancel` (added) | Drops any staged restore and clears `<data>/.restore/incoming/` |
+| `restore_status` (added) | Persisted last restore outcome (`none`, `staged`, `applied`, `rolled-back`, `refused`), kept across boots until `restore_ack` |
+| `restore_ack` (added) | Clears a terminal restore status (`BUSY` while a restore is staged) |
 | `reboot` (`system.reboot/1`) | Restarts the board |
 | `reboot_to(target)` (`system.reboot/1`, added) | Restarts the board into its way back, when the board declares one (see [The way back on request](#the-way-back-on-request)) |
 
@@ -3694,6 +3698,40 @@ time (`testing/board-runs/WDT-CHAIN.md`).
 The driver `fsync`s the target and asks the kernel to read its partition table again
 (`BLKRRPART`, through `drivers/system-flash-sys`). A kernel that holds a partition open refuses,
 and `info` says so: the flasher restarts the board, and that makes the new table the one in use.
+
+## Data restore
+
+`system.slots/1` and `lemnos-slot-init` restore a board's application data from a tar backup uploaded
+through Orion to `<data>/.restore/incoming/` (`DATA-RESTORE`, untested on board:
+`testing/board-runs/DATA-RESTORE.md`).
+
+- **Scope:** only `/data/app`, `/data/calibrations` and `/data/orion` (when present in the tar).
+  Any member outside those three (slots state, boot dirs, machine identity, anything else) is
+  refused by name, never skipped. Only regular files and directories are accepted (no links,
+  devices, fifos, `..`, or absolute paths).
+- **Upload and stage (`restore_stage`):** Orion writes the tar and then last `restore.json`
+  (`{"tar":"...","sha256":"...","size":N,"source_serial":"..."}`) into `<data>/.restore/incoming/`.
+  `restore_stage(other_board_calibrations)` refuses while `incoming/.orion/` holds a part file,
+  until `restore.json` is present, if `incoming/` holds any unnamed entry, or if the tar's size,
+  SHA-256, members, free space (with the current live copy kept), or 10 s/GiB (minimum 60 s) bound
+  fail. It unpacks to `<data>/.restore/staged/`, writes and fsyncs `staged/RESTORE`, clears
+  `incoming/`, and returns a JSON summary including `has_calibrations` and `other_board`. A second
+  stage replaces the first; `restore_cancel` drops `staged/` and clears `incoming/`.
+- **One change per boot:** `restore_stage` refuses (`BUSY`) while a slot install or trial is staged
+  for the next boot, and `accept`, `install`, `install_file`, and `trial` refuse (`BUSY`) while a
+  restore is staged.
+- **Apply at boot (`lemnos-slot-init`, before `switch_root`):** `slot-init` links no tar code and
+  only renames directories on `<data>`. It writes `<data>/.restore/journal`, moves live directories
+  to `<data>/.restore/prev/`, moves staged directories into place, writes `pending-good` and
+  `status`, and removes `staged/` and `journal`. A power cut during apply leaves `journal` on disk
+  and the next boot finishes forward (`applied, finished after a power cut`). A rename failure rolls
+  back moved directories from `prev/`.
+- **Another board's backup:** when `source_serial` differs from this board's serial, `app/` and
+  `orion/` are applied; `calibrations/` is held back unless `other_board_calibrations = true`.
+- **Good boot and rollback:** `prev/` stays until the boot is marked good, which drops `prev/` and
+  `pending-good`. If the board reboots or falls back before becoming good, `slot-init` moves `prev/`
+  back and records `rolled-back`. The outcome goes into the boot history (`boots`) and stays in
+  `restore_status` across boots until `restore_ack` clears it.
 
 ## Proof
 

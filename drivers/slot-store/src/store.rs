@@ -295,7 +295,7 @@ impl Meta {
 
 /// `KEY=value` lines as the shell writes and reads them: a value may be in single quotes, with
 /// `'\''` for a quote inside.
-fn env_lines(text: &str) -> Vec<(String, String)> {
+pub(crate) fn env_lines(text: &str) -> Vec<(String, String)> {
     text.lines()
         .filter_map(|line| {
             let (key, value) = line.split_once('=')?;
@@ -308,7 +308,7 @@ fn env_lines(text: &str) -> Vec<(String, String)> {
         .collect()
 }
 
-fn shell_quoted(value: &str) -> String {
+pub(crate) fn shell_quoted(value: &str) -> String {
     let plain = !value.is_empty()
         && value
             .bytes()

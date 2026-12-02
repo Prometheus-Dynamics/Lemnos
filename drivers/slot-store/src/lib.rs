@@ -40,6 +40,7 @@ pub mod manifest;
 pub mod mbr;
 pub mod owner;
 pub mod records;
+pub mod restore;
 pub mod security;
 pub mod signing;
 pub mod store;

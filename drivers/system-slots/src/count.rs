@@ -527,6 +527,7 @@ impl SystemSlots {
             at_s,
             here: true,
         });
+        let _ = lemnos_slot_store::restore::commit_good(&self.layout.data);
     }
 
     /// The clear went through. A refused clear that was owed ends here, with its tries named once;

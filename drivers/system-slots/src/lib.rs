@@ -150,6 +150,7 @@ pub mod offline;
 #[cfg(test)]
 mod reboot_to_tests;
 mod resolve;
+pub mod restore;
 pub use lemnos_slot_store::tar;
 pub use lemnos_slot_store::{json, manifest, store};
 pub mod crash;
@@ -287,6 +288,8 @@ pub struct SystemSlots {
     boot_good_mark: Option<PathBuf>,
     boot_good: Option<boot_mark::Done>,
     boot_good_mark_error: Option<String>,
+    /// Optional board serial override (tests/board files); otherwise read from `board/slots/board-serial`.
+    board_serial: Option<String>,
     /// How many boots the history keeps (`boots_keep`).
     boots_keep: usize,
     /// The declared crash log (`crash_log`) and its tail size (`crash_bytes`), and what the last
@@ -753,6 +756,7 @@ impl SystemSlots {
             boot_good_mark: None,
             boot_good: None,
             boot_good_mark_error: None,
+            board_serial: None,
             boots_keep: boots::DEFAULT_KEEP,
             crash: None,
             crash_bytes: crash::DEFAULT_BYTES,
@@ -1233,6 +1237,10 @@ impl SystemSlots {
     ) -> Result<JobId> {
         if self.install.is_some() {
             return Err(Status::BUSY);
+        }
+        if lemnos_slot_store::restore::has_staged(&self.layout.data) {
+            self.refuse_attempt(size, words::RESTORE_STAGED);
+            return Err(self.refuse(Status::BUSY, words::RESTORE_STAGED));
         }
         if security::enforced() && self.keys.is_empty() {
             self.refuse_attempt(size, attempt::NO_KEYS);
@@ -1888,6 +1896,7 @@ const KEYS: &[Key] = &[
     Key::optional("demote_after_episodes", Kind::Int),
     // Where a finished boot good leaves its mark for a restarted daemon (default /run/lemnos/boot-good).
     Key::optional("boot_good_mark", Kind::Str),
+    Key::optional("board_serial", Kind::Str),
     Key::optional("uboot_env_size", Kind::Int),
     Key::optional("uboot_env_device", Kind::Str),
     Key::optional("uboot_env_offset", Kind::Int),
@@ -2363,6 +2372,7 @@ impl Lifecycle for SystemSlots {
             .or_else(|| find_partuuid(&slots.layout.data))
             .unwrap_or_default();
         slots.running = cfg.str("running").map(str::to_string);
+        slots.board_serial = cfg.str("board_serial").map(str::to_string);
         slots.boot_args = cfg.str("boot_args").unwrap_or("").to_string();
         slots.boot_sources = cfg
             .list("boot_sources")
@@ -2557,6 +2567,9 @@ impl Slots for SystemSlots {
         if self.install.is_some() {
             return Err(Status::BUSY);
         }
+        if lemnos_slot_store::restore::has_staged(&self.layout.data) {
+            return Err(self.refuse(Status::BUSY, words::RESTORE_STAGED));
+        }
         self.room(size)
     }
 
@@ -2630,6 +2643,9 @@ impl Slots for SystemSlots {
 
     fn trial(&mut self, id: &str, keep_default: bool, keep_old: bool, force: bool) -> Result<()> {
         self.writable()?;
+        if lemnos_slot_store::restore::has_staged(&self.layout.data) {
+            return Err(self.refuse(Status::BUSY, words::RESTORE_STAGED));
+        }
         self.installed(id)?;
         self.fits_board(id)?;
         self.fits_medium(id)?;
@@ -2728,6 +2744,66 @@ impl Slots for SystemSlots {
     fn set_keep(&mut self, keep: u32) -> Result<()> {
         self.writable()?;
         store::set_keep(&self.layout, keep).map_err(|_| Status::IO)
+    }
+
+    fn restore_stage(&mut self, other_board_calibrations: bool, into: &mut [u8]) -> Result<usize> {
+        self.writable()?;
+        let state = self.state();
+        if self.install.is_some()
+            || !state.trial.is_empty()
+            || !state.staged.is_empty()
+            || matches!(state.state.as_str(), "staging" | "staged" | "rebooting")
+        {
+            return Err(self.refuse(Status::BUSY, words::SLOT_STAGED_FOR_NEXT_BOOT));
+        }
+        let free = self.free().map_err(|_| Status::IO)?;
+        let serial = self.resolved_board_serial();
+        match restore::stage(
+            &self.layout.data,
+            serial.as_deref(),
+            other_board_calibrations,
+            free,
+            None,
+        ) {
+            Ok(reply) => {
+                let json = reply.render_json();
+                let out = into.get_mut(..json.len()).ok_or(Status::BUFFER_TOO_SMALL)?;
+                out.copy_from_slice(json.as_bytes());
+                Ok(json.len())
+            }
+            Err(refusal) => {
+                let status = lemnos_slot_store::restore::StatusRecord {
+                    state: "refused".into(),
+                    detail: format!("refused: {}", refusal.reason),
+                    boot_annotated: true,
+                    ..lemnos_slot_store::restore::StatusRecord::none()
+                };
+                let _ = status.save(&self.layout.data);
+                let _ = boots::annotate(
+                    &self.layout,
+                    &self.boot,
+                    &format!("restore: {}", status.detail),
+                );
+                Err(self.refuse(refusal.status, refusal.reason))
+            }
+        }
+    }
+
+    fn restore_cancel(&mut self) -> Result<()> {
+        self.writable()?;
+        restore::cancel(&self.layout.data).map_err(|_| Status::IO)
+    }
+
+    fn restore_status(&mut self, into: &mut [u8]) -> Result<usize> {
+        let json = lemnos_slot_store::restore::StatusRecord::load(&self.layout.data).render_json();
+        let out = into.get_mut(..json.len()).ok_or(Status::BUFFER_TOO_SMALL)?;
+        out.copy_from_slice(json.as_bytes());
+        Ok(json.len())
+    }
+
+    fn restore_ack(&mut self) -> Result<()> {
+        self.writable()?;
+        restore::ack(&self.layout.data)
     }
 }
 
@@ -2938,6 +3014,31 @@ impl SystemSlots {
         if recorded.appended {
             let _ = fs::remove_file(self.layout.marker(boot::REQUEST_FILE));
         }
+        self.record_restore_in_boot_history();
+    }
+
+    fn resolved_board_serial(&self) -> Option<String> {
+        if let Some(serial) = &self.board_serial {
+            return Some(serial.clone());
+        }
+        let line = store::read_line(&self.layout.marker("board-serial"));
+        (!line.is_empty()).then_some(line)
+    }
+
+    fn record_restore_in_boot_history(&self) {
+        let mut status = lemnos_slot_store::restore::StatusRecord::load(&self.layout.data);
+        if status.boot_annotated
+            || !matches!(status.state.as_str(), "applied" | "rolled-back" | "refused")
+        {
+            return;
+        }
+        let _ = boots::annotate(
+            &self.layout,
+            &self.boot,
+            &format!("restore: {}", status.detail),
+        );
+        status.boot_annotated = true;
+        let _ = status.save(&self.layout.data);
     }
 }
 
