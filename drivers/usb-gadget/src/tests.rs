@@ -2040,3 +2040,40 @@ fn the_watch_allocates_nothing() {
     assert!(rig.host.probes() >= probes + 5, "the checks ran");
     assert_eq!(count, 0, "allocations while watching");
 }
+
+#[test]
+fn endpoint_usage_counts_ffs_and_cdc_functions_by_direction() {
+    use crate::description::{EndpointUsage, endpoint_usage};
+
+    // Default composition: ffs (1 IN, 1 OUT) + ncm (2 IN, 1 OUT) + acm (2 IN, 1 OUT).
+    assert_eq!(
+        endpoint_usage(DEFAULT_INTERFACES),
+        Ok(EndpointUsage {
+            in_endpoints: 5,
+            out_endpoints: 3,
+        })
+    );
+    assert_eq!(endpoint_usage(DEFAULT_INTERFACES).unwrap().total(), 8);
+
+    // FunctionFS only: 1 IN, 1 OUT.
+    let ffs_only = "function ffs\ninterface 0xff 0 0 link\nendpoint in bulk\nendpoint out bulk\n";
+    assert_eq!(
+        endpoint_usage(ffs_only),
+        Ok(EndpointUsage {
+            in_endpoints: 1,
+            out_endpoints: 1,
+        })
+    );
+
+    // Extra bulk IN endpoints in FunctionFS add directly to the IN count.
+    let heavy_in = "function ffs\ninterface 0xff 0 0 link\n\
+                    endpoint in bulk\nendpoint in bulk\nendpoint in bulk\nendpoint in bulk\n\
+                    endpoint out bulk\nfunction ncm derive\nfunction acm\n";
+    assert_eq!(
+        endpoint_usage(heavy_in),
+        Ok(EndpointUsage {
+            in_endpoints: 8,
+            out_endpoints: 3,
+        })
+    );
+}

@@ -113,6 +113,10 @@ path = "/axi/usb@480000"
 # The UDC name a gadget's `udc:` names: the platform device's name, from the bus address 0x10_00480000
 # (`1000480000.usb`). Not checked on a board.
 sysfs = "1000480000.usb"
+# BCM2712 dwc2 (`brcm,bcm2835-usb`, `drivers/usb/dwc2/params.c`): 7 non-EP0 IN TX FIFOs
+# (`g_tx_fifo_size` has 7 entries) and 7 non-EP0 OUT endpoints besides EP0.
+endpoints_in = 7
+endpoints_out = 7
 reason = "the SoC's USB controller in peripheral mode, for a USB gadget"
 
 # The PiSP back end, the ISP's processing block. Its node is enabled, and the kernel module drives

@@ -156,3 +156,42 @@ fn validate_resource_names_checks_the_grammar_of_bind_only_forms_without_a_soc_m
     let reason = validate(&plain("gpiochip0:x")).unwrap_err();
     assert!(reason.contains("\"gpiochip0:x\""), "{reason}");
 }
+
+fn gadget_board(interfaces: &str) -> String {
+    format!(
+        "format = \"lemnos.board\"\nschema_version = 1\n[board]\nid = \"t\"\nsoc = \"bcm2712-rp1\"\n\
+         [security]\nrecord = \"/nonexistent/lemnos-resources-test/record\"\n\
+         [[hardware]]\ncontroller = \"usb\"\nname = \"udc:1000480000.usb\"\nrole = \"peripheral\"\n\
+         [[devices]]\nid = \"identity\"\ndriver = \"system-identity\"\n\
+         [[devices]]\nid = \"gadget\"\ndriver = \"usb-gadget\"\n\
+         uses = {{ function = \"udc:1000480000.usb\" }}\n\
+         config = {{ identity = \"identity\", interfaces = {interfaces:?} }}\n"
+    )
+}
+
+#[test]
+fn validate_refuses_usb_gadget_composition_over_controller_endpoint_budget() {
+    // Default composition (5 IN, 3 OUT) fits bcm2712-rp1 dwc2's 7 IN / 7 OUT budget.
+    let fits = "function ffs\ninterface 0xff 0 0 link\nendpoint in bulk\nendpoint out bulk\n\
+                function ncm derive\nfunction acm\n";
+    validate(&gadget_board(fits)).expect("5 IN / 3 OUT fits inside 7 IN / 7 OUT");
+
+    // 4 IN in FunctionFS + 2 IN (NCM) + 2 IN (ACM) = 8 IN > 7 IN budget -> refused by name.
+    let over_in = "function ffs\ninterface 0xff 0 0 link\n\
+                   endpoint in bulk\nendpoint in bulk\nendpoint in bulk\nendpoint in bulk\n\
+                   endpoint out bulk\nfunction ncm derive\nfunction acm\n";
+    let reason = validate(&gadget_board(over_in)).unwrap_err();
+    assert!(reason.contains("\"gadget\""), "{reason}");
+    assert!(reason.contains("8 IN endpoints"), "{reason}");
+    assert!(reason.contains("budget of 7 IN endpoints"), "{reason}");
+
+    // 6 OUT in FunctionFS + 1 OUT (NCM) + 1 OUT (ACM) = 8 OUT > 7 OUT budget -> refused by name.
+    let over_out = "function ffs\ninterface 0xff 0 0 link\nendpoint in bulk\n\
+                    endpoint out bulk\nendpoint out bulk\nendpoint out bulk\n\
+                    endpoint out bulk\nendpoint out bulk\nendpoint out bulk\n\
+                    function ncm derive\nfunction acm\n";
+    let reason = validate(&gadget_board(over_out)).unwrap_err();
+    assert!(reason.contains("\"gadget\""), "{reason}");
+    assert!(reason.contains("8 OUT endpoints"), "{reason}");
+    assert!(reason.contains("budget of 7 OUT endpoints"), "{reason}");
+}

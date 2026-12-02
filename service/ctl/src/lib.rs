@@ -425,6 +425,7 @@ fn validate(path: &str, socs: Option<&str>, live: bool, out: &mut dyn Write) -> 
         {
             return Err(format!("{path}: {refusal}"));
         }
+        check_gadget_endpoint_budgets(&board, &map).map_err(|e| format!("{path}: {e}"))?;
     }
     // Each driver's own check of its settings, the one the daemon's start runs before it makes a
     // device: a setting a driver refuses is refused here, by device and key.
@@ -601,6 +602,76 @@ fn live_problems(
             regulators: std::path::Path::new("/sys/class/regulator"),
         },
     ))
+}
+
+/// Checks every enabled `usb-gadget` device's endpoint count against its USB peripheral
+/// controller's `endpoints_in` and `endpoints_out` limits in the SoC map, refusing over-budget
+/// compositions by name (never silently dropping functions).
+fn check_gadget_endpoint_budgets(
+    board: &lemnos_host::board::BoardFile,
+    map: &lemnos_devtree::SocMap,
+) -> Result<(), String> {
+    for device in board
+        .devices
+        .iter()
+        .filter(|d| !d.disabled && d.driver == "usb-gadget")
+    {
+        let Some(udc_name) = device
+            .uses
+            .get("function")
+            .and_then(|value| value.strip_prefix("udc:"))
+        else {
+            continue;
+        };
+        let Some((controller_name, controller)) = map.controllers.iter().find(|(_, c)| {
+            c.kind == lemnos_devtree::map::Kind::UsbPeripheral
+                && c.sysfs.as_deref() == Some(udc_name)
+        }) else {
+            continue;
+        };
+        if controller.endpoints_in.is_none() && controller.endpoints_out.is_none() {
+            continue;
+        }
+        let owned;
+        let interfaces: &str = if let Some(text) =
+            device.config.get("interfaces").and_then(|v| v.as_str())
+        {
+            text
+        } else if let Some(file) = device
+            .config
+            .get("interfaces_file")
+            .and_then(|v| v.as_str())
+        {
+            owned = std::fs::read_to_string(file)
+                .map_err(|e| format!("device {:?}: interfaces_file {file:?}: {e}", device.id))?;
+            &owned
+        } else {
+            lemnos_driver_usb_gadget::DEFAULT_INTERFACES
+        };
+        let Ok(usage) = lemnos_driver_usb_gadget::description::endpoint_usage(interfaces) else {
+            // Malformed `interfaces` text is reported with its line number by driver settings check.
+            continue;
+        };
+        if let Some(max_in) = controller.endpoints_in
+            && usage.in_endpoints > usize::from(max_in)
+        {
+            return Err(format!(
+                "device {:?}: USB gadget composition needs {} IN endpoints besides EP0, \
+                 exceeding controller {controller_name:?} ({udc_name}) budget of {max_in} IN endpoints",
+                device.id, usage.in_endpoints
+            ));
+        }
+        if let Some(max_out) = controller.endpoints_out
+            && usage.out_endpoints > usize::from(max_out)
+        {
+            return Err(format!(
+                "device {:?}: USB gadget composition needs {} OUT endpoints besides EP0, \
+                 exceeding controller {controller_name:?} ({udc_name}) budget of {max_out} OUT endpoints",
+                device.id, usage.out_endpoints
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// The SoC map a board names, read from `socs` (`socs/<soc>.toml`, the repository's folder by

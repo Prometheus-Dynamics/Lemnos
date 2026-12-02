@@ -520,6 +520,52 @@ pub fn check_link(text: &str) -> Result<(), Fault> {
     }
 }
 
+/// Non-EP0 endpoint counts a gadget composition needs: every endpoint in the FunctionFS
+/// interfaces plus the fixed endpoints of each CDC function (NCM: 2 IN, 1 OUT; ACM: 2 IN, 1 OUT).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EndpointUsage {
+    pub in_endpoints: usize,
+    pub out_endpoints: usize,
+}
+
+impl EndpointUsage {
+    /// Total non-EP0 endpoints needed across both directions.
+    #[must_use]
+    pub const fn total(self) -> usize {
+        self.in_endpoints + self.out_endpoints
+    }
+}
+
+/// Counts the non-EP0 IN and OUT endpoints that an `interfaces` composition uses, for checking
+/// against a USB peripheral controller's hardware endpoint budget.
+pub fn endpoint_usage(text: &str) -> Result<EndpointUsage, Fault> {
+    let layout = Layout::parse(text)?;
+    let mut in_endpoints = 0usize;
+    let mut out_endpoints = 0usize;
+    for endpoint in layout.endpoints[..layout.endpoint_count].iter().flatten() {
+        if endpoint.address & 0x80 != 0 {
+            in_endpoints += 1;
+        } else {
+            out_endpoints += 1;
+        }
+    }
+    for function in layout.functions[..layout.function_count].iter().flatten() {
+        match function {
+            Listed::Fixed(GadgetFunction::Ffs) => {}
+            // CDC NCM and CDC ACM each take 1 interrupt IN, 1 bulk IN, and 1 bulk OUT endpoint.
+            Listed::Fixed(GadgetFunction::Ncm { .. } | GadgetFunction::Acm)
+            | Listed::Derive { .. } => {
+                in_endpoints += 2;
+                out_endpoints += 1;
+            }
+        }
+    }
+    Ok(EndpointUsage {
+        in_endpoints,
+        out_endpoints,
+    })
+}
+
 /// The name of the link in an `interfaces` text: the name on its first interface line, which is
 /// interface 0, the vendor-class link. `None` when that line gives no name. It is the string the
 /// host reads from the interface, and the name a comm core knows the link by. Fails as

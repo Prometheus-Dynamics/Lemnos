@@ -1022,7 +1022,11 @@ That text is `DEFAULT_INTERFACES` in `drivers/usb-gadget` and `[composition] def
 `contracts/usb-link.toml`; a test checks both. A board file that gives `interfaces` deviates from it, and
 must keep the link first: its first `interface` line is the vendor-class (0xff) link, interface 0. A text
 whose first interface is anything else drops the link or moves it off interface 0, and is refused
-(`LinkNotFirst`). A second `function ffs` is refused as a function listed twice.
+(`LinkNotFirst`). A second `function ffs` is refused as a function listed twice. When the SoC map
+states `endpoints_in` or `endpoints_out` on a `usb-peripheral` controller, `lemnos-ctl validate`
+counts the composition's non-EP0 endpoints (FunctionFS's declared endpoints plus 2 IN / 1 OUT for
+NCM and 2 IN / 1 OUT for ACM) against that budget and refuses an over-budget composition by name
+instead of dropping functions.
 
 `ifname=TEMPLATE` (optional, once per NCM line) names the network interface the BOARD has: the
 gadget function's own netdev (`functions/ncm.usb0/ifname` in configfs), the one an image's address,

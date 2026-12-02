@@ -159,6 +159,14 @@ pub struct Controller {
     /// `blacklist` for each one a board gives to the module, so it is not loaded for the node.
     #[serde(default)]
     pub stock_modules: Vec<String>,
+    /// Maximum non-EP0 IN endpoints a `usb-peripheral` controller supports (`1..=15`). Checked
+    /// against each `usb-gadget` composition targeting this controller at validate time.
+    #[serde(default)]
+    pub endpoints_in: Option<u8>,
+    /// Maximum non-EP0 OUT endpoints a `usb-peripheral` controller supports (`1..=15`). Checked
+    /// against each `usb-gadget` composition targeting this controller at validate time.
+    #[serde(default)]
+    pub endpoints_out: Option<u8>,
     /// Why the generated overlay enables this node. Written beside it.
     pub reason: String,
 }
@@ -283,6 +291,23 @@ impl SocMap {
                     "controller {name:?}: a usb-peripheral controller needs `sysfs`, the UDC name \
                      its gadget's `udc:` names"
                 ));
+            }
+            for (field, limit) in [
+                ("endpoints_in", controller.endpoints_in),
+                ("endpoints_out", controller.endpoints_out),
+            ] {
+                if let Some(limit) = limit {
+                    if controller.kind != Kind::UsbPeripheral {
+                        return Err(format!(
+                            "controller {name:?}: `{field}` is only for a usb-peripheral controller"
+                        ));
+                    }
+                    if !(1..=15).contains(&limit) {
+                        return Err(format!(
+                            "controller {name:?}: `{field}` must be 1 to 15, got {limit}"
+                        ));
+                    }
+                }
             }
             for need in &controller.needs {
                 if !need.path.starts_with('/') {
