@@ -1,14 +1,20 @@
 //! The streams a session has handed out and not yet been given back.
 //!
 //! Closing a [`FrameStream`](crate::FrameStream) sends its close. Dropping one without closing it
-//! must do the same, but the stream can't write to the socket (the session owns it). So the drop
-//! queues the close here, and the session sends the queued closes with its next write. Nothing
-//! waits for their answers.
+//! must do the same. The drop queues the close here; on a [`Client`](crate::Client), the drop also
+//! tries to lock the session without blocking and flush the close at once. When the session is
+//! busy (another thread is in a call or wait, or the drop ran inside a session callback), the
+//! close stays queued and the session sends it on its next wake or write. A bare
+//! [`Session`](crate::Session) has no shared mutex: its owner is its only writer, so it closes
+//! explicitly or sends queued closes on its next call or poll. Nothing waits for their answers.
 //!
 //! A hold is identified by a token, so a stream that is no longer the holder (its name was taken by
 //! a later open on the same connection) can never close the later one.
 
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
+
+use crate::session::Session;
 
 /// One stream a session holds: under which connection it was opened, and where it is.
 #[derive(Debug)]
@@ -38,6 +44,11 @@ struct Inner {
 #[derive(Debug, Default)]
 pub(crate) struct Holds {
     inner: Mutex<Inner>,
+    /// Fast path so steady-state calls avoid locking `inner` when no stream was dropped.
+    has_closing: AtomicBool,
+    /// Set once when a [`Session`] is wrapped in a [`Client`](crate::Client) so dropping a stream
+    /// can flush its close at once without blocking.
+    flusher: OnceLock<Weak<Mutex<Session>>>,
 }
 
 fn lock(holds: &Mutex<Inner>) -> MutexGuard<'_, Inner> {
@@ -45,6 +56,12 @@ fn lock(holds: &Mutex<Inner>) -> MutexGuard<'_, Inner> {
 }
 
 impl Holds {
+    /// Attaches the owning [`Client`](crate::Client)'s session mutex so a dropped stream can flush
+    /// its close immediately when the session is idle.
+    pub(crate) fn attach_flusher(&self, session: Weak<Mutex<Session>>) {
+        let _ = self.flusher.set(session);
+    }
+
     /// Records a stream opened on `device`'s `name` under connection `generation`. An earlier hold
     /// of the same name is superseded: the service can only have granted this one if it let go of
     /// that. Returns the token the stream keeps.
@@ -72,9 +89,9 @@ impl Holds {
         inner.held.len() != before
     }
 
-    /// Ends a hold because its stream was dropped without a close: queues the close, if the hold
-    /// was still current.
-    pub(crate) fn dropped(&self, token: u64) {
+    /// Ends a hold because its stream was dropped without a close: queues the close if the hold
+    /// was still current, and returns whether one was queued.
+    pub(crate) fn dropped(&self, token: u64) -> bool {
         let mut inner = lock(&self.inner);
         if let Some(index) = inner.held.iter().position(|hold| hold.token == token) {
             let held = inner.held.swap_remove(index);
@@ -83,11 +100,32 @@ impl Holds {
                 device: held.device,
                 name: held.name,
             });
+            self.has_closing.store(true, Ordering::Release);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Sends any queued closes immediately if the session mutex is free. Never blocks, so a drop
+    /// while another thread waits on the session or inside a session callback cannot deadlock.
+    pub(crate) fn try_flush(&self) {
+        let Some(weak) = self.flusher.get() else {
+            return;
+        };
+        let Some(session) = weak.upgrade() else {
+            return;
+        };
+        if let Ok(mut session) = session.try_lock() {
+            session.flush_closing();
         }
     }
 
     /// The closes queued since the last call, for the session to send or discard.
     pub(crate) fn take_closing(&self) -> Vec<Closing> {
+        if !self.has_closing.swap(false, Ordering::AcqRel) {
+            return Vec::new();
+        }
         std::mem::take(&mut lock(&self.inner).closing)
     }
 }
@@ -112,7 +150,11 @@ impl Hold {
 
 impl Drop for Hold {
     fn drop(&mut self) {
-        self.holds.dropped(self.token);
+        // Queue first (releasing `holds.inner` before touching the session mutex so lock order is
+        // always `session -> holds.inner`), then try-lock the session to flush immediately.
+        if self.holds.dropped(self.token) {
+            self.holds.try_flush();
+        }
     }
 }
 

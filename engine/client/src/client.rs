@@ -319,9 +319,15 @@ impl Client {
 
 impl From<Session> for Client {
     fn from(session: Session) -> Self {
+        let dropped_events = session.dropped_events_counter();
+        let shared = Arc::new(Mutex::new(session));
+        shared
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .attach_flusher(Arc::downgrade(&shared));
         Self {
-            dropped_events: session.dropped_events_counter(),
-            session: Arc::new(Mutex::new(session)),
+            dropped_events,
+            session: shared,
         }
     }
 }

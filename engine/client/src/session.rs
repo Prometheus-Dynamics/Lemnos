@@ -2,8 +2,8 @@ use std::collections::VecDeque;
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use lemnos_core::{Contract, Status, Tail};
@@ -33,6 +33,9 @@ const CANCELLED_MAX: usize = 64;
 /// Subscriptions the service refused and nothing has asked about yet. Past this the oldest go.
 const REFUSED_MAX: usize = 64;
 const RETRY_CAP: Duration = Duration::from_secs(8);
+/// Maximum blocking read slice while a wait holds the session lock, so queued closes from streams
+/// dropped on another thread are flushed promptly instead of waiting for the full call timeout.
+const BLOCKING_WAIT_SLICE: Duration = Duration::from_millis(20);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_EVENTS: usize = 64;
 /// Job events kept for a reader that hasn't taken them. Past it the oldest go, progress first.
@@ -932,7 +935,7 @@ impl Session {
                 return None;
             }
             let wait = match self.mode {
-                Mode::Blocking => Some(left),
+                Mode::Blocking => Some(left.min(BLOCKING_WAIT_SLICE)),
                 Mode::Polled => self.wait_slice(),
             };
             self.turn(wait, &mut |_| false);
@@ -957,7 +960,7 @@ impl Session {
                 return None;
             }
             let wait = match self.mode {
-                Mode::Blocking => Some(left),
+                Mode::Blocking => Some(left.min(BLOCKING_WAIT_SLICE)),
                 Mode::Polled => self.wait_slice(),
             };
             self.turn(wait, &mut |_| false);
@@ -1156,6 +1159,8 @@ impl Session {
             };
             moved = decoded.max(usize::from(filled > 0));
         }
+        // Flush any closes queued while waiting on the socket or inside the handler callback.
+        self.send_closing();
         if let Some(connection) = self.connection.as_mut()
             && connection.flush().is_err()
         {
@@ -1165,10 +1170,28 @@ impl Session {
         moved
     }
 
+    /// Attaches a weak reference to the owning [`Client`](crate::Client)'s session mutex so
+    /// dropping a [`FrameStream`] can flush its close immediately when the session is idle.
+    pub(crate) fn attach_flusher(&self, session: Weak<Mutex<Session>>) {
+        self.shared.holds.attach_flusher(session);
+    }
+
+    /// Writes and flushes any stream closes queued by dropped [`FrameStream`]s.
+    pub(crate) fn flush_closing(&mut self) {
+        let before = self.shared.unheard.len();
+        self.send_closing();
+        if self.shared.unheard.len() > before
+            && let Some(connection) = self.connection.as_mut()
+            && connection.flush().is_err()
+        {
+            self.lost();
+        }
+    }
+
     /// In polled mode a helper that must wait does so here.
     fn wait_slice(&self) -> Option<Duration> {
         match self.mode {
-            Mode::Blocking => Some(self.timeout),
+            Mode::Blocking => Some(self.timeout.min(BLOCKING_WAIT_SLICE)),
             Mode::Polled => {
                 std::thread::sleep(Duration::from_micros(200));
                 None
@@ -2086,7 +2109,9 @@ impl Session {
         job: u64,
         progress: &mut dyn FnMut(u64, u64),
     ) -> Option<(Status, Vec<u8>)> {
-        if let Some(end) = self.take_job(job, progress) {
+        let out = self.take_job(job, progress);
+        self.flush_closing();
+        if let Some(end) = out {
             return Some(end);
         }
         if !self.shared.jobs.contains(&job) {
@@ -2095,7 +2120,9 @@ impl Session {
             return Some((Status::NOT_FOUND, Vec::new()));
         }
         self.turn(wait, &mut |_| false);
-        self.take_job(job, progress)
+        let out = self.take_job(job, progress);
+        self.flush_closing();
+        out
     }
 
     /// Waits until job `job` is over, giving its progress to `progress` as it comes, and
@@ -2111,7 +2138,7 @@ impl Session {
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
             let wait = match self.mode {
-                Mode::Blocking => Some(left.max(Duration::from_millis(1))),
+                Mode::Blocking => Some(left.min(BLOCKING_WAIT_SLICE).max(Duration::from_millis(1))),
                 Mode::Polled => self.wait_slice(),
             };
             if let Some(end) = self.try_job(wait, job, progress) {
@@ -2155,8 +2182,15 @@ impl Session {
     ) -> Result<Option<ValueInfo>, Error> {
         let deadline = Instant::now() + timeout;
         loop {
+            if let Some(value) = self.pop_value(into) {
+                return value.map(Some);
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Ok(None);
+            }
             let wait = match self.mode {
-                Mode::Blocking => Some(timeout),
+                Mode::Blocking => Some(left.min(BLOCKING_WAIT_SLICE)),
                 Mode::Polled => self.wait_slice(),
             };
             if let Some(value) = self.try_value(wait, into) {
