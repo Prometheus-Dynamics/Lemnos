@@ -1,6 +1,6 @@
 # What is still open
 
-This is what is not done on `next`, as of tip afdfc0af (2026-11-30). It is read from the tree, the
+This is what is not done on `next`, code-verified as of 2026-12-02. It is read from the tree, the
 lander logs and the board-run records. An entry leaves this file when its work is merged and shown.
 Items dropped on purpose are not listed here, except those under **Dropped** below, which say why. Items parked for later are in
 [`PARKED.md`](PARKED.md). The IDs in backticks are the planning IDs.
@@ -12,14 +12,17 @@ one thing it needs is named), **parked** (in `PARKED.md`).
 
 - [ ] `SYSTEM-STATS` (next): the scope is not written down; name it when it is picked up.
 - [ ] `NO-BLOCKING-CALLS` (a) (next): the scope is not written down; name it when it is picked up.
-- [ ] `GADGET-WAIT-NOT-POLL` (in progress): usb-gadget waits on the function's descriptor, not its 20 ms ep0
-      poll and 1 ms idle data-stream poll. Then say what a camera stream costs in wakes per second.
-- [ ] `LANE-ONE-WAKE` (next): one lane-thread wake per call (`engine/host/src/lane.rs`). Land it apart
+- [x] `GADGET-WAIT-NOT-POLL` (`b5201d60`, `8e5c002b`): part 1 (`b5201d60`) moved `usb-gadget` ep0
+      onto descriptor waits (no 20 ms poll); part 2 (`8e5c002b`, `JOB-BELL`) removed the 1 ms idle
+      data-stream poll.
+- [ ] `LANE-ONE-WAKE` (next): one lane-thread wake per call (`engine/host/src/contain/lane.rs`). Land it apart
       from the other rows and report the per-call cost before and after. Also find the caller of the
       ~297,000 lane calls seen between rounds while the link pair was lent (open, unexplained).
-- [ ] `READ-WHEN-WATCHED` (blocked: the Orion pin move to `a3e42986` (I99); `origin/next` pins Orion at
-      `172054f4`): a device's values are read only while its Orion topic has a subscriber. Give values
-      topics an `expiry_ms`.
+- [x] `READ-WHEN-WATCHED` (`9640a224`, after Orion pin move to `4d51aa23` in `e2e47717`):
+      `lemnos.<device>.values` topics declare `expiry_ms = 5000`, `service/orion` subscribes lazily
+      on `lemnosd` only while watched (`Publisher::subscribers() > 0`), refreshes live watched
+      topics every 2500 ms, and unsubscribes + clears readings when the last subscriber drops
+      (`service/orion/tests/orion_bridge.rs`, `docs/daemon.md`).
 - [ ] `USB-LINK-WEDGE` (next, real USB only): the 10-run off-board QEMU reproduction ran with no wedge
       (`notes/USB-LINK-WEDGE.md`). That is `dummy_udc` and an emulated host: QEMU evidence only, not a
       close. Open for real USB, the October hub and supply stall on board #2.
@@ -34,14 +37,12 @@ one thing it needs is named), **parked** (in `PARKED.md`).
 - [x] `validate --root`: `lemnos-ctl validate` accepts `--root DIR` (tested in
       `service/ctl/tests/validate_root.rs`).
 - [ ] `LOG-LEVEL` (next).
-- [ ] `SIM-CAMERA-CONTRACT` (in progress): `sim.camera/1` puts the camera simulation's switches on
-  the socket. The switches are per camera. The law table goes in `docs/testing.md`.
-- [ ] `SHARED-BE` (next, after `SIM-CAMERA-CONTRACT`): two cameras' jobs through one PiSP back end.
-  The lend takes more than one source, and `IspJob` gains `lent_source` (added). validate refuses
-  more than 4 devices linking one back end. A sim test pauses cam1 and cam0 holds its full rate.
-- [ ] `JOB-BELL` (next, after `SHARED-BE`; part 2 of `GADGET-WAIT-NOT-POLL`): a new wire part with a
-  feature bit, and a new open frame. JobPoster rings the host doorbell. It is tested old consumer
-  with new host and new consumer with old host, and lands on its own.
+- [x] `SIM-CAMERA-CONTRACT` (`d52a7dd1`): `sim.camera/1` (`contracts/sim-camera`, `testing/crates/camera-sim`)
+      puts per-camera simulation switches on the socket, documented in `docs/testing.md`.
+- [x] `SHARED-BE` (`2e3109d8`): multi-source lend (`MAX_LEND_SOURCES = 4`), `IspJob.lent_source`,
+      `lemnos-ctl validate` refusal above 4 sources, and sim test proving cam0 holds full rate when cam1 pauses.
+- [x] `JOB-BELL` (`8e5c002b`): `feature::JOB_BELL`, `JobPoster` doorbell, compatibility tests
+      (`engine/host/tests/stream_job_bell.rs`, `engine/client/tests/stream.rs`).
 - [x] `USB-IN-STALL` (now; the 2026-11-30 reorder puts flashing first): the gadget's IN path can
   wedge with nothing said. The controller stays configured, no unbind comes, and nothing the board
   sends reaches the host. Seen twice on the reference board's dwc2 on 2026-11-30, and in the earlier
@@ -62,25 +63,14 @@ one thing it needs is named), **parked** (in `PARKED.md`).
   erasing, writing (the breathing rate rises with %), verifying, done, and the error looks (link
   lost, write failed, verify mismatch, image refused). Never off, no hard blinks. Size and the call
   shape go to the coordinator first.
-- [ ] `CONTROLLER-RESTART-LOOP` (after `FLASH-INDICATOR`; from t86's red on 2026-12-01): a driver the
-  host restarts again and again (a call past its deadline taken as hung, a bind refused, a panic) logs
-  "running ok" each time and nothing flags it. In t86 the fan controller was restarted every few
-  seconds and never reached its curve, and nothing said so. A slow I2C hwmon write on a board could do
-  the same.
-  - In the host, for every device (the engine knows no kinds): count restarts per device in a
-    window. More than `restart_warn` in `restart_window_s` (defaults 5 in 60 s, board-file `[host]`
-    keys) sets the device's health `Degraded`, naming the count, the window and the last cause
-    ("restarted 6 times in 60 s: a call ran past its 1000 ms deadline"). The warning clears once a
-    whole window passes without a restart.
-  - The same line goes to the journal once at warning level when the count crosses, and once when it
-    clears, not per restart. Health already rolls up to the devices that use it and to the board
-    check, which reads `list`. Tests on the sim with a driver that blocks past the deadline:
-    degraded with the reason, cleared after a quiet window, one warning line each way.
-  - Measure, do not guess: on the board, time the fan chip's and the INA238's hwmon writes and reads
-    over I2C (p50, p99, max over a few minutes, idle and under load). Check the call deadline against
-    the max with at least 4x margin, and write the numbers and the margin in `docs/daemon.md`. A
-    board run under `testing/board-runs/RESTART-LOOP.md`. Until it runs, this part is "untested on
-    board".
+- [ ] `CONTROLLER-RESTART-LOOP` (host half landed in `f5ec6bcc`; board run open):
+  - Host code and sim tests landed in `f5ec6bcc` (`restart_warn`, `restart_window_s` in `[host]`,
+    health `Degraded` with count/window/cause, cleared after a quiet window, one warning line each
+    way).
+  - Remaining (blocked on physical board): measure the fan chip's and the INA238's hwmon writes and
+    reads over I2C (p50, p99, max over a few minutes, idle and under load), check the call deadline
+    against the max with at least 4x margin, and write the numbers and margin in `docs/daemon.md`
+    (`testing/board-runs/RESTART-LOOP.md`, untested on board).
 - [x] `SIM-STARTS` (`bf64e0c4`): `SimBuilder` frame-start & abandon switches and host `FRAME_STARTS` gating.
 - [x] `SIM-BUFFERS` (`96a9d143`): `SimBuilder::receiver_buffers` per camera.
 - [x] `SIM-IDENTITY` (`1b01d824`): synth sensor `identity` and receiver `source` (`testing/crates/camera-sim/tests/identity.rs`).
@@ -263,10 +253,12 @@ one thing it needs is named), **parked** (in `PARKED.md`).
 
 ## Later
 
-- `LAND-LANES`: the lander runs the whole gate for a train of docs and comments (ltrain 35: 237 s). Select
+- [ ] `LAND-LANES`: the lander runs the whole gate for a train of docs and comments (ltrain 35: 237 s). Select
   lanes by the files a train touches.
-- `CTL-DATA-PARTITION-SLOW`: the `lemnos-ctl` `data_partition` test binary takes about 143 s alone, over the
-  one-minute rule.
+- [ ] `CTL-DATA-PARTITION-SLOW`: `a0ccdb11` shares the base reference `Slot` via `OnceLock` and patches
+  the FAT16 root directory directly via BPB offset (2.06x AVG / 2.15x P50 faster single-threaded and
+  >4x less test disk I/O); verify lander timing stays under the one-minute rule before closing.
+- [ ] `ORION-OPTIONAL-FIELD`: if Orion gains an optional/absent field type, move `.present` onto it. Not started.
 
 ## Dropped
 
@@ -278,7 +270,3 @@ one thing it needs is named), **parked** (in `PARKED.md`).
 - `DWC2-NPTX-FIFO`: dwc2 on board #2 logs "Invalid parameter g_np_tx_fifo_size=1024". The driver's own
   default is clamped to the hardware's 32 words, which hold ep0's 64-byte packets. Nothing sets it.
   Recorded only.
-
-## Later
-
-- [ ] `ORION-OPTIONAL-FIELD`: if Orion gains an optional/absent field type, move `.present` onto it. Not started.
