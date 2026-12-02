@@ -292,7 +292,7 @@ Nothing is compiled in. `--map FILE` names one map file instead. For the referen
 **What building needs.** Checked with a fresh `CARGO_HOME` for each case:
 
 - `cargo build -p lemnos-ctl --locked` online: exit 0. Cargo fetched the crates.io crates in `Cargo.lock` **and**
-  the git checkout of `https://github.com/Prometheus-Dynamics/Orion.git` at rev `172054f4`. `lemnos-ctl`'s own
+  the git checkout of `https://github.com/Prometheus-Dynamics/Orion.git` at rev `4d51aa23`. `lemnos-ctl`'s own
   code does not use Orion, but its manifest enables the shipped baseline's `orion` feature
   (`service/ctl/Cargo.toml:20`, which turns on `dep:orion` at `service/shipped-features/Cargo.toml:43`), so
   `cargo tree -p lemnos-ctl` lists the git package. The manifests were read on 2026-11-29; the three checks

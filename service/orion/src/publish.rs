@@ -1245,7 +1245,7 @@ impl Session {
                 log(&format!("{name}: withdrawn from Orion"));
                 Ok(())
             }
-            Err(error) if error.is_lost() => Err(error.into()),
+            Err(error) if error.error.is_lost() => Err(error.error.into()),
             Err(error) => {
                 log(&format!("{name}: not withdrawn: {error}"));
                 Ok(())
@@ -1534,7 +1534,9 @@ fn describe(
         .map_err(client_refused)?;
     }
     let state = resource_state(&spec.status);
-    let resource = describing.publish(state).map_err(client_refused)?;
+    let resource = describing
+        .publish(state)
+        .map_err(|e| client_refused(e.error))?;
     let mut published = Published {
         resource,
         values,

@@ -52,10 +52,10 @@ and board runs.
   Inherit shared dependencies with `workspace = true`. `Cargo.lock` is tracked: a change to a manifest
   updates it in the same change, and the gate fails until it does (docs/building.md).
 - After adding a driver, run `python3 scripts/generate-builtins.py` so the daemon lists it.
-- Orion is a git dependency, pinned by `rev` (`172054f4`) in five manifests: `service/orion`,
+- Orion is a git dependency, pinned by `rev` (`4d51aa23`) in five manifests: `service/orion`,
   `service/shipped-features`, `drivers/orion-precheck`, `testing/crates/flasher-check` and
-  `testing/crates/orion-link-check`. The rev is an ancestor of Orion's `next` (checked 2026-11-29,
-  Orion `next` at `8d8c0a8`).
+  `testing/crates/orion-link-check`. The rev is an ancestor of Orion's `next` (updated 2026-12-02,
+  Orion `next` at `4d51aa23`).
 - Nothing is frozen. A shared interface (`engine/abi`, `engine/hal`, `engine/core`,
   `engine/macros`, `engine/wire`, the kernel interface, the board format) may change when the work
   needs it, in the same change, as long as every implementation, test and document follows.
