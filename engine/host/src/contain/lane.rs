@@ -60,24 +60,35 @@ struct State {
     done: Option<Result<usize>>,
     busy: bool,
     stop: bool,
+    /// Callers waiting on `free_ready` for `busy` to clear.
+    queued: usize,
     args: Vec<u8>,
     reply: Vec<u8>,
 }
 
-/// A caller's deadline is its timed wait on `changed`, and a timed wait takes `state` again before
-/// it returns: the deadline holds only while nothing that can block runs under `state`. So only
-/// bookkeeping runs under it (handing work over, storing its result, waking the other side), and
-/// the driver's call or tick always runs with it released. Keep it so: anything under `state` that
-/// could wait, on a driver, a file or another lock, would make every deadline on the lane wait
-/// with it (`a_holder_of_the_lanes_mutex_stops_the_callers_deadline_with_it`).
+/// A caller's deadline is its timed wait on `done_ready` / `free_ready`, and a timed wait takes
+/// `state` again before it returns: the deadline holds only while nothing that can block runs under
+/// `state`. So only bookkeeping runs under it (handing work over, storing its result, waking the
+/// other side), and the driver's call or tick always runs with it released. Keep it so: anything
+/// under `state` that could wait, on a driver, a file or another lock, would make every deadline on
+/// the lane wait with it (`a_holder_of_the_lanes_mutex_stops_the_callers_deadline_with_it`).
+///
+/// Separate condvars keep each wake targeted: `work_ready` wakes the lane thread when work arrives
+/// (never on `busy = false`), `done_ready` wakes the active caller when work finishes, and
+/// `free_ready` wakes a queued caller only when one is waiting.
 #[derive(Default)]
 struct Shared {
     state: Mutex<State>,
-    changed: Condvar,
+    work_ready: Condvar,
+    done_ready: Condvar,
+    free_ready: Condvar,
     /// The lane thread's own counts, once it has opened them.
     counts: Mutex<Option<Arc<dyn RunWait>>>,
     /// The lane this lane's thread is in a call on, while it is.
     inner: Mutex<Option<Arc<Shared>>>,
+    /// How many times the lane thread returned from waiting for work (test-only).
+    #[cfg(test)]
+    worker_wakes: std::sync::atomic::AtomicU64,
 }
 
 fn held<T: ?Sized>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -254,9 +265,11 @@ fn serve(shared: &Shared) {
                 return;
             }
             state = shared
-                .changed
+                .work_ready
                 .wait(state)
                 .unwrap_or_else(PoisonError::into_inner);
+            #[cfg(test)]
+            shared.worker_wakes.fetch_add(1, Ordering::Relaxed);
         }
         let Some(work) = state.work.take() else {
             continue;
@@ -275,7 +288,7 @@ fn serve(shared: &Shared) {
         state.args = args;
         state.reply = reply;
         state.done = Some(result);
-        shared.changed.notify_all();
+        shared.done_ready.notify_one();
         if state.stop {
             return;
         }
@@ -396,11 +409,13 @@ impl Lane {
                     continue;
                 }
             }
+            state.queued += 1;
             state = shared
-                .changed
+                .free_ready
                 .wait_timeout(state, left)
                 .unwrap_or_else(PoisonError::into_inner)
                 .0;
+            state.queued -= 1;
         }
 
         state.busy = true;
@@ -409,7 +424,7 @@ impl Lane {
         state.args.extend_from_slice(args);
         state.reply.resize(reply.len(), 0);
         state.work = Some(work);
-        shared.changed.notify_all();
+        shared.work_ready.notify_one();
 
         while state.done.is_none() {
             let now = Instant::now();
@@ -431,7 +446,8 @@ impl Lane {
                         // Whatever the driver is doing, this lane never serves again, and the
                         // work queued behind it is told so now.
                         state.stop = true;
-                        shared.changed.notify_all();
+                        shared.work_ready.notify_one();
+                        shared.free_ready.notify_all();
                         return Err(LaneError::Deadline);
                     }
                 }
@@ -440,7 +456,7 @@ impl Lane {
                 }
             }
             state = shared
-                .changed
+                .done_ready
                 .wait_timeout(state, left)
                 .unwrap_or_else(PoisonError::into_inner)
                 .0;
@@ -453,7 +469,9 @@ impl Lane {
             reply[..n].copy_from_slice(from);
         }
         state.busy = false;
-        shared.changed.notify_all();
+        if state.queued > 0 {
+            shared.free_ready.notify_one();
+        }
         Ok(result)
     }
 }
@@ -462,7 +480,9 @@ impl Drop for Lane {
     fn drop(&mut self) {
         let mut state = self.shared.lock();
         state.stop = true;
-        self.shared.changed.notify_all();
+        self.shared.work_ready.notify_one();
+        self.shared.done_ready.notify_all();
+        self.shared.free_ready.notify_all();
     }
 }
 
@@ -949,5 +969,93 @@ mod tests {
             "{answer:?}"
         );
         caller.join().unwrap();
+    }
+
+    #[test]
+    fn each_call_wakes_the_lane_thread_at_most_once() {
+        let lane = Lane::spawn("lane-wake".into(), 256 * 1024).unwrap();
+        // Warm up once so the lane thread is parked waiting for work.
+        let warm = Work::Once(Box::new(|_: &[u8], _: &mut [u8]| Ok(0)));
+        assert_eq!(
+            lane.run(&[], &mut [], Duration::from_secs(2), warm),
+            Ok(Ok(0))
+        );
+        thread::sleep(Duration::from_millis(5));
+        lane.shared.worker_wakes.store(0, Ordering::SeqCst);
+
+        const CALLS: u64 = 10_000;
+        for _ in 0..CALLS {
+            let work = Work::Once(Box::new(|_: &[u8], _: &mut [u8]| Ok(0)));
+            assert_eq!(
+                lane.run(&[], &mut [], Duration::from_secs(2), work),
+                Ok(Ok(0))
+            );
+        }
+        // Give any spurious wake from the final `busy = false` time to land.
+        thread::sleep(Duration::from_millis(5));
+        let wakes = lane.shared.worker_wakes.load(Ordering::SeqCst);
+        assert!(
+            wakes <= CALLS,
+            "expected at most 1 worker wake per call: {wakes} wakes for {CALLS} calls"
+        );
+    }
+
+    #[test]
+    fn isolated_and_queued_calls_wake_the_lane_thread_at_most_once_per_call() {
+        let lane = Arc::new(Lane::spawn("lane-wake-iso".into(), 256 * 1024).unwrap());
+        let warm = Work::Once(Box::new(|_: &[u8], _: &mut [u8]| Ok(0)));
+        assert_eq!(
+            lane.run(&[], &mut [], Duration::from_secs(2), warm),
+            Ok(Ok(0))
+        );
+        thread::sleep(Duration::from_millis(5));
+        lane.shared.worker_wakes.store(0, Ordering::SeqCst);
+
+        // Spaced calls: the lane thread parks between every call, so a broadcast on `busy = false`
+        // would wake it twice per call. Targeted condvars wake it once.
+        const SPACED: u64 = 50;
+        for _ in 0..SPACED {
+            let work = Work::Once(Box::new(|_: &[u8], _: &mut [u8]| Ok(0)));
+            assert_eq!(
+                lane.run(&[], &mut [], Duration::from_secs(2), work),
+                Ok(Ok(0))
+            );
+            thread::sleep(Duration::from_micros(200));
+        }
+        let wakes = lane.shared.worker_wakes.load(Ordering::SeqCst);
+        assert!(
+            wakes <= SPACED,
+            "expected at most 1 worker wake per spaced call: {wakes} wakes for {SPACED} calls"
+        );
+
+        // Contended calls: multiple threads queued behind `busy = true` wake via `free_ready`
+        // without extra wakes on `work_ready`.
+        lane.shared.worker_wakes.store(0, Ordering::SeqCst);
+        const THREADS: u64 = 4;
+        const PER_THREAD: u64 = 50;
+        let handles: Vec<_> = (0..THREADS)
+            .map(|_| {
+                let lane = Arc::clone(&lane);
+                thread::spawn(move || {
+                    for _ in 0..PER_THREAD {
+                        let work = Work::Once(Box::new(|_: &[u8], _: &mut [u8]| Ok(0)));
+                        assert_eq!(
+                            lane.run(&[], &mut [], Duration::from_secs(5), work),
+                            Ok(Ok(0))
+                        );
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        thread::sleep(Duration::from_millis(5));
+        let wakes = lane.shared.worker_wakes.load(Ordering::SeqCst);
+        let total = THREADS * PER_THREAD;
+        assert!(
+            wakes <= total,
+            "expected at most 1 worker wake per contended call: {wakes} wakes for {total} calls"
+        );
     }
 }

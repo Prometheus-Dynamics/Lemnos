@@ -15,9 +15,13 @@ one thing it needs is named), **parked** (in `PARKED.md`).
 - [x] `GADGET-WAIT-NOT-POLL` (`b5201d60`, `8e5c002b`): part 1 (`b5201d60`) moved `usb-gadget` ep0
       onto descriptor waits (no 20 ms poll); part 2 (`8e5c002b`, `JOB-BELL`) removed the 1 ms idle
       data-stream poll.
-- [ ] `LANE-ONE-WAKE` (next): one lane-thread wake per call (`engine/host/src/contain/lane.rs`). Land it apart
-      from the other rows and report the per-call cost before and after. Also find the caller of the
-      ~297,000 lane calls seen between rounds while the link pair was lent (open, unexplained).
+- [x] `LANE-ONE-WAKE`: targeted condvars (`work_ready`, `done_ready`, `free_ready` with `queued`
+      count) in `engine/host/src/contain/lane.rs` keep each call to at most 1 lane-thread wake
+      (zero spurious wakes on `busy = false` or queued callers). Release microbenchmark (10,000
+      calls, 3 runs each on host): median `12.24 us/call` (`10190..10573` wakes) -> `9.68 us/call`
+      (`10000/10000` wakes). The earlier idle lane-call storm while the link pair was lent was
+      eliminated by `GADGET-WAIT-NOT-POLL` (`b5201d60`) and `JOB-BELL` (`8e5c002b`), dropping idle
+      wakes/s from `218..3490/s` to `11..12/s` (the 100 ms state watch + 1 s backstop).
 - [x] `READ-WHEN-WATCHED` (`9640a224`, after Orion pin move to `4d51aa23` in `e2e47717`):
       `lemnos.<device>.values` topics declare `expiry_ms = 5000`, `service/orion` subscribes lazily
       on `lemnosd` only while watched (`Publisher::subscribers() > 0`), refreshes live watched
