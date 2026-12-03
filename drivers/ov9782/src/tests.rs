@@ -369,14 +369,14 @@ fn full_start_sequence_640x400_subsampled_raw8_continuous_clock() {
         (0x3820, 0x60),
         (0x3821, 0x00),
         (0x3837, 0x00),
-        // Bayer-balanced 8-line OB/BLC (matching WINDOW_800).
+        // 2x-subsampled 4-line OB/BLC with clean analog/readout timing (0x3778=0x00, 0x4507=0x00).
         (0x4003, 0x40),
-        (0x4008, 0x04),
-        (0x4009, 0x0b),
+        (0x4008, 0x02),
+        (0x4009, 0x05),
         (0x400c, 0x00),
-        (0x400d, 0x07),
+        (0x400d, 0x03),
         (0x4507, 0x00),
-        (0x4509, 0x00),
+        (0x4509, 0x80),
         // Line length 728 (continuous clock).
         (0x380c, 0x02),
         (0x380d, 0xd8),
@@ -2545,16 +2545,32 @@ fn every_mode_programs_clean_bayer_blc_soft_reset_and_vblank_min() {
             [(MODE_SELECT, STANDBY), (SOFT_RESET, SOFT_RESET_CMD)],
             "mode {index} starts with software reset"
         );
-        for expected in [
-            (0x3778, 0x00),
-            (0x4003, 0x40),
-            (0x4008, 0x04),
-            (0x4009, 0x0b),
-            (0x400c, 0x00),
-            (0x400d, 0x07),
-            (0x4507, 0x00),
-            (0x4509, 0x00),
-        ] {
+        let blc_expected: &[(u16, u8)] = if index < 4 {
+            // 1:1 vertical readout (1280x800, 1280x720): 8-line OB, 0x4509 = 0x00.
+            &[
+                (0x3778, 0x00),
+                (0x4003, 0x40),
+                (0x4008, 0x04),
+                (0x4009, 0x0b),
+                (0x400c, 0x00),
+                (0x400d, 0x07),
+                (0x4507, 0x00),
+                (0x4509, 0x00),
+            ]
+        } else {
+            // 2x vertically subsampled readout (640x400): 4-line OB, 0x4509 = 0x80, 0x3778 = 0x00, 0x4507 = 0x00.
+            &[
+                (0x3778, 0x00),
+                (0x4003, 0x40),
+                (0x4008, 0x02),
+                (0x4009, 0x05),
+                (0x400c, 0x00),
+                (0x400d, 0x03),
+                (0x4507, 0x00),
+                (0x4509, 0x80),
+            ]
+        };
+        for &expected in blc_expected {
             assert!(
                 w.contains(&expected),
                 "mode {index} missing clean BLC/analog write {expected:#x?}"
