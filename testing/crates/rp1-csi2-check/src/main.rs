@@ -71,9 +71,12 @@ const DMA_IDLE: u32 = 0;
 const DMA_WEDGED: u32 = 2;
 const STOP_ACKED: u32 = 1;
 const STOP_IDLE: u32 = 2;
+const STOP_UNCONFIRMED: u32 = 3;
 const STOP_LATE: u32 = 4;
 /// The stop's bound is never below this (docs/streams.md), in us.
 const STOP_MIN_US: u32 = 250_000;
+/// The idle-stop confirmation window is never below this (kernel/rs/rp1_csi2.rs), in us.
+const STOP_IDLE_MIN_US: u32 = 20_000;
 const UNPACK16: u32 = 1 << 0;
 const PART_CSI2: u32 = 1 << 0;
 const EMBEDDED_DT: u32 = 0x12;
@@ -1433,8 +1436,9 @@ fn test_stop_nothing_in_flight(c: &mut Ctx, pool: &OwnedFd) {
         d.stop == STOP_IDLE
             && d.state == DMA_IDLE
             && d.bound_us >= STOP_MIN_US
-            && d.stop_us >= d.bound_us,
-        "stop idle: confirmed between frames, after the whole bound with no frame start ({d:?})"
+            && d.stop_us >= STOP_IDLE_MIN_US
+            && d.stop_us < d.bound_us,
+        "stop idle: confirmed between frames, after the idle window and inside the bound ({d:?})"
     );
     check!(info(c).flags & INFO_WEDGED == 0, "stop idle: not wedged");
     let i = info(c);
@@ -1479,10 +1483,10 @@ fn test_stop_nothing_in_flight(c: &mut Ctx, pool: &OwnedFd) {
 }
 
 /// START and STOP back to back, nothing between them, many times: each stop is confirmed (between
-/// frames: no frame in flight, none started within the bound), and the receiver never wedges. The stop
-/// writes the same control word every time, so a START and the STOP after it can leave the register as
-/// the last stop left it between two looks of the fake's line timer; that stop is still a new FORCE.
-/// Each pair waits a whole bound, so there are few of them.
+/// frames: no frame in flight, none started within the idle window), and the receiver never wedges.
+/// The stop writes the same control word every time, so a START and the STOP after it can leave the
+/// register as the last stop left it between two looks of the fake's line timer; that stop is still
+/// a new FORCE.
 fn test_stop_right_after_start(c: &mut Ctx, pool: &OwnedFd) {
     const PAIRS: u32 = 12;
     let mut failed: Option<String> = None;
@@ -1541,15 +1545,52 @@ fn test_stop_confirmed(c: &mut Ctx, pool: &OwnedFd, dev: &str) {
         "confirm: the frame end after FORCE confirmed it inside the bound ({d:?})"
     );
 
-    // A frame start while the idle stop waits for its bound.
+    // A frame start while the idle stop waits for its idle window, followed by its frame end after
+    // the idle window has elapsed but inside the full bound: upgraded to the full bound and acked.
+    check!(start(c, &a) == 0, "confirm: START for racing FS+FE");
+    let hw = hw_fd(c);
+    let ready = std::sync::Barrier::new(2);
+    let stopped = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            ready.wait();
+            sleep_ms(5);
+            let mut b = TCSI_FS.to_ne_bytes();
+            let _ = ioc_on(hw, TCSI_FIRE, &mut b);
+            sleep_ms(40);
+            let mut b = TCSI_FE_ACK.to_ne_bytes();
+            let _ = ioc_on(hw, TCSI_FIRE, &mut b);
+        });
+        ready.wait();
+        stop(c)
+    });
+    check!(
+        stopped == 0,
+        "confirm: STOP returns when racing frame ends inside the full bound"
+    );
+    let d = dma(c);
+    check!(
+        d.stop == STOP_ACKED
+            && d.state == DMA_IDLE
+            && d.pinned == 0
+            && d.stop_us >= STOP_IDLE_MIN_US
+            && d.stop_us < d.bound_us
+            && info(c).flags & INFO_WEDGED == 0,
+        "confirm: racing frame start upgraded wait to full bound and acked ({d:?})"
+    );
+
+    // A frame start while the idle stop waits for its idle window, with no frame end: upgraded to
+    // the full bound and left unconfirmed (wedged, pool pinned).
     check!(start(c, &a) == 0, "confirm: START again");
     let hw = hw_fd(c);
+    let ready = std::sync::Barrier::new(2);
     let stopped = std::thread::scope(|scope| {
-        scope.spawn(move || {
-            sleep_ms(50);
+        scope.spawn(|| {
+            ready.wait();
+            sleep_ms(5);
             let mut b = TCSI_FS.to_ne_bytes();
             let _ = ioc_on(hw, TCSI_FIRE, &mut b);
         });
+        ready.wait();
         stop(c)
     });
     check!(
@@ -1558,8 +1599,12 @@ fn test_stop_confirmed(c: &mut Ctx, pool: &OwnedFd, dev: &str) {
     );
     let d = dma(c);
     check!(
-        d.state == DMA_WEDGED && d.pinned == 1 && info(c).flags & INFO_WEDGED != 0,
-        "confirm: a frame start during the stop leaves it unconfirmed: wedged, the pool pinned ({d:?})"
+        d.state == DMA_WEDGED
+            && d.stop == STOP_UNCONFIRMED
+            && d.stop_us >= d.bound_us
+            && d.pinned == 1
+            && info(c).flags & INFO_WEDGED != 0,
+        "confirm: a frame start during the stop leaves it unconfirmed after the full bound: wedged, the pool pinned ({d:?})"
     );
     check!(
         dma_sysfs(dev).starts_with("state wedged\npinned 1\n"),

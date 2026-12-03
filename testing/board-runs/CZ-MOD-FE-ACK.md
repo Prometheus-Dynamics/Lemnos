@@ -7,11 +7,15 @@ never insmod (docs/device-tree.md), with the receiver owned (`owned=` names the 
 M34's load line does).
 
 ## The rule (CSI2-STOP-CONFIRMED)
-A stop writes FORCE and waits a bound (four frame times, at least 250 ms). It is confirmed when:
+A stop writes FORCE and zeroes `ADDR0`, with an active bound of four frame times (at least 250 ms)
+and an idle confirmation window of two frame times (at least 20 ms, capped at half the active bound).
+It is confirmed when:
 - **ACKED**: the channel's FE_ACK came within the bound; or
 - **IDLE**: the channel was between frames at FORCE (no frame start without its frame end) and no frame
-  started within the bound. The board raises no FE_ACK for an idle FORCE (pass 3), so idle is proven by the
-  absence of a frame start, never by a quiet line counter.
+  started within the idle confirmation window. The board raises no FE_ACK for an idle FORCE (vertical
+  blanking or sensor stopped first), so idle is proven by the absence of a frame start after `ADDR0 = 0`
+  landed on the bus, never by a quiet line counter. If a frame start arrives during the idle window,
+  that channel upgrades to the full active bound.
 
 Otherwise it is **UNCONFIRMED**: the buffers stay pinned, START is refused with EIO, and the module looks
 for a late FE_ACK on a backoff from 10 ms doubling to 8 s. A late FE_ACK releases the buffers and the stop
@@ -116,4 +120,6 @@ vertical blanking `~8.9 ms`, `bound_us = 250000`).
    - `stop_us`: AVG **`264,957.4 us`**, P50 **`254,088 us`**, P90 **`279,845 us`**, P99 **`279,845 us`**, MAX **`283,944 us`**.
 4. **`styx-service` stop observation:** `state=idle`, `stop=idle`, `stop_us=252,378`, `bound_us=250,000`.
 
-**Root cause of `252–284 ms` stops:** Not a `drivers/rp1-csi2` defect. In `kernel/rs/rp1_csi2.rs` (`stop_locked` / `fe_ack_wait`), RP1 CSI-2 raises `FE_ACK` in `0–6 us` when `FORCE` lands during active readout (`mid != 0`), but raises no `FE_ACK` when `FORCE` lands between frames (`mid == 0`, ~53% of every 60 fps frame, or after sensor stop). For `mid == 0`, `fe_ack_wait` sleeps the full `bound_us = max(4 * frame_us, LRC_STOP_MIN_US = 250_000)` via `wait_for_completion_timeout(..., __usecs_to_jiffies(250_000))`; coarse jiffies + scheduler timer slack add `+2..+34 ms`, producing `252–284 ms` on every `stop=idle`.
+**Root cause of `252–284 ms` stops:** Not a `drivers/rp1-csi2` defect. In `kernel/rs/rp1_csi2.rs` (`stop_locked` / `fe_ack_wait`), RP1 CSI-2 raises `FE_ACK` in `0–6 us` when `FORCE` lands during active readout (`mid != 0`), but raises no `FE_ACK` when `FORCE` lands between frames (`mid == 0`, ~53% of every 60 fps frame, or after sensor stop). For `mid == 0`, `fe_ack_wait` previously slept the full `bound_us = max(4 * frame_us, LRC_STOP_MIN_US = 250_000)` via `wait_for_completion_timeout(..., __usecs_to_jiffies(250_000))`; coarse jiffies + scheduler timer slack added `+2..+34 ms`, producing `252–284 ms` on every `stop=idle`.
+
+**Kernel fix (confirmed in QEMU, untested on board until next kernel module deployment):** `kernel/rs/rp1_csi2.rs` now uses a shorter idle confirmation window (`stop_idle_bound_us = max(2 * frame_us, LRC_STOP_IDLE_MIN_US = 20_000)`, capped at `bound_us / 2`) for channels already between frames (`armed & !mid`), while upgrading any channel that receives a racing `FS` during that window to the full `bound_us` before masking IRQs. Active-frame stops still complete in `~5 us`, idle stops complete in `~20–28 ms` (cleanly inside `bound_us = 250_000`), and any racing frame start still waits the full bound and wedges safely if no `FE_ACK` arrives.

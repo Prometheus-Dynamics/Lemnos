@@ -112,6 +112,8 @@ const R_INTS: usize = 0x034;
 const R_DEBUG: usize = 0x038;
 const R_ADDR1: usize = 0x03c;
 const R_FRAME_SIZE: usize = 0x040;
+const R_ENABLE: u32 = 1 << 0;
+const R_MODE_FE: u32 = 3 << 1;
 const R_FORCE: u32 = 1 << 3;
 const R_INT_FE: u32 = 1 << 4;
 /// The embedded channel's registers sit one channel stride (0x40) above the image's.
@@ -913,16 +915,23 @@ unsafe fn tcsi_cmd(cmd: c_uint, arg: c_ulong) -> kernel::error::Result<c_long> {
             // SAFETY: `arg` is the caller's user address.
             let mut status: u32 = unsafe { copy_in(arg)? };
             // Real RP1 CSI-2 silicon ("Nothing armed, nothing seen", testing/board-runs/D5.md):
-            // a channel whose ADDR0 is 0 raises no frame start and moves no counter. Mask FS (and
-            // EMB_FS) out when the channel's ADDR0 is 0 so the fake matches the board. While FORCE
-            // is set (a stop in progress), allow an injected FS so test_stop_confirmed can model a
-            // frame that latched the previous ADDR0 just before the stop zeroed ADDR0.
-            if (status & TCSI_FS) != 0 && dr(R_ADDR0) == 0 && (dr(R_CTRL) & R_FORCE) == 0 {
+            // an enabled DMA channel (not PiSP FE streaming mode, which never uses ADDR0) whose
+            // ADDR0 is 0 raises no frame start and moves no counter. Mask FS (and EMB_FS) out
+            // in that case while still allowing an injected FS during a stop (FORCE set,
+            // test_stop_confirmed racing-FS check) and in PiSP FE streaming mode (R_MODE_FE).
+            let img_ctrl = dr(R_CTRL);
+            if (status & TCSI_FS) != 0
+                && dr(R_ADDR0) == 0
+                && (img_ctrl & (R_ENABLE | R_FORCE)) == R_ENABLE
+                && (img_ctrl & R_MODE_FE) != R_MODE_FE
+            {
                 status &= !TCSI_FS;
             }
+            let emb_ctrl = dr(r_emb(R_CTRL));
             if (status & TCSI_EMB_FS) != 0
                 && dr(r_emb(R_ADDR0)) == 0
-                && (dr(r_emb(R_CTRL)) & R_FORCE) == 0
+                && (emb_ctrl & (R_ENABLE | R_FORCE)) == R_ENABLE
+                && (emb_ctrl & R_MODE_FE) != R_MODE_FE
             {
                 status &= !TCSI_EMB_FS;
             }

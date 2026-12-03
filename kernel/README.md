@@ -152,12 +152,15 @@ board, the first frame after a quick restart can arrive with frame start and end
 line written) is counted as an error and never published.
 
 Stopping is one path, whichever of `STOP`, closing the stream's file, closing this node or unbinding
-gets there first. It writes FORCE with the frame-end interrupt kept on, flushes it with a read, and
-waits for the frame end that follows the FORCE, up to a bound (four frame periods of the layout
-`START` was given, 250 ms at least). Only then do the buffers go back. If that frame end never comes,
-the DMA can't be shown to have stopped: nothing is released, every pin the stream holds is kept until
-reboot, and the receiver refuses `START` until it is bound again (`LEMNOS_RP1_CSI2_INFO_WEDGED`). A
-frame end seen while the receiver is not streaming counts no frame.
+gets there first. It writes FORCE with the frame-end and frame-start interrupts kept on, zeroes
+`ADDR0`, flushes with a read, and waits for confirmation: a channel in a frame waits for its frame
+end up to the bound (four frame periods of the layout `START` was given, 250 ms at least), while a
+channel already between frames waits a shorter idle window (two frame periods, 20 ms at least,
+capped at half the bound) for any racing frame start (which upgrades that channel to the full bound).
+Only when every channel is confirmed do the buffers go back. If a frame end never comes, the DMA
+can't be shown to have stopped: nothing is released, every pin the stream holds is kept until a late
+frame end is seen or reboot, and the receiver refuses `START` until then
+(`LEMNOS_RP1_CSI2_INFO_WEDGED`). A frame end seen while the receiver is not streaming counts no frame.
 
 Interrupt status bits are only tested, never trusted as counts or lengths: a frame's bytes on the
 ring are what `START` fixed, and a frame the block didn't finish (a frame start with no frame end

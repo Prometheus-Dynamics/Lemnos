@@ -50,7 +50,8 @@
  *  ACKED        the receiver: the frame end after FORCE came, `stop_us` after
  *               FORCE; the front end: it reported idle, `stop_us` after ABORT;
  *  IDLE         the receiver only: between frames when FORCE landed, and no
- *               frame start within the bound (`stop_us` is the time waited);
+ *               frame start within the idle confirmation window (`stop_us` is
+ *               the time waited, inside `bound_us`);
  *  UNCONFIRMED  neither within the bound: wedged (`stop_us` is the time waited);
  *  LATE         was wedged; the DMA was then seen to stop, `stop_us` after the
  *               stop (saturated), and every buffer it held was released.

@@ -176,6 +176,12 @@ const LRC_RETRY_MS: u32 = 1;
 /// The stop's bound is never below this (docs/streams.md), in us.
 const LRC_STOP_MIN_US: u64 = 250_000;
 
+/// How long a channel already between frames waits for a racing frame start, in us.
+/// Always at most half of `stop_bound_us`, so an idle stop finishes cleanly inside `bound_us`
+/// instead of burning the full 250 ms active-DMA timeout on every vertical-blanking stop, while
+/// still covering more than one 60 fps frame period after `FORCE` and `ADDR0 = 0` land on the bus.
+const LRC_STOP_IDLE_MIN_US: u64 = 20_000;
+
 /// While wedged, the first look for the late frame end comes this long after the stop gave up; each
 /// look after doubles it, up to LRC_UNWEDGE_MAX_MS, for as long as it takes (the failure rule).
 const LRC_UNWEDGE_FIRST_MS: u32 = 10;
@@ -1213,7 +1219,21 @@ unsafe extern "C" fn lrc_isr(_irq: c_int, data: *mut c_void) -> bindings::irqret
 /// it lands (B7).
 fn stop_bound_us(st: &lb::lemnos_rp1_csi2_start) -> u32 {
     let frame_us = lrc_line_us(u64::from(st.stride), st.lanes, st.mbps) * u64::from(st.height);
-    (4 * frame_us).max(LRC_STOP_MIN_US).min(u64::from(u32::MAX)) as u32
+    frame_us
+        .saturating_mul(4)
+        .max(LRC_STOP_MIN_US)
+        .min(u64::from(u32::MAX)) as u32
+}
+
+/// How long a channel already between frames waits for a racing frame start, in us:
+/// max(2 frame periods, 20 ms), capped at half of `bound_us` so an idle stop always completes well
+/// inside `bound_us` even with jiffy slack.
+fn stop_idle_bound_us(st: &lb::lemnos_rp1_csi2_start, bound_us: u32) -> u32 {
+    let frame_us = lrc_line_us(u64::from(st.stride), st.lanes, st.mbps) * u64::from(st.height);
+    frame_us
+        .saturating_mul(2)
+        .max(LRC_STOP_IDLE_MIN_US)
+        .min(u64::from(bound_us / 2)) as u32
 }
 
 /// Microseconds since `t0` (a now_ns()), saturated.
@@ -1221,22 +1241,29 @@ fn us_since(t0: u64) -> u32 {
     (now_ns().saturating_sub(t0) / 1000).min(u64::from(u32::MAX)) as u32
 }
 
-/// The STOP_ARM_* channels whose FE_ACK came after their FORCE, within one bound from `t0` shared by
-/// both. A still line counter is not evidence of a stop and is not used. Sleeps: never on the frame
-/// path.
-fn fe_ack_wait(l: Lrc, armed: u8, t0: u64, bound_us: u32) -> u8 {
+/// The STOP_ARM_* channels whose FE_ACK came after their FORCE, within `wait_us` from `t0` shared
+/// by both. A still line counter is not evidence of a stop and is not used. On a timeout, never
+/// returns before `wait_us` has elapsed from `t0` (guards against jiffy-edge early wakeups).
+/// Sleeps: never on the frame path.
+fn fe_ack_wait(l: Lrc, armed: u8, t0: u64, wait_us: u32) -> u8 {
     let mut acked = 0;
     for (bit, which) in [(STOP_ARM_IMAGE, 0), (STOP_ARM_EMB, 1)] {
         if armed & bit == 0 {
             continue;
         }
-        let left = bound_us.saturating_sub(us_since(t0));
-        // SAFETY: the exported conversion, valid for any value.
-        let left = unsafe { bindings::__usecs_to_jiffies(left as c_uint) };
-        // SAFETY: the completion is initialised at probe; process context, with `ctl` held and no
-        // spinlock. A zero timeout only looks.
-        if unsafe { bindings::wait_for_completion_timeout(l.stop_done(which), left) } != 0 {
-            acked |= bit;
+        loop {
+            let left = wait_us.saturating_sub(us_since(t0));
+            // SAFETY: the exported conversion, valid for any value.
+            let left_j = unsafe { bindings::__usecs_to_jiffies(left as c_uint) };
+            // SAFETY: the completion is initialised at probe; process context, with `ctl` held and
+            // no spinlock. A zero timeout only looks.
+            if unsafe { bindings::wait_for_completion_timeout(l.stop_done(which), left_j) } != 0 {
+                acked |= bit;
+                break;
+            }
+            if left == 0 || us_since(t0) >= wait_us {
+                break;
+            }
         }
     }
     acked
@@ -1255,13 +1282,15 @@ fn reinit_completion(c: *mut bindings::completion) {
 /// the embedded stream, if one is attached. `ctl` held, and streaming.
 ///
 /// A channel's stop is confirmed by its FE_ACK after FORCE, or by the channel having been between
-/// frames when FORCE landed with no frame start before the bound ran out. The board gives no FE_ACK for
-/// a FORCE between frames (a sensor stopped first; testing/board-runs/CZ-MOD-FE-ACK.md), and a channel
-/// between frames has nothing in flight: its next frame would start with the address its ADDR0 holds,
-/// which the stop zeroes, and a frame start with an address raises FS, which the handler records while
-/// the stop is armed. Only when every channel is confirmed does anything go back. Otherwise the streams
-/// are quarantined (pinned, kept by the receiver) and the receiver is wedged until `lrc_unwedge` sees
-/// the late FE_ACK.
+/// frames when FORCE landed with no frame start within the idle confirmation window (`max(2 frame
+/// periods, 20 ms)`, capped at half the full bound; a frame start during that window upgrades the
+/// channel to the full bound). The board gives no FE_ACK for a FORCE between frames (vertical
+/// blanking or a sensor stopped first; testing/board-runs/CZ-MOD-FE-ACK.md), and a channel between
+/// frames has nothing in flight: its next frame would start with the address its ADDR0 holds, which
+/// the stop zeroes, and a frame start with an address raises FS, which the handler records while
+/// the stop is armed. Only when every channel is confirmed does anything go back. Otherwise the
+/// streams are quarantined (pinned, kept by the receiver) and the receiver is wedged until
+/// `lrc_unwedge` sees the late FE_ACK.
 fn stop_locked(ctl: &mut Ctl) {
     let l = ctl.l;
     let dma = l.dma();
@@ -1313,19 +1342,33 @@ fn stop_locked(ctl: &mut Ctl) {
     let _ = rd(dma, csi2_ch_ctrl(LRC_CH));
     let t0 = now_ns();
     let bound_us = stop_bound_us(&start);
+    let idle_bound_us = stop_idle_bound_us(&start, bound_us);
 
-    // A channel in a frame needs its frame end; one between frames needs the whole bound to pass
-    // with no frame start, so the wait is the bound unless every channel's frame end comes first.
-    let acked = fe_ack_wait(l, armed, t0, bound_us);
-    let waited_us = us_since(t0);
-
-    let started = {
+    // A channel in a frame needs its frame end within `bound_us`. A channel already between frames
+    // gets no FE_ACK on the board (testing/board-runs/CZ-MOD-FE-ACK.md), so it waits the shorter
+    // `idle_bound_us` for any frame start that raced with FORCE and ADDR0=0. If a frame start lands
+    // during that window, that channel is upgraded to the full `bound_us` before IRQs are masked,
+    // so its frame end can still confirm the stop (or wedge safely if it never comes).
+    let mut acked = fe_ack_wait(l, mid, t0, bound_us);
+    let idle = armed & !mid;
+    if idle != 0 {
+        acked |= fe_ack_wait(l, idle, t0, idle_bound_us);
+    }
+    let mut full_waited = mid;
+    let started = loop {
         let mut f = l.frame();
-        *f.stop_armed() = 0;
-        wr(dma, CSI2_IRQ_MASK, 0);
-        wr(l.cfg(), MIPICFG_INTE, 0);
-        *f.stop_fs()
+        let need = armed & !acked & !full_waited & *f.stop_fs();
+        if need == 0 {
+            *f.stop_armed() = 0;
+            wr(dma, CSI2_IRQ_MASK, 0);
+            wr(l.cfg(), MIPICFG_INTE, 0);
+            break *f.stop_fs();
+        }
+        drop(f);
+        full_waited |= need;
+        acked |= fe_ack_wait(l, need, t0, bound_us);
     };
+    let waited_us = us_since(t0);
     // Not streaming, so a retry finds nothing to do and doesn't come again.
     // SAFETY: the work was initialised at probe; process context, and the work takes no lock held here.
     unsafe { bindings::cancel_delayed_work_sync(l.retry()) };

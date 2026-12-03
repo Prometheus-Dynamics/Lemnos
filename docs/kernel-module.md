@@ -260,12 +260,17 @@ names. A board file never spells them.
 
 ## Stopping a receiver
 
-A CSI-2 receiver's stop writes FORCE to each channel and waits a bound: four frame times at the
-configured link, and at least 250 ms. The stop is confirmed in one of two ways:
+A CSI-2 receiver's stop writes FORCE and zeroes `ADDR0` on each channel, then waits up to a bound:
+four frame times at the configured link, and at least 250 ms. The stop is confirmed in one of two
+ways:
 
 - **Acked**: the channel raised its frame end after FORCE within the bound.
 - **Idle**: the channel was between frames when FORCE was written, and no frame started within the
-  bound. The block raises no frame end for an idle FORCE, so this is the only proof there is.
+  idle confirmation window (two frame times, at least 20 ms, capped at half the bound). The block
+  raises no frame end for an idle FORCE (including vertical blanking), so this proves no frame
+  raced with `ADDR0 = 0` without waiting the full 250 ms bound; if a frame start does arrive during
+  the idle window, the stop upgrades that channel to the full bound so its frame end can still
+  confirm it (or wedge safely if none comes).
 
 Either way the buffers go back to their streams. Otherwise the stop is **unconfirmed**: a frame was
 in flight and no frame end came, so the DMA may still write. The receiver is then *wedged*:
