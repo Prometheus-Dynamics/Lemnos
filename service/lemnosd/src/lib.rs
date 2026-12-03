@@ -160,15 +160,40 @@ pub(crate) struct Core {
     woken: AtomicBool,
 }
 
+pub use lemnos_linux_sys::stderr::LogLevel;
+
+/// Sets the daemon's active log level for stderr and [`LogSink`] lines.
+pub fn set_log_level(level: LogLevel) {
+    lemnos_linux_sys::stderr::set_level(level);
+}
+
+/// The daemon's active log level.
+#[must_use]
+pub fn log_level() -> LogLevel {
+    lemnos_linux_sys::stderr::level()
+}
+
 impl Core {
-    /// Writes one log line: to the configured sink, or to stderr.
-    pub(crate) fn log_line(&self, line: &str) {
+    /// Writes one log line at `level`: unprefixed to the configured sink, or with its systemd
+    /// `<N>` prefix to stderr, when `level` passes the active filter.
+    pub(crate) fn log_at(&self, level: LogLevel, line: &str) {
+        if !lemnos_linux_sys::stderr::enabled(level) {
+            return;
+        }
         match &self.log {
             Some(sink) => sink(line),
-            None => {
-                lemnos_linux_sys::stderr::line(line);
-            }
+            None => lemnos_linux_sys::stderr::log(level, line),
         }
+    }
+
+    /// Writes one info log line: to the configured sink, or to stderr with `<6>`.
+    pub(crate) fn log_line(&self, line: &str) {
+        self.log_at(LogLevel::Info, line);
+    }
+
+    /// Writes one warning log line: to the configured sink, or to stderr with `<4>`.
+    pub(crate) fn log_warn(&self, line: &str) {
+        self.log_at(LogLevel::Warn, line);
     }
 
     pub(crate) fn stopping(&self) -> bool {
@@ -470,7 +495,7 @@ pub fn notify_for_gadgets() -> Option<Arc<dyn lemnos_linux::FdStore>> {
 /// A host warning as a journal line at warning priority: systemd reads a leading `<4>` as the
 /// level when the unit's stderr is the journal (`SyslogLevelPrefix`, on by default).
 pub fn warning_line(text: &str) {
-    lemnos_linux_sys::stderr::line(&format!("<4>lemnosd: {text}"));
+    lemnos_linux_sys::stderr::log(LogLevel::Warn, &format!("lemnosd: {text}"));
 }
 
 /// One line of the start trace, when it is on: seconds on CLOCK_MONOTONIC (the clock the boot path's own stamps

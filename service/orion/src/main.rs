@@ -1,16 +1,28 @@
-//! `lemnos-orion`: publishes every device lemnosd serves to Orion.
+//! `lemnos-orion [--log-level error|warn|info|debug]`: publishes every device lemnosd serves to
+//! Orion.
 
 use std::process::ExitCode;
 use std::sync::{Arc, mpsc};
 
-use lemnos_orion::config::Config;
-use lemnos_orion::{Shared, calls, files, log, publish, source};
+use lemnos_orion::config::{Config, parse_log_level};
+use lemnos_orion::{
+    Shared, calls, files, log, log_error, log_warn, publish, set_log_level, source,
+};
 
 fn main() -> ExitCode {
+    lemnos_linux_sys::stderr::stamp_unless_journal();
+    let env_level = std::env::var("LEMNOS_LOG").ok();
+    match parse_log_level(env_level.as_deref(), std::env::args().skip(1)) {
+        Ok(level) => set_log_level(level),
+        Err(error) => {
+            log_error(&error);
+            return ExitCode::FAILURE;
+        }
+    }
     let config = match Config::from_env() {
         Ok(config) => config,
         Err(error) => {
-            log(&error);
+            log_error(&error);
             return ExitCode::FAILURE;
         }
     };
@@ -19,13 +31,13 @@ fn main() -> ExitCode {
         match lemnos_linux_sys::privilege::observe() {
             Ok(now) if now.euid == 0 => {
                 if let Err(error) = lemnos_orion::privilege::drop_as(run_as) {
-                    log(&error);
+                    log_error(&error);
                     return ExitCode::FAILURE;
                 }
             }
-            Ok(_) => log("not root: running as this user, without a drop"),
+            Ok(_) => log_warn("not root: running as this user, without a drop"),
             Err(error) => {
-                log(&format!("reading the credentials: {error}"));
+                log_error(&format!("reading the credentials: {error}"));
                 return ExitCode::FAILURE;
             }
         }
@@ -33,7 +45,7 @@ fn main() -> ExitCode {
     let shared = match Shared::new() {
         Ok(shared) => Arc::new(shared),
         Err(error) => {
-            log(&format!("cannot make the wake-up socket: {error}"));
+            log_error(&format!("cannot make the wake-up socket: {error}"));
             return ExitCode::FAILURE;
         }
     };

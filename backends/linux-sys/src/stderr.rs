@@ -17,7 +17,106 @@
 
 use std::os::fd::AsFd;
 use std::os::unix::fs::MetadataExt;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+
+/// Syslog priority levels for systemd journal prefixes (`SyslogLevelPrefix=yes`) and runtime
+/// filtering (`LEMNOS_LOG` / `--log-level`).
+///
+/// Ordered from most severe (`Error = 3`) to most verbose (`Debug = 7`), matching RFC 5424 and
+/// systemd's `<N>` prefixes, so a message at `level` is emitted when `level <= max_level`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(u8)]
+pub enum LogLevel {
+    /// Fatal or unrecoverable error (`<3>`).
+    Error = 3,
+    /// Recoverable fault, refusal or degradation (`<4>`).
+    Warn = 4,
+    /// Normal start-up and state-change event (`<6>`).
+    Info = 6,
+    /// Diagnostic detail (`<7>`).
+    Debug = 7,
+}
+
+impl LogLevel {
+    /// Parses a log level name (`error`, `warn`, `info`, `debug`, case-insensitive).
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        if text.eq_ignore_ascii_case("error") {
+            Some(Self::Error)
+        } else if text.eq_ignore_ascii_case("warn") || text.eq_ignore_ascii_case("warning") {
+            Some(Self::Warn)
+        } else if text.eq_ignore_ascii_case("info") {
+            Some(Self::Info)
+        } else if text.eq_ignore_ascii_case("debug") {
+            Some(Self::Debug)
+        } else {
+            None
+        }
+    }
+
+    /// The canonical name of this level.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Error => "error",
+            Self::Warn => "warn",
+            Self::Info => "info",
+            Self::Debug => "debug",
+        }
+    }
+
+    /// The systemd syslog priority prefix (`<3>`, `<4>`, `<6>`, `<7>`).
+    #[must_use]
+    pub const fn prefix(self) -> &'static str {
+        match self {
+            Self::Error => "<3>",
+            Self::Warn => "<4>",
+            Self::Info => "<6>",
+            Self::Debug => "<7>",
+        }
+    }
+
+    const fn from_u8(value: u8) -> Self {
+        match value {
+            3 => Self::Error,
+            4 => Self::Warn,
+            7 => Self::Debug,
+            _ => Self::Info,
+        }
+    }
+}
+
+/// Active maximum log level for [`log`]. Default: [`LogLevel::Info`].
+static LEVEL: AtomicU8 = AtomicU8::new(LogLevel::Info as u8);
+
+/// Sets the active log level for [`log`] and [`enabled`].
+pub fn set_level(level: LogLevel) {
+    LEVEL.store(level as u8, Ordering::Relaxed);
+}
+
+/// The active log level.
+#[must_use]
+pub fn level() -> LogLevel {
+    LogLevel::from_u8(LEVEL.load(Ordering::Relaxed))
+}
+
+/// Whether messages at `level` pass the active filter.
+#[must_use]
+pub fn enabled(level: LogLevel) -> bool {
+    (level as u8) <= LEVEL.load(Ordering::Relaxed)
+}
+
+/// Strips a leading systemd syslog level prefix (`<0>`..`<7>`) if present.
+#[must_use]
+pub fn strip_level(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    if bytes.len() >= 3 && bytes[0] == b'<' && (b'0'..=b'7').contains(&bytes[1]) && bytes[2] == b'>'
+    {
+        &line[3..]
+    } else {
+        line
+    }
+}
 
 /// Whether each line starts with the monotonic stamp. Off until [`stamp_unless_journal`] turns it on.
 static STAMP: AtomicBool = AtomicBool::new(false);
@@ -129,6 +228,27 @@ pub fn unstamped(line: &str) -> &str {
     }
 }
 
+/// Writes `text` at `level` with its systemd `<N>` prefix when `level` passes the active filter.
+/// Emits nothing (with no allocation or syscall) when filtered out.
+pub fn log(level: LogLevel, text: &str) {
+    if !enabled(level) {
+        return;
+    }
+    let prefix = level.prefix();
+    let mut stamp = [0u8; STAMP_MAX];
+    let stamp_len = if stamping() {
+        crate::time::monotonic_ns().map_or(0, |ns| format_stamp(ns, &mut stamp))
+    } else {
+        0
+    };
+    let mut bytes = Vec::with_capacity(stamp_len + prefix.len() + text.len() + 1);
+    bytes.extend_from_slice(&stamp[..stamp_len]);
+    bytes.extend_from_slice(prefix.as_bytes());
+    bytes.extend_from_slice(text.as_bytes());
+    bytes.push(b'\n');
+    write_all_stderr(&bytes);
+}
+
 /// Writes `text` and a newline to standard error, in one `write` loop, after the monotonic stamp
 /// when stamping is on. A failed write is dropped: a log line is not worth the process.
 pub fn line(text: &str) {
@@ -142,7 +262,10 @@ pub fn line(text: &str) {
     bytes.extend_from_slice(&stamp[..stamp_len]);
     bytes.extend_from_slice(text.as_bytes());
     bytes.push(b'\n');
-    let mut rest: &[u8] = &bytes;
+    write_all_stderr(&bytes);
+}
+
+fn write_all_stderr(mut rest: &[u8]) {
     while !rest.is_empty() {
         // SAFETY: `rest` is a live slice for the whole call, so its pointer and length are valid
         // for reading; descriptor 2 is only written, and a bad descriptor is an error return.
@@ -216,5 +339,32 @@ mod tests {
         ] {
             assert_eq!(unstamped(kept), kept);
         }
+    }
+
+    #[test]
+    fn log_level_parses_orders_and_strips_prefixes() {
+        assert_eq!(LogLevel::parse("error"), Some(LogLevel::Error));
+        assert_eq!(LogLevel::parse("WARN"), Some(LogLevel::Warn));
+        assert_eq!(LogLevel::parse("warning"), Some(LogLevel::Warn));
+        assert_eq!(LogLevel::parse("info"), Some(LogLevel::Info));
+        assert_eq!(LogLevel::parse("Debug"), Some(LogLevel::Debug));
+        assert_eq!(LogLevel::parse("trace"), None);
+        assert_eq!(LogLevel::parse(""), None);
+
+        assert!(LogLevel::Error < LogLevel::Warn);
+        assert!(LogLevel::Warn < LogLevel::Info);
+        assert!(LogLevel::Info < LogLevel::Debug);
+
+        assert_eq!(LogLevel::Error.prefix(), "<3>");
+        assert_eq!(LogLevel::Warn.prefix(), "<4>");
+        assert_eq!(LogLevel::Info.prefix(), "<6>");
+        assert_eq!(LogLevel::Debug.prefix(), "<7>");
+
+        assert_eq!(strip_level("<3>lemnosd: err"), "lemnosd: err");
+        assert_eq!(strip_level("<4>lemnosd: warn"), "lemnosd: warn");
+        assert_eq!(strip_level("<6>lemnosd: info"), "lemnosd: info");
+        assert_eq!(strip_level("<7>lemnosd: dbg"), "lemnosd: dbg");
+        assert_eq!(strip_level("<8>lemnosd: bad"), "<8>lemnosd: bad");
+        assert_eq!(strip_level("lemnosd: plain"), "lemnosd: plain");
     }
 }

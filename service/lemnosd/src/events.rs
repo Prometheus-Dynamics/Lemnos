@@ -170,7 +170,7 @@ fn log_notes(core: &Core) {
             core.log_line(&note_line(&info.id, *note));
         }
         if dropped > 0 {
-            core.log_line(&dropped_line(&info.id, dropped));
+            core.log_warn(&dropped_line(&info.id, dropped));
         }
     }
 }
@@ -251,7 +251,7 @@ fn send_jobs(core: &Core, updates: &mut Vec<JobUpdate>) {
                 if *status == lemnos_core::Status::INTERRUPTED && !result.is_empty() {
                     let devices = core.host.devices();
                     if let Some(info) = devices.iter().find(|info| info.index == update.device) {
-                        core.log_line(&job_ended_line(&info.id, update.job, *status, result));
+                        core.log_warn(&job_ended_line(&info.id, update.job, *status, result));
                     }
                 }
                 client.event(&Frame::JobDone {

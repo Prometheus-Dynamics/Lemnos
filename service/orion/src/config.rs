@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
+use lemnos_linux_sys::stderr::LogLevel;
 use orion::Address;
 
 /// lemnosd's socket, as `lemnos-ctl` finds it.
@@ -85,6 +86,41 @@ impl Config {
             stall: crate::files::IDLE,
             period: period(std::env::var("LEMNOS_ORION_PERIOD_MS").ok().as_deref())?,
         })
+    }
+}
+
+/// Parses `LEMNOS_LOG` and optional `--log-level LEVEL` arguments (`--log-level` wins over the
+/// environment; default [`LogLevel::Info`]).
+///
+/// # Errors
+///
+/// When an unknown flag is passed, `--log-level` lacks its value, or a level name is not one of
+/// `error`, `warn`, `info`, `debug`.
+pub fn parse_log_level(
+    env: Option<&str>,
+    args: impl IntoIterator<Item = String>,
+) -> Result<LogLevel, String> {
+    let mut chosen = env.filter(|v| !v.is_empty()).map(str::to_owned);
+    let mut iter = args.into_iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--log-level" {
+            let value = iter.next().ok_or_else(|| {
+                "--log-level needs a value: error, warn, info or debug".to_owned()
+            })?;
+            chosen = Some(value);
+        } else if let Some(value) = arg.strip_prefix("--log-level=") {
+            chosen = Some(value.to_owned());
+        } else {
+            return Err(format!(
+                "unknown argument {arg:?}; usage: lemnos-orion [--log-level error|warn|info|debug]"
+            ));
+        }
+    }
+    match chosen {
+        None => Ok(LogLevel::Info),
+        Some(text) => LogLevel::parse(&text).ok_or_else(|| {
+            format!("invalid log level {text:?}: expected error, warn, info or debug")
+        }),
     }
 }
 
@@ -420,5 +456,26 @@ mod tests {
             address(Some("serial:/dev/ttyUSB0")),
             Ok(Address::Serial { key: None, .. })
         ));
+    }
+
+    #[test]
+    fn log_level_reads_env_and_flag_overrides_it() {
+        assert_eq!(parse_log_level(None, []), Ok(LogLevel::Info));
+        assert_eq!(parse_log_level(Some(""), []), Ok(LogLevel::Info));
+        assert_eq!(parse_log_level(Some("warn"), []), Ok(LogLevel::Warn));
+        assert_eq!(
+            parse_log_level(
+                Some("error"),
+                ["--log-level".to_owned(), "debug".to_owned()]
+            ),
+            Ok(LogLevel::Debug)
+        );
+        assert_eq!(
+            parse_log_level(Some("info"), ["--log-level=error".to_owned()]),
+            Ok(LogLevel::Error)
+        );
+        assert!(parse_log_level(Some("bogus"), []).is_err());
+        assert!(parse_log_level(None, ["--log-level".to_owned()]).is_err());
+        assert!(parse_log_level(None, ["--unknown".to_owned()]).is_err());
     }
 }

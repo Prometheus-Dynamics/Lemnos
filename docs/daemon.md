@@ -9,7 +9,7 @@ It has no code for any device: everything it shows comes from the device's own d
 ```text
 lemnosd [--version] [--sim] [--board PATH] [--socket PATH] [--check]
         [--packages DIR] [--package-keys FILE] [--package-mode signed|open]
-        [--user USER] [--group GROUP]
+        [--user USER] [--group GROUP] [--log-level error|warn|info|debug]
 ```
 
 `--version` prints `lemnosd <version> (<commit>)` and exits. The commit is the source the binary was built
@@ -33,6 +33,7 @@ decides this once, at start. A reader that matches a line's text strips the stam
 | `--package-mode` | `LEMNOSD_PACKAGE_MODE` | `signed` | `signed`, or `open` to run any package |
 | `--user USER` | `LEMNOSD_USER` | none | Start as root, run the privileged start, then drop to this user (a name or a number). See [the root phase](#the-root-phase) |
 | `--group GROUP` | `LEMNOSD_GROUP` | the user's own | The group to drop to, with `--user` (a name or a number) |
+| `--log-level LEVEL` | `LEMNOS_LOG` | `info` | Minimum log verbosity (`error`, `warn`, `info`, `debug`). Lines on stderr carry systemd `<3>`/`<4>`/`<6>`/`<7>` syslog priority prefixes (`lemnos-orion` accepts the same flag and variable) |
 | | `LEMNOSD_STOP_AFTER` | none | A test seam for the QEMU watchdog check: `root-phase` stops this start itself at the end of its root phase, `bind:<device id>` at the end of that device's bind (healthy or not). Honoured only with `LEMNOSD_START_TRACE`; see [the watchdog chain](slots.md#the-watchdog-chain) |
 
 A flag wins over its environment variable. Packages are described in

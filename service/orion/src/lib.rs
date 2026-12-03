@@ -251,7 +251,30 @@ impl Shared {
     }
 }
 
-/// One line on stderr. Errors and state changes only.
+pub use lemnos_linux_sys::stderr::LogLevel;
+
+/// Sets the bridge's active log level for stderr output.
+pub fn set_log_level(level: LogLevel) {
+    lemnos_linux_sys::stderr::set_level(level);
+}
+
+/// One line on stderr at `level`, with its systemd `<N>` syslog prefix, when `level` passes the
+/// active filter.
+pub fn log_at(level: LogLevel, message: &str) {
+    lemnos_linux_sys::stderr::log(level, &format!("lemnos-orion: {message}"));
+}
+
+/// One info line on stderr (`<6>`).
 pub fn log(message: &str) {
-    let _ = writeln!(std::io::stderr(), "lemnos-orion: {message}");
+    log_at(LogLevel::Info, message);
+}
+
+/// One warning line on stderr (`<4>`).
+pub fn log_warn(message: &str) {
+    log_at(LogLevel::Warn, message);
+}
+
+/// One error line on stderr (`<3>`).
+pub fn log_error(message: &str) {
+    log_at(LogLevel::Error, message);
 }

@@ -40,7 +40,10 @@ one thing it needs is named), **parked** (in `PARKED.md`).
       `LEMNOS_ORION_FILES`, `LEMNOS_ORION_STREAMS`) to assemble after `lemnos-orion.env.example`.
 - [x] `validate --root`: `lemnos-ctl validate` accepts `--root DIR` (tested in
       `service/ctl/tests/validate_root.rs`).
-- [ ] `LOG-LEVEL` (next).
+- [x] `LOG-LEVEL`: `lemnos_linux_sys::stderr::LogLevel` (`Error=<3>`, `Warn=<4>`, `Info=<6>`,
+      `Debug=<7>`) with `--log-level` / `LEMNOS_LOG` (default `info`, flag overrides env) in both
+      `lemnosd` and `lemnos-orion`, emitting systemd `<N>` prefixes on stderr while keeping
+      `LogSink` unprefixed (`service/lemnosd/tests/log_level.rs`, `docs/daemon.md`).
 - [x] `SIM-CAMERA-CONTRACT` (`d52a7dd1`): `sim.camera/1` (`contracts/sim-camera`, `testing/crates/camera-sim`)
       puts per-camera simulation switches on the socket, documented in `docs/testing.md`.
 - [x] `SHARED-BE` (`2e3109d8`): multi-source lend (`MAX_LEND_SOURCES = 4`), `IspJob.lent_source`,

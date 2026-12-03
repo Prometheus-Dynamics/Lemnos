@@ -1,5 +1,6 @@
 //! `lemnosd [--version] [--sim] [--board PATH] [--socket PATH] [--check]
-//!          [--packages DIR] [--package-keys FILE] [--package-mode signed|open]`
+//!          [--packages DIR] [--package-keys FILE] [--package-mode signed|open]
+//!          [--log-level error|warn|info|debug]`
 //!
 //! `--version` prints `lemnosd <version> (<commit>)` and exits. Every start writes that same line
 //! first on the error output, before anything else.
@@ -34,7 +35,8 @@ use lemnosd::{Config, DEFAULT_BOARD, DEFAULT_SOCKET, Service};
 const VERSION_LINE: &str = env!("LEMNOS_VERSION_LINE");
 
 const USAGE: &str = "lemnosd [--version] [--sim] [--board PATH] [--socket PATH] [--check] \
-     [--packages DIR] [--package-keys FILE] [--package-mode signed|open]";
+     [--packages DIR] [--package-keys FILE] [--package-mode signed|open] \
+     [--log-level error|warn|info|debug]";
 
 /// Prints each way the live device tree differs from the board file, from the SoC map the board
 /// names (read from `$LEMNOS_SOCS`, `/usr/share/lemnos/socs` by default). Reports only.
@@ -48,7 +50,7 @@ fn soc_map(board: &lemnos_host::board::BoardFile) -> Option<lemnos_devtree::SocM
     {
         Ok(map) => Some(map),
         Err(error) => {
-            lemnos_linux_sys::stderr::line(&format!("lemnosd: live tree not checked: {error}"));
+            log_warn(&format!("live tree not checked: {error}"));
             None
         }
     }
@@ -75,16 +77,24 @@ fn report_live_tree(board: &lemnos_host::board::BoardFile, map: Option<&lemnos_d
     };
     let findings = lemnos_devtree::check(board, map, &live);
     for problem in &findings.problems {
-        lemnos_linux_sys::stderr::line(&format!("lemnosd: live tree: {problem}"));
+        log_warn(&format!("live tree: {problem}"));
     }
     for note in &findings.notes {
-        lemnos_linux_sys::stderr::line(&format!("lemnosd: live tree note: {note}"));
+        log_info(&format!("live tree note: {note}"));
     }
 }
 
 fn complain(text: &str) -> ExitCode {
-    lemnos_linux_sys::stderr::line(&format!("lemnosd: {text}"));
+    lemnos_linux_sys::stderr::log(lemnosd::LogLevel::Error, &format!("lemnosd: {text}"));
     ExitCode::FAILURE
+}
+
+fn log_warn(text: &str) {
+    lemnos_linux_sys::stderr::log(lemnosd::LogLevel::Warn, &format!("lemnosd: {text}"));
+}
+
+fn log_info(text: &str) {
+    lemnos_linux_sys::stderr::log(lemnosd::LogLevel::Info, &format!("lemnosd: {text}"));
 }
 
 fn drivers() -> Vec<lemnos_host::DriverEntry> {
@@ -176,7 +186,45 @@ fn main() -> ExitCode {
     // Lines are stamped with CLOCK_MONOTONIC unless standard error is the journal, which times each
     // line itself: decided once, here, before the first line and before any helper is forked.
     lemnos_linux_sys::stderr::stamp_unless_journal();
-    lemnos_linux_sys::stderr::line(VERSION_LINE);
+    // Resolve the log level before writing any line: `--log-level` wins over `LEMNOS_LOG`, default
+    // `info`.
+    let var = |name: &str, default: &str| std::env::var(name).unwrap_or_else(|_| default.into());
+    let mut board = var("LEMNOSD_BOARD", DEFAULT_BOARD);
+    let mut socket = var("LEMNOSD_SOCKET", DEFAULT_SOCKET);
+    let set = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty());
+    let mut packages = set("LEMNOSD_PACKAGES").map(PathBuf::from);
+    let mut package_keys = set("LEMNOSD_PACKAGE_KEYS").map(PathBuf::from);
+    let mut package_mode = var("LEMNOSD_PACKAGE_MODE", "signed");
+    let mut user = set("LEMNOSD_USER").and_then(|value| value.into_string().ok());
+    let mut group = set("LEMNOSD_GROUP").and_then(|value| value.into_string().ok());
+    let mut log_level_arg = set("LEMNOS_LOG").and_then(|value| value.into_string().ok());
+    let mut sim = false;
+    let mut check = false;
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--board" => board = args.next().unwrap_or_default(),
+            "--socket" => socket = args.next().unwrap_or_default(),
+            "--packages" => packages = args.next().map(PathBuf::from),
+            "--package-keys" => package_keys = args.next().map(PathBuf::from),
+            "--package-mode" => package_mode = args.next().unwrap_or_default(),
+            "--user" => user = args.next(),
+            "--group" => group = args.next(),
+            "--log-level" => log_level_arg = Some(args.next().unwrap_or_default()),
+            "--sim" => sim = true,
+            "--check" => check = true,
+            _ => return complain(USAGE),
+        }
+    }
+    if let Some(level_str) = &log_level_arg {
+        let Some(level) = lemnosd::LogLevel::parse(level_str) else {
+            return complain(&format!(
+                "invalid log level {level_str:?}: expected error, warn, info or debug"
+            ));
+        };
+        lemnosd::set_log_level(level);
+    }
+    lemnos_linux_sys::stderr::log(lemnosd::LogLevel::Info, VERSION_LINE);
     // The start trace (`LEMNOSD_START_TRACE=1`): the start's steps and each device's bind and first
     // tick, stamped, for the watchdog hand-over's gap to be measured in its pieces.
     let tracing = std::env::var_os("LEMNOSD_START_TRACE").is_some_and(|v| !v.is_empty());
@@ -198,38 +246,10 @@ fn main() -> ExitCode {
         }
         lemnosd::start_trace_line("exec");
     } else if stop_after.is_some() {
-        lemnos_linux_sys::stderr::line(
-            "lemnosd: LEMNOSD_STOP_AFTER is honoured only with LEMNOSD_START_TRACE: not stopping",
-        );
+        log_warn("LEMNOSD_STOP_AFTER is honoured only with LEMNOSD_START_TRACE: not stopping");
     }
     // The host's warnings are journal lines at warning priority, with or without the start trace.
     lemnos_host::set_warning_sink(lemnosd::warning_line);
-    let var = |name: &str, default: &str| std::env::var(name).unwrap_or_else(|_| default.into());
-    let mut board = var("LEMNOSD_BOARD", DEFAULT_BOARD);
-    let mut socket = var("LEMNOSD_SOCKET", DEFAULT_SOCKET);
-    let set = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty());
-    let mut packages = set("LEMNOSD_PACKAGES").map(PathBuf::from);
-    let mut package_keys = set("LEMNOSD_PACKAGE_KEYS").map(PathBuf::from);
-    let mut package_mode = var("LEMNOSD_PACKAGE_MODE", "signed");
-    let mut user = set("LEMNOSD_USER").and_then(|value| value.into_string().ok());
-    let mut group = set("LEMNOSD_GROUP").and_then(|value| value.into_string().ok());
-    let mut sim = false;
-    let mut check = false;
-    let mut args = std::env::args().skip(1);
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "--board" => board = args.next().unwrap_or_default(),
-            "--socket" => socket = args.next().unwrap_or_default(),
-            "--packages" => packages = args.next().map(PathBuf::from),
-            "--package-keys" => package_keys = args.next().map(PathBuf::from),
-            "--package-mode" => package_mode = args.next().unwrap_or_default(),
-            "--user" => user = args.next(),
-            "--group" => group = args.next(),
-            "--sim" => sim = true,
-            "--check" => check = true,
-            _ => return complain(USAGE),
-        }
-    }
     let packages = PackageConfig {
         dir: packages,
         keys: package_keys,
@@ -272,7 +292,7 @@ fn main() -> ExitCode {
     let mut drivers = drivers();
     let refused = lemnos_host::settings_refusals(&board_file, &drivers);
     for (_, reason) in &refused {
-        lemnos_linux_sys::stderr::line(&format!("lemnosd: {board}: not started: {reason}"));
+        log_warn(&format!("{board}: not started: {reason}"));
     }
     // The board's SoC map: the root phase claims the module's nodes from it, and the live tree is
     // checked against it after that. None under --sim, which touches no hardware.
@@ -324,10 +344,10 @@ fn main() -> ExitCode {
     }
     // A device the root phase could not set up is refused, and the daemon starts without it.
     for line in &root.warnings {
-        lemnos_linux_sys::stderr::line(&format!("lemnosd: {board}: {line}"));
+        log_warn(&format!("{board}: {line}"));
     }
     for (_, reason) in &root.refused {
-        lemnos_linux_sys::stderr::line(&format!("lemnosd: {board}: not started: {reason}"));
+        log_warn(&format!("{board}: not started: {reason}"));
     }
     privilege::refuse(&mut board_file, &root.refused);
     // Without a root phase, the gadgets' files the service manager kept are taken here; any other
@@ -358,7 +378,11 @@ fn main() -> ExitCode {
         .collect();
     let packages = add_packages(&mut drivers, &packages);
     for line in packages.lines() {
-        let _ = complain(&line);
+        if line.contains(" refused:") || line.contains(" not used:") {
+            log_warn(&line);
+        } else {
+            log_info(&line);
+        }
     }
     // Where the gadgets park their sessions, when their files are kept in the manager's store.
     let mut gadget_parking: Option<lemnos_linux::Parking> = None;
@@ -383,7 +407,7 @@ fn main() -> ExitCode {
             let mut board = linux_board(gadget_helper.as_ref());
             if let Some(store) = store {
                 for line in board.keep_gadgets(store, gadgets_given) {
-                    lemnos_linux_sys::stderr::line(&format!("lemnosd: {line}"));
+                    log_info(&line);
                 }
                 gadget_parking = Some(board.gadget_parking());
             }
@@ -412,7 +436,7 @@ fn main() -> ExitCode {
     // has is let go here, which ends that hold.
     if let Some(ends) = &ends {
         for line in ends.let_go_untaken() {
-            lemnos_linux_sys::stderr::line(&format!("lemnosd: {line}"));
+            log_info(&line);
         }
     }
     // Hints only: without them devices still bind, when their retries come round.

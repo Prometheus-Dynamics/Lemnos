@@ -387,8 +387,10 @@ fn the_daemon_runs_the_packages_it_loads_and_says_what_it_refused() {
         ),
     ] {
         assert!(
-            said.lines()
-                .any(|said| lemnos_linux_sys::stderr::unstamped(said) == line),
+            said.lines().any(|said| {
+                lemnos_linux_sys::stderr::strip_level(lemnos_linux_sys::stderr::unstamped(said))
+                    == line
+            }),
             "{line}\nin:\n{said}"
         );
     }
