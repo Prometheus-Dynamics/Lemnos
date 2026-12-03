@@ -18,7 +18,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use lemnos_restart::client::{Client, Pending, Progress};
 
@@ -351,16 +351,12 @@ impl Restarter {
             (check.0)(true).map_err(io::Error::other)?;
         }
         let mut pending = self.client().reboot().map_err(io::Error::other)?;
-        let until = Instant::now() + SETTLE;
-        loop {
-            match pending.poll() {
-                Progress::Stopping => return Ok(()),
-                Progress::Failed(why) => return Err(io::Error::other(why)),
-                Progress::Waiting if Instant::now() >= until => {
-                    self.watch.keep(pending);
-                    return Ok(());
-                }
-                Progress::Waiting => std::thread::sleep(Duration::from_millis(10)),
+        match pending.wait_for(SETTLE) {
+            Progress::Stopping => Ok(()),
+            Progress::Failed(why) => Err(io::Error::other(why)),
+            Progress::Waiting => {
+                self.watch.keep(pending);
+                Ok(())
             }
         }
     }

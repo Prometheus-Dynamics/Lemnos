@@ -120,6 +120,61 @@ check_tree() (
     done < <(lines_of "$crates")
   done
 
+  # Drivers must not poll with blocking thread::sleep in non-test code.
+  # Only hardware DMA quiesce inside Drop (`drivers/k230-capture-sys/src/capture.rs`) is exempt.
+  if [[ -d drivers ]]; then
+    local rs
+    rs=$(find drivers -path '*/src/*.rs' -type f | sort)
+    if [[ -n "$rs" ]]; then
+      hits=$(lines_of "$rs" | perl -ne '
+        chomp;
+        my $file = $_;
+        next if $file =~ m{(?:^|/)tests\.rs$|_tests\.rs$};
+        next if $file eq "drivers/allwinner-fel-sys/src/harness.rs";
+        next if $file eq "drivers/k230-capture-sys/src/capture.rs";
+        open my $fh, "<", $file or die "open $file: $!";
+        my $depth = 0;
+        my $cfg_test_pending = 0;
+        my $cfg_test_depth = -1;
+        while (my $line = <$fh>) {
+          my $code = $line;
+          $code =~ s{//.*$}{};
+          if ($cfg_test_depth >= 0) {
+            my $opens = () = $code =~ /\{/g;
+            my $closes = () = $code =~ /\}/g;
+            $depth += $opens - $closes;
+            $cfg_test_depth = -1 if $depth <= $cfg_test_depth;
+            next;
+          }
+          if ($code =~ /#\[cfg\(test\)\]/) {
+            $cfg_test_pending = 1;
+            next;
+          }
+          my $opens = () = $code =~ /\{/g;
+          my $closes = () = $code =~ /\}/g;
+          if ($cfg_test_pending) {
+            next if $code =~ /^\s*$/ || $code =~ /^\s*#\[/;
+            if ($opens > $closes) {
+              $cfg_test_depth = $depth;
+              $depth += $opens - $closes;
+              $cfg_test_pending = 0;
+              next;
+            }
+            $depth += $opens - $closes;
+            $cfg_test_pending = 0;
+            next;
+          }
+          $depth += $opens - $closes;
+          if ($code =~ /\bthread::sleep\b/) {
+            print "$file:$.\n";
+          }
+        }
+        close $fh;
+      ')
+      while read -r hit; do fail "blocking sleep in driver: $hit"; done < <(lines_of "$hits")
+    fi
+  fi
+
   # No product names, in paths or contents.
   local file files
   files=$(list_files)
@@ -153,6 +208,7 @@ fi
 # Each planted violation must be caught by the rule it plants: its exit is 1 and its message is
 # the one that rule gives. Any other failure (a crash, a different rule) is not a catch.
 declare -A expect=(
+  [driver-sleep]="boundary: blocking sleep in driver: drivers/x/src/lib.rs:1"
   [engine-imports-driver]="boundary: engine/x depends on contracts, drivers, backends or service"
   [hardware-file-name]="boundary: file named after hardware: engine/x/src/imu.rs"
   [hardware-module-name]="boundary: named after hardware: service/x/src/lib.rs:1: fan_loop"

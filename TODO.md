@@ -15,7 +15,14 @@ one thing it needs is named), **parked** (in `PARKED.md`).
       `/proc/meminfo`, `/proc/loadavg`, and `/proc/uptime` via pre-opened handles and a fixed
       buffer, with zero-alloc proof (`drivers/system-stats/tests/alloc.rs`), built-in registration,
       `sim-walk` coverage, and `grants.toml` entry.
-- [ ] `NO-BLOCKING-CALLS` (a) (next): the scope is not written down; name it when it is picked up.
+- [x] `NO-BLOCKING-CALLS`: removed remaining `thread::sleep` polling loops from non-test driver
+      paths: `drivers/slot-store/src/bays.rs` (`SetRun::run` waits directly on `Barrier::wait`
+      channel recv instead of 1 ms sleep-poll) and `drivers/system-slots/src/boot.rs`
+      (`Restarter::run` uses `lemnos_restart::client::Pending::wait_for` socket read timeout
+      instead of 10 ms sleep-poll, handing off to `Watch` on tick); added boundary rule in
+      `scripts/check-boundaries.sh` (with `testing/boundary/driver-sleep` fixture) forbidding
+      non-test `thread::sleep` in `drivers/*/src/` (exempting only hardware DMA quiesce in
+      `k230-capture-sys` `Drop`).
 - [x] `GADGET-WAIT-NOT-POLL` (`b5201d60`, `8e5c002b`): part 1 (`b5201d60`) moved `usb-gadget` ep0
       onto descriptor waits (no 20 ms poll); part 2 (`8e5c002b`, `JOB-BELL`) removed the 1 ms idle
       data-stream poll.

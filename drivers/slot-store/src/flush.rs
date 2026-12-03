@@ -70,6 +70,13 @@ impl Barrier {
             Err(TryRecvError::Disconnected) => Err(io::Error::other("the flush worker is gone")),
         }
     }
+
+    /// Waits for the flush to finish without polling. For callers outside ticks.
+    pub fn wait(self) -> io::Result<()> {
+        self.reply
+            .recv()
+            .unwrap_or_else(|_| Err(io::Error::other("the flush worker is gone")))
+    }
 }
 
 #[cfg(test)]

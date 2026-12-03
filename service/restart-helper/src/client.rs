@@ -5,7 +5,7 @@ use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// The socket the packaged unit listens on.
 pub const DEFAULT_SOCKET: &str = "/run/lemnos-restart.sock";
@@ -162,5 +162,67 @@ impl Pending {
                 Err(e) => return Progress::Failed(format!("the restart helper: {e}")),
             }
         }
+    }
+
+    /// Waits up to `bound` on the helper's socket for an outcome (`Stopping` or `Failed`),
+    /// returning `Progress::Waiting` when the bound elapses with nothing said. Uses the socket's
+    /// read timeout rather than polling with sleep, and restores non-blocking mode before
+    /// returning.
+    pub fn wait_for(&mut self, bound: Duration) -> Progress {
+        match self.poll() {
+            Progress::Waiting if !bound.is_zero() => {}
+            other => return other,
+        }
+        let deadline = Instant::now() + bound;
+        if let Err(e) = self.reader.get_ref().set_nonblocking(false) {
+            return Progress::Failed(format!("the restart helper: {e}"));
+        }
+        let mut byte = [0u8; 1];
+        let progress = loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break Progress::Waiting;
+            }
+            if let Err(e) = self.reader.get_ref().set_read_timeout(Some(remaining)) {
+                break Progress::Failed(format!("the restart helper: {e}"));
+            }
+            match self.reader.read(&mut byte) {
+                Ok(0) => {
+                    break Progress::Failed(
+                        "the restart helper closed the connection without saying the system is stopping"
+                            .to_string(),
+                    );
+                }
+                Ok(_) => {
+                    if byte[0] != b'\n' {
+                        if self.line.len() > 512 {
+                            break Progress::Failed(
+                                "the restart helper's answer is too long".into(),
+                            );
+                        }
+                        self.line.push(byte[0]);
+                        continue;
+                    }
+                    let line = String::from_utf8_lossy(&self.line).into_owned();
+                    self.line.clear();
+                    break match proto::parse_answer(&line, &self.nonce) {
+                        Ok(Answer::Stopping) => Progress::Stopping,
+                        Ok(Answer::Failed(why)) => Progress::Failed(why),
+                        Ok(other) => Progress::Failed(format!(
+                            "the restart helper answered {other:?} after accepting"
+                        )),
+                        Err(why) => Progress::Failed(why),
+                    };
+                }
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                    break Progress::Waiting;
+                }
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => break Progress::Failed(format!("the restart helper: {e}")),
+            }
+        };
+        let _ = self.reader.get_ref().set_read_timeout(None);
+        let _ = self.reader.get_ref().set_nonblocking(true);
+        progress
     }
 }

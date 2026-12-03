@@ -1015,13 +1015,21 @@ impl SetRun {
         })
     }
 
-    /// Runs the install to its end, waiting on each flush. For callers without ticks.
+    /// Runs the install to its end, waiting on each flush via the barrier channel (no sleep poll).
+    /// For callers without ticks.
     pub fn run<D: Sectors + ReadAt>(&mut self, dev: &mut D) -> Result<(), Error> {
         loop {
             match self.step(dev, u64::MAX)? {
                 Step::Done => return Ok(()),
                 Step::More => {}
-                Step::Wait => std::thread::sleep(std::time::Duration::from_millis(1)),
+                Step::Wait => {
+                    if let Some(barrier) = self.barrier.take() {
+                        barrier.wait().map_err(|e| self.flush_error(e))?;
+                    }
+                    if let Stage::Flush(next) = self.stage {
+                        self.stage = next.stage();
+                    }
+                }
             }
         }
     }
