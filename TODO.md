@@ -122,11 +122,8 @@ one thing it needs is named), **parked** (in `PARKED.md`).
   empty `trial.rec` so first flash starts confirmed); explicitly tested in
   `drivers/slot-store/src/bootimage_tests.rs::the_built_image_starts_confirmed_with_no_pending_trial_and_attempts_bounded_0_to_3`.
 
-- [ ] `FE-RETURN-RACE` shipped images (open until an image built at or after `7b68d512` replaces
-  them): images built before the fix carry the front-end race (a job naming an output 0 buffer given
-  back within one pump is dropped). pv1494 carries it: Lemnos `dd0bc420` on the board, `1a89c101` in
-  the app. The consumer at `48186131` never reaches it: its PiSP consumer posts back-end jobs only. The coordinator
-  ruled no rebuild. The fix reaches the image at its next rebuild.
+- [x] `FE-RETURN-RACE` shipped images: closed by ship-ready `pv1513`, which ships Lemnos
+  `e37e50c2` (past the `7b68d512` front-end return-race fix).
 
 ## Flakes and their confirmation
 
