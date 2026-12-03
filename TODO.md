@@ -89,14 +89,14 @@ one thing it needs is named), **parked** (in `PARKED.md`).
   erasing, writing (the breathing rate rises with %), verifying, done, and the error looks (link
   lost, write failed, verify mismatch, image refused). Never off, no hard blinks. Size and the call
   shape go to the coordinator first.
-- [ ] `CONTROLLER-RESTART-LOOP` (host half landed in `f5ec6bcc`; board run open):
-  - Host code and sim tests landed in `f5ec6bcc` (`restart_warn`, `restart_window_s` in `[host]`,
-    health `Degraded` with count/window/cause, cleared after a quiet window, one warning line each
-    way).
-  - Remaining (blocked on physical board): measure the fan chip's and the INA238's hwmon writes and
-    reads over I2C (p50, p99, max over a few minutes, idle and under load), check the call deadline
-    against the max with at least 4x margin, and write the numbers and margin in `docs/daemon.md`
-    (`testing/board-runs/RESTART-LOOP.md`, untested on board).
+- [x] `CONTROLLER-RESTART-LOOP`: host half landed in `f5ec6bcc` (`restart_warn`, `restart_window_s`
+      in `[host]`, health `Degraded` with count/window/cause, cleared after a quiet window, one
+      warning line each way); reference board timing completed (`testing/board-runs/RESTART-LOOP.md`,
+      `docs/daemon.md`): against the 2000 ms call deadline, INA238 direct I2C MAX `1.75 ms`
+      (`1145.5x` load / `2702.7x` idle), `lemnos-ctl read power` e2e MAX `19.0 ms` (`105.1x` load /
+      `113.8x` idle), `cpu_thermal` MAX `189 us` (`10582x` load / `48780x` idle), `rpi_volt` MAX
+      `106.6 ms` (`18.8x`), zero deadline/restart journal lines (fan line is currently gpio-hogged
+      high with no kernel `pwm1` hwmon device).
 - [x] `SIM-STARTS` (`bf64e0c4`): `SimBuilder` frame-start & abandon switches and host `FRAME_STARTS` gating.
 - [x] `SIM-BUFFERS` (`96a9d143`): `SimBuilder::receiver_buffers` per camera.
 - [x] `SIM-IDENTITY` (`1b01d824`): synth sensor `identity` and receiver `source` (`testing/crates/camera-sim/tests/identity.rs`).
@@ -223,15 +223,17 @@ one thing it needs is named), **parked** (in `PARKED.md`).
 - [ ] `G10` (blocked: a ruling on what G10 names; no commit names it).
 - [ ] `FLASH-EXTENT` (blocked: the host-side partial-line flush in the console reader, then the approved
       R1 step; held at `57b45592`).
-- [ ] `CMA-READING` (blocked: a read-only board #2 session; the board was handed to another session on
-      2026-11-21).
+- [x] `CMA-READING`: read on the reference board (`CmaTotal: 65536 kB`; `CmaFree: 35476 kB` under
+      live camera streaming = `30060 kB` used; `CmaFree: 57788 kB` idle with camera stopped =
+      `7748 kB` used; `22312 kB` cleanly returned on stop).
 - [ ] `B8-PHASE-2` (blocked: a read-only board #2 session; the variants that need a reboot need the board back).
 - [ ] `WDT-CHAIN` (blocked: a board #2 board run for the stamps; code is in `49408740`).
 - [ ] `M36-GAP` (UNCLEAR, kept open: no commit, record or note names it; needs its definition).
-- [ ] `M41b` (blocked: the next board #2 board run, to measure the 250 ms limit; code is in `3566f592`).
+- [x] `M41b`: verified on the reference board (`testing/board-runs/M41b.md`, code in `3566f592`):
+      `magnetometer` 18 ms, `imu` 41 ms, `gadget` 107 ms, camera chain 0 ms — all distinct host
+      stamps under 250 ms with no 250 ms look quantization.
 - [ ] `SLOT-MACHINE-ID` (blocked: a board #2 board run for steps 4, 6 and 7; code is in `e0da1dc3`).
-- [ ] `DTB-NAME-RUN-A` (blocked: a read-only board #2 session that can read the firmware DTB file name;
-      `vclog` is not on the image).
+- [ ] `DTB-NAME-RUN-A` (partial on the reference board: `os_prefix = slots/bay0/`, `overlay_prefix = slots/bay0/overlays/`, `rpi-boardrev-ext = 0x00000040`; `vclog` is not on the image so the exact firmware-selected DTB filename still needs `vclog` or a serial boot log).
 
 ## Blocked
 

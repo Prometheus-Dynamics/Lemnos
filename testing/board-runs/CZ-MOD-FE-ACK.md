@@ -97,3 +97,23 @@ Whether the board acks a FORCE whose DMA never stopped is outcome 4 above.
 
 ## Results
 See "Results so far" above.
+
+### 2026-12-03 (Raze #1 — Q5 RP1 CSI-2 `stop_us` vs 250 ms bound)
+
+Run on Raze #1 (serial `0708c973b00a37bc`, kernel `7.3.5-v8`, `boot_id` `7efa357d-307c-4982-988d-8130420d7628`,
+`lemnos-rp1-csi2-1f00110000.csi`, mode 0 `1280x800 RAW10` @ `60.28 fps`, period `16,588 us`, active readout `~7.7 ms`,
+vertical blanking `~8.9 ms`, `bound_us = 250000`).
+
+1. **Receiver-first stop during active readout (20 cycles, phases `17.0..22.7 ms` after `F.fs`, i.e. `0.4..6.1 ms` into `F+1` active readout):**
+   - `20 / 20` **`stop=acked`**, `pinned=0`, `state=idle`.
+   - `stop_us`: AVG **`4.2 us`**, P50 **`5 us`**, P90 **`6 us`**, P99 **`6 us`**, MAX **`6 us`**.
+   - Userspace `receiver.stop()` wall time: AVG **`450.6 us`**, P50 **`454 us`**, P90 **`469 us`**, P99 **`574 us`**, MAX **`672 us`**.
+2. **Receiver-first stop during vertical blanking (19 cycles, phases `0..16.2 ms` after `F.fs`, returning after `+7.7 ms` readout completion):**
+   - `19 / 19` **`stop=idle`**, `pinned=0`, `state=idle`.
+   - `stop_us`: AVG **`271,345.6 us`**, P50 **`274,867 us`**, P90 **`281,538 us`**, P99 **`281,742 us`**, MAX **`284,481 us`**.
+3. **Start + stop with sensor stopped (step 6, 5 cycles, guaranteed idle):**
+   - `5 / 5` **`stop=idle`**, `pinned=0`, `state=idle`.
+   - `stop_us`: AVG **`264,957.4 us`**, P50 **`254,088 us`**, P90 **`279,845 us`**, P99 **`279,845 us`**, MAX **`283,944 us`**.
+4. **`styx-service` stop observation:** `state=idle`, `stop=idle`, `stop_us=252,378`, `bound_us=250,000`.
+
+**Root cause of `252–284 ms` stops:** Not a `drivers/rp1-csi2` defect. In `kernel/rs/rp1_csi2.rs` (`stop_locked` / `fe_ack_wait`), RP1 CSI-2 raises `FE_ACK` in `0–6 us` when `FORCE` lands during active readout (`mid != 0`), but raises no `FE_ACK` when `FORCE` lands between frames (`mid == 0`, ~53% of every 60 fps frame, or after sensor stop). For `mid == 0`, `fe_ack_wait` sleeps the full `bound_us = max(4 * frame_us, LRC_STOP_MIN_US = 250_000)` via `wait_for_completion_timeout(..., __usecs_to_jiffies(250_000))`; coarse jiffies + scheduler timer slack add `+2..+34 ms`, producing `252–284 ms` on every `stop=idle`.

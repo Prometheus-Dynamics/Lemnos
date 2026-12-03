@@ -1,6 +1,41 @@
 # RESTART-LOOP board run
 
-Status: untested on board. Nothing here has touched a board.
+Status: **PASSED on Raze #1** (2026-12-03, serial `0708c973b00a37bc`, kernel `7.3.5-v8`, `boot_id` `7efa357d-307c-4982-988d-8130420d7628`, slot `photonvision-pv2027-styx-2027.0.0-beta.1512-raze-edbf91b3`). Zero reboots, zero module unbinds; `styx-service` and `photonvision` paused once for the idle phase and restarted cleanly afterward.
+
+## Results (2026-12-03, Raze #1)
+
+Board configuration notes:
+- Fan line (`gpio:pinctrl-rp1:45`) is held high via gpio-hog on this image (no kernel `hwmon` `pwm1` device exists; `hwmon` exposes `hwmon0=cpu_thermal`, `hwmon1=rp1_adc`, `hwmon2=rpi_volt`).
+- Power monitor (`power`, `ina2xx` / INA238) is on `/dev/i2c-1` at address `0x40` (`bus_warn_below_v = 5.0`; read `~4.39–4.44 V` on USB supply).
+- BusyBox `date` on the board lacks `%N`, so timing used a static `CLOCK_MONOTONIC` aarch64 probe (`/tmp/raze_timing`, removed after the run) sampling direct `/dev/i2c-1` `I2C_RDWR` reads of INA238 reg `0x05`, direct sysfs reads of all three `hwmon` devices, and end-to-end `lemnos-ctl read` calls over `/run/lemnos/lemnosd.sock` at ~10 Hz for 60 s per phase against the 2000 ms call deadline.
+
+### Under load (`styx-service` + `photonvision` streaming `cam0`, loadavg `0.71 -> 0.56`)
+
+| Target | Samples | AVG (µs) | P50 (µs) | P90 (µs) | P99 (µs) | MAX (µs) | Margin vs 2000 ms |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `i2c-1:0x40:reg0x05` (INA238 direct) | 552 | 532.7 | 527 | 532 | 588 | 1,746 | 1145.5x |
+| `hwmon0/temp1_input` (`cpu_thermal`) | 552 | 39.8 | 38 | 43 | 89 | 189 | 10582.0x |
+| `hwmon1/in1_input` (`rp1_adc`) | 552 | 27.0 | 27 | 29 | 50 | 103 | 19417.5x |
+| `hwmon2/in0_input` (`rpi_volt`) | 552 | 1463.1 | 1,070 | 2,876 | 4,329 | 5,130 | 389.9x |
+| `lemnos-ctl read power` (e2e) | 184 | 15800.9 | 15,733 | 17,159 | 18,344 | 19,034 | 105.1x |
+| `lemnos-ctl read cpu-thermal` (e2e) | 184 | 3899.1 | 3,819 | 5,075 | 6,530 | 7,158 | 279.4x |
+
+### Idle (`styx-service` + `photonvision` stopped, loadavg `0.40 -> 0.21`)
+
+| Target | Samples | AVG (µs) | P50 (µs) | P90 (µs) | P99 (µs) | MAX (µs) | Margin vs 2000 ms |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `i2c-1:0x40:reg0x05` (INA238 direct) | 506 | 522.3 | 521 | 526 | 529 | 740 | 2702.7x |
+| `hwmon0/temp1_input` (`cpu_thermal`) | 506 | 22.1 | 20 | 30 | 33 | 41 | 48780.5x |
+| `hwmon1/in1_input` (`rp1_adc`) | 506 | 20.1 | 17 | 27 | 28 | 36 | 55555.6x |
+| `hwmon2/in0_input` (`rpi_volt`) | 506 | 11739.5 | 1,061 | 5,606 | 102,481 | 106,560 | 18.8x |
+| `lemnos-ctl read power` (e2e) | 169 | 15075.1 | 15,069 | 15,480 | 15,689 | 17,568 | 113.8x |
+| `lemnos-ctl read cpu-thermal` (e2e) | 169 | 3593.4 | 3,679 | 3,974 | 4,336 | 4,355 | 459.2x |
+
+- Pass check: every target exceeds the required `>= 4x` margin against the 2000 ms call deadline (INA238 direct I2C: `1145.5x` load / `2702.7x` idle; `lemnos-ctl read power` e2e: `105.1x` load / `113.8x` idle; `cpu_thermal`: `10582x` load / `48780x` idle; even worst-case `rpi_volt` firmware mailbox spike: `18.8x`).
+- `journalctl -u lemnosd` recorded zero `ran past its` / `restarted` / `deadline` lines across both runs.
+- Note: PWM fan `pwm1` write-back was not applicable on this image because GPIO45 is held high by gpio-hog (no kernel `hwmon` fan device). Re-verify `pwm1` when PWM fan control returns.
+
+---
 
 The defect: a driver the host restarts again and again (a call past its deadline taken as hung, a
 panic, a device that stops answering) logged "running ok" after each rebind, and nothing flagged
