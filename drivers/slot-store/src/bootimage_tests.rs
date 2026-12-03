@@ -533,3 +533,191 @@ fn the_built_image_starts_confirmed_with_no_pending_trial_and_attempts_bounded_0
     let mut boot = Boot::open(&node).unwrap();
     assert_eq!(boot.trial().unwrap(), None);
 }
+
+#[test]
+fn extra_files_are_placed_deterministically_with_zero_fat_timestamps_and_verify() {
+    let parts = tryboot_parts();
+    let label = fatimage::label(fatimage::DEFAULT_LABEL).unwrap();
+    let upd = fatimage::seeded(0xEE01, 4096 + 17);
+    let sig = b"a1b2c3d4e5f60708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20\nts: 1765152000\n"
+        .to_vec();
+    let nested = fatimage::seeded(0xEE02, 777);
+
+    let extra_a = vec![
+        ExtraFile {
+            dest: "pieeprom.upd".to_string(),
+            bytes: upd.clone(),
+        },
+        ExtraFile {
+            dest: "pieeprom.sig".to_string(),
+            bytes: sig.clone(),
+        },
+        ExtraFile {
+            dest: "eeprom/recovery.bin".to_string(),
+            bytes: nested.clone(),
+        },
+    ];
+    // Reversed input order must yield byte-for-byte identical image bytes.
+    let extra_b = vec![extra_a[2].clone(), extra_a[1].clone(), extra_a[0].clone()];
+
+    let size = min_size_with_extra(&parts, &extra_a).unwrap();
+    assert!(size >= min_size(&parts).unwrap());
+    let img_a =
+        build_labelled_with_extra(&parts, size, "a", &refs(&payloads()), &label, &extra_a).unwrap();
+    let img_b =
+        build_labelled_with_extra(&parts, size, "a", &refs(&payloads()), &label, &extra_b).unwrap();
+    assert_eq!(img_a, img_b, "extra file placement is order-independent");
+
+    let mut mem = Mem(img_a.clone());
+    assert_eq!(
+        bootfat::read_file(&mut mem, "pieeprom.upd", upd.len() as u64).unwrap(),
+        upd
+    );
+    assert_eq!(
+        bootfat::read_file(&mut mem, "pieeprom.sig", sig.len() as u64).unwrap(),
+        sig
+    );
+    assert_eq!(
+        bootfat::read_file(&mut mem, "eeprom/recovery.bin", nested.len() as u64).unwrap(),
+        nested
+    );
+
+    // Every FAT16 root directory entry timestamp (bytes 13..=25) is deterministic 0 (1980-01-01).
+    let total_sectors = size / 512;
+    let spc = fatimage::cluster_sectors(total_sectors);
+    let (fat, _, _) = fatimage::geometry(total_sectors, spc);
+    let root_off = ((fatimage::RESERVED + fatimage::FATS * fat) * 512) as usize;
+    let root_bytes = &img_a[root_off..root_off + (fatimage::ROOT_ENTRIES * 32) as usize];
+    for entry in root_bytes.as_chunks::<32>().0 {
+        if entry[0] == 0x00 || entry[11] == 0x0F {
+            continue;
+        }
+        // Creation/access/write time & date fields: offsets 13..=19 and 22..=25.
+        assert_eq!(
+            &entry[13..20],
+            &[0u8; 7],
+            "deterministic FAT creation/access"
+        );
+        assert_eq!(
+            &entry[22..26],
+            &[0u8; 4],
+            "deterministic FAT write time/date"
+        );
+    }
+
+    // Standard verify() passes without extra list, and verify_with_extra() checks exact bytes.
+    assert!(verify(&mut mem, &parts).iter().all(|f| f.ok));
+    let findings = verify_with_extra(&mut mem, &parts, &extra_a);
+    assert!(findings.iter().all(|f| f.ok), "{findings:?}");
+    assert!(
+        findings
+            .iter()
+            .any(|f| f.text == "pieeprom.upd: holds its extra file bytes")
+    );
+
+    // Mutating expected bytes fails verify_with_extra() by name.
+    let mut wrong = extra_a.clone();
+    wrong[0].bytes[0] ^= 0xFF;
+    let bad = verify_with_extra(&mut mem, &parts, &wrong);
+    assert!(bad.iter().any(|f| !f.ok && f.text.contains("pieeprom.upd")));
+}
+
+#[test]
+fn extra_files_refuse_collisions_with_owned_entries_duplicates_and_bad_paths() {
+    let parts = tryboot_parts();
+    let one = |dest: &str| {
+        vec![ExtraFile {
+            dest: dest.to_string(),
+            bytes: b"x".to_vec(),
+        }]
+    };
+    // Every owned Tryboot root file, pointer, record, firmware list, and slots/ directory.
+    for owned in [
+        "config.txt",
+        "CONFIG.TXT",
+        "tryboot.txt",
+        "slot-layout.toml",
+        bays::FIRMWARE_LIST,
+        "default.txt",
+        "previous.txt",
+        "trial.txt",
+        "trial.rec",
+        "reason.rec",
+        "episodes.rec",
+        "count.rec",
+        crate::security::BOOT_RECORD,
+        "slots",
+        "SLOTS/bay0/kernel8.img",
+    ] {
+        let err = check_extra_files(&parts, &one(owned))
+            .expect_err(&format!("expected collision refusal for {owned}"));
+        assert!(err.contains("collides with owned"), "{owned}: {err}");
+    }
+
+    // Invalid paths.
+    for bad in [
+        "",
+        "/pieeprom.upd",
+        "pieeprom.upd/",
+        "a//b",
+        "../evil",
+        ".hidden",
+        "a\\b",
+    ] {
+        assert!(
+            check_extra_files(&parts, &one(bad)).is_err(),
+            "expected bad path refusal for {bad:?}"
+        );
+    }
+
+    // Case-insensitive duplicates.
+    let dup = vec![
+        ExtraFile {
+            dest: "pieeprom.upd".to_string(),
+            bytes: b"a".to_vec(),
+        },
+        ExtraFile {
+            dest: "PIEEPROM.UPD".to_string(),
+            bytes: b"b".to_vec(),
+        },
+    ];
+    assert!(
+        check_extra_files(&parts, &dup)
+            .unwrap_err()
+            .contains("listed twice")
+    );
+
+    // File vs directory conflict.
+    let conflict = vec![
+        ExtraFile {
+            dest: "extra".to_string(),
+            bytes: b"a".to_vec(),
+        },
+        ExtraFile {
+            dest: "EXTRA/sub.bin".to_string(),
+            bytes: b"b".to_vec(),
+        },
+    ];
+    assert!(
+        check_extra_files(&parts, &conflict)
+            .unwrap_err()
+            .contains("conflicts with")
+    );
+
+    // FAT 8.3 short-name alias collision for two long names sharing prefix.
+    let sfn_clash = vec![
+        ExtraFile {
+            dest: "longname_alpha.bin".to_string(),
+            bytes: b"a".to_vec(),
+        },
+        ExtraFile {
+            dest: "longname_beta.bin".to_string(),
+            bytes: b"b".to_vec(),
+        },
+    ];
+    assert!(
+        check_extra_files(&parts, &sfn_clash)
+            .unwrap_err()
+            .contains("FAT 8.3 short name")
+    );
+}

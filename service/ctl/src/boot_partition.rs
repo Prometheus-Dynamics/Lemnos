@@ -19,7 +19,7 @@
 use crate::boot_dir::{self, with_fragment};
 use lemnos_host::board::{BoardFile, BootSpec, EepromSetting};
 use lemnos_slot_store::bays::{self, Layout, ROLES};
-use lemnos_slot_store::bootimage::{self, Committed, Family, Finding, Parts};
+use lemnos_slot_store::bootimage::{self, Committed, ExtraFile, Family, Finding, Parts};
 use lemnos_slot_store::firmware::{TRYBOOT_TXT, config_for};
 use std::io::Write;
 use std::path::Path;
@@ -423,6 +423,34 @@ pub fn read_payloads(dir: &Path) -> Result<[Vec<u8>; 5], String> {
         .map_err(|_| "five payloads expected".to_string())
 }
 
+/// Parses and reads caller-supplied `--extra-file SRC:DEST` specs, checking every destination
+/// against `parts`'s owned root entries and `slots/` before any image is written.
+fn read_extra_files(specs: &[String], parts: &Parts) -> Result<Vec<ExtraFile>, String> {
+    if specs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::with_capacity(specs.len());
+    for spec in specs {
+        let Some((src, dest)) = spec.rsplit_once(':') else {
+            return Err(format!(
+                "--extra-file {spec:?} must be SRC:DEST (source file path and destination path on the boot partition)"
+            ));
+        };
+        if src.is_empty() || dest.is_empty() {
+            return Err(format!(
+                "--extra-file {spec:?} must be SRC:DEST with both paths non-empty"
+            ));
+        }
+        let bytes = std::fs::read(src).map_err(|e| format!("{src}: {e}"))?;
+        out.push(ExtraFile {
+            dest: dest.to_string(),
+            bytes,
+        });
+    }
+    bootimage::check_extra_files(parts, &out)?;
+    Ok(out)
+}
+
 /// The options of one run.
 #[derive(Default)]
 struct Options {
@@ -431,6 +459,7 @@ struct Options {
     slot: Option<String>,
     payload: Option<String>,
     firmware: Option<String>,
+    extra_files: Vec<String>,
     dtmerge: Option<String>,
     size: Option<String>,
     out: Option<String>,
@@ -446,7 +475,7 @@ struct Options {
 }
 
 fn parse(args: &[String]) -> Result<Options, String> {
-    let usage = "usage: lemnos-ctl boot-partition --layout-of BOARD [--socs DIR] [--slot ID --payload DIR [--firmware DIR] --size BYTES --out FILE] | --min-size [--payload DIR [--firmware DIR]] | --verify FILE [--layout-of BOARD [--socs DIR]] [--dtmerge TOOL] | --add-to DUMP --layout-of BOARD [--socs DIR] --slot ID --payload DIR [--firmware DIR] [--set N] [--replace-trial] --out FILE --changed-out LIST --undo-out UNDO | --undo UNDO --of FILE --out FILE";
+    let usage = "usage: lemnos-ctl boot-partition --layout-of BOARD [--socs DIR] [--slot ID --payload DIR [--firmware DIR] [--extra-file SRC:DEST]... --size BYTES --out FILE] | --min-size [--payload DIR [--firmware DIR]] [--extra-file SRC:DEST]... | --verify FILE [--layout-of BOARD [--socs DIR]] [--extra-file SRC:DEST]... [--dtmerge TOOL] | --add-to DUMP --layout-of BOARD [--socs DIR] --slot ID --payload DIR [--firmware DIR] [--set N] [--replace-trial] --out FILE --changed-out LIST --undo-out UNDO | --undo UNDO --of FILE --out FILE";
     let mut o = Options::default();
     let mut i = 0;
     while i < args.len() {
@@ -468,6 +497,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
             "--slot" => o.slot = Some(value),
             "--payload" => o.payload = Some(value),
             "--firmware" => o.firmware = Some(value),
+            "--extra-file" => o.extra_files.push(value),
             "--dtmerge" => o.dtmerge = Some(value),
             "--size" => o.size = Some(value),
             "--out" => o.out = Some(value),
@@ -497,6 +527,9 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Result<(), String> {
         return verify_file(&o, file, out);
     }
     if let Some(undo) = &o.undo {
+        if !o.extra_files.is_empty() {
+            return Err("--extra-file does not go with --undo".to_string());
+        }
         let of =
             o.of.as_deref()
                 .ok_or("--undo needs --of FILE, the dump the files were added to")?;
@@ -526,9 +559,22 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Result<(), String> {
         .map_err(|e| format!("{board_path}: {e}"))?;
     let parts = board_parts(&board, &generated.boot).map_err(|e| format!("{board_path}: {e}"))?;
     if o.min_size {
-        return min_size(&parts, o.payload.as_deref(), o.firmware.as_deref(), out);
+        let extra = read_extra_files(&o.extra_files, &parts)?;
+        return min_size(
+            &parts,
+            o.payload.as_deref(),
+            o.firmware.as_deref(),
+            &extra,
+            out,
+        );
     }
     if let Some(dump) = &o.add_to {
+        if !o.extra_files.is_empty() {
+            return Err(
+                "--extra-file goes with a new image, --min-size or --verify (not --add-to)"
+                    .to_string(),
+            );
+        }
         if o.size.is_some() {
             return Err("--size goes with a new image: --add-to keeps the dump's size".to_string());
         }
@@ -570,13 +616,14 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Result<(), String> {
     }
     let payloads = read_payloads(Path::new(payload_dir))?;
     let firmware = read_firmware(o.firmware.as_deref(), &parts.layout)?;
+    let extra = read_extra_files(&o.extra_files, &parts)?;
     let refs: Vec<&[u8]> = payloads
         .iter()
         .chain(firmware.iter())
         .map(Vec::as_slice)
         .collect();
     let label = boot_label(&board)?;
-    let image = bootimage::build_labelled(&parts, size, slot, &refs, &label)?;
+    let image = bootimage::build_labelled_with_extra(&parts, size, slot, &refs, &label, &extra)?;
     // The image is read as the board's firmware reads it before it is written: an image the
     // firmware would load a short or wrong file from is never made.
     if parts.family == Family::Tryboot {
@@ -595,7 +642,7 @@ pub fn run(args: &[String], out: &mut dyn Write) -> Result<(), String> {
         "wrote {file}: {} bytes, slot {slot}, label {:?}, minimum {} bytes",
         image.len(),
         String::from_utf8_lossy(&label).trim_end(),
-        bootimage::min_size(&parts)?
+        bootimage::min_size_with_extra(&parts, &extra)?
     )
     .map_err(|e| e.to_string())
 }
@@ -623,15 +670,17 @@ fn min_size(
     parts: &Parts,
     payload: Option<&str>,
     firmware: Option<&str>,
+    extra: &[ExtraFile],
     out: &mut dyn Write,
 ) -> Result<(), String> {
+    let min = bootimage::min_size_with_extra(parts, extra)?;
     let Some(dir) = payload else {
-        writeln!(out, "{}", bootimage::min_size(parts)?).map_err(|e| e.to_string())?;
+        writeln!(out, "{min}").map_err(|e| e.to_string())?;
         return Ok(());
     };
     // The minimum first, on a line of its own (the same line as without `--payload`), then one line
     // per role and one per firmware overlay.
-    writeln!(out, "{}", bootimage::min_size(parts)?).map_err(|e| e.to_string())?;
+    writeln!(out, "{min}").map_err(|e| e.to_string())?;
     let payloads = read_payloads(Path::new(dir))?;
     let overlays = read_firmware(firmware, &parts.layout)?;
     let mut over = Vec::new();
@@ -685,9 +734,10 @@ fn verify_file(o: &Options, file: &str, out: &mut dyn Write) -> Result<(), Strin
     let generated = lemnos_devtree::generate(&board, &map, &super::driver_manifests())
         .map_err(|e| format!("{board_path}: {e}"))?;
     let parts = board_parts(&board, &generated.boot).map_err(|e| format!("{board_path}: {e}"))?;
+    let extra = read_extra_files(&o.extra_files, &parts)?;
     let bytes = std::fs::read(file).map_err(|e| format!("{file}: {e}"))?;
     let mut mem = bootimage::Mem(bytes);
-    let mut findings: Vec<Finding> = bootimage::verify(&mut mem, &parts);
+    let mut findings: Vec<Finding> = bootimage::verify_with_extra(&mut mem, &parts, &extra);
     // The host merge needs overlays to merge; a board with none is verified exactly as before.
     let merging = !board.boot.firmware_overlays.is_empty();
     if let Some(tool) = o.dtmerge.as_ref().filter(|_| merging) {

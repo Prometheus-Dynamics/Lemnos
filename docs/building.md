@@ -206,7 +206,12 @@ lemnos-ctl boot-partition --layout-of BOARD --socs <repo>/socs --verify boot.img
 `--firmware FW` is the directory holding the files the board declares beyond the five roles: each
 `firmware_overlays` entry as `<name>.dtbo` and each `firmware_files` entry (on the Raspberry Pi 5
 `overlay_map.dtb` and `hat_map.dtb`, which `scripts/firmware-maps.sh` builds from the pinned kernel tree).
-A board that declares any refuses a build without it, naming them. On a `record = "tryboot"` board the
+A board that declares any refuses a build without it, naming them. Repeatable `--extra-file SRC:DEST`
+places caller-supplied files outside Lemnos's owned files and `slots/` bays (for example,
+`pieeprom.upd` and `pieeprom.sig` at the volume root), sorted deterministically with fixed FAT
+timestamps (`1980-01-01`). Any destination that collides with an owned root file, pointer, record,
+`slots/`, another extra file or a FAT 8.3 short name is refused by name; `--min-size` and `--verify`
+accept the same flag. On a `record = "tryboot"` board the
 image is checked with the firmware-layout rules before it is written, as `lemnos-ctl firmware-check`
 would check it with the board's `device_tree_names` and `firmware_filters`; when a rule fails the
 check's lines are printed and nothing is written (`the image fails N firmware-layout rule(s) (listed

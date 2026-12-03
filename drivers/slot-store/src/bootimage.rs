@@ -75,6 +75,16 @@ pub struct Parts {
     pub root: Vec<(&'static str, Vec<u8>)>,
 }
 
+/// An extra caller-supplied file placed on the boot partition outside Lemnos's owned files and
+/// `slots/` bays (for example, `pieeprom.upd` and `pieeprom.sig`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtraFile {
+    /// Destination path relative to the volume root (slash-separated, e.g. `"pieeprom.upd"`).
+    pub dest: String,
+    /// Raw file bytes.
+    pub bytes: Vec<u8>,
+}
+
 /// One line of a verification: whether it holds, and what it says.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Finding {
@@ -238,11 +248,252 @@ fn leak(name: String) -> &'static str {
     Box::leak(name.into_boxed_str())
 }
 
+/// Directory entries one file or directory name occupies in FAT16 (short entry plus any LFN
+/// entries).
+fn fat_entry_slots(name: &str) -> usize {
+    if fatimage::is_83(name) {
+        1
+    } else {
+        1 + name.encode_utf16().count().div_ceil(13)
+    }
+}
+
+/// Every top-level name Lemnos owns on the boot partition for `parts`: root files, pointers,
+/// records, the firmware list, and the `slots` directory.
+fn owned_root_names(parts: &Parts) -> Vec<&'static str> {
+    let mut names: Vec<&'static str> = parts.root.iter().map(|(name, _)| *name).collect();
+    names.push(bays::FIRMWARE_LIST);
+    if parts.family == Family::Tryboot {
+        names.extend_from_slice(&POINTERS);
+        names.extend_from_slice(&RECORDS);
+        names.push(BASELINE_FILE);
+        names.push(crate::security::BOOT_RECORD);
+    }
+    if parts.family == Family::UbootBlock {
+        names.push("reason.rec");
+    }
+    names.push("slots");
+    names
+}
+
+/// A validated tree of extra files/directories before converting into `fatimage::Node`.
+enum ExtraNode<'a> {
+    File {
+        name: String,
+        bytes: &'a [u8],
+    },
+    Dir {
+        name: String,
+        children: std::collections::BTreeMap<String, ExtraNode<'a>>,
+    },
+}
+
+impl ExtraNode<'_> {
+    fn name(&self) -> &str {
+        match self {
+            ExtraNode::File { name, .. } | ExtraNode::Dir { name, .. } => name,
+        }
+    }
+
+    fn to_fat_node(&self) -> Node {
+        match self {
+            ExtraNode::File { name, bytes } => Node::File {
+                name: leak(name.clone()),
+                data: bytes.to_vec(),
+            },
+            ExtraNode::Dir { name, children } => {
+                let mut entries = 2usize; // `.` and `..`
+                let mut fat_children = Vec::with_capacity(children.len());
+                for child in children.values() {
+                    entries += fat_entry_slots(child.name());
+                    fat_children.push(child.to_fat_node());
+                }
+                Node::DirOf {
+                    name: leak(name.clone()),
+                    entries,
+                    children: fat_children,
+                }
+            }
+        }
+    }
+}
+
+/// Validates `extra` against `parts` and builds a deterministic directory tree (sorted
+/// case-insensitively at every level). Refuses invalid paths, collisions with Lemnos-owned files
+/// or `slots/`, duplicates, file-vs-directory conflicts, FAT 8.3 short-name collisions, and root
+/// directory overflow.
+fn build_extra_tree<'a>(
+    parts: &Parts,
+    extra: &'a [ExtraFile],
+) -> Result<std::collections::BTreeMap<String, ExtraNode<'a>>, String> {
+    let owned = owned_root_names(parts);
+    let owned_lower: Vec<(&str, String, [u8; 11])> = owned
+        .iter()
+        .map(|&n| (n, n.to_ascii_lowercase(), fatimage::short_name(n)))
+        .collect();
+    let mut tree: std::collections::BTreeMap<String, ExtraNode<'a>> =
+        std::collections::BTreeMap::new();
+
+    for file in extra {
+        let dest = file.dest.as_str();
+        if dest.is_empty()
+            || dest.starts_with('/')
+            || dest.ends_with('/')
+            || dest.contains('\\')
+            || dest.contains(':')
+        {
+            return Err(format!(
+                "extra file {dest:?} is not a relative boot-partition path"
+            ));
+        }
+        let segments: Vec<&str> = dest.split('/').collect();
+        for &seg in &segments {
+            if !bays::valid_file_name(seg) {
+                return Err(format!(
+                    "extra file {dest:?} has an invalid path segment {seg:?} (letters, digits, '-', '_' and '.', at most 64 bytes, not starting with '.')"
+                ));
+            }
+        }
+        let top = segments[0];
+        let top_lower = top.to_ascii_lowercase();
+        let top_sfn = fatimage::short_name(top);
+        for (owned_name, owned_key, owned_sfn) in &owned_lower {
+            if *owned_key == top_lower {
+                if *owned_name == "slots" {
+                    return Err(format!(
+                        "extra file {dest:?} collides with owned boot partition directory \"slots\""
+                    ));
+                }
+                return Err(format!(
+                    "extra file {dest:?} collides with owned boot partition file {owned_name:?}"
+                ));
+            }
+            if *owned_sfn == top_sfn {
+                return Err(format!(
+                    "extra file {dest:?} has the same FAT 8.3 short name as owned boot partition entry {owned_name:?}"
+                ));
+            }
+        }
+        insert_extra(&mut tree, &segments, dest, &file.bytes)?;
+    }
+
+    // Check FAT 8.3 short-name uniqueness across siblings in every directory.
+    check_sibling_sfns("", &tree)?;
+
+    // Check total root directory entries (1 volume-label entry + owned + extra).
+    let mut root_entries = 1usize; // volume label entry
+    for &name in &owned {
+        root_entries += fat_entry_slots(name);
+    }
+    for child in tree.values() {
+        root_entries += fat_entry_slots(child.name());
+    }
+    if root_entries > fatimage::ROOT_ENTRIES as usize {
+        return Err(format!(
+            "extra files exceed the FAT16 root directory limit ({root_entries} entries, max {})",
+            fatimage::ROOT_ENTRIES
+        ));
+    }
+
+    Ok(tree)
+}
+
+fn insert_extra<'a>(
+    dir: &mut std::collections::BTreeMap<String, ExtraNode<'a>>,
+    segments: &[&str],
+    full_dest: &str,
+    bytes: &'a [u8],
+) -> Result<(), String> {
+    let seg = segments[0];
+    let key = seg.to_ascii_lowercase();
+    if segments.len() == 1 {
+        if let Some(existing) = dir.get(&key) {
+            return match existing {
+                ExtraNode::File { .. } => Err(format!("extra file {full_dest:?} is listed twice")),
+                ExtraNode::Dir { name, .. } => Err(format!(
+                    "extra file {full_dest:?} conflicts with directory {name:?}"
+                )),
+            };
+        }
+        dir.insert(
+            key,
+            ExtraNode::File {
+                name: seg.to_string(),
+                bytes,
+            },
+        );
+        return Ok(());
+    }
+    let entry = dir.entry(key).or_insert_with(|| ExtraNode::Dir {
+        name: seg.to_string(),
+        children: std::collections::BTreeMap::new(),
+    });
+    match entry {
+        ExtraNode::Dir { children, .. } => insert_extra(children, &segments[1..], full_dest, bytes),
+        ExtraNode::File { name, .. } => Err(format!(
+            "extra file {full_dest:?} conflicts with file {name:?}"
+        )),
+    }
+}
+
+fn check_sibling_sfns(
+    prefix: &str,
+    dir: &std::collections::BTreeMap<String, ExtraNode<'_>>,
+) -> Result<(), String> {
+    let mut seen: Vec<([u8; 11], &str)> = Vec::with_capacity(dir.len());
+    for node in dir.values() {
+        let name = node.name();
+        let sfn = fatimage::short_name(name);
+        if let Some((_, prev)) = seen.iter().find(|(s, _)| *s == sfn) {
+            let loc = if prefix.is_empty() {
+                String::new()
+            } else {
+                format!(" in {prefix:?}")
+            };
+            return Err(format!(
+                "extra files {prev:?} and {name:?}{loc} collide on the same FAT 8.3 short name"
+            ));
+        }
+        seen.push((sfn, name));
+        if let ExtraNode::Dir { children, .. } = node {
+            let next = if prefix.is_empty() {
+                name.to_string()
+            } else {
+                format!("{prefix}/{name}")
+            };
+            check_sibling_sfns(&next, children)?;
+        }
+    }
+    Ok(())
+}
+
+/// Validates caller-supplied `extra` files against `parts` without building an image.
+pub fn check_extra_files(parts: &Parts, extra: &[ExtraFile]) -> Result<(), String> {
+    let _ = build_extra_tree(parts, extra)?;
+    Ok(())
+}
+
+/// The volume's tree for `parts` plus validated caller-supplied `extra` files in deterministic
+/// sorted order.
+fn tree_with_extra(parts: &Parts, extra: &[ExtraFile]) -> Result<Vec<Node>, String> {
+    let extra_tree = build_extra_tree(parts, extra)?;
+    let mut root = tree(parts);
+    for node in extra_tree.values() {
+        root.push(node.to_fat_node());
+    }
+    Ok(root)
+}
+
 /// The smallest partition, in bytes, that holds `parts`' tree: the first size, in whole sectors,
 /// whose FAT16 volume has the clusters the tree needs. The tree's sizes do not depend on the
 /// payloads, so this is the same for every build of a board.
 pub fn min_size(parts: &Parts) -> Result<u64, String> {
-    let root = tree(parts);
+    min_size_with_extra(parts, &[])
+}
+
+/// [`min_size`], accounting for caller-supplied [`ExtraFile`] entries.
+pub fn min_size_with_extra(parts: &Parts, extra: &[ExtraFile]) -> Result<u64, String> {
+    let root = tree_with_extra(parts, extra)?;
     let mut total = 4096u64;
     loop {
         if let Some(spc) = fatimage::try_cluster_sectors(total) {
@@ -279,6 +530,19 @@ pub fn build_labelled(
     payloads: &[&[u8]],
     label: &[u8; 11],
 ) -> Result<Vec<u8>, String> {
+    build_labelled_with_extra(parts, size, slot, payloads, label, &[])
+}
+
+/// [`build_labelled`], placing caller-supplied [`ExtraFile`] entries on the volume outside Lemnos's
+/// owned files and `slots/` bays, with deterministic placement and FAT timestamps.
+pub fn build_labelled_with_extra(
+    parts: &Parts,
+    size: u64,
+    slot: &str,
+    payloads: &[&[u8]],
+    label: &[u8; 11],
+    extra: &[ExtraFile],
+) -> Result<Vec<u8>, String> {
     if !size.is_multiple_of(SECTOR as u64) {
         return Err(format!(
             "--size {size} is not a whole number of {SECTOR}-byte sectors"
@@ -287,7 +551,7 @@ pub fn build_labelled(
     if parts.layout.form != parts.family.form() {
         return Err("the layout's form is not the family's".into());
     }
-    let min = min_size(parts)?;
+    let min = min_size_with_extra(parts, extra)?;
     if size < min {
         return Err(format!(
             "--size {size} is below the minimum of {min} bytes for this board's bays; \
@@ -298,7 +562,7 @@ pub fn build_labelled(
     if parts.family == Family::UbootBlock {
         refuse_compressed_kernel(payloads[0])?;
     }
-    let root = tree(parts);
+    let root = tree_with_extra(parts, extra)?;
     let mut mem = Mem(fatimage::volume_labelled(
         &root,
         size / SECTOR as u64,
@@ -314,7 +578,7 @@ pub fn build_labelled(
             bays::set_name(FIRST_SET)
         ));
     }
-    let findings = verify(&mut mem, parts);
+    let findings = verify_with_extra(&mut mem, parts, extra);
     if let Some(bad) = findings.iter().find(|f| !f.ok) {
         return Err(format!("the built image does not verify: {}", bad.text));
     }
@@ -489,6 +753,51 @@ pub fn verify<D: Sectors + ReadAt>(dev: &mut D, parts: &Parts) -> Vec<Finding> {
     let list = bays::firmware_list_text(&parts.layout).into_bytes();
     out.push(exact(dev, bays::FIRMWARE_LIST, &list));
     out
+}
+
+/// [`verify`], plus exact-byte checks for each caller-supplied [`ExtraFile`] (in deterministic
+/// sorted order).
+pub fn verify_with_extra<D: Sectors + ReadAt>(
+    dev: &mut D,
+    parts: &Parts,
+    extra: &[ExtraFile],
+) -> Vec<Finding> {
+    let mut out = verify(dev, parts);
+    if extra.is_empty() {
+        return out;
+    }
+    if let Err(e) = check_extra_files(parts, extra) {
+        out.push(Finding { ok: false, text: e });
+        return out;
+    }
+    let mut sorted: Vec<&ExtraFile> = extra.iter().collect();
+    sorted.sort_by(|a, b| {
+        a.dest
+            .to_ascii_lowercase()
+            .cmp(&b.dest.to_ascii_lowercase())
+    });
+    for file in sorted {
+        out.push(exact_extra(dev, &file.dest, &file.bytes));
+    }
+    out
+}
+
+/// One finding for a caller-supplied extra file that must hold exactly `want`.
+fn exact_extra<D: ReadAt>(dev: &mut D, path: &str, want: &[u8]) -> Finding {
+    match bootfat::read_file(dev, path, want.len() as u64) {
+        Ok(bytes) if bytes == want => Finding {
+            ok: true,
+            text: format!("{path}: holds its extra file bytes"),
+        },
+        Ok(_) => Finding {
+            ok: false,
+            text: format!("{path}: does not hold its extra file bytes"),
+        },
+        Err(e) => Finding {
+            ok: false,
+            text: format!("{path}: {e}"),
+        },
+    }
 }
 
 /// A committed bay set read back from the image: its slot, and its files by path, in written order.

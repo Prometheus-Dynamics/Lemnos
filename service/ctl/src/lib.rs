@@ -66,8 +66,10 @@ lemnos-ctl [--socket PATH] COMMAND
                                  check a board file and show the host settings it gives, with no
                                  daemon; with a `soc`, also check the live device tree against it
                                  (reading /dev, /proc and /sys under DIR when --root is given)
-  boot-partition --layout-of BOARD [--socs DIR] [--slot ID --payload DIR --size BYTES --out FILE]
-                 | --min-size [--payload DIR] | --verify FILE [--dtmerge TOOL]
+  boot-partition --layout-of BOARD [--socs DIR] [--slot ID --payload DIR [--firmware DIR]
+                 [--extra-file SRC:DEST]... --size BYTES --out FILE]
+                 | --min-size [--payload DIR] [--extra-file SRC:DEST]...
+                 | --verify FILE [--extra-file SRC:DEST]... [--dtmerge TOOL]
                  | --add-to DUMP --layout-of BOARD [--socs DIR] --slot ID --payload DIR
                    [--firmware DIR] [--set N] [--replace-trial] --out FILE --changed-out LIST
                    --undo-out UNDO | --undo UNDO --of FILE --out FILE

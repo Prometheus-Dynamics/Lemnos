@@ -678,3 +678,152 @@ fn a_uboot_board_builds_an_image_with_its_environment_locator() {
     );
     assert!(report.lines().all(|l| l.starts_with("ok ")), "{report}");
 }
+
+#[test]
+fn extra_file_places_eeprom_update_deterministically_verifies_and_refuses_collisions() {
+    let dir = scratch("extra-file");
+    let board_path = repo().join("testing/boards/reference.toml");
+    let board = board_of(&board_path);
+    let payload = payloads(&dir, &board);
+    let socs = socs();
+
+    let upd_src = dir.join("pieeprom-2025-12-08.bin");
+    let sig_src = dir.join("pieeprom.sig");
+    let upd_bytes = vec![0xA5u8; 8192 + 33];
+    let sig_bytes =
+        b"deadbeef00112233445566778899aabbccddeeff00112233445566778899aabb\nts: 1765152000\n";
+    std::fs::write(&upd_src, &upd_bytes).unwrap();
+    std::fs::write(&sig_src, sig_bytes).unwrap();
+
+    let spec_upd = format!("{}:pieeprom.upd", upd_src.display());
+    let spec_sig = format!("{}:pieeprom.sig", sig_src.display());
+
+    // --min-size accepts --extra-file.
+    let (r, min_out) = run(&[
+        "boot-partition",
+        "--layout-of",
+        board_path.to_str().unwrap(),
+        "--socs",
+        &socs,
+        "--min-size",
+        "--extra-file",
+        &spec_upd,
+        "--extra-file",
+        &spec_sig,
+    ]);
+    r.unwrap();
+    let min_bytes: u64 = min_out.trim().parse().unwrap();
+    let size = min_bytes.div_ceil(1024 * 1024) * 1024 * 1024;
+
+    // Build two images with reversed --extra-file flag order: must be byte-for-byte identical.
+    let img1 = dir.join("boot1.img");
+    let img2 = dir.join("boot2.img");
+    let build = |out: &std::path::Path, first: &str, second: &str| {
+        run(&[
+            "boot-partition",
+            "--layout-of",
+            board_path.to_str().unwrap(),
+            "--socs",
+            &socs,
+            "--slot",
+            "a1",
+            "--payload",
+            payload.to_str().unwrap(),
+            "--extra-file",
+            first,
+            "--extra-file",
+            second,
+            "--size",
+            &size.to_string(),
+            "--out",
+            out.to_str().unwrap(),
+        ])
+    };
+    let (r1, out1) = build(&img1, &spec_upd, &spec_sig);
+    assert!(r1.is_ok(), "{out1}");
+    let (r2, out2) = build(&img2, &spec_sig, &spec_upd);
+    assert!(r2.is_ok(), "{out2}");
+    assert_eq!(
+        std::fs::read(&img1).unwrap(),
+        std::fs::read(&img2).unwrap(),
+        "images with reversed --extra-file order must be identical"
+    );
+
+    // Extra files are readable from the built FAT16 volume with exact bytes.
+    let mut f = std::fs::File::open(&img1).unwrap();
+    assert_eq!(
+        lemnos_slot_store::bootcheck::fat_read(&mut f, "pieeprom.upd")
+            .unwrap()
+            .as_deref(),
+        Some(upd_bytes.as_slice())
+    );
+    assert_eq!(
+        lemnos_slot_store::bootcheck::fat_read(&mut f, "pieeprom.sig")
+            .unwrap()
+            .as_deref(),
+        Some(sig_bytes.as_slice())
+    );
+
+    // Standard --verify (without --extra-file) passes all Lemnos findings.
+    let (rv, report) = run(&[
+        "boot-partition",
+        "--layout-of",
+        board_path.to_str().unwrap(),
+        "--socs",
+        &socs,
+        "--verify",
+        img1.to_str().unwrap(),
+    ]);
+    assert!(rv.is_ok(), "{report}");
+    assert!(report.lines().all(|l| l.starts_with("ok ")), "{report}");
+
+    // --verify with --extra-file verifies exact bytes of each extra file too.
+    let (rv2, report2) = run(&[
+        "boot-partition",
+        "--layout-of",
+        board_path.to_str().unwrap(),
+        "--socs",
+        &socs,
+        "--verify",
+        img1.to_str().unwrap(),
+        "--extra-file",
+        &spec_upd,
+        "--extra-file",
+        &spec_sig,
+    ]);
+    assert!(rv2.is_ok(), "{report2}");
+    assert!(
+        report2.contains("ok  pieeprom.upd: holds its extra file bytes")
+            && report2.contains("ok  pieeprom.sig: holds its extra file bytes"),
+        "{report2}"
+    );
+
+    // Colliding with an owned root file or slots/ is refused before writing the image.
+    for owned in ["config.txt", "DEFAULT.TXT", "trial.rec", "slots/foo.bin"] {
+        let bad_out = dir.join("should-not-exist.img");
+        let bad_spec = format!("{}:{owned}", sig_src.display());
+        let (rb, _) = run(&[
+            "boot-partition",
+            "--layout-of",
+            board_path.to_str().unwrap(),
+            "--socs",
+            &socs,
+            "--slot",
+            "a1",
+            "--payload",
+            payload.to_str().unwrap(),
+            "--extra-file",
+            &bad_spec,
+            "--size",
+            &size.to_string(),
+            "--out",
+            bad_out.to_str().unwrap(),
+        ]);
+        let err = rb.unwrap_err();
+        assert!(err.contains("collides with owned"), "{owned}: {err}");
+        assert!(
+            !bad_out.exists(),
+            "refused build must not create output file"
+        );
+    }
+}
