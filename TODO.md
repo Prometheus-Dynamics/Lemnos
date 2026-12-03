@@ -33,7 +33,12 @@ one thing it needs is named), **parked** (in `PARKED.md`).
 - [x] `FFS-HELD-ERRNO`: case 6 prints the gadget health reason/errno; `docs/wire.md` and `R1f.md`
       note `ESRCH` (seen on active FunctionFS descriptor writes) and `EBADFD`; same-namespace enable
       refusal logs the errno and reports `STILL_HELD` ("still held").
-- [ ] `HEALTH-UP` (next): the scope is not written down; name it when it is picked up.
+- [x] `HEALTH-UP`: daemon-level liveness and device health summary over `DAEMON_HEALTH` wire
+      frames (`Health`/`HealthIs`, feature bit `1 << 11`, no core hash change), `Client::health()`,
+      `lemnos-ctl health`, and `lemnos.health` Orion state topic (`alive`, `devices`, `running`,
+      `degraded`, `failed`, `retrying`, `off`), with unconditional `lemnosd-liveness` probing
+      (`service/lemnosd/tests/health_summary.rs`, `service/ctl/tests/health.rs`,
+      `service/orion/tests/orion_bridge.rs`, `docs/wire.md`, `docs/daemon.md`).
 - [x] `SAMPLE-RETRY`: failing subscription reads in `service/lemnosd/src/readers.rs` back off
       exponentially via `Scheduler::failed` (`engine/host/src/schedule/plan.rs`), capped at 8 s
       (`SAMPLE_RETRY_CAP_US`, never shorter than the subscription period) and resetting

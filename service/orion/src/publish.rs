@@ -54,7 +54,7 @@ use orion_connect::Feature;
 use orion_msg_session::RejectReason;
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 
-use lemnos_client::{DeviceHealth, DeviceState};
+use lemnos_client::{DaemonHealth, DeviceHealth, DeviceState};
 
 use crate::backoff::Backoff;
 use crate::calls::{Done, Ending, Job, Message, Progress, Verb};
@@ -224,6 +224,13 @@ pub const DEVICE_SET: Class = Class {
     expiry_ms: 0,
     history: LATEST,
 };
+/// The daemon's own liveness and device health summary: current until it changes.
+pub const HEALTH: Class = Class {
+    name: "lemnos.health",
+    kind: Kind::State,
+    expiry_ms: 0,
+    history: LATEST,
+};
 /// A board fact (`hello.<fact>`): current until the fact changes or the session ends.
 pub const FACT: Class = Class {
     name: "hello.<fact>",
@@ -232,7 +239,7 @@ pub const FACT: Class = Class {
     history: LATEST,
 };
 /// Every topic the bridge publishes, and how it is classified.
-pub const CLASSES: [Class; 5] = [VALUES, STATUS, DESCRIPTION, DEVICE_SET, FACT];
+pub const CLASSES: [Class; 6] = [VALUES, STATUS, DESCRIPTION, DEVICE_SET, HEALTH, FACT];
 
 /// What a late subscriber gets, by the kind of topic: a state topic (a device's current state,
 /// config, presence) gives its last value, so a subscriber that arrives later is correct at once;
@@ -253,12 +260,53 @@ impl Class {
 }
 
 /// A generation counter's one field.
-const GENERATION_FIELDS: [Field<'static>; 1] = [Field {
-    name: "generation",
-    ty: FieldType::Int,
-    unit: "",
-    type_name: "",
-}];
+const GENERATION_FIELDS: [Field<'static>; 1] = [int_field("generation")];
+
+const fn int_field(name: &'static str) -> Field<'static> {
+    Field {
+        name,
+        ty: FieldType::Int,
+        unit: "",
+        type_name: "",
+    }
+}
+
+/// The `lemnos.health` topic's fields.
+const HEALTH_FIELDS: [Field<'static>; 7] = [
+    Field {
+        name: "alive",
+        ty: FieldType::Bool,
+        unit: "",
+        type_name: "",
+    },
+    int_field("devices"),
+    int_field("running"),
+    int_field("degraded"),
+    int_field("failed"),
+    int_field("retrying"),
+    int_field("off"),
+];
+
+/// Publishes every field of `lemnos.health` at `time`.
+fn say_health(
+    publisher: &mut Publisher,
+    health: DaemonHealth,
+    time: SampleTime,
+) -> Result<(), Error> {
+    sample(publisher, 0, time, &[u8::from(health.alive)])?;
+    let counts = [
+        health.total,
+        health.running,
+        health.degraded,
+        health.failed,
+        health.retrying,
+        health.off,
+    ];
+    for (offset, count) in counts.into_iter().enumerate() {
+        sample(publisher, offset + 1, time, &i64::from(count).to_le_bytes())?;
+    }
+    Ok(())
+}
 
 /// The status topic's fields.
 const STATUS_FIELDS: [Field<'static>; 5] = [
@@ -364,9 +412,9 @@ pub fn run(config: &Config, shared: &Shared, jobs: &Sender<Message>) {
     let mut held: Option<Held> = None;
     let mut said = Said::default();
     while !shared.stopping() {
-        let (devices, facts, set) = shared.with(|mirror| {
+        let (devices, facts, set, health) = shared.with(|mirror| {
             let (devices, facts) = mirror.snapshot();
-            (devices, facts, mirror.set_generation())
+            (devices, facts, mirror.set_generation(), mirror.health())
         });
         if devices.is_empty() && facts.is_empty() {
             // Nothing to publish, so no session: wait for lemnosd's devices.
@@ -378,33 +426,41 @@ pub fn run(config: &Config, shared: &Shared, jobs: &Sender<Message>) {
             continue;
         }
         number += 1;
-        let mut session =
-            match Session::open(config, shared, number, &devices, &facts, set, held.as_ref()) {
-                Ok(session) => session,
-                Err(Opening::StillHeld(message)) => {
-                    // The old session is still closing on the comm core. Said once per loss, then
-                    // retried on the short interval, with the backoff left where it is.
-                    if let Some(held) = held.as_mut()
-                        && !held.told
-                    {
-                        held.told = true;
-                        log(&message);
-                    }
-                    pause(shared, held.as_ref().map_or(RECONNECT, |held| held.every));
-                    continue;
-                }
-                Err(Opening::Failed(message)) => {
-                    said.say(&message);
-                    pause(shared, backoff.next_delay());
-                    continue;
-                }
-                Err(Opening::Refused(message)) => {
+        let mut session = match Session::open(
+            config,
+            shared,
+            number,
+            &devices,
+            &facts,
+            set,
+            health,
+            held.as_ref(),
+        ) {
+            Ok(session) => session,
+            Err(Opening::StillHeld(message)) => {
+                // The old session is still closing on the comm core. Said once per loss, then
+                // retried on the short interval, with the backoff left where it is.
+                if let Some(held) = held.as_mut()
+                    && !held.told
+                {
+                    held.told = true;
                     log(&message);
-                    shared.refuse(message);
-                    shared.stop();
-                    return;
                 }
-            };
+                pause(shared, held.as_ref().map_or(RECONNECT, |held| held.every));
+                continue;
+            }
+            Err(Opening::Failed(message)) => {
+                said.say(&message);
+                pause(shared, backoff.next_delay());
+                continue;
+            }
+            Err(Opening::Refused(message)) => {
+                log(&message);
+                shared.refuse(message);
+                shared.stop();
+                return;
+            }
+        };
         held = None;
         said = Said::default();
         log(&format!(
@@ -458,6 +514,7 @@ impl Held {
         let mut names = HashSet::new();
         names.insert(ANCHOR.to_owned());
         names.insert(DEVICE_SET.name.to_owned());
+        names.insert(HEALTH.name.to_owned());
         names.extend(
             session
                 .devices
@@ -698,6 +755,8 @@ struct Session {
     facts: Vec<Fact>,
     /// `lemnos.devices`: the device set's generation.
     device_set: Publisher,
+    /// `lemnos.health`: the daemon's own liveness and device health summary.
+    health: Publisher,
 }
 
 /// A run handed to the call thread that has not been answered.
@@ -730,6 +789,7 @@ impl Session {
     /// Connects to the comm core and describes every device and fact. It works only when the
     /// node the comm core welcomes this session from is the one `ORION_NODE_ID` names, if it
     /// names one.
+    #[allow(clippy::too_many_arguments)]
     fn open(
         config: &Config,
         shared: &Shared,
@@ -737,6 +797,7 @@ impl Session {
         devices: &[(u64, DeviceSpec)],
         facts: &[(String, String)],
         set: u64,
+        daemon_health: DaemonHealth,
         held: Option<&Held>,
     ) -> Result<Self, Opening> {
         let options = Options {
@@ -827,6 +888,25 @@ impl Session {
         sample(&mut device_set, 0, now(), &generation_bytes(set)).map_err(|error| {
             Opening::Failed(format!("{}: not written: {error}", DEVICE_SET.name))
         })?;
+        let mut health = orion
+            .declare(&TopicDecl {
+                name: HEALTH.name,
+                fields: &HEALTH_FIELDS,
+                history: HEALTH.history,
+                expiry_ms: HEALTH.expiry_ms,
+                max_payload: 8,
+                on_subscribe: HEALTH.on_subscribe(),
+            })
+            .map_err(|error| {
+                opening(
+                    held,
+                    HEALTH.name,
+                    error,
+                    &format!("Orion did not take {} (declare topic, {at})", HEALTH.name),
+                )
+            })?;
+        say_health(&mut health, daemon_health, now())
+            .map_err(|error| Opening::Failed(format!("{}: not written: {error}", HEALTH.name)))?;
         let mut session = Self {
             orion,
             node,
@@ -839,6 +919,7 @@ impl Session {
             retry_at: None,
             facts: Vec::new(),
             device_set,
+            health,
         };
         for (slot, spec) in devices {
             match session.adopt(*slot, spec) {
@@ -1195,6 +1276,9 @@ impl Session {
         let time = now();
         if let Some(set) = changes.set {
             sample(&mut self.device_set, 0, time, &generation_bytes(set))?;
+        }
+        if let Some(health) = changes.health {
+            say_health(&mut self.health, health, time)?;
         }
         for &(slot, generation) in &changes.described {
             let Some(device) = self.devices.get_mut(&slot) else {
@@ -1835,6 +1919,7 @@ mod tests {
                 "status",
                 "description",
                 "lemnos.devices",
+                "lemnos.health",
                 "hello.<fact>"
             ]
         );

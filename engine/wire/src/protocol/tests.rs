@@ -321,6 +321,20 @@ fn vectors() -> BTreeMap<&'static str, Frame<'static>> {
                 status: 0,
             },
         ),
+        ("health", Frame::Health { id: 23 }),
+        (
+            "health-is",
+            Frame::HealthIs {
+                id: 23,
+                alive: true,
+                total: 5,
+                running: 3,
+                degraded: 1,
+                failed: 1,
+                retrying: 1,
+                off: 1,
+            },
+        ),
     ])
 }
 
@@ -1302,7 +1316,11 @@ mod layout {
         assert_eq!(feature::EVERY, 63 | 512 | 1024);
         assert_eq!(PARTS, 8);
         assert_eq!(
-            feature::EVERY & (crate::ENDPOINTS_END | crate::BOARD_ID | crate::CALL_OUTCOME),
+            feature::EVERY
+                & (crate::ENDPOINTS_END
+                    | crate::BOARD_ID
+                    | crate::CALL_OUTCOME
+                    | crate::DAEMON_HEALTH),
             0,
             "no part takes a feature bit that is not a part's"
         );
@@ -1430,6 +1448,16 @@ mod layout {
             ),
             (0, 1, 2, 3)
         );
+    }
+
+    /// DAEMON_HEALTH is a feature bit of the Welcome, not a part, and its frames are added kinds
+    /// of the core: the bit is not a part's, and it moves no hash.
+    #[test]
+    fn the_daemon_health_bit_is_a_feature_bit_and_no_part() {
+        assert_eq!(DAEMON_HEALTH, 2048);
+        assert!(!PART_BITS.contains(&DAEMON_HEALTH));
+        assert_eq!(DAEMON_HEALTH & feature::EVERY, 0);
+        assert_eq!(DAEMON_HEALTH & (BOARD_ID | ENDPOINTS_END | CALL_OUTCOME), 0);
     }
 
     #[test]

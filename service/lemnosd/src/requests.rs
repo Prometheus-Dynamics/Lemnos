@@ -141,6 +141,7 @@ impl Client {
         }
         match frame {
             Frame::List { id } => self.list(id),
+            Frame::Health { id } => self.health(id),
             Frame::Packages { id } => self.packages(id),
             Frame::Open { id, device, tag } => self.open(id, device, tag),
             Frame::Describe { id, device } => self.describe(id, device),
@@ -246,7 +247,8 @@ impl Client {
         let features = (feature::EVERY
             | lemnos_wire::ENDPOINTS_END
             | lemnos_wire::BOARD_ID
-            | lemnos_wire::CALL_OUTCOME)
+            | lemnos_wire::CALL_OUTCOME
+            | lemnos_wire::DAEMON_HEALTH)
             & !theirs.refused
             & if theirs.refused & feature::ENDPOINTS != 0 {
                 !lemnos_wire::ENDPOINTS_END
@@ -257,6 +259,7 @@ impl Client {
         self.conn
             .starts
             .store(features & feature::FRAME_STARTS != 0, Ordering::Relaxed);
+        self.core.liveness.answered();
         self.conn.answer(&Frame::Welcome {
             core: CORE_HASH,
             parts: Tail(&PART_BYTES[..]),
@@ -512,6 +515,53 @@ impl Client {
             Answer::NotApplied(status) => (lemnos_wire::outcome::NOT_APPLIED, status),
         };
         self.conn.answer(&Frame::OutcomeIs { id, state, status });
+        true
+    }
+
+    /// The daemon's own liveness and device health summary.
+    fn health(&self, id: u32) -> Keep {
+        let devices = self.core.host.devices();
+        let total = u32::try_from(devices.len()).unwrap_or(u32::MAX);
+        let mut running = 0u32;
+        let mut degraded = 0u32;
+        let mut failed = 0u32;
+        let mut retrying = 0u32;
+        let mut off = 0u32;
+        for info in &devices {
+            match info.state {
+                lemnos_host::DeviceState::Running => {
+                    running += 1;
+                    match info.health {
+                        lemnos_core::Health::Ok => {}
+                        lemnos_core::Health::Degraded(_) => degraded += 1,
+                        lemnos_core::Health::Failed(_) | lemnos_core::Health::Gone(_) => {
+                            failed += 1;
+                        }
+                    }
+                }
+                lemnos_host::DeviceState::Backoff { .. } => {
+                    retrying += 1;
+                    match info.health {
+                        lemnos_core::Health::Ok => {}
+                        lemnos_core::Health::Degraded(_) => degraded += 1,
+                        lemnos_core::Health::Failed(_) | lemnos_core::Health::Gone(_) => {
+                            failed += 1;
+                        }
+                    }
+                }
+                lemnos_host::DeviceState::Off(_) => off += 1,
+            }
+        }
+        self.conn.answer(&Frame::HealthIs {
+            id,
+            alive: self.core.liveness.healthy(),
+            total,
+            running,
+            degraded,
+            failed,
+            retrying,
+            off,
+        });
         true
     }
 

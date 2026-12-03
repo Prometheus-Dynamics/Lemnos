@@ -33,9 +33,9 @@ pub use error::Error;
 pub use lemnos_wire::DeviceDescription;
 pub use lemnos_wire::refusal::Refusal;
 pub use session::{
-    DeviceEntry, DeviceHealth, DeviceState, Event, Handle, Incoming, JobEvent, Outcome,
-    PackageEntry, PackageList, PackageMode, Session, Stall, Subscription, SubscriptionState,
-    UsbEndpoints, UsbEndpointsEnd, ValueInfo, follow,
+    DaemonHealth, DeviceEntry, DeviceHealth, DeviceState, Event, Handle, Incoming, JobEvent,
+    Outcome, PackageEntry, PackageList, PackageMode, Session, Stall, Subscription,
+    SubscriptionState, UsbEndpoints, UsbEndpointsEnd, ValueInfo, follow,
 };
 pub use stream::{
     Access, Carried, FrameStart, FrameStream, HeldFrame, JobReason, MemoryKind, Next,

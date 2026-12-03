@@ -19,7 +19,7 @@
 //! device's facts as the source last read them, and `offers` from the devices that run. Their
 //! document is rebuilt when either changes.
 
-use lemnos_client::{DeviceHealth, DeviceState};
+use lemnos_client::{DaemonHealth, DeviceHealth, DeviceState};
 
 use crate::hello;
 use crate::values::{Plain, Reading};
@@ -93,6 +93,8 @@ pub struct Changes {
     pub hello: Option<Vec<(String, String)>>,
     /// The device set's generation, when it changed (a device came or went).
     pub set: Option<u64>,
+    /// The daemon's liveness and device health summary, when it changed.
+    pub health: Option<DaemonHealth>,
     /// `(slot, generation)` of each device whose description changed, its generation now.
     pub described: Vec<(u64, u64)>,
 }
@@ -105,6 +107,7 @@ impl Changes {
             && self.readings.is_empty()
             && self.hello.is_none()
             && self.set.is_none()
+            && self.health.is_none()
             && self.described.is_empty()
     }
 
@@ -115,6 +118,7 @@ impl Changes {
         self.readings.clear();
         self.hello = None;
         self.set = None;
+        self.health = None;
         self.described.clear();
     }
 }
@@ -154,6 +158,9 @@ pub struct Mirror {
     /// Counts each change of the device set: a device that came or went.
     set_generation: u64,
     set_dirty: bool,
+    /// The daemon's liveness and device health summary, as last read.
+    health: DaemonHealth,
+    health_dirty: bool,
     /// The caller lease, in whole seconds: published as `hello.lease.seconds`, and given in a
     /// description. Zero until the publisher sets it.
     lease_seconds: Option<u64>,
@@ -318,6 +325,7 @@ impl Mirror {
     pub fn snapshot(&mut self) -> Snapshot {
         self.removed.clear();
         self.added.clear();
+        self.health_dirty = false;
         // A session starts with the device set's generation (it is given to `Session::open`), and
         // with each device's generation published once: the next take carries them all.
         for device in &mut self.devices {
@@ -480,6 +488,9 @@ impl Mirror {
         if std::mem::take(&mut self.set_dirty) {
             into.set = Some(self.set_generation);
         }
+        if std::mem::take(&mut self.health_dirty) {
+            into.health = Some(self.health);
+        }
         for device in &mut self.devices {
             if std::mem::take(&mut device.generation_dirty) {
                 into.described.push((device.slot, device.generation));
@@ -513,6 +524,53 @@ impl Mirror {
     /// The device set's generation now: what a session starts from.
     pub fn set_generation(&self) -> u64 {
         self.set_generation
+    }
+
+    /// Updates the daemon's liveness and device health summary. Returns `true` when it changed.
+    pub fn set_health(&mut self, health: DaemonHealth) -> bool {
+        if self.health == health {
+            return false;
+        }
+        self.health = health;
+        self.health_dirty = true;
+        true
+    }
+
+    /// The daemon's liveness and device health summary now: what a session starts from.
+    pub fn health(&self) -> DaemonHealth {
+        self.health
+    }
+
+    /// Summarizes the current devices into a [`DaemonHealth`] with `alive`, for a service that
+    /// predates `DAEMON_HEALTH`.
+    pub fn summarize_health(&self, alive: bool) -> DaemonHealth {
+        let mut out = DaemonHealth {
+            alive,
+            total: u32::try_from(self.devices.len()).unwrap_or(u32::MAX),
+            ..DaemonHealth::default()
+        };
+        for device in &self.devices {
+            match device.spec.status.state {
+                DeviceState::Running => {
+                    out.running += 1;
+                    match device.spec.status.health {
+                        DeviceHealth::Ok => {}
+                        DeviceHealth::Degraded => out.degraded += 1,
+                        DeviceHealth::Failed => out.failed += 1,
+                    }
+                }
+                DeviceState::BackingOff => {
+                    out.retrying += 1;
+                    match device.spec.status.health {
+                        DeviceHealth::Ok => {}
+                        DeviceHealth::Degraded => out.degraded += 1,
+                        DeviceHealth::Failed => out.failed += 1,
+                    }
+                }
+                DeviceState::Off => out.off += 1,
+            }
+        }
+        out
     }
 }
 

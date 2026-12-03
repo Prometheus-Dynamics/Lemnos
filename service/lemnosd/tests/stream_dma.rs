@@ -461,7 +461,8 @@ fn the_service_says_it_has_streams_of_handles() {
             & !(feature::EVERY
                 | lemnos_wire::ENDPOINTS_END
                 | lemnos_wire::BOARD_ID
-                | lemnos_wire::CALL_OUTCOME),
+                | lemnos_wire::CALL_OUTCOME
+                | lemnos_wire::DAEMON_HEALTH),
         0,
         "and no bit this build doesn't know"
     );

@@ -702,7 +702,8 @@ fn a_client_whose_part_differs_is_refused_by_name_and_the_rest_works() {
             (lemnos_wire::feature::EVERY
                 | lemnos_wire::ENDPOINTS_END
                 | lemnos_wire::BOARD_ID
-                | lemnos_wire::CALL_OUTCOME)
+                | lemnos_wire::CALL_OUTCOME
+                | lemnos_wire::DAEMON_HEALTH)
                 & !lemnos_wire::feature::PACKAGES
         );
     });

@@ -8,8 +8,8 @@ use lemnos_core::{Bound, Caller, Contract, JobId, Status};
 use crate::DeviceDescription;
 use crate::error::Error;
 use crate::session::{
-    DeviceEntry, Event, Handle, JobEvent, Outcome, PackageList, Session, Stall, Subscription,
-    SubscriptionState, UsbEndpoints, UsbEndpointsEnd, ValueInfo,
+    DaemonHealth, DeviceEntry, Event, Handle, JobEvent, Outcome, PackageList, Session, Stall,
+    Subscription, SubscriptionState, UsbEndpoints, UsbEndpointsEnd, ValueInfo,
 };
 use crate::stream::{FrameStream, StreamPlatform};
 
@@ -52,6 +52,11 @@ impl Client {
 
     pub fn list(&self) -> Result<Vec<DeviceEntry>, Error> {
         self.lock().list()
+    }
+
+    /// The daemon's own liveness and device health summary. See [`Session::health`].
+    pub fn health(&self) -> Result<DaemonHealth, Error> {
+        self.lock().health()
     }
 
     /// Each device's last stall, kept after it recovers. See [`Session::last_stalls`].

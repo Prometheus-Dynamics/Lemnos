@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use std::time::Instant;
 
-use lemnos_client::{Client, DeviceEntry, DeviceState, Error, Event, Handle};
+use lemnos_client::{Client, DaemonHealth, DeviceEntry, DeviceState, Error, Event, Handle};
 use lemnos_core::ItemKind;
 use lemnos_wire::text::{method_of, shape_name};
 use lemnos_wire::{DeviceDescription, OwnedItem, OwnedMethod, OwnedShape};
@@ -30,6 +30,18 @@ const BUSY_BOUND: Duration = Duration::from_secs(1);
 /// How often the identity device's facts are read again. Its slot files are read on each read,
 /// so a change of the running slot reaches Orion within this time.
 const FACTS_EVERY: Duration = Duration::from_secs(2);
+/// How often the daemon's own liveness and device health summary is polled when no device event
+/// wakes the loop.
+const HEALTH_EVERY: Duration = Duration::from_secs(2);
+
+/// Reads the daemon's health summary, returning `None` when the service predates `DAEMON_HEALTH`.
+fn read_health(client: &Client) -> Result<Option<DaemonHealth>, Error> {
+    match client.health() {
+        Ok(health) => Ok(Some(health)),
+        Err(error) if transient(&error) => Err(error),
+        Err(_) => Ok(None),
+    }
+}
 
 /// A value item planned at discovery, subscribed on `lemnosd` only while its Orion `values` topic
 /// has at least one subscriber (`READ-WHEN-WATCHED`).
@@ -138,6 +150,7 @@ pub fn run(socket: &Path, shared: &Shared, period: Duration) {
             if !mirror.is_empty() {
                 mirror.set_devices(Vec::new(), None);
             }
+            mirror.set_health(DaemonHealth::default());
         });
         shared.changed();
         if shared.stopping() {
@@ -177,9 +190,15 @@ fn session(
         Some(read) => read.read(client, &mut reply)?,
         None => None,
     };
-    shared.with(|mirror| mirror.set_devices(specs, facts));
+    let initial_health = read_health(client)?;
+    shared.with(|mirror| {
+        mirror.set_devices(specs, facts);
+        let summary = initial_health.unwrap_or_else(|| mirror.summarize_health(true));
+        mirror.set_health(summary);
+    });
     shared.changed();
     backoff.reset();
+    let mut next_health = Instant::now() + HEALTH_EVERY;
     while !shared.stopping() {
         if !client.is_connected() {
             return Err(Error::Disconnected);
@@ -189,12 +208,28 @@ fn session(
             seen_watched = version;
             sync_subscriptions(client, shared, period, &planned, &mut active, &mut routes)?;
         }
+        let mut had_events = false;
         while let Some(event) = client.next_event() {
             if event.state == DeviceState::Running && undescribed.contains(&event.device) {
                 return Ok(Ended::Undescribed);
             }
             shared.with(|mirror| apply_event(mirror, &event));
+            had_events = true;
+        }
+        if had_events {
+            next_health = Instant::now();
             shared.changed();
+        }
+        if Instant::now() >= next_health {
+            next_health = Instant::now() + HEALTH_EVERY;
+            let current = read_health(client)?;
+            let changed = shared.with(|mirror| {
+                let summary = current.unwrap_or_else(|| mirror.summarize_health(true));
+                mirror.set_health(summary)
+            });
+            if changed {
+                shared.changed();
+            }
         }
         if let Some(read) = identity.as_mut()
             && read.due()

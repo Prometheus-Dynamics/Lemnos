@@ -765,6 +765,15 @@ driver a loaded one became, or why a refused one was refused.
 lemnos-ctl packages
 ```
 
+### health
+
+Daemon liveness (`alive: yes` or `no`) and device counts (`total`, `running`, `degraded`, `failed`,
+`retrying`, `off`), answered by `lemnosd` from its own `DaemonLiveness` and device table.
+
+```sh
+lemnos-ctl health
+```
+
 ### files
 
 The named files a node serves (`lemnos/`, "Named files" above). With a device only, its index. With
@@ -919,6 +928,7 @@ state is a latest-value topic (history 2). The table is in code as `publish::CLA
 | `lemnos.<device>.status` | state | zero | 2 | `state`, `health`, `reason`, `refusal`: published as each changes; `gone` when lemnosd stops listing the device. `pushes` is the bridge's own, added after `refusal`: whether it takes files pushed to the device (empty for a device that takes none, `accepted`, or `refused: <why>`; see "A device that takes files and has no place"). `refusal` is why a device waits, in decimal: `0` none, `1` absent, `2` failed, and any other number as lemnosd sent it: the bridge passes a number it does not name on unchanged, so a reader can show it as an unknown reason with its code |
 | `lemnos.<device>.description` | state, a generation | zero | 2 | the device's description generation (an `int`): it moves when what `describe` says of the device changes (its state or reason, which the description carries). A client that sees it move asks `describe` again |
 | `lemnos.devices` | state, a generation | zero | 2 | the device set's generation (an `int`): it moves when a device comes or goes |
+| `lemnos.health` | state | zero | 2 | daemon liveness (`alive` bool) and device counts (`devices`, `running`, `degraded`, `failed`, `retrying`, `off` ints): updated on discovery, device events, periodic liveness poll (2 s) and daemon disconnect (`alive = false`) |
 | `hello.<fact>` | state | zero | 2 | a board fact: published when it changes; withdrawn when it goes or the session ends |
 
 The hello document also carries Orion's own facts, `state`, `recovery_why`, `security` and

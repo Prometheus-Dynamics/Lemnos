@@ -61,6 +61,25 @@ pub enum DeviceHealth {
     Failed,
 }
 
+/// The daemon's own liveness and device health summary, as [`Session::health`] reports it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DaemonHealth {
+    /// Whether the daemon's main loop and control socket are live.
+    pub alive: bool,
+    /// Total number of devices on the board (`running + retrying + off`).
+    pub total: u32,
+    /// Devices in [`DeviceState::Running`].
+    pub running: u32,
+    /// Devices reporting [`DeviceHealth::Degraded`].
+    pub degraded: u32,
+    /// Devices reporting [`DeviceHealth::Failed`].
+    pub failed: u32,
+    /// Devices in [`DeviceState::BackingOff`].
+    pub retrying: u32,
+    /// Devices in [`DeviceState::Off`].
+    pub off: u32,
+}
+
 const fn device_state(code: u8) -> Option<DeviceState> {
     match code {
         state::RUNNING => Some(DeviceState::Running),
@@ -730,6 +749,7 @@ const fn answers(frame: &Frame<'_>) -> Option<u32> {
         | Frame::PackagesDone { id, .. }
         | Frame::JobStarted { id, .. }
         | Frame::OutcomeIs { id, .. }
+        | Frame::HealthIs { id, .. }
         | Frame::Refusal { id, .. } => Some(id),
         _ => None,
     }
@@ -1885,6 +1905,46 @@ impl Session {
                 }
                 lemnos_wire::outcome::PENDING => Outcome::Pending,
                 _ => Outcome::Unknown,
+            })),
+            _ => None,
+        })
+    }
+
+    /// The daemon's own liveness and device health summary.
+    ///
+    /// # Errors
+    ///
+    /// `Refused` with `NOT_SUPPORTED` when the service predates `DAEMON_HEALTH`.
+    pub fn health(&mut self) -> Result<DaemonHealth, Error> {
+        if !self.shared.ready {
+            self.settle()?;
+        }
+        if self.shared.features & lemnos_wire::DAEMON_HEALTH == 0 {
+            return Err(Error::Refused {
+                status: Status::NOT_SUPPORTED,
+                text: "the service does not report daemon health".to_string(),
+            });
+        }
+        let id = self.shared.id();
+        self.queue(&Frame::Health { id })?;
+        self.wait(id, move |frame: Frame<'_>| match frame {
+            Frame::HealthIs {
+                alive,
+                total,
+                running,
+                degraded,
+                failed,
+                retrying,
+                off,
+                ..
+            } => Some(Ok(DaemonHealth {
+                alive,
+                total,
+                running,
+                degraded,
+                failed,
+                retrying,
+                off,
             })),
             _ => None,
         })

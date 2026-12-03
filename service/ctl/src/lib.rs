@@ -29,6 +29,7 @@ mod show;
 pub const USAGE: &str = "\
 lemnos-ctl [--socket PATH] COMMAND
   list                           every device and how it stands
+  health                         daemon liveness and device health summary
   chain DEVICE                   the devices it leads to through `link`, in order
   describe DEVICE                what it provides
   show DEVICE                    the device as a panel: name, kind, bus, state, each value's
@@ -352,6 +353,7 @@ pub fn run_with_stderr(args: &[String], out: &mut dyn Write, err: &mut dyn Write
     let mut tool = Tool { client, out, err };
     match (command.as_str(), tail) {
         ("list", []) => tool.list(),
+        ("health", []) => tool.health(),
         ("chain", [device]) => tool.chain(device),
         ("describe", [device]) => tool.describe(device),
         ("show", [device]) => tool.show(device),
@@ -1263,6 +1265,27 @@ impl Tool<'_> {
             }
             line(self.out, format_args!("{row}"))?;
         }
+        Ok(())
+    }
+
+    fn health(&mut self) -> Outcome {
+        let health = self.client.health().map_err(text)?;
+        line(
+            self.out,
+            format_args!("alive: {}", if health.alive { "yes" } else { "no" }),
+        )?;
+        line(
+            self.out,
+            format_args!(
+                "devices: {} (running {}, degraded {}, failed {}, retrying {}, off {})",
+                health.total,
+                health.running,
+                health.degraded,
+                health.failed,
+                health.retrying,
+                health.off,
+            ),
+        )?;
         Ok(())
     }
 

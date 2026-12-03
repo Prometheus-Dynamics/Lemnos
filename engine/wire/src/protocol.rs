@@ -68,8 +68,13 @@ pub const BOARD_ID: u64 = 128;
 /// `added` kinds of the core, which moves no hash. A host without it refuses those kinds by name
 /// (`UnknownKind`), and a client sends them only to a host that set it.
 pub const CALL_OUTCOME: u64 = 256;
+/// The feature bit that says the service answers [`Health`] with [`HealthIs`]: its own liveness
+/// and a summary of device states and health. Not a part: it has no hash of its own, and its
+/// frames are `added` kinds of the core, which moves no hash. A host without it refuses those
+/// kinds by name (`UnknownKind`), and a client sends [`Health`] only to a host that set it.
+pub const DAEMON_HEALTH: u64 = 1 << 11;
 /// The feature bits that are not parts: no part may take one.
-pub(crate) const NOT_PART_BITS: u64 = ENDPOINTS_END | BOARD_ID | CALL_OUTCOME;
+pub(crate) const NOT_PART_BITS: u64 = ENDPOINTS_END | BOARD_ID | CALL_OUTCOME | DAEMON_HEALTH;
 
 /// A part's feature bit: the one its declaration gives, or else `1 << (number - 1)`, the rule of
 /// the parts declared before any bit had a value of its own.
@@ -610,6 +615,21 @@ frames! {
         /// The answer to CallOutcome: `state` is one of [`outcome`]; `status` is the call's status
         /// when it applied or was not applied, and 0 otherwise.
         added 45 OutcomeIs { id: u32, state: u8, status: i32 }
+        /// Asks for the daemon's own liveness and device health summary. Answered with HealthIs.
+        /// Sent only to a host whose Welcome set [`DAEMON_HEALTH`].
+        added 47 Health { id: u32 }
+        /// The answer to Health: whether the daemon's main loop and control socket are live, and
+        /// how many devices are in each state or unhealthy.
+        added 48 HealthIs {
+            id: u32,
+            alive: bool,
+            total: u32,
+            running: u32,
+            degraded: u32,
+            failed: u32,
+            retrying: u32,
+            off: u32,
+        }
     }
     // The stream-handles part: a stream whose buffers are one descriptor each. Its constants are
     // in [`handles`].

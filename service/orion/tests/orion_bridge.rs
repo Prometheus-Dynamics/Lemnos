@@ -2943,3 +2943,48 @@ fn a_board_that_drops_the_imu_says_it_gone_and_the_counter_live_again() {
     let (live, x) = imu_live(&mut imu);
     assert_eq!((live, x.map(f64::is_nan)), (Some(false), Some(true)));
 }
+
+fn health_sample(sub: &mut Subscriber) -> Option<(bool, i64, i64, i64, i64, i64, i64)> {
+    let alive = latest(sub, 0)?.first().copied()? != 0;
+    let mut counts = [0i64; 6];
+    for (i, slot) in counts.iter_mut().enumerate() {
+        let bytes = latest(sub, (i + 1) as u16)?;
+        let raw: [u8; 8] = bytes.as_slice().try_into().ok()?;
+        *slot = i64::from_le_bytes(raw);
+    }
+    Some((
+        alive, counts[0], counts[1], counts[2], counts[3], counts[4], counts[5],
+    ))
+}
+
+/// `lemnos.health` reports daemon liveness and device counts, updates when a device is turned off,
+/// and reports `alive = false` when `lemnosd` stops.
+#[test]
+fn lemnos_health_topic_reports_liveness_and_updates_on_device_changes() {
+    let dir = dir("health-topic");
+    let lemnosd = lemnos_socket_dir::socket(&dir, "lemnosd.sock").unwrap();
+    let board = Board::start_for_node(&dir);
+    let _logic = Logic::start(&dir);
+    let service = start_lemnosd(&lemnosd);
+    let _bridge = start_bridge(&lemnosd, board.socket(), None);
+    let dashboard = dashboard(board.socket());
+    let mut health = dashboard.subscribe("lemnos.health").expect("subscribe");
+
+    wait_for("daemon live with 2 running devices", || {
+        let _ = health.wait(Duration::from_millis(50));
+        (health_sample(&mut health) == Some((true, 2, 2, 0, 0, 0, 0))).then_some(())
+    });
+
+    let done = run_once_said(&dashboard, "lemnos.thing.power", "lemnos.thing", "off");
+    assert_eq!(done.outcome, Outcome::Succeeded, "{done:?}");
+    wait_for("1 running and 1 off device", || {
+        let _ = health.wait(Duration::from_millis(50));
+        (health_sample(&mut health) == Some((true, 2, 1, 0, 0, 0, 1))).then_some(())
+    });
+
+    drop(service);
+    wait_for("alive false when lemnosd stops", || {
+        let _ = health.wait(Duration::from_millis(50));
+        (health_sample(&mut health) == Some((false, 0, 0, 0, 0, 0, 0))).then_some(())
+    });
+}
