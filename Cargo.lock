@@ -1071,6 +1071,8 @@ dependencies = [
  "lemnos-contract-camera-isp",
  "lemnos-contract-camera-receiver",
  "lemnos-contract-camera-sensor",
+ "lemnos-contract-codec-block",
+ "lemnos-contract-image-scaler",
  "lemnos-contract-sim-camera",
  "lemnos-core",
  "lemnos-driver-gpio-power-switch",

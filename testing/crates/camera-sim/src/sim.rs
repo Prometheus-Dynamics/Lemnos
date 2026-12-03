@@ -29,6 +29,7 @@ use lemnos_linux_stream::LinuxStreams;
 use lemnosd::{Config, Service};
 
 use crate::chain::{Chain, Control, Home, Meta, Pace, Registration, SensorFault};
+use crate::codec::CodecJob;
 use crate::k230isp::K230Job;
 use crate::rkisp::RkispJob;
 use crate::scene::{self, Scene};
@@ -100,6 +101,10 @@ pub struct SimBuilder {
     unlinked_receivers: Vec<Option<String>>,
     /// Override `cam0-sensor`'s driver name (e.g. `"ov9282"` instead of `"ov9782"`).
     sensor_driver: Option<String>,
+    /// Include the simulated `image.scaler/1` device (`scaler0`).
+    scaler: bool,
+    /// Include the simulated `codec.block/1` device (`codec`).
+    codec: bool,
 }
 
 impl Default for SimBuilder {
@@ -118,6 +123,8 @@ impl Default for SimBuilder {
             receiver_buffers: None,
             unlinked_receivers: Vec::new(),
             sensor_driver: None,
+            scaler: false,
+            codec: false,
         }
     }
 }
@@ -214,6 +221,22 @@ impl SimBuilder {
     #[must_use]
     pub fn rkisp(mut self, generation: lemnos_driver_rkisp::Generation) -> Self {
         self.isp = Isp::Rk(generation);
+        self
+    }
+
+    /// Adds the simulated `image.scaler/1` device (`scaler0`) to the instance, honoring
+    /// [`SimBuilder::memory`].
+    #[must_use]
+    pub fn scaler(mut self) -> Self {
+        self.scaler = true;
+        self
+    }
+
+    /// Adds the simulated `codec.block/1` device (`codec`) to the instance, honoring
+    /// [`SimBuilder::memory`]. Its state lives on this instance's chain; two instances share none.
+    #[must_use]
+    pub fn codec(mut self) -> Self {
+        self.codec = true;
         self
     }
 
@@ -436,6 +459,12 @@ impl SimBuilder {
                     }
                 }
             }
+        }
+        if self.scaler {
+            board.devices.push(scaler_device(self.memory)?);
+        }
+        if self.codec {
+            board.devices.push(codec_device(self.memory)?);
         }
         // The test's control of the instance over its socket (`sim.camera/1`).
         board.devices.push(
@@ -684,6 +713,34 @@ impl Sim {
         self.chain.clear_rkisp_jobs();
     }
 
+    /// The `codec.block/1` jobs observed so far on this instance, in order.
+    #[must_use]
+    pub fn codec_jobs(&self) -> Vec<CodecJob> {
+        self.chain.codec.jobs()
+    }
+
+    /// Forgets the `codec.block/1` jobs recorded so far on this instance.
+    pub fn clear_codec_jobs(&self) {
+        self.chain.codec.clear_jobs();
+    }
+
+    /// Enables or disables stale-refresh mode on this instance's simulated codec block.
+    pub fn codec_set_stale_refresh(&self, on: bool) {
+        self.chain.codec.set_stale_refresh(on);
+    }
+
+    /// Has this instance's simulated codec block wait in-place after the next `count` completions
+    /// for a follow-up job inside the same `serve` call.
+    pub fn codec_await_jobs(&self, count: u32) {
+        self.chain.codec.set_await_jobs(count);
+    }
+
+    /// Refuses the next `count` jobs on this instance's simulated codec block with
+    /// [`JobStatus::Refused`](lemnos_contract_codec_block::JobStatus::Refused).
+    pub fn codec_refuse_jobs(&self, count: u32) {
+        self.chain.codec.set_refuse_jobs(count);
+    }
+
     /// Opens the sensor and the receiver as a client of the socket, configures the receiver for the
     /// sensor's mode 0 and opens its `frames` stream. Nothing is started yet: [`Consumer::start`].
     ///
@@ -815,6 +872,45 @@ fn rkisp_device(
          {mem}"
     );
     toml::from_str(&text).map_err(|e| format!("the rkisp device: {e}"))
+}
+
+/// Builds the `scaler0` board device for `sim-scaler`.
+fn scaler_device(memory: Memory) -> Result<lemnos_host::board::DeviceSpec, String> {
+    let mem = match memory {
+        Memory::Memfd => "",
+        Memory::DmaHeap => "memory = \"dma-buf\"\nheap = \"system\"\n",
+    };
+    let text = format!(
+        "id = \"scaler0\"\n\
+         driver = \"sim-scaler\"\n\
+         [streams.scale]\n\
+         buffers = 4\n\
+         buffer_bytes = 16384\n\
+         job_slots = 8\n\
+         job_bytes = 256\n\
+         {mem}"
+    );
+    toml::from_str(&text).map_err(|e| format!("the scaler0 device: {e}"))
+}
+
+/// Builds the `codec` board device for `sim-codec`.
+fn codec_device(memory: Memory) -> Result<lemnos_host::board::DeviceSpec, String> {
+    let mem = match memory {
+        Memory::Memfd => "",
+        Memory::DmaHeap => "memory = \"dma-buf\"\nheap = \"system\"\n",
+    };
+    let job_bytes = lemnos_contract_codec_block::JOB_BYTES;
+    let text = format!(
+        "id = \"codec\"\n\
+         driver = \"sim-codec\"\n\
+         [streams.jobs]\n\
+         buffers = 8\n\
+         buffer_bytes = 131072\n\
+         job_slots = 8\n\
+         job_bytes = {job_bytes}\n\
+         {mem}"
+    );
+    toml::from_str(&text).map_err(|e| format!("the codec device: {e}"))
 }
 
 /// Puts the synthetic cameras on the instance's board in place of the register sensor and its

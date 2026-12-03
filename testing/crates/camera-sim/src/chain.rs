@@ -243,6 +243,8 @@ pub struct Chain {
     k230_jobs: Mutex<Vec<crate::k230isp::K230Job>>,
     /// Jobs queued to this instance's simulated `rkisp` block, in order.
     rkisp_jobs: Mutex<Vec<crate::rkisp::RkispJob>>,
+    /// Per-instance state for the simulated `codec.block/1` driver.
+    pub(crate) codec: crate::codec::CodecState,
 }
 
 /// How many calls the log keeps.
@@ -283,6 +285,7 @@ impl Chain {
             dma_buf: AtomicBool::new(false),
             k230_jobs: Mutex::new(Vec::new()),
             rkisp_jobs: Mutex::new(Vec::new()),
+            codec: crate::codec::CodecState::new(),
         }
     }
 

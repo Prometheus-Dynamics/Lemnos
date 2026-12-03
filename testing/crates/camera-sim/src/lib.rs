@@ -31,11 +31,13 @@
 //! receiver started, and frame `k` is stamped at `start + (k + 1) x period`, never 0.
 
 pub mod chain;
+pub mod codec;
 pub mod control;
 pub mod k230isp;
 pub mod pisp;
 pub mod profile;
 pub mod rkisp;
+pub mod scaler;
 pub mod scene;
 pub mod sim;
 pub mod synth;
@@ -61,9 +63,11 @@ use lemnos_host::{DriverEntry, entry};
 use lemnos_sim::SimBoard;
 
 pub use chain::{Chain, Control, Faults, Home, Meta, Pace, SensorFault};
+pub use codec::{CODEC_BLOCK_NAME, CodecJob, codec_pattern};
 pub use k230isp::K230Job;
 pub use lemnos_driver_rkisp::Generation as RkispGeneration;
 pub use rkisp::RkispJob;
+pub use scaler::{SCALER_FORMATS, SCALER_MAX_SIDE};
 pub use sim::{
     ClockSource, Consumer, Event, Memory, Refusal, Sim, SimBuilder, SimFrame, StartOrFrame,
 };
@@ -1359,6 +1363,8 @@ pub fn drivers() -> Vec<DriverEntry> {
         entry::<lemnos_driver_pisp::PispBe>(),
         entry::<synth::SynthDriver>(),
         entry::<control::SimControl>(),
+        entry::<scaler::SimScaler>(),
+        entry::<codec::SimCodec>(),
     ]
 }
 
@@ -1375,6 +1381,8 @@ pub fn instance_drivers() -> Vec<DriverEntry> {
         entry::<SimReceiver>(),
         entry::<synth::SynthDriver>(),
         entry::<control::SimControl>(),
+        entry::<scaler::SimScaler>(),
+        entry::<codec::SimCodec>(),
     ]
 }
 

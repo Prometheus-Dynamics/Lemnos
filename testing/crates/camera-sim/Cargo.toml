@@ -24,6 +24,8 @@ lemnosd = { path = "../../../service/lemnosd", default-features = false }
 toml = { workspace = true }
 lemnos-contract-camera-isp = { path = "../../../contracts/camera-isp" }
 lemnos-contract-camera-receiver = { path = "../../../contracts/camera-receiver" }
+lemnos-contract-codec-block = { path = "../../../contracts/codec-block" }
+lemnos-contract-image-scaler = { path = "../../../contracts/image-scaler" }
 lemnos-contract-sim-camera = { path = "../../../contracts/sim-camera" }
 lemnos-driver-ov4688 = { path = "../../../drivers/ov4688" }
 lemnos-driver-ov9282 = { path = "../../../drivers/ov9282" }
