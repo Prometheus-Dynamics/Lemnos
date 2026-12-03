@@ -1297,6 +1297,7 @@ impl CameraReceiver for SimReceiver {
 #[must_use]
 pub fn drivers() -> Vec<DriverEntry> {
     vec![
+        entry::<lemnos_driver_ov4688::Ov4688>(),
         entry::<lemnos_driver_ov9282::Ov9282>(),
         entry::<lemnos_driver_ov9782::Ov9782>(),
         entry::<lemnos_driver_raw_bus::RawBus>(),
@@ -1314,6 +1315,7 @@ pub fn drivers() -> Vec<DriverEntry> {
 #[must_use]
 pub fn instance_drivers() -> Vec<DriverEntry> {
     vec![
+        entry::<lemnos_driver_ov4688::Ov4688>(),
         entry::<lemnos_driver_ov9282::Ov9282>(),
         entry::<lemnos_driver_ov9782::Ov9782>(),
         entry::<lemnos_driver_raw_bus::RawBus>(),

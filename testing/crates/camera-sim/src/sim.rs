@@ -273,17 +273,36 @@ impl SimBuilder {
         let name = format!("camera-sim-{}-{n}", std::process::id());
 
         let chain = Arc::new(Chain::instance(self.model));
-        if self.sensor_driver.as_deref() == Some("ov9282") {
-            chain.with_world(|w| {
-                if let Some(target) = w
-                    .buses
-                    .get_mut("i2c-10")
-                    .and_then(|bus| bus.targets.get_mut(&0x60))
-                {
-                    target.regs.insert(0x300a, 0x92);
-                    target.regs.insert(0x300b, 0x81);
-                }
-            });
+        match self.sensor_driver.as_deref() {
+            Some("ov9282") => {
+                chain.with_world(|w| {
+                    if let Some(target) = w
+                        .buses
+                        .get_mut("i2c-10")
+                        .and_then(|bus| bus.targets.get_mut(&0x60))
+                    {
+                        target.regs.insert(0x300a, 0x92);
+                        target.regs.insert(0x300b, 0x81);
+                    }
+                });
+            }
+            Some("ov4688") => {
+                chain.with_world(|w| {
+                    if let Some(target) = w
+                        .buses
+                        .get_mut("i2c-10")
+                        .and_then(|bus| bus.targets.get_mut(&0x60))
+                    {
+                        target.regs.insert(0x300a, 0x46);
+                        target.regs.insert(0x300b, 0x88);
+                        target.regs.insert(0x380c, 0x0a);
+                        target.regs.insert(0x380d, 0x0e);
+                        target.regs.insert(0x380e, 0x06);
+                        target.regs.insert(0x380f, 0x12);
+                    }
+                });
+            }
+            _ => {}
         }
         chain.set_pace(self.pace);
         chain.set_injected(self.clock == ClockSource::Injected);
@@ -336,10 +355,21 @@ impl SimBuilder {
                 && let Some(driver) = &self.sensor_driver
             {
                 device.driver.clone_from(driver);
+                if driver == "ov4688" {
+                    device
+                        .config
+                        .insert("address".into(), toml::Value::Integer(0x60));
+                }
             }
             if device.id == "cam0-receiver" {
                 if !pisp {
                     device.link = None;
+                }
+                if self.sensor_driver.as_deref() == Some("ov4688")
+                    && let Some(frames) = device.streams.get_mut("frames")
+                {
+                    // 2688x1520 packed RAW10: stride 3360 * 1520 = 5_107_200 bytes.
+                    frames.buffer_bytes = frames.buffer_bytes.max(3360 * 1520);
                 }
                 device.auto_off_after = self.auto_off_after;
                 if self.vary_bytes {

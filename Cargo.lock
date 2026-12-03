@@ -1076,6 +1076,7 @@ dependencies = [
  "lemnos-driver-gpio-power-switch",
  "lemnos-driver-k230isp",
  "lemnos-driver-k230isp-sys",
+ "lemnos-driver-ov4688",
  "lemnos-driver-ov9282",
  "lemnos-driver-ov9782",
  "lemnos-driver-pisp",
@@ -2905,6 +2906,18 @@ dependencies = [
  "lemnos-core",
  "lemnos-hal",
  "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-ov4688"
+version = "2.0.1-dev"
+dependencies = [
+ "lemnos-contract-camera-receiver",
+ "lemnos-contract-camera-sensor",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+ "lemnos-wire",
 ]
 
 [[package]]
@@ -4748,6 +4761,7 @@ dependencies = [
  "lemnos-driver-nonai2d",
  "lemnos-driver-orientation",
  "lemnos-driver-orion-precheck",
+ "lemnos-driver-ov4688",
  "lemnos-driver-ov9282",
  "lemnos-driver-ov9782",
  "lemnos-driver-pisp",

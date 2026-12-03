@@ -270,6 +270,7 @@ board: no production path on the board is known to take the controller's device 
 
 | Check | What a board has to show |
 |---|---|
+| [`OV4688.md`](../testing/board-runs/OV4688.md) | `ov4688`: **untested on hardware** — bring-up, chip ID `0x4688`, 4-lane BGGR10 modes (2688x1520 at 30/90 fps), mapped analogue gain, digital gain, inverted HFLIP, and no-OTP-program bus trace |
 | [`OV9282.md`](../testing/board-runs/OV9282.md) | `ov9282`: **untested on hardware** — bring-up, chip ID `0x9281`, monochrome modes (1280x800, 1280x720, 640x400 RAW10/RAW8), exposure/gain/VTS group-hold latch, flips, and no-OTP-access bus trace |
 | [`D8.md`](../testing/board-runs/D8.md) | `ov9782`: bring-up, mode timing, exposure limits, flips, recovery |
 | [`F2g2.md`](../testing/board-runs/F2g2.md) | `ov9782`: the first chip-ID read waits 10 ms after the start (the datasheet's power-up time); the first start succeeds on the board or the board says why not |
