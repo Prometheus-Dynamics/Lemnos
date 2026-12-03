@@ -61,6 +61,7 @@ pub fn drivers() -> Vec<DriverEntry> {
         entry::<lemnos_driver_system_security::SystemSecurity>(),
         entry::<lemnos_driver_system_slots::SystemSlots>(),
         entry::<lemnos_driver_system_slots::SystemReboot>(),
+        entry::<lemnos_driver_system_stats::SystemStats>(),
         entry::<lemnos_driver_thermal_zone::ThermalZone>(),
         entry::<lemnos_driver_usb_gadget::UsbGadget>(),
         entry::<lemnos_driver_uvc::Uvc>(),

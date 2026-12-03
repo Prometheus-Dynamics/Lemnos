@@ -89,6 +89,7 @@ lemnos-contract-system-flash = { path = "../../contracts/system-flash" }
 lemnos-contract-system-identity = { path = "../../contracts/system-identity" }
 lemnos-contract-system-reboot = { path = "../../contracts/system-reboot" }
 lemnos-contract-system-slots = { path = "../../contracts/system-slots" }
+lemnos-contract-system-stats = { path = "../../contracts/system-stats" }
 lemnos-contract-system-throttled = { path = "../../contracts/system-throttled" }
 lemnos-contract-temperature = { path = "../../contracts/temperature" }
 lemnos-contract-usb-function = { path = "../../contracts/usb-function" }

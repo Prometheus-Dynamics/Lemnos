@@ -10,7 +10,11 @@ one thing it needs is named), **parked** (in `PARKED.md`).
 
 ## Gadget, bridge and lane (2026-11-23 rulings)
 
-- [ ] `SYSTEM-STATS` (next): the scope is not written down; name it when it is picked up.
+- [x] `SYSTEM-STATS`: added `#![no_std]` `system.stats/1` contract (`contracts/system-stats`) and
+      zero-allocation Linux `/proc` driver (`drivers/system-stats`) reading `/proc/stat`,
+      `/proc/meminfo`, `/proc/loadavg`, and `/proc/uptime` via pre-opened handles and a fixed
+      buffer, with zero-alloc proof (`drivers/system-stats/tests/alloc.rs`), built-in registration,
+      `sim-walk` coverage, and `grants.toml` entry.
 - [ ] `NO-BLOCKING-CALLS` (a) (next): the scope is not written down; name it when it is picked up.
 - [x] `GADGET-WAIT-NOT-POLL` (`b5201d60`, `8e5c002b`): part 1 (`b5201d60`) moved `usb-gadget` ep0
       onto descriptor waits (no 20 ms poll); part 2 (`8e5c002b`, `JOB-BELL`) removed the 1 ms idle

@@ -1566,6 +1566,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "lemnos-contract-system-stats"
+version = "2.0.1-dev"
+dependencies = [
+ "lemnos-core",
+]
+
+[[package]]
 name = "lemnos-contract-system-throttled"
 version = "2.0.1-dev"
 dependencies = [
@@ -1660,6 +1667,7 @@ dependencies = [
  "lemnos-contract-system-identity",
  "lemnos-contract-system-reboot",
  "lemnos-contract-system-slots",
+ "lemnos-contract-system-stats",
  "lemnos-contract-system-throttled",
  "lemnos-contract-temperature",
  "lemnos-contract-usb-function",
@@ -3623,6 +3631,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "lemnos-driver-system-stats"
+version = "2.0.1-dev"
+dependencies = [
+ "lemnos-contract-system-stats",
+ "lemnos-core",
+ "lemnos-measure",
+ "lemnos-sim",
+]
+
+[[package]]
 name = "lemnos-driver-tca9548a"
 version = "2.0.1-dev"
 dependencies = [
@@ -4736,6 +4754,7 @@ dependencies = [
  "lemnos-driver-system-identity",
  "lemnos-driver-system-security",
  "lemnos-driver-system-slots",
+ "lemnos-driver-system-stats",
  "lemnos-driver-thermal-zone",
  "lemnos-driver-usb-gadget",
  "lemnos-driver-uvc",

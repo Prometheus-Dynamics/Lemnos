@@ -1,0 +1,13 @@
+[package]
+name = "lemnos-contract-system-stats"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "The system.stats/1 contract: host CPU, memory, load average, and uptime counters"
+
+[lints]
+workspace = true
+
+[dependencies]
+lemnos-core = { path = "../../engine/core" }

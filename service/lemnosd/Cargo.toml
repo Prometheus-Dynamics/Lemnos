@@ -82,6 +82,7 @@ lemnos-driver-system-flash = { path = "../../drivers/system-flash" }
 lemnos-driver-system-identity = { path = "../../drivers/system-identity" }
 lemnos-driver-system-security = { path = "../../drivers/system-security" }
 lemnos-driver-system-slots = { path = "../../drivers/system-slots" }
+lemnos-driver-system-stats = { path = "../../drivers/system-stats" }
 lemnos-driver-thermal-zone = { path = "../../drivers/thermal-zone" }
 lemnos-driver-usb-gadget = { path = "../../drivers/usb-gadget" }
 lemnos-driver-uvc = { path = "../../drivers/uvc" }

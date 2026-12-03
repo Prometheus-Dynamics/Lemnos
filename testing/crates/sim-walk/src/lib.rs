@@ -45,6 +45,7 @@ pub const SIMULATED: &[&str] = &[
     "host-clock",
     "hw-watchdog",
     "rpi-throttled",
+    "system-stats",
 ];
 
 /// The built-in drivers the simulator cannot host, each with the reason: their hardware is a kernel
@@ -289,6 +290,15 @@ pub fn walk(root: &Path) -> io::Result<Walk> {
     let dev = root.join("dev");
     std::fs::create_dir_all(&dev)?;
     std::fs::write(dev.join("watchdog0"), "")?;
+    let proc = root.join("proc");
+    std::fs::create_dir_all(&proc)?;
+    std::fs::write(proc.join("stat"), "cpu  100 20 50 800 30 5 5 0 0 0\n")?;
+    std::fs::write(
+        proc.join("meminfo"),
+        "MemTotal:        4096000 kB\nMemFree:         1024000 kB\nMemAvailable:    3072000 kB\n",
+    )?;
+    std::fs::write(proc.join("loadavg"), "0.42 1.25 0.99 2/314 1923\n")?;
+    std::fs::write(proc.join("uptime"), "1234.56 4800.12\n")?;
 
     // The I2C bus of the power monitor and the inertial chip: the INA226 with its identity words,
     // and the BMI088's two chips on their own addresses.
@@ -339,7 +349,8 @@ config = {{ device = \"watchdog0\", sys_root = \"{}\", dev_root = \"{}\" }}\n\
 [[devices]]\nid = \"mag\"\ndriver = \"generic-magnetometer\"\nbus = \"i2c-1\"\nconfig = {{ address = 0x2c, description = {} }}\n\
 [[devices]]\nid = \"temp\"\ndriver = \"generic-temperature\"\nbus = \"i2c-1\"\nconfig = {{ address = 0x48, description = {} }}\n\
 [[devices]]\nid = \"power-generic\"\ndriver = \"generic-power-monitor\"\nbus = \"i2c-1\"\nconfig = {{ address = 0x44, description = {} }}\n\
-[[devices]]\nid = \"throttled\"\ndriver = \"rpi-throttled\"\nconfig = {{ sim_word = 0 }}\n",
+[[devices]]\nid = \"throttled\"\ndriver = \"rpi-throttled\"\nconfig = {{ sim_word = 0 }}\n\
+[[devices]]\nid = \"stats\"\ndriver = \"system-stats\"\nconfig = {{ proc_root = \"{}\" }}\n",
         sys.display(),
         sys.display(),
         dev.display(),
@@ -350,6 +361,7 @@ config = {{ device = \"watchdog0\", sys_root = \"{}\", dev_root = \"{}\" }}\n\
         toml_string(MAG_CHIP),
         toml_string(TEMP_CHIP),
         toml_string(POWER_CHIP),
+        proc.display(),
     );
     Ok(Walk {
         board,

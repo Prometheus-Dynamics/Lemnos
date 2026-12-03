@@ -133,6 +133,7 @@ grant = [
   {path = "/proc/device-tree", kind = "path", access = "ro", how = "none", drivers = ["drivers/slot-store", "drivers/system-slots", "service/lemnosd", "engine/identity"], reason = "the device tree, read"},
   {path = "/proc/cpuinfo", kind = "file", access = "ro", how = "none", drivers = ["engine/identity"], reason = "the CPU's serial, read"},
   {path = "/proc/interrupts", kind = "file", access = "ro", how = "none", drivers = ["backends/linux"], reason = "the USB controller's interrupt count, read for the gadget's stall record; ProtectProc=invisible leaves it readable (no ProcSubset=pid)"},
+  {path = "/proc", kind = "root", access = "ro", how = "none", drivers = ["drivers/system-stats"], reason = "reads /proc/stat, /proc/meminfo, /proc/loadavg, and /proc/uptime; ProtectProc=invisible leaves system-wide /proc files readable (no ProcSubset=pid)"},
   {path = "/proc/cmdline", kind = "file", access = "ro", how = "none", drivers = ["engine/identity"], reason = "the kernel command line, read"},
   {path = "/proc/mounts", kind = "file", access = "ro", how = "none", drivers = ["drivers/slot-store"], reason = "the mount table, read (the grow)"},
   {path = "/proc/self/mountinfo", kind = "file", access = "ro", how = "none", drivers = ["drivers/system-flash", "drivers/system-slots"], reason = "the daemon's own mount table, read"},
