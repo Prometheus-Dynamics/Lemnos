@@ -31,6 +31,13 @@ vbus_reason = "fixture: this port's VBUS is not driven on this board (from the s
 [[hardware]]
 controller = "watchdog"
 
+# The system identity: the board serial the gadget derives its addresses from (`identity` below).
+# RK3576: candidate source (docs/identity.md, Rockchip row).
+[[devices]]
+id = "identity"
+driver = "system-identity"
+config = { serial = "device-tree" }
+
 [[devices]]
 id = "imu"
 driver = "bmi088"
@@ -45,3 +52,4 @@ bus = "spidev0.0"
 id = "gadget"
 driver = "usb-gadget"
 uses = { function = "udc:23000000.usb" }
+config = { identity = "identity" }

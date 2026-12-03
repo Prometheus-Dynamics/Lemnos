@@ -179,10 +179,10 @@ one thing it needs is named), **parked** (in `PARKED.md`).
 
 ## Drivers and checks
 
-- [ ] `RK3576-BOARD-IDENTITY` (next, batched): `lemnos-ctl validate --no-live --socs socs
-  testing/boards/rk3576.toml` refuses the board: its `gadget` device runs `function ncm derive`, which
-  needs the `identity` setting naming the system-identity device. Found while landing `8df30737`; it
-  failed before that change too.
+- [x] `RK3576-BOARD-IDENTITY`: `testing/boards/rk3576.toml` now defines the `system-identity`
+  device (`serial = "device-tree"`, matching `rk3566.toml` and `rk3588.toml`) and binds
+  `gadget` to `config = { identity = "identity" }`; `lemnos-ctl validate --no-live --socs socs
+  testing/boards/rk3576.toml` and `service/ctl/tests/board_files.rs` pass.
 
 - [ ] `GATE-BOUNDS-WARM` (blocked: about 20 warm green trains past `3878b291`; the count is not recorded
       after 2026-11-19). Then recompute every bound from warm greens only.

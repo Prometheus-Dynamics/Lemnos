@@ -22,8 +22,6 @@ enum Validate {
 enum Daemon {
     /// Accepted, with no refusal.
     Pass,
-    /// Refused with exactly this reason.
-    Refused(&'static str),
     /// Accepted, or refused with a reason starting with this text. Used only where the outcome
     /// depends on the machine the check runs on, and the file's validation does not.
     Machine(&'static str),
@@ -34,12 +32,6 @@ struct Row {
     validate: Validate,
     daemon: Daemon,
 }
-
-/// The gadget of an rk board file names no `identity` device, and its default composition derives
-/// the NCM addresses from the board serial. Validation refuses that (the daemon agrees): the board
-/// runs without the gadget. Naming the identity device is a board choice, left to the board's owner;
-/// the file is not changed here.
-const RK_GADGET_NO_IDENTITY: &str = "device \"gadget\": setting \"identity\" is required with `function ncm derive`: the NCM addresses come from the board serial, so name the system-identity device";
 
 /// The fixture names the SoC `test-soc`, which has no map in `socs/`, and names bus and line
 /// resources the map would check; validation needs the map and refuses the file for want of it. The
@@ -127,10 +119,8 @@ const TABLE: &[Row] = &[
     },
     Row {
         file: "testing/boards/rk3576.toml",
-        validate: Validate::Refused(RK_GADGET_NO_IDENTITY),
-        daemon: Daemon::Refused(
-            "device \"gadget\": setting \"identity\" is required with `function ncm derive`: the NCM addresses come from the board serial, so name the system-identity device",
-        ),
+        validate: Validate::Pass,
+        daemon: Daemon::Pass,
     },
     Row {
         file: "testing/boards/rk3588-slots.toml",
@@ -305,7 +295,6 @@ fn the_daemons_check_agrees_with_the_table_for_every_board_file() {
         let got = daemon(&root.join(&file));
         let ok = match (row.daemon, &got) {
             (Daemon::Pass, Ok(())) => true,
-            (Daemon::Refused(want), Err(have)) => want == have,
             (Daemon::Machine(_), Ok(())) => true,
             (Daemon::Machine(prefix), Err(have)) => have.starts_with(prefix),
             _ => false,
