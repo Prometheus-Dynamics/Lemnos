@@ -914,11 +914,16 @@ unsafe fn tcsi_cmd(cmd: c_uint, arg: c_ulong) -> kernel::error::Result<c_long> {
             let mut status: u32 = unsafe { copy_in(arg)? };
             // Real RP1 CSI-2 silicon ("Nothing armed, nothing seen", testing/board-runs/D5.md):
             // a channel whose ADDR0 is 0 raises no frame start and moves no counter. Mask FS (and
-            // EMB_FS) out when the channel's ADDR0 is 0 so the fake matches the board.
-            if (status & TCSI_FS) != 0 && dr(R_ADDR0) == 0 {
+            // EMB_FS) out when the channel's ADDR0 is 0 so the fake matches the board. While FORCE
+            // is set (a stop in progress), allow an injected FS so test_stop_confirmed can model a
+            // frame that latched the previous ADDR0 just before the stop zeroed ADDR0.
+            if (status & TCSI_FS) != 0 && dr(R_ADDR0) == 0 && (dr(R_CTRL) & R_FORCE) == 0 {
                 status &= !TCSI_FS;
             }
-            if (status & TCSI_EMB_FS) != 0 && dr(r_emb(R_ADDR0)) == 0 {
+            if (status & TCSI_EMB_FS) != 0
+                && dr(r_emb(R_ADDR0)) == 0
+                && (dr(r_emb(R_CTRL)) & R_FORCE) == 0
+            {
                 status &= !TCSI_EMB_FS;
             }
             if status == 0 {

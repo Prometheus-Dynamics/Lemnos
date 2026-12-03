@@ -925,14 +925,15 @@ fn test_frames(c: &mut Ctx, pool: &OwnedFd) {
         "and the armed address is left alone"
     );
     check!(!pop_frame(&mut s, &mut f), "and no frame comes of it");
-    // Return buffer 0: the next frame carries the very next sequence number, with no gap.
-    give_back(&mut s, 0);
+    // Return buffer 1 (not the newest frame, buffer 0, which stays protected while unread): the next
+    // frame carries the very next sequence number, with no gap.
+    give_back(&mut s, 1);
     wait_until(2000, || peek(c).addr0 != 0);
-    expect_armed(c, &s, 0, "buffer 0 armed again");
+    expect_armed(c, &s, 1, "buffer 1 armed again");
     fire(c, TCSI_FS);
     fire(c, TCSI_FE_ACK);
     check!(
-        pop_frame(&mut s, &mut f) && f.buffer == 0 && f.sequence == before.frames,
+        pop_frame(&mut s, &mut f) && f.buffer == 1 && f.sequence == before.frames,
         "no gap in sequence after unarmed start (buffer {} sequence {} expected {})",
         f.buffer,
         f.sequence,
@@ -1822,7 +1823,8 @@ fn test_own_buffers(c: &mut Ctx, heap: &str, dev: &str) {
     let mut f = Frame::default();
     let mut f1 = Frame::default();
 
-    // Started with no buffer having memory: nothing is armed and frames are dropped.
+    // Started with no buffer having memory: ADDR0 is 0, so the channel sees no frame start,
+    // counts no drop, and publishes nothing ("Nothing armed, nothing seen", D5.md).
     let a = good_start(s.fd.as_raw_fd());
     check!(start(c, &a) == 0, "START with no buffer having memory");
     check!(
@@ -1832,9 +1834,12 @@ fn test_own_buffers(c: &mut Ctx, heap: &str, dev: &str) {
     );
     fire(c, TCSI_FS);
     fire(c, TCSI_FE_ACK);
+    let i = info(c);
     check!(
-        info(c).dropped == 1 && !pop_frame(&mut s, &mut f) && armed_addr(c) == 0,
-        "a frame with nowhere to go is dropped, and nothing is armed"
+        i.dropped == 0 && i.frames == 0 && !pop_frame(&mut s, &mut f) && armed_addr(c) == 0,
+        "a frame with nowhere to go is unseen: no drop, no count, nothing armed (dropped {} frames {})",
+        i.dropped,
+        i.frames
     );
 
     // Memory arrives: it is armed at its own address with no frame start, since a real channel with
