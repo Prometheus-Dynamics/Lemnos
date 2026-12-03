@@ -85,14 +85,25 @@ fn bus_with_id(id: u16) -> Bus {
     }
 }
 
-/// Starts a sensor and runs its power-up: the start itself touches nothing, the first tick is the
-/// power-up time, and the next tick reads the chip and starts it.
+/// Starts a sensor and runs its power-up and software-reset settle: on the first start, `start`
+/// touches nothing, the first tick waits `POWER_UP_NS`, the next reads the chip ID and writes
+/// `SOFT_RESET`, and the following tick waits `SOFT_RESET_NS` and programs the mode. On subsequent
+/// starts, `start` writes `SOFT_RESET`, the next tick schedules `SOFT_RESET_NS`, and the following
+/// tick programs the mode.
 pub(crate) fn start_up(s: &mut Ov9782) {
     s.start().unwrap();
+    let mut now = 0u64;
     if matches!(s.state, State::PowerUp { .. }) {
-        assert_eq!(Lifecycle::tick(s, 0), Some(POWER_UP_NS));
-        // A values ring makes the streaming tick return its poll; the state is what matters here.
-        Lifecycle::tick(s, POWER_UP_NS);
+        assert_eq!(Lifecycle::tick(s, now), Some(POWER_UP_NS));
+        now = POWER_UP_NS;
+        assert_eq!(Lifecycle::tick(s, now), Some(now + SOFT_RESET_NS));
+        now += SOFT_RESET_NS;
+        // A values ring or receiver makes the streaming tick return its poll; the state is what matters.
+        Lifecycle::tick(s, now);
+    } else if matches!(s.state, State::Resetting { .. }) {
+        assert_eq!(Lifecycle::tick(s, now), Some(SOFT_RESET_NS));
+        now = SOFT_RESET_NS;
+        Lifecycle::tick(s, now);
     }
     assert_eq!(s.state, State::Streaming);
 }
@@ -249,9 +260,15 @@ const COMMON_EXPECTED: &[(u16, u8)] = &[
     (0x5a08, 0x84),
 ];
 
-/// `0x0100=0`, `0x4800`, then the common registers.
+/// `0x0100=0`, `0x0103=1` (software reset), then after `SOFT_RESET_NS` `0x0100=0`, `0x4800`, and
+/// the common registers.
 fn start_prefix(mipi: u8) -> Vec<(u16, u8)> {
-    let mut out = vec![(0x0100, 0x00), (0x4800, mipi)];
+    let mut out = vec![
+        (0x0100, 0x00),
+        (0x0103, 0x01),
+        (0x0100, 0x00),
+        (0x4800, mipi),
+    ];
     out.extend_from_slice(COMMON_EXPECTED);
     out
 }
@@ -328,7 +345,7 @@ fn full_start_sequence_640x400_subsampled_raw8_continuous_clock() {
         // RAW8: system clock 96 MHz.
         (0x030d, 0x60),
         (0x3662, 0x07),
-        (0x3778, 0x10),
+        (0x3778, 0x00),
         (0x3800, 0x00),
         (0x3801, 0x00),
         (0x3802, 0x00),
@@ -352,13 +369,14 @@ fn full_start_sequence_640x400_subsampled_raw8_continuous_clock() {
         (0x3820, 0x60),
         (0x3821, 0x00),
         (0x3837, 0x00),
+        // Bayer-balanced 8-line OB/BLC (matching WINDOW_800).
         (0x4003, 0x40),
-        (0x4008, 0x02),
-        (0x4009, 0x05),
+        (0x4008, 0x04),
+        (0x4009, 0x0b),
         (0x400c, 0x00),
-        (0x400d, 0x03),
-        (0x4507, 0x03),
-        (0x4509, 0x80),
+        (0x400d, 0x07),
+        (0x4507, 0x00),
+        (0x4509, 0x00),
         // Line length 728 (continuous clock).
         (0x380c, 0x02),
         (0x380d, 0xd8),
@@ -409,14 +427,14 @@ fn full_start_sequence_1280x720_raw8_keeps_flip_bits_clear() {
         (0x3821, 0x80),
         (0x3837, 0x00),
         (0x4003, 0x40),
-        (0x4008, 0x02),
-        (0x4009, 0x05),
+        (0x4008, 0x04),
+        (0x4009, 0x0b),
         (0x400c, 0x00),
-        (0x400d, 0x03),
+        (0x400d, 0x07),
         (0x4507, 0x00),
-        (0x4509, 0x80),
+        (0x4509, 0x00),
     ];
-    let at = 2 + COMMON_EXPECTED.len();
+    let at = 4 + COMMON_EXPECTED.len();
     assert_eq!(&w[at..at + tail.len()], &tail);
 }
 
@@ -623,7 +641,7 @@ fn mode_table_reports_the_values_the_registers_program() {
     assert_eq!(subsampled.link.width, 640);
     assert_eq!(subsampled.link.height, 400);
     assert_eq!((subsampled.binning_x, subsampled.binning_y), (2, 2));
-    assert_eq!(subsampled.frame_length_min, 422);
+    assert_eq!(subsampled.frame_length_min, 490);
     // The subsampled mode reads the whole active array.
     assert_eq!(
         subsampled.crop,
@@ -647,7 +665,7 @@ fn mode_table_reports_the_values_the_registers_program() {
         }
     );
     assert_eq!((crop720.binning_x, crop720.binning_y), (1, 1));
-    assert_eq!(crop720.frame_length_min, 761);
+    assert_eq!(crop720.frame_length_min, 810);
 
     assert_eq!(s.mode(6), Err(Status::NOT_FOUND));
     assert_eq!(s.info().unwrap().modes, 6);
@@ -810,14 +828,25 @@ fn recovery_retries_with_backoff_capped_at_8s_never_gives_up_and_clears_on_succe
     // The early tick does nothing and keeps the due time.
     assert_eq!(Lifecycle::tick(&mut s, now - 1), Some(due));
 
-    // The bus returns: the next attempt reprograms and restarts, and backoff clears.
+    // The bus returns: the next attempt issues software reset, waits `SOFT_RESET_NS`, then
+    // reprograms and restarts, and backoff clears.
     bus.down.store(false, Ordering::SeqCst);
     clear(&bus);
-    assert_eq!(Lifecycle::tick(&mut s, now), None);
+    let reset_due = now + SOFT_RESET_NS;
+    assert_eq!(Lifecycle::tick(&mut s, now), Some(reset_due));
+    assert!(matches!(
+        s.state,
+        State::Resetting {
+            recovery: Some(_),
+            ..
+        }
+    ));
+    assert_eq!(writes(&bus), vec![(0x0100, 0x00), (0x0103, 0x01)]);
+    assert_eq!(Lifecycle::tick(&mut s, reset_due), None);
     assert_eq!(s.state, State::Streaming);
     assert_eq!(Driver::health(&s), Health::Degraded(NO_RECEIVER));
     let w = writes(&bus);
-    assert_eq!(w.first(), Some(&(0x0100, 0x00)));
+    assert_eq!(w[..2], [(0x0100, 0x00), (0x0103, 0x01)]);
     assert_eq!(w.last(), Some(&(0x0100, 0x01)));
 
     // The next failure starts from the bottom of the backoff.
@@ -1734,13 +1763,21 @@ fn the_first_attempt_after_power_up_succeeds_when_the_chip_answers_within_the_se
     assert_eq!(Lifecycle::tick(&mut s, power), Some(power + POWER_UP_NS));
 
     bus.clock.store(power + POWER_UP_NS, Ordering::SeqCst);
-    assert_eq!(Lifecycle::tick(&mut s, power + POWER_UP_NS), None);
+    let reset_done = power + POWER_UP_NS + SOFT_RESET_NS;
+    assert_eq!(
+        Lifecycle::tick(&mut s, power + POWER_UP_NS),
+        Some(reset_done)
+    );
+    assert_eq!(writes(&bus), vec![(0x0100, 0x00), (0x0103, 0x01)]);
+
+    bus.clock.store(reset_done, Ordering::SeqCst);
+    assert_eq!(Lifecycle::tick(&mut s, reset_done), None);
     assert_eq!(
         s.state,
         State::Streaming,
-        "the first attempt started the sensor"
+        "the first attempt reset and started the sensor"
     );
-    assert_eq!(writes(&bus).first(), Some(&(0x0100, 0x00)));
+    assert_eq!(writes(&bus)[..2], [(0x0100, 0x00), (0x0103, 0x01)]);
 }
 
 /// A chip that still does not answer at the first attempt is recovered with the backoff, as any
@@ -1766,7 +1803,10 @@ fn a_chip_that_answers_after_the_first_attempt_is_retried_from_the_bottom_of_the
     assert!(matches!(s.state, State::Recovering { .. }));
 
     bus.clock.store(first_retry, Ordering::SeqCst);
-    assert_eq!(Lifecycle::tick(&mut s, first_retry), None);
+    let reset_done = first_retry + SOFT_RESET_NS;
+    assert_eq!(Lifecycle::tick(&mut s, first_retry), Some(reset_done));
+    bus.clock.store(reset_done, Ordering::SeqCst);
+    assert_eq!(Lifecycle::tick(&mut s, reset_done), None);
     assert_eq!(s.state, State::Streaming);
 }
 
@@ -1779,7 +1819,7 @@ fn a_streaming_sensor_stops_when_its_receiver_goes_away() {
     assert_eq!(Lifecycle::tick(&mut s, 0), None);
     assert_eq!(writes(&bus), vec![(MODE_SELECT, STANDBY)]);
     s.select_mode(0).unwrap();
-    s.start().unwrap();
+    start_up(&mut s);
     assert!(writes(&bus).contains(&(MODE_SELECT, STREAMING)));
 }
 
@@ -1931,7 +1971,7 @@ fn a_bus_error_while_streaming_reads_as_a_failure_the_driver_recovers_from_and_c
     bus.down.store(false, Ordering::SeqCst);
     let mut now = 1_000_000u64;
     for _ in 0..4 {
-        if !matches!(s.state, State::Recovering { .. }) {
+        if !matches!(s.state, State::Recovering { .. } | State::Resetting { .. }) {
             break;
         }
         now = Lifecycle::tick(&mut s, now).unwrap_or(now);
@@ -2156,6 +2196,13 @@ fn a_streaming_sensor_resumes_streaming_with_its_mode_controls_flips_and_owner()
     clear(&bus);
     assert!(Lifecycle::resume(&mut fresh, &record), "the sensor resumes");
     assert_eq!(
+        writes(&bus),
+        vec![(MODE_SELECT, STANDBY), (SOFT_RESET, SOFT_RESET_CMD)],
+        "resume issues a software reset before programming"
+    );
+    assert_eq!(Lifecycle::tick(&mut fresh, 0), Some(SOFT_RESET_NS));
+    assert_eq!(Lifecycle::tick(&mut fresh, SOFT_RESET_NS), None);
+    assert_eq!(
         fresh.state,
         State::Streaming,
         "it is streaming again, with no call from the consumer"
@@ -2371,4 +2418,151 @@ fn held_posts_need_a_counting_receiver_and_a_stream_and_go_with_a_stop() {
         "not streaming"
     );
     assert!(writes(&bus).is_empty());
+}
+
+#[test]
+fn mode_switch_issues_software_reset_and_waits_soft_reset_ns_before_programming() {
+    let (mut s, bus) = sensor();
+    s.select_mode(4).unwrap();
+    start_up(&mut s);
+    s.stop().unwrap();
+
+    // Switching from 640x400 (mode 4) to 1280x800 (mode 0) must reset the chip and wait 5 ms.
+    s.select_mode(0).unwrap();
+    clear(&bus);
+    s.start().unwrap();
+    assert_eq!(
+        writes(&bus),
+        vec![(MODE_SELECT, STANDBY), (SOFT_RESET, SOFT_RESET_CMD)],
+        "mode switch writes standby and software reset immediately"
+    );
+    assert_eq!(
+        s.state,
+        State::Resetting {
+            due: None,
+            recovery: None
+        }
+    );
+    assert_eq!(Driver::health(&s), Health::Degraded("resetting"));
+    // Controls and mode changes are BUSY during reset settle; duplicate start is idempotent.
+    assert_eq!(s.start(), Ok(()));
+    assert_eq!(s.select_mode(1), Err(Status::BUSY));
+    assert_eq!(s.set_flips(true, false), Err(Status::BUSY));
+    assert_eq!(s.set_test_pattern(1), Err(Status::BUSY));
+    assert_eq!(
+        s.set_controls(Controls {
+            analogue_gain: Some(0x20),
+            ..Controls::default()
+        }),
+        Err(Status::BUSY)
+    );
+    assert_eq!(s.post_values(FrameValues::default()), Err(Status::BUSY));
+
+    let t0 = 50_000_000u64;
+    assert_eq!(Lifecycle::tick(&mut s, t0), Some(t0 + SOFT_RESET_NS));
+    assert_eq!(
+        Lifecycle::tick(&mut s, t0 + SOFT_RESET_NS - 1),
+        Some(t0 + SOFT_RESET_NS)
+    );
+    assert_eq!(
+        writes(&bus),
+        vec![(MODE_SELECT, STANDBY), (SOFT_RESET, SOFT_RESET_CMD)],
+        "nothing written during the 5 ms software reset settle"
+    );
+
+    assert_eq!(Lifecycle::tick(&mut s, t0 + SOFT_RESET_NS), None);
+    assert_eq!(s.state, State::Streaming);
+    let w = writes(&bus);
+    assert_eq!(
+        w[..2],
+        [(MODE_SELECT, STANDBY), (SOFT_RESET, SOFT_RESET_CMD)]
+    );
+    assert_eq!(w[2], (MODE_SELECT, STANDBY));
+    assert_eq!(w.last(), Some(&(MODE_SELECT, STREAMING)));
+
+    // Stopping during software reset settle leaves the bus untouched (already in standby).
+    s.stop().unwrap();
+    s.select_mode(2).unwrap();
+    clear(&bus);
+    s.start().unwrap();
+    clear(&bus);
+    assert_eq!(s.stop(), Ok(()));
+    assert_eq!(s.state, State::Stopped);
+    assert!(writes(&bus).is_empty());
+}
+
+#[test]
+fn failure_after_soft_reset_settle_advances_recovery_backoff() {
+    let (mut s, bus) = sensor();
+    s.select_mode(0).unwrap();
+    start_up(&mut s);
+    s.stop().unwrap();
+
+    // Mode switch reset succeeds, then bus goes down before `program()` after settle.
+    s.select_mode(1).unwrap();
+    s.start().unwrap();
+    let t0 = 10_000_000u64;
+    let settle = Lifecycle::tick(&mut s, t0).unwrap();
+    assert_eq!(settle, t0 + SOFT_RESET_NS);
+    bus.down.store(true, Ordering::SeqCst);
+    let retry0 = Lifecycle::tick(&mut s, settle).unwrap();
+    assert_eq!(retry0, settle + 250_000_000);
+    assert!(matches!(s.state, State::Recovering { attempt: 0, .. }));
+
+    // Next attempt: reset succeeds, then bus fails again before `program()` -> backoff doubles.
+    bus.down.store(false, Ordering::SeqCst);
+    let settle1 = Lifecycle::tick(&mut s, retry0).unwrap();
+    assert_eq!(settle1, retry0 + SOFT_RESET_NS);
+    assert!(matches!(
+        s.state,
+        State::Resetting {
+            recovery: Some(0),
+            ..
+        }
+    ));
+    assert_eq!(
+        Driver::health(&s),
+        Health::Failed("bus error while streaming: restarting the sensor")
+    );
+    bus.down.store(true, Ordering::SeqCst);
+    let retry1 = Lifecycle::tick(&mut s, settle1).unwrap();
+    assert_eq!(retry1, settle1 + 500_000_000);
+    assert!(matches!(s.state, State::Recovering { attempt: 1, .. }));
+}
+
+#[test]
+fn every_mode_programs_clean_bayer_blc_soft_reset_and_vblank_min() {
+    let expected_vts_min = [910u32, 910, 810, 810, 490, 490];
+    for (index, &vts_min) in expected_vts_min.iter().enumerate() {
+        let (mut s, bus) = sensor();
+        let mode = s.mode(index as u16).unwrap();
+        assert_eq!(mode.frame_length_min, vts_min, "mode {index}");
+        s.select_mode(index as u16).unwrap();
+        start_up(&mut s);
+        let w = writes(&bus);
+        assert_eq!(
+            w[..2],
+            [(MODE_SELECT, STANDBY), (SOFT_RESET, SOFT_RESET_CMD)],
+            "mode {index} starts with software reset"
+        );
+        for expected in [
+            (0x3778, 0x00),
+            (0x4003, 0x40),
+            (0x4008, 0x04),
+            (0x4009, 0x0b),
+            (0x400c, 0x00),
+            (0x400d, 0x07),
+            (0x4507, 0x00),
+            (0x4509, 0x00),
+        ] {
+            assert!(
+                w.contains(&expected),
+                "mode {index} missing clean BLC/analog write {expected:#x?}"
+            );
+        }
+        assert!(
+            !w.iter().any(|(r, _)| *r == OTP_PROGRAM),
+            "mode {index} must never write OTP_PROGRAM"
+        );
+    }
 }

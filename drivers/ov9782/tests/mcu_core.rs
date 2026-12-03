@@ -1,7 +1,8 @@
 use lemnos_core::Status;
 use lemnos_driver_ov9782::chip::{
     ANALOGUE_GAIN, CHIP_ID, DEFAULT_ADDRESS, EXPOSURE, FRAME_LENGTH, GROUP_ACCESS, GROUP_LAUNCH,
-    MODE_SELECT, MODES, OTP_PROGRAM, Ov9782I2c, STANDBY, STREAMING, gain_q8_to_code,
+    MODE_SELECT, MODES, OTP_PROGRAM, Ov9782I2c, SOFT_RESET, SOFT_RESET_CMD, STANDBY, STREAMING,
+    gain_q8_to_code,
 };
 use lemnos_hal::mock::MockI2c;
 use lemnos_hal::register::AddressWidth;
@@ -23,6 +24,11 @@ fn standalone_mcu_120fps_mode_ae_fps_and_otp_guard() {
 
     // OTP_PROGRAM is always refused.
     assert_eq!(cam.write_reg(OTP_PROGRAM, 0x01), Err(Status::NOT_PERMITTED));
+
+    // Software reset puts sensor in standby and writes 0x0103 = 0x01.
+    cam.soft_reset().unwrap();
+    assert_eq!(bus.register(DEFAULT_ADDRESS, MODE_SELECT), STANDBY);
+    assert_eq!(bus.register(DEFAULT_ADDRESS, SOFT_RESET), SOFT_RESET_CMD);
 
     // Mode 0: 1280x800 RAW10, 120.6 fps max.
     let mode = cam.configure_mode(0).unwrap();
@@ -95,6 +101,8 @@ fn standalone_mcu_async_core_works_and_allocates_nothing() {
 
     block_on(async {
         assert_eq!(cam.probe_async().await.unwrap(), 0x9782);
+        cam.soft_reset_async().await.unwrap();
+        assert_eq!(bus.register(DEFAULT_ADDRESS, SOFT_RESET), SOFT_RESET_CMD);
         cam.configure_mode_async(1).await.unwrap();
         let _ = cam.set_frame_rate_hz_x10_async(1200).await.unwrap();
         let raw = cam.set_exposure_us_async(3_000).await.unwrap();

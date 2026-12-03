@@ -37,6 +37,12 @@ pub const MODE_SELECT: u16 = 0x0100;
 pub const STANDBY: u8 = 0x00;
 pub const STREAMING: u8 = 0x01;
 
+/// Software reset: writing [`SOFT_RESET_CMD`] resets all registers to their power-on defaults and
+/// leaves the sensor in standby. The chip needs 5 ms ([`crate::SOFT_RESET_NS`]) to settle before
+/// the next register write.
+pub const SOFT_RESET: u16 = 0x0103;
+pub const SOFT_RESET_CMD: u8 = 0x01;
+
 pub const PLL2_MULTIPLIER: u16 = 0x030d;
 pub const ANA_CORE_2: u16 = 0x3662;
 
@@ -271,6 +277,20 @@ pub const COMMON: &[(u16, u8)] = &[
     (0x5a08, 0x84),
 ];
 
+/// Bayer-balanced 8-line optical-black BLC configuration (proven clean across gain changes on the
+/// reference board in `WINDOW_800`).
+///
+/// The shorter 4-line OB window with `0x4509 = 0x80` (and `0x4507 = 0x03`, `0x3778 = 0x10` in the
+/// monochrome `y_inc = 0x22` 640x400 table) corrupted per-channel BLC on gain changes in 640x400
+/// (`y_inc = 0x31`) and wedged 1280x720 RAW8 on gain changes at short vertical blanking.
+const BLC_CLEAN: Blc = Blc {
+    target: 0x40,
+    up: (0x04, 0x0b),
+    down: (0x00, 0x07),
+    read_4507: 0x00,
+    read_4509: 0x00,
+};
+
 /// 1280x800: the whole active array.
 const WINDOW_800: Window = Window {
     width: 1280,
@@ -284,17 +304,16 @@ const WINDOW_800: Window = Window {
     format2: 0x00,
     digital_binning: 0x00,
     analog: 0x00,
-    blc: Blc {
-        target: 0x40,
-        up: (0x04, 0x0b),
-        down: (0x00, 0x07),
-        read_4507: 0x00,
-        read_4509: 0x00,
-    },
+    blc: BLC_CLEAN,
     vblank_min: 110,
 };
 
 /// 1280x720: the array crop is the top 720 lines of the active array, not a centred crop.
+///
+/// Differs from the reference table on purpose: uses [`BLC_CLEAN`] (8-line OB, `0x4509 = 0x00`)
+/// and `vblank_min = 90` (683 us at 96 MHz RAW8, 819 us at 80 MHz RAW10) instead of `vblank_min =
+/// 41` (311 us at 96 MHz), which wedged the sensor on gain changes at maximum frame rate on the
+/// reference board.
 const WINDOW_720: Window = Window {
     width: 1280,
     height: 720,
@@ -309,14 +328,8 @@ const WINDOW_720: Window = Window {
     format2: 0x80,
     digital_binning: 0x00,
     analog: 0x00,
-    blc: Blc {
-        target: 0x40,
-        up: (0x02, 0x05),
-        down: (0x00, 0x03),
-        read_4507: 0x00,
-        read_4509: 0x80,
-    },
-    vblank_min: 41,
+    blc: BLC_CLEAN,
+    vblank_min: 90,
 };
 
 /// 640x400: a 2x2 subsample of the whole active array that keeps the Bayer pattern.
@@ -325,8 +338,10 @@ const WINDOW_720: Window = Window {
 /// two skipped, so every output 2x2 is one colour-filter quad. No binning is on: `format1` and
 /// `format2` have their binning bits clear and the digital binning control is 0. Binning combined
 /// columns or rows across colour-filter sites, which mixed colours on a colour sensor. Differs from
-/// the reference 640x400 table, whose row increment `0x22` kept only same-colour rows. It also
-/// writes the black-level target, which the reference table left at reset.
+/// the reference 640x400 table, whose row increment `0x22` kept only same-colour rows, and replaces
+/// its `0x22`-mode analog/BLC settings (`0x3778 = 0x10`, `0x4507 = 0x03`, `0x4509 = 0x80`, 4-line
+/// OB, `vblank_min = 22`) with `analog = 0x00`, [`BLC_CLEAN`] and `vblank_min = 90` so gain-change
+/// BLC recalibration stays balanced across all four Bayer channels.
 const WINDOW_400: Window = Window {
     width: 640,
     height: 400,
@@ -338,15 +353,9 @@ const WINDOW_400: Window = Window {
     format1: 0x60,
     format2: 0x00,
     digital_binning: 0x00,
-    analog: 0x10,
-    blc: Blc {
-        target: 0x40,
-        up: (0x02, 0x05),
-        down: (0x00, 0x03),
-        read_4507: 0x03,
-        read_4509: 0x80,
-    },
-    vblank_min: 22,
+    analog: 0x00,
+    blc: BLC_CLEAN,
+    vblank_min: 90,
 };
 
 /// One way the sensor can run: a window at a bit depth. Mode `n` is `MODES[n]`.
@@ -959,6 +968,15 @@ impl<B: I2c> Ov9782I2c<B> {
         Ok(id)
     }
 
+    /// Puts the sensor in standby and issues a software reset (`0x0103 = 0x01`).
+    ///
+    /// The caller must wait [`crate::SOFT_RESET_NS`] (5 ms) before calling
+    /// [`configure_mode`](Self::configure_mode) or any other register write.
+    pub fn soft_reset(&mut self) -> Result<()> {
+        self.write_reg(MODE_SELECT, STANDBY)?;
+        self.write_reg(SOFT_RESET, SOFT_RESET_CMD)
+    }
+
     /// Probes the sensor, puts it in standby, programs `MODES[mode_index]`, and leaves it in
     /// standby ready for [`stream_on`](Self::stream_on).
     pub fn configure_mode(&mut self, mode_index: usize) -> Result<&'static ModeEntry> {
@@ -1216,6 +1234,12 @@ impl<B: lemnos_hal::asynch::i2c::I2c> Ov9782I2c<B> {
             return Err(Status::NO_DEVICE);
         }
         Ok(id)
+    }
+
+    /// Async twin of [`soft_reset`](Self::soft_reset).
+    pub async fn soft_reset_async(&mut self) -> Result<()> {
+        self.write_reg_async(MODE_SELECT, STANDBY).await?;
+        self.write_reg_async(SOFT_RESET, SOFT_RESET_CMD).await
     }
 
     /// Async twin of [`configure_mode`](Self::configure_mode).

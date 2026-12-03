@@ -13,13 +13,16 @@
 //! binds on a later retry. Nothing is kept across a restart: each `start` writes the whole
 //! configuration from the sensor's reset defaults upward.
 //!
-//! Power-up. The first `start` after the driver is created does not touch the bus. It answers at
-//! once, in `PowerUp`, and the first chip-ID read is made by the first tick at least
-//! [`POWER_UP_NS`] later. The datasheet's power-up timing puts the first SCCB transaction at least
-//! 1 ms after the supplies are up (t2), at least 5 ms after the reset line rises (t3), and after
-//! 8192 XVCLK cycles (about 0.34 ms at 24 MHz). The board's power switch is started before the
-//! sensor, so the delay runs from the sensor's own start, which comes after the supplies rise. A
-//! chip that still does not answer then is recovered with the backoff below, as any bus fault is.
+//! Power-up and software reset. The first `start` after the driver is created does not touch the
+//! bus. It answers at once, in `PowerUp`, and the first chip-ID read is made by the first tick at
+//! least [`POWER_UP_NS`] later. The datasheet's power-up timing puts the first SCCB transaction at
+//! least 1 ms after the supplies are up (t2), at least 5 ms after the reset line rises (t3), and
+//! after 8192 XVCLK cycles (about 0.34 ms at 24 MHz). The board's power switch is started before
+//! the sensor, so the delay runs from the sensor's own start, which comes after the supplies rise.
+//! Every start, mode switch, resume and recovery writes a software reset (`0x0103 = 0x01`) from
+//! standby and waits [`SOFT_RESET_NS`] (5 ms) on ticks before programming the mode registers, so
+//! no stale analog or BLC state carries across mode switches or wedged-silicon recoveries. A chip
+//! that does not answer then is recovered with the backoff below, as any bus fault is.
 //!
 //! Modes are one table (`chip::MODES`): 1280x800, 1280x720 and a 2x2-subsampled 640x400, each at RAW10
 //! and RAW8. A mode's array crop is reported as `Mode::crop`; the contract has no way to change a
@@ -151,8 +154,8 @@ use chip::{
     DEFAULT_EXPOSURE_LINES, DIGITAL_BINNING, EXPOSURE, EXPOSURE_FRACTION_BITS, EXPOSURE_MIN,
     FIRST_FRAMES_MASKED, FLIP_BIT, FORMAT1, FORMAT2, FRAME_LENGTH, FRAME_OFF_COUNT, GATED_CLOCK,
     GROUP_ACCESS, GROUP_HOLD_END, GROUP_HOLD_START, GROUP_LAUNCH, LINE_LENGTH, MIPI_CTRL00,
-    MODE_SELECT, MODES, ModeEntry, PLL2_MULTIPLIER, STANDBY, STREAMING, TEST_PATTERN,
-    TEST_PATTERNS,
+    MODE_SELECT, MODES, ModeEntry, PLL2_MULTIPLIER, SOFT_RESET, SOFT_RESET_CMD, STANDBY, STREAMING,
+    TEST_PATTERN, TEST_PATTERNS,
 };
 use lemnos_contract_camera_receiver::{CameraReceiver, FrameStarts, MAX_FEED_NAME};
 use lemnos_contract_camera_sensor::{
@@ -206,6 +209,8 @@ const SET_FRAME_LENGTH: MethodId = MethodId {
 /// line to system ready (t3), and 8192 XVCLK cycles before the first SCCB transaction. 10 ms covers
 /// those with the board's own rise times.
 pub const POWER_UP_NS: u64 = 10_000_000;
+/// Settle time after a software reset (`0x0103 = 0x01`) before the next register access.
+pub const SOFT_RESET_NS: u64 = 5_000_000;
 /// First delay between recovery attempts.
 const BACKOFF_FIRST_NS: u64 = 250_000_000;
 /// Longest delay between recovery attempts.
@@ -370,13 +375,20 @@ const fn silence_bound_ns(period_ps: u128) -> u64 {
 enum State {
     /// Not streaming.
     Stopped,
-    /// Started on a chip never read: the first chip-ID read is due at `due`, which a tick sets
-    /// [`POWER_UP_NS`] after the start. Nothing has been written to the bus.
+    /// Started on a chip never read: the first chip-ID read and software reset are due at `due`,
+    /// which a tick sets [`POWER_UP_NS`] after the start. Nothing has been written to the bus.
     PowerUp {
         due: Option<u64>,
     },
+    /// Software reset (`0x0103 = 0x01`) has been written: mode programming is due at `due`, which
+    /// is [`SOFT_RESET_NS`] later. `recovery` is `Some(attempt)` when this reset is part of
+    /// recovery, and `None` on a normal start, mode switch or resume.
+    Resetting {
+        due: Option<u64>,
+        recovery: Option<u32>,
+    },
     Streaming,
-    /// A write failed while streaming: ticks are reprogramming and restarting the sensor.
+    /// A write failed while streaming: ticks are resetting, reprogramming and restarting the sensor.
     Recovering {
         attempt: u32,
         /// When the next attempt is due. `None` until a tick has had the host's clock.
@@ -677,10 +689,10 @@ impl Lifecycle for Ov9782 {
     }
 
     /// Restores what [`Lifecycle::resume_record`] kept, on a sensor that is freshly bound: the
-    /// selection and controls, and, when it was started, a program of the whole configuration
-    /// from them, as the restart after a bus error does. A record that does not decode, or a
-    /// sensor that cannot be programmed now (the bus refuses it), is a fresh start: `false`, with
-    /// nothing selected and nothing running.
+    /// selection and controls, and, when it was started, issues a software reset so the next ticks
+    /// wait [`SOFT_RESET_NS`] and program the whole configuration from them, as the restart after a
+    /// bus error does. A record that does not decode, or a sensor that cannot be reset now (the bus
+    /// refuses it), is a fresh start: `false`, with nothing selected and nothing running.
     fn resume(&mut self, record: &ResumeRecord) -> bool {
         let Some(saved) = Saved::decode(record.bytes()) else {
             return false;
@@ -700,9 +712,12 @@ impl Lifecycle for Ov9782 {
         }
         self.watch = Watch::default();
         self.owner = saved.owner;
-        match self.program() {
+        match self.issue_reset() {
             Ok(()) => {
-                self.state = State::Streaming;
+                self.state = State::Resetting {
+                    due: None,
+                    recovery: None,
+                };
                 true
             }
             Err(_) => {
@@ -819,7 +834,13 @@ impl Lifecycle for Ov9782 {
         // The silence's length, and the frame length in force it was measured at (the figures go
         // with the reason, so both are read now, under the same state).
         match (self.state, self.cause) {
-            (State::Recovering { .. }, Cause::Silent(ms)) => {
+            (
+                State::Recovering { .. }
+                | State::Resetting {
+                    recovery: Some(_), ..
+                },
+                Cause::Silent(ms),
+            ) => {
                 let frame_length = self.selected.map_or(0, |(_, c)| c.frame_length);
                 Figures::NONE
                     .with("silent_ms", ms as i64)
@@ -836,52 +857,106 @@ impl Lifecycle for Ov9782 {
             return Health::Failed(reason);
         }
         match (self.state, self.link_check) {
-            (State::Recovering { .. }, _) => Health::Failed(match self.cause {
+            (
+                State::Recovering { .. }
+                | State::Resetting {
+                    recovery: Some(_), ..
+                },
+                _,
+            ) => Health::Failed(match self.cause {
                 Cause::Bus => "bus error while streaming: restarting the sensor",
                 Cause::Silent(_) => SILENT_REASON,
             }),
             (State::PowerUp { .. }, _) => Health::Degraded("powering up"),
+            (State::Resetting { recovery: None, .. }, _) => Health::Degraded("resetting"),
             (_, LinkCheck::Unknown(reason)) => Health::Degraded(reason),
             _ => Health::Ok,
         }
     }
 
     /// Streaming with a values stream: reads the ring and applies its latest job, then waits one
-    /// poll. Recovering: drops what the ring holds and runs a due recovery attempt, polling too when
-    /// there is a ring. Stopped: nothing is due.
+    /// poll. PowerUp and Resetting: wait their non-blocking settle periods before resetting or
+    /// programming the sensor. Recovering: drops what the ring holds and runs a due recovery
+    /// attempt, polling too when there is a ring. Stopped: nothing is due.
     fn tick(&mut self, now_ns: u64) -> Option<u64> {
         match self.state {
             State::Stopped => None,
-            State::PowerUp { due } => {
-                let next = match due {
-                    None => {
-                        let at = now_ns.saturating_add(POWER_UP_NS);
-                        self.state = State::PowerUp { due: Some(at) };
+            State::PowerUp { due } => match due {
+                None => {
+                    let at = now_ns.saturating_add(POWER_UP_NS);
+                    self.state = State::PowerUp { due: Some(at) };
+                    Some(at)
+                }
+                Some(at) if now_ns < at => Some(at),
+                Some(_) => match self.issue_reset() {
+                    Ok(()) => {
+                        let at = now_ns.saturating_add(SOFT_RESET_NS);
+                        self.state = State::Resetting {
+                            due: Some(at),
+                            recovery: None,
+                        };
                         Some(at)
                     }
-                    Some(at) if now_ns < at => Some(at),
-                    Some(_) => match self.program() {
-                        Ok(()) => {
-                            self.state = State::Streaming;
-                            None
+                    // The first attempt failed: recovery takes over, from the bottom of its
+                    // backoff.
+                    Err(_) => {
+                        self.cause = Cause::Bus;
+                        self.state = State::Recovering {
+                            attempt: 0,
+                            due: None,
+                        };
+                        let next = self.recover(now_ns, 0, None);
+                        self.with_values_poll(now_ns, next)
+                    }
+                },
+            },
+            State::Resetting { due, recovery } => {
+                if recovery.is_some() {
+                    self.discard_values();
+                    self.held.clear();
+                }
+                match due {
+                    None => {
+                        let at = now_ns.saturating_add(SOFT_RESET_NS);
+                        self.state = State::Resetting {
+                            due: Some(at),
+                            recovery,
+                        };
+                        if recovery.is_some() {
+                            self.with_values_poll(now_ns, Some(at))
+                        } else {
+                            Some(at)
                         }
-                        // The first attempt failed: recovery takes over, from the bottom of its
-                        // backoff.
-                        Err(_) => {
-                            self.cause = Cause::Bus;
-                            self.state = State::Recovering {
-                                attempt: 0,
-                                due: None,
-                            };
-                            self.recover(now_ns, 0, None)
+                    }
+                    Some(at) if now_ns < at => {
+                        if recovery.is_some() {
+                            self.with_values_poll(now_ns, Some(at))
+                        } else {
+                            Some(at)
                         }
-                    },
-                };
-                if self.values.is_some() && matches!(self.state, State::Streaming) {
-                    let poll = now_ns.saturating_add(VALUES_POLL_NS);
-                    Some(next.map_or(poll, |at| at.min(poll)))
-                } else {
-                    next
+                    }
+                    Some(_) => {
+                        self.discard_values();
+                        match self.program() {
+                            Ok(()) => {
+                                self.state = State::Streaming;
+                                self.watch.programmed();
+                                self.streaming_tick(now_ns)
+                            }
+                            Err(_) => {
+                                let attempt = recovery.map_or(0, |a| a.saturating_add(1));
+                                if recovery.is_none() {
+                                    self.cause = Cause::Bus;
+                                }
+                                let at = now_ns.saturating_add(backoff_ns(attempt));
+                                self.state = State::Recovering {
+                                    attempt,
+                                    due: Some(at),
+                                };
+                                self.with_values_poll(now_ns, Some(at))
+                            }
+                        }
+                    }
                 }
             }
             State::Streaming => {
@@ -919,19 +994,42 @@ impl Lifecycle for Ov9782 {
                 self.discard_values();
                 self.held.clear();
                 let next = self.recover(now_ns, attempt, due);
-                if self.values.is_some() {
-                    let poll = now_ns.saturating_add(VALUES_POLL_NS);
-                    Some(next.map_or(poll, |at| at.min(poll)))
-                } else {
-                    next
-                }
+                self.with_values_poll(now_ns, next)
             }
         }
     }
 }
 
 impl Ov9782 {
-    /// Runs a due recovery attempt. Returns when the next is due.
+    /// Clamps `next` with `VALUES_POLL_NS` when a values ring is attached.
+    fn with_values_poll(&self, now_ns: u64, next: Option<u64>) -> Option<u64> {
+        if self.values.is_some() {
+            let poll = now_ns.saturating_add(VALUES_POLL_NS);
+            Some(next.map_or(poll, |at| at.min(poll)))
+        } else {
+            next
+        }
+    }
+
+    /// Next tick once streaming starts (no held posts yet).
+    fn streaming_tick(&self, now_ns: u64) -> Option<u64> {
+        let poll = self
+            .values
+            .as_ref()
+            .map(|_| now_ns.saturating_add(VALUES_POLL_NS));
+        let watch = self
+            ._receiver
+            .as_ref()
+            .map(|_| now_ns.saturating_add(RECEIVER_WATCH_NS));
+        match (poll, watch) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    /// Runs a due recovery attempt: issues a software reset and transitions to `State::Resetting`
+    /// so the chip settles for [`SOFT_RESET_NS`] before `program()`. Returns when the next tick is
+    /// due.
     fn recover(&mut self, now_ns: u64, attempt: u32, due: Option<u64>) -> Option<u64> {
         match due {
             None => {
@@ -943,11 +1041,14 @@ impl Ov9782 {
                 Some(at)
             }
             Some(at) if now_ns < at => Some(at),
-            Some(_) => match self.program() {
+            Some(_) => match self.issue_reset() {
                 Ok(()) => {
-                    self.state = State::Streaming;
-                    self.watch.programmed();
-                    None
+                    let at = now_ns.saturating_add(SOFT_RESET_NS);
+                    self.state = State::Resetting {
+                        due: Some(at),
+                        recovery: Some(attempt),
+                    };
+                    Some(at)
                 }
                 Err(_) => {
                     let attempt = attempt.saturating_add(1);
@@ -1234,7 +1335,10 @@ impl Ov9782 {
 
     /// Whether a method may write to the sensor now.
     fn check_not_recovering(&self) -> Result<()> {
-        if matches!(self.state, State::Recovering { .. } | State::PowerUp { .. }) {
+        if matches!(
+            self.state,
+            State::Recovering { .. } | State::PowerUp { .. } | State::Resetting { .. }
+        ) {
             Err(Status::BUSY)
         } else {
             Ok(())
@@ -1311,6 +1415,19 @@ impl Ov9782 {
             entry.window.format1 | bit(self.flip_vertical),
             entry.window.format2 | bit(self.flip_horizontal),
         )
+    }
+
+    /// Verifies the chip ID, puts the sensor in standby, and issues a software reset (`0x0103 =
+    /// 0x01`). The caller must wait [`SOFT_RESET_NS`] before calling [`Self::program`].
+    fn issue_reset(&mut self) -> Result<()> {
+        let _ = self.mode_entry()?;
+        let id = chip::read_u16(&mut self.bus, self.address, CHIP_ID)?;
+        if !CHIP_IDS.contains(&id) {
+            return Err(Status::NO_DEVICE);
+        }
+        self.powered = true;
+        self.reg(MODE_SELECT, STANDBY)?;
+        self.reg(SOFT_RESET, SOFT_RESET_CMD)
     }
 
     /// Takes the sensor to standby, writes the whole configuration of the selected mode, and
@@ -1422,7 +1539,10 @@ impl CameraSensor for Ov9782 {
             self.owner = self.caller;
             self.watch = Watch::default();
         }
-        if matches!(self.state, State::Streaming | State::PowerUp { .. }) {
+        if matches!(
+            self.state,
+            State::Streaming | State::PowerUp { .. } | State::Resetting { recovery: None, .. }
+        ) {
             return Ok(());
         }
         self.check_not_recovering()?;
@@ -1433,8 +1553,13 @@ impl CameraSensor for Ov9782 {
             self.state = State::PowerUp { due: None };
             return Ok(());
         }
-        self.program()?;
-        self.state = State::Streaming;
+        // Reset the chip so stale analog/BLC state from a previous mode never carries over.
+        // Ticks wait `SOFT_RESET_NS` before programming the mode registers.
+        self.issue_reset()?;
+        self.state = State::Resetting {
+            due: None,
+            recovery: None,
+        };
         Ok(())
     }
 
@@ -1447,6 +1572,12 @@ impl CameraSensor for Ov9782 {
         if matches!(self.state, State::PowerUp { .. }) {
             // Nothing was written: the chip was never read.
             self.state = State::Stopped;
+            return Ok(());
+        }
+        if matches!(self.state, State::Resetting { .. }) {
+            // Software reset already left the chip in standby; leave the bus alone during settle.
+            self.state = State::Stopped;
+            self.watch = Watch::default();
             return Ok(());
         }
         self.reg(MODE_SELECT, STANDBY)?;

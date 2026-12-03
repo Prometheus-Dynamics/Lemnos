@@ -98,7 +98,7 @@ impl Rig {
             s,
             bus,
             rx,
-            now: POWER_UP_NS,
+            now: POWER_UP_NS + SOFT_RESET_NS,
         }
     }
 
@@ -134,12 +134,22 @@ impl Rig {
         None
     }
 
-    /// Runs the recovery's first attempt: `due` ticks later the sensor is programmed again. The
-    /// writes that attempt made.
+    /// Runs the recovery's first attempt: `due` ticks later the sensor issues a software reset,
+    /// settles for `SOFT_RESET_NS`, and is programmed again. The writes that attempt made.
     fn recover(&mut self) -> Vec<(u16, u8)> {
         let due = Lifecycle::tick(&mut self.s, self.now).unwrap();
         clear(&self.bus);
         self.now = due;
+        let reset_due = Lifecycle::tick(&mut self.s, self.now).unwrap();
+        assert_eq!(reset_due, self.now + SOFT_RESET_NS);
+        assert!(matches!(
+            self.s.state,
+            State::Resetting {
+                recovery: Some(_),
+                ..
+            }
+        ));
+        self.now = reset_due;
         Lifecycle::tick(&mut self.s, self.now);
         writes(&self.bus)
     }
