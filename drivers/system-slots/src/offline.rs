@@ -20,8 +20,8 @@ use super::*;
 // The driver's own `Result` takes a status; the writer's errors are words.
 use core::result::Result;
 use lemnos_slot_store::bays;
-use lemnos_slot_store::boot_raw::{Boot, BootRaw, Pointer};
-use lemnos_slot_store::bootimage::Mem;
+use lemnos_slot_store::boot_raw::{BayVolume, Boot, BootRaw, Pointer, Trial};
+use lemnos_slot_store::bootimage::{FIRST_SET, Mem};
 use lemnos_slot_store::bundle;
 use std::sync::Arc;
 
@@ -72,12 +72,84 @@ pub struct FirstSlot<'a> {
 /// The slot and the five payloads its install wrote, shared between the record and the writer.
 type Installed = Arc<Mutex<Option<(String, Vec<Vec<u8>>)>>>;
 
+/// A read-only or in-memory boot partition image, in either the Raspberry Pi firmware form
+/// (`record = "tryboot"`) or the U-Boot block form (`record = "uboot"`).
+pub enum BootImage {
+    /// Raspberry Pi firmware volume (`config.txt`, `default.txt`, `trial.rec`, `slots/bay0..2`).
+    Firmware(Boot<Mem>),
+    /// U-Boot block volume (`slot-layout.toml`, `uboot-env.txt`, `boot.cmd`, `reason.rec`,
+    /// `slots/bay0..2`). Its pointers live in the U-Boot environment partition, not on FAT.
+    Uboot(BayVolume<Mem>),
+}
+
+impl BootImage {
+    /// The bay form of this image.
+    pub fn form(&self) -> bays::Form {
+        match self {
+            BootImage::Firmware(_) => bays::Form::Firmware,
+            BootImage::Uboot(_) => bays::Form::Uboot,
+        }
+    }
+
+    /// The bay layout discovered from the image.
+    pub fn bay_layout(&mut self) -> Result<bays::Layout, String> {
+        match self {
+            BootImage::Firmware(boot) => boot.bay_layout(),
+            BootImage::Uboot(vol) => Ok(vol.bay_layout()),
+        }
+    }
+
+    /// The bay set and stored record holding `slot`.
+    pub fn bay_record(&mut self, slot: &str) -> Result<(u8, bays::Info), String> {
+        match self {
+            BootImage::Firmware(boot) => boot.bay_record(slot),
+            BootImage::Uboot(vol) => vol.bay_record(slot),
+        }
+    }
+}
+
+/// In-memory copy of a U-Boot boot volume plus the environment pointers that live in the GPT
+/// `uboot-env` partition on a board.
+struct UbootCopy {
+    volume: BayVolume<Mem>,
+    default: Option<String>,
+    trial: Option<(String, u8)>,
+}
+
+impl UbootCopy {
+    fn protected(&mut self) -> Result<bays::Protected, String> {
+        let default = match self.default.as_deref() {
+            Some(slot) => self.volume.set_of_slot(slot)?,
+            None => None,
+        };
+        let trial = match self.trial.as_ref() {
+            Some((slot, _)) => self.volume.set_of_slot(slot)?,
+            None => None,
+        };
+        let pending = self.trial.as_ref().map(|(slot, attempts)| Trial {
+            slot: slot.clone(),
+            attempts: *attempts,
+        });
+        Ok(bays::Protected {
+            default,
+            previous: default,
+            trial,
+            pending,
+        })
+    }
+}
+
+enum OfflineBoot {
+    Firmware(Arc<Mutex<Boot<Mem>>>),
+    Uboot(Arc<Mutex<UbootCopy>>),
+}
+
 /// The boot record of the offline writer: the daemon's raw boot-partition writers, run over an
-/// in-memory copy of the image. A write changes the copy and nothing else; the copy is never
-/// written back, so the boot partition is never touched. A restart has no board to restart, so it
-/// does nothing; the trial is armed in the copy, then confirmed.
+/// in-memory copy of the image that is never written back. A write changes the copy and nothing
+/// else, so the boot partition is never touched. A restart has no board to restart, so it does
+/// nothing; the trial is armed in the copy, then confirmed.
 pub struct OfflineRecord {
-    boot: Arc<Mutex<Boot<Mem>>>,
+    boot: OfflineBoot,
     /// The slot and the five payloads its install wrote: the bundle's boot files, for the bay check.
     installed: Installed,
 }
@@ -88,28 +160,90 @@ fn io_of(message: String) -> std::io::Error {
 
 impl BootRecord for OfflineRecord {
     fn set_default(&mut self, id: &str) -> std::io::Result<()> {
-        self.lock().set_pointer(Pointer::Default, id).map_err(io_of)
+        match &self.boot {
+            OfflineBoot::Firmware(boot) => boot
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .set_pointer(Pointer::Default, id)
+                .map_err(io_of),
+            OfflineBoot::Uboot(uboot) => {
+                let mut u = uboot.lock().unwrap_or_else(|p| p.into_inner());
+                let Some(_) = u.volume.set_of_slot(id).map_err(io_of)? else {
+                    return Err(io_of(format!("no bay holds {id}")));
+                };
+                u.default = Some(id.to_string());
+                Ok(())
+            }
+        }
     }
 
     fn set_trial(&mut self, id: &str, attempts: u8) -> std::io::Result<()> {
-        self.lock().set_trial(id, attempts).map_err(io_of)
+        match &self.boot {
+            OfflineBoot::Firmware(boot) => boot
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .set_trial(id, attempts)
+                .map_err(io_of),
+            OfflineBoot::Uboot(uboot) => {
+                let mut u = uboot.lock().unwrap_or_else(|p| p.into_inner());
+                let Some(_) = u.volume.set_of_slot(id).map_err(io_of)? else {
+                    return Err(io_of(format!("no bay holds {id}")));
+                };
+                u.trial = Some((id.to_string(), attempts));
+                Ok(())
+            }
+        }
     }
 
     fn pending(&self) -> std::io::Result<Option<(String, u8)>> {
-        let trial = self.lock().trial().map_err(io_of)?;
-        Ok(trial.map(|t| (t.slot, t.attempts)))
+        match &self.boot {
+            OfflineBoot::Firmware(boot) => {
+                let trial = boot
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .trial()
+                    .map_err(io_of)?;
+                Ok(trial.map(|t| (t.slot, t.attempts)))
+            }
+            OfflineBoot::Uboot(uboot) => Ok(uboot
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .trial
+                .clone()),
+        }
     }
 
     fn set_attempts(&mut self, attempts: u8) -> std::io::Result<()> {
-        let mut boot = self.lock();
-        if let Some(trial) = boot.trial().map_err(io_of)? {
-            boot.set_trial(&trial.slot, attempts).map_err(io_of)?;
+        match &self.boot {
+            OfflineBoot::Firmware(boot) => {
+                let mut boot = boot.lock().unwrap_or_else(|p| p.into_inner());
+                if let Some(trial) = boot.trial().map_err(io_of)? {
+                    boot.set_trial(&trial.slot, attempts).map_err(io_of)?;
+                }
+                Ok(())
+            }
+            OfflineBoot::Uboot(uboot) => {
+                let mut u = uboot.lock().unwrap_or_else(|p| p.into_inner());
+                if let Some((_, a)) = u.trial.as_mut() {
+                    *a = attempts;
+                }
+                Ok(())
+            }
         }
-        Ok(())
     }
 
     fn clear_trial(&mut self) -> std::io::Result<()> {
-        self.lock().clear_trial().map_err(io_of)
+        match &self.boot {
+            OfflineBoot::Firmware(boot) => boot
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clear_trial()
+                .map_err(io_of),
+            OfflineBoot::Uboot(uboot) => {
+                uboot.lock().unwrap_or_else(|p| p.into_inner()).trial = None;
+                Ok(())
+            }
+        }
     }
 
     fn restart(&mut self) -> std::io::Result<()> {
@@ -117,33 +251,71 @@ impl BootRecord for OfflineRecord {
     }
 
     fn declared(&self) -> std::io::Result<(Vec<String>, Option<String>)> {
-        let layout = self.lock().bay_layout().map_err(std::io::Error::other)?;
+        let layout = match &self.boot {
+            OfflineBoot::Firmware(boot) => boot
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .bay_layout()
+                .map_err(std::io::Error::other)?,
+            OfflineBoot::Uboot(uboot) => uboot
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .volume
+                .bay_layout(),
+        };
         Ok(crate::boot::declared_of(&layout))
     }
 
     fn install(&self, slot: &str, payloads: &[&[u8]]) -> std::io::Result<()> {
         let kept: Vec<Vec<u8>> = payloads.iter().map(|p| p.to_vec()).collect();
         *self.installed.lock().unwrap_or_else(|p| p.into_inner()) = Some((slot.to_string(), kept));
-        self.lock()
-            .install_slot(slot, payloads)
-            .map(|_| ())
-            .map_err(io_of)
+        match &self.boot {
+            OfflineBoot::Firmware(boot) => boot
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .install_slot(slot, payloads)
+                .map(|_| ())
+                .map_err(io_of),
+            OfflineBoot::Uboot(uboot) => {
+                let mut u = uboot.lock().unwrap_or_else(|p| p.into_inner());
+                let protected = u.protected().map_err(io_of)?;
+                u.volume
+                    .install_slot_with(slot, payloads, &protected)
+                    .map(|_| ())
+                    .map_err(io_of)
+            }
+        }
     }
 
     fn free(&self, slot: &str) -> std::io::Result<()> {
-        self.lock().free_slot(slot).map_err(io_of)
+        match &self.boot {
+            OfflineBoot::Firmware(boot) => boot
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .free_slot(slot)
+                .map_err(io_of),
+            OfflineBoot::Uboot(uboot) => {
+                let mut u = uboot.lock().unwrap_or_else(|p| p.into_inner());
+                let protected = u.protected().map_err(io_of)?;
+                u.volume.free_slot(slot, &protected).map_err(io_of)
+            }
+        }
     }
 
     fn slot_bay(&self, id: &str) -> std::io::Result<(String, Vec<(String, u64)>)> {
-        self.lock().slot_bay(id).map_err(io_of)
-    }
-}
-
-impl OfflineRecord {
-    fn lock(&self) -> std::sync::MutexGuard<'_, Boot<Mem>> {
-        self.boot
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        match &self.boot {
+            OfflineBoot::Firmware(boot) => boot
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .slot_bay(id)
+                .map_err(io_of),
+            OfflineBoot::Uboot(uboot) => uboot
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .volume
+                .slot_bay(id)
+                .map_err(io_of),
+        }
     }
 }
 
@@ -164,34 +336,57 @@ pub fn write_first_slot(input: FirstSlot<'_>) -> Result<String, String> {
     check_signing(&input)?;
     // The boot image as the board has it. The writer's copy is the one its record writes into;
     // this one is the reference the result is compared with.
-    let mut reference =
-        Boot::on(Mem(input.boot_image.clone())).map_err(|e| format!("the boot image: {e}"))?;
-    // The image's config.txt must carry the select lines: Lemnos never edits it, so a file without them
-    // would leave the default unselectable. Refused before anything is written.
-    let config = reference
-        .config_text()
-        .map_err(|e| format!("the boot image: {e}"))?;
-    lemnos_slot_store::firmware::check_config_text(&config)
-        .map_err(|e| format!("the boot image: {e}"))?;
+    let mut reference = open_boot_image_for(&input.boot_image, Some(input.board.layout.form))?;
+    if let BootImage::Firmware(ref mut boot) = reference {
+        // The image's config.txt must carry the select lines: Lemnos never edits it, so a file
+        // without them would leave the default unselectable. Refused before anything is written.
+        let config = boot
+            .config_text()
+            .map_err(|e| format!("the boot image: {e}"))?;
+        lemnos_slot_store::firmware::check_config_text(&config)
+            .map_err(|e| format!("the boot image: {e}"))?;
+    }
     let image_layout = reference
         .bay_layout()
         .map_err(|e| format!("the boot image's bays: {e}"))?;
-    // Sectors per cluster, boot sector byte 13: `Boot::on` has read the volume already.
+    // Sectors per cluster, boot sector byte 13: opening the image has read the volume already.
     let cluster_bytes = u64::from(input.boot_image[13]) * 512;
     check_layout(&image_layout, &input.board.layout, cluster_bytes)?;
-    let copy = Arc::new(Mutex::new(
-        Boot::on(Mem(input.boot_image.clone())).map_err(|e| format!("the boot image: {e}"))?,
-    ));
+    let (copy_boot, copy_pair) = match &mut reference {
+        BootImage::Firmware(_) => {
+            let boot = Arc::new(Mutex::new(
+                Boot::on(Mem(input.boot_image.clone()))
+                    .map_err(|e| format!("the boot image: {e}"))?,
+            ));
+            (
+                OfflineBoot::Firmware(boot.clone()),
+                OfflineBoot::Firmware(boot),
+            )
+        }
+        BootImage::Uboot(ref_vol) => {
+            let initial_default = ref_vol
+                .slot_in_set(FIRST_SET)
+                .map_err(|e| format!("the boot image's bay{FIRST_SET}: {e}"))?;
+            let vol = BayVolume::on(Mem(input.boot_image.clone()))
+                .map_err(|e| format!("the boot image: {e}"))?;
+            let copy = Arc::new(Mutex::new(UbootCopy {
+                volume: vol,
+                default: initial_default,
+                trial: None,
+            }));
+            (OfflineBoot::Uboot(copy.clone()), OfflineBoot::Uboot(copy))
+        }
+    };
     let installed = Arc::new(Mutex::new(None));
     let record = OfflineRecord {
-        boot: copy.clone(),
+        boot: copy_boot,
         installed: installed.clone(),
     };
 
     fs::create_dir(input.out).map_err(|e| format!("{}: {e}", input.out.display()))?;
     let mut pair = Pair {
         reference,
-        copy,
+        copy: copy_pair,
         installed,
     };
     let result = write_into(&input, record, &mut pair)
@@ -360,8 +555,8 @@ fn fix_modes(root: &Path) -> Result<(), String> {
 
 /// The reference boot image and the writer's copy, as one value for the final checks.
 struct Pair {
-    reference: Boot<Mem>,
-    copy: Arc<Mutex<Boot<Mem>>>,
+    reference: BootImage,
+    copy: OfflineBoot,
     /// The slot and payloads the install wrote (see [`OfflineRecord`]).
     installed: Installed,
 }
@@ -400,27 +595,44 @@ fn write_into(
         .ok_or_else(|| "the install wrote no boot files".to_string())?;
     let payloads: Vec<&[u8]> = files.iter().map(Vec::as_slice).collect();
     check_bay(&mut pair.reference, &id, &payloads)?;
-    let mut copy = pair
-        .copy
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let default = copy
-        .pointer(Pointer::Default)
-        .map_err(|e| format!("the boot image's default.txt: {e}"))?;
-    let expected = pair.reference.pointer(Pointer::Default).ok().flatten();
-    if default != expected || copy.trial().map_err(|e| e.to_string())?.is_some() {
-        // The pointer names the slot in the default's bay; the words name the bay.
-        let slot = expected.unwrap_or_default();
-        let bay = pair
-            .reference
-            .bay_of(&slot)
-            .map(bays::set_name)
-            .unwrap_or(slot);
-        return Err(format!(
-            "the boot image's default.txt names {bay}, which does not hold {id}"
-        ));
+    match (&mut pair.reference, &pair.copy) {
+        (BootImage::Firmware(ref_boot), OfflineBoot::Firmware(copy_boot)) => {
+            let mut copy = copy_boot
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let default = copy
+                .pointer(Pointer::Default)
+                .map_err(|e| format!("the boot image's default.txt: {e}"))?;
+            let expected = ref_boot.pointer(Pointer::Default).ok().flatten();
+            if default != expected || copy.trial().map_err(|e| e.to_string())?.is_some() {
+                // The pointer names the slot in the default's bay; the words name the bay.
+                let slot = expected.unwrap_or_default();
+                let bay = ref_boot.bay_of(&slot).map(bays::set_name).unwrap_or(slot);
+                return Err(format!(
+                    "the boot image's default.txt names {bay}, which does not hold {id}"
+                ));
+            }
+        }
+        (BootImage::Uboot(ref_vol), OfflineBoot::Uboot(copy_uboot)) => {
+            let copy = copy_uboot
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let expected = ref_vol
+                .slot_in_set(FIRST_SET)
+                .map_err(|e| format!("the boot image's bay{FIRST_SET}: {e}"))?;
+            if copy.default.as_deref() != Some(id.as_str())
+                || expected.as_deref() != Some(id.as_str())
+                || copy.trial.is_some()
+            {
+                let held = expected.unwrap_or_else(|| "nothing".to_string());
+                return Err(format!(
+                    "the boot image's {} holds {held}, not {id}",
+                    bays::set_name(FIRST_SET)
+                ));
+            }
+        }
+        _ => unreachable!("reference and copy always share the same boot form"),
     }
-    drop(copy);
     // The installer's staging directory is not part of the partition.
     let _ = fs::remove_dir(layout.images().join(install::INCOMING));
     Ok(id)
@@ -434,7 +646,7 @@ fn write_into(
 /// # Errors
 ///
 /// The reason the bay does not hold this build of `id`.
-pub fn check_bay(boot: &mut Boot<Mem>, id: &str, payloads: &[&[u8]]) -> Result<(), String> {
+pub fn check_bay(boot: &mut BootImage, id: &str, payloads: &[&[u8]]) -> Result<(), String> {
     let (set, info) = boot.bay_record(id).map_err(|_| {
         format!("the boot image holds no bay for slot {id}: build the image from this bundle")
     })?;
@@ -450,7 +662,7 @@ pub fn check_bay(boot: &mut Boot<Mem>, id: &str, payloads: &[&[u8]]) -> Result<(
 ///
 /// The reason the bay does not hold this build of `id`.
 pub fn check_bay_manifest(
-    boot: &mut Boot<Mem>,
+    boot: &mut BootImage,
     id: &str,
     boot_files: &[(String, String)],
 ) -> Result<(), String> {
@@ -493,13 +705,44 @@ pub fn check_bay_manifest(
     Ok(())
 }
 
-/// Opens the boot image's bays for [`check_bay`] and the layout check: what `--verify` needs.
+/// Opens a boot partition image for [`check_bay`] and [`check_bay_manifest`], auto-detecting the
+/// Raspberry Pi firmware form (`tryboot`) or U-Boot block form (`uboot`).
 ///
 /// # Errors
 ///
-/// The reason the image cannot be read as a boot partition.
-pub fn open_boot_image(image: &[u8]) -> Result<Boot<Mem>, String> {
-    Boot::on(Mem(image.to_vec())).map_err(|e| format!("the boot image: {e}"))
+/// The reason the image cannot be read as a Lemnos boot partition.
+pub fn open_boot_image(image: &[u8]) -> Result<BootImage, String> {
+    open_boot_image_for(image, None)
+}
+
+/// Opens a boot partition image expecting `form`, or auto-detecting when `form` is `None`.
+///
+/// For `Form::Firmware` (`record = "tryboot"`), opens via [`Boot::on`] (requiring `TRIAL   REC`,
+/// pointers, and bay layout). For `Form::Uboot` (`record = "uboot"`), opens via [`BayVolume::on`]
+/// and verifies the U-Boot root markers (`slot-layout.toml`, `uboot-env.txt`, `boot.cmd`,
+/// `reason.rec`) without requiring Raspberry Pi `TRIAL   REC`.
+///
+/// # Errors
+///
+/// The reason the image cannot be read or fails its form's marker checks.
+pub fn open_boot_image_for(image: &[u8], form: Option<bays::Form>) -> Result<BootImage, String> {
+    let open_uboot = || -> Result<BootImage, String> {
+        let mut vol =
+            BayVolume::on(Mem(image.to_vec())).map_err(|e| format!("the boot image: {e}"))?;
+        vol.check_uboot_markers()
+            .map_err(|e| format!("the boot image: {e}"))?;
+        Ok(BootImage::Uboot(vol))
+    };
+    match form {
+        Some(bays::Form::Firmware) => Boot::on(Mem(image.to_vec()))
+            .map(BootImage::Firmware)
+            .map_err(|e| format!("the boot image: {e}")),
+        Some(bays::Form::Uboot) => open_uboot(),
+        None => match Boot::on(Mem(image.to_vec())) {
+            Ok(boot) => Ok(BootImage::Firmware(boot)),
+            Err(fw_err) => open_uboot().map_err(|_| format!("the boot image: {fw_err}")),
+        },
+    }
 }
 
 /// The boot image's bays are the board file's: the same files under the same names in the same

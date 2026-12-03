@@ -1280,3 +1280,289 @@ fn the_first_flash_tree_keeps_the_bundles_slot_sig_and_a_bundle_rebuilt_from_it_
     );
     assert_eq!(std::fs::read(again.join("slots/a1.sig")).unwrap(), kept);
 }
+
+fn run_raw(args: &[&str]) -> (Result<(), String>, String) {
+    let args: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+    let mut out = Vec::new();
+    let r = lemnos_ctl::run(&args, &mut out);
+    (r, String::from_utf8(out).unwrap())
+}
+
+/// Builds a `record = "uboot"` board file (based on `testing/boards/rk3566-slots.toml` with
+/// explicit `[boot]` bay sizes), signed bundle, and FAT boot image (`slot-layout.toml`,
+/// `uboot-env.txt`, `boot.cmd`, `reason.rec`, `slots/bay0..2` — no `TRIAL   REC` or `SECURE.REC`).
+fn uboot_slot_in(name: &str, kernel_byte: u8) -> (PathBuf, String, String, String, String) {
+    let dir = scratch(name);
+    let mut board_text =
+        std::fs::read_to_string(repo().join("testing/boards/rk3566-slots.toml")).unwrap();
+    board_text.push_str(
+        "\n[boot]\n\
+         bay_kernel_bytes = 65536\n\
+         bay_initramfs_bytes = 65536\n\
+         bay_device_tree_bytes = 65536\n\
+         bay_cmdline_bytes = 4096\n\
+         bay_overlay_bytes = 65536\n",
+    );
+    let board_path = dir.join("uboot-board.toml");
+    std::fs::write(&board_path, board_text).unwrap();
+    let board_str = board_path.display().to_string();
+
+    let payload_dir = dir.join("payload");
+    std::fs::create_dir_all(&payload_dir).unwrap();
+    // Uncompressed kernel bytes (no gzip/xz/etc. magic — U-Boot form refuses compressed kernels).
+    std::fs::write(payload_dir.join("kernel"), vec![kernel_byte; 4096]).unwrap();
+    std::fs::write(payload_dir.join("initramfs"), vec![0x33; 4096]).unwrap();
+    std::fs::write(payload_dir.join("device-tree"), vec![0x44; 4096]).unwrap();
+    std::fs::write(payload_dir.join("board-overlay"), vec![0x55; 4096]).unwrap();
+    let cmdline = payload_dir.join("cmdline");
+    let (r, text) = run_raw(&[
+        "tree",
+        "--socs",
+        &socs(),
+        &board_str,
+        "--slot",
+        "u1",
+        "--cmdline-slot",
+        cmdline.to_str().unwrap(),
+    ]);
+    r.unwrap_or_else(|e| panic!("tree --cmdline-slot: {e}\n{text}"));
+
+    let (rootfs_img, verity_table) = rootfs(&dir, 4);
+    let seed = file_with_mode(&dir, "seed", &SEED7, 0o600);
+    let keys = file_with_mode(
+        &dir,
+        "keys",
+        format!("{PUBKEY7} pubkey\n").as_bytes(),
+        0o644,
+    );
+    let bundle = dir.join("u1.bundle").display().to_string();
+    let payloads_out = dir.join("bundle-payloads").display().to_string();
+    let (r, text) = run_raw(&[
+        "bundle",
+        "--layout-of",
+        &board_str,
+        "--socs",
+        &socs(),
+        "--slot",
+        "u1",
+        "--payload",
+        payload_dir.to_str().unwrap(),
+        "--rootfs",
+        &rootfs_img,
+        "--verity-table",
+        &verity_table,
+        "--product",
+        "p",
+        "--version",
+        "1.0",
+        "--variant",
+        "v",
+        "--kernel",
+        "6.12",
+        "--display-name",
+        "U-Boot 1",
+        "--key-file",
+        &seed,
+        "--payload-out",
+        &payloads_out,
+        "--out",
+        &bundle,
+    ]);
+    r.unwrap_or_else(|e| panic!("bundle: {e}\n{text}"));
+
+    let (r, min_text) = run_raw(&[
+        "boot-partition",
+        "--layout-of",
+        &board_str,
+        "--socs",
+        &socs(),
+        "--min-size",
+    ]);
+    r.unwrap_or_else(|e| panic!("boot-partition --min-size: {e}\n{min_text}"));
+    let min_bytes: u64 = min_text.split_whitespace().next().unwrap().parse().unwrap();
+    let image = dir.join("boot.img").display().to_string();
+    let (r, text) = run_raw(&[
+        "boot-partition",
+        "--layout-of",
+        &board_str,
+        "--socs",
+        &socs(),
+        "--slot",
+        "u1",
+        "--payload",
+        &payloads_out,
+        "--size",
+        &min_bytes.to_string(),
+        "--out",
+        &image,
+    ]);
+    r.unwrap_or_else(|e| panic!("boot-partition: {e}\n{text}"));
+    (dir, board_str, bundle, image, keys)
+}
+
+#[test]
+fn a_uboot_board_boot_image_without_trial_rec_writes_and_verifies_the_data_partition() {
+    let (dir, board_str, bundle, image, keys) = uboot_slot_in("uboot-ok", 0x41);
+    let out = dir.join("data");
+    let (r, text) = run_raw(&[
+        "data-partition",
+        "--layout-of",
+        &board_str,
+        "--socs",
+        &socs(),
+        "--install",
+        &bundle,
+        "--boot-image",
+        &image,
+        "--keys",
+        &keys,
+        "--time",
+        TIME,
+        "--data-size",
+        DATA_SIZE,
+        "--out",
+        out.to_str().unwrap(),
+    ]);
+    r.unwrap_or_else(|e| panic!("uboot data-partition failed: {e}\n{text}"));
+    assert!(text.contains("slot u1, board rk3566-slots"), "{text}");
+
+    // Verify with --layout-of and --boot-image --deep.
+    let (r, report) = run_raw(&[
+        "data-partition",
+        "--verify",
+        out.to_str().unwrap(),
+        "--layout-of",
+        &board_str,
+        "--socs",
+        &socs(),
+        "--boot-image",
+        &image,
+        "--deep",
+    ]);
+    r.unwrap_or_else(|e| panic!("uboot verify with layout failed: {e}\n{report}"));
+    assert!(
+        report.contains("the boot image's bay holds slot u1"),
+        "{report}"
+    );
+
+    // Verify with --boot-image alone (auto-detects U-Boot form without --layout-of).
+    let (r, report) = run_raw(&[
+        "data-partition",
+        "--verify",
+        out.to_str().unwrap(),
+        "--boot-image",
+        &image,
+    ]);
+    r.unwrap_or_else(|e| panic!("uboot verify auto-detect failed: {e}\n{report}"));
+    assert!(
+        report.contains("the boot image's bay holds slot u1"),
+        "{report}"
+    );
+}
+
+#[test]
+fn a_uboot_board_refuses_foreign_boot_image_and_mismatched_form_or_payload() {
+    let (dir, board_str, bundle, uboot_image, keys) = uboot_slot_in("uboot-refuse-a", 0x41);
+    let (_dir_b, _, _, other_uboot_image, _) = uboot_slot_in("uboot-refuse-b", 0x42);
+    let rpi = slot_in("uboot-refuse-rpi");
+
+    // 1. Mismatched payload hash in U-Boot boot image is refused and leaves no output dir.
+    let out_hash = dir.join("out-hash");
+    let (r, _) = run_raw(&[
+        "data-partition",
+        "--layout-of",
+        &board_str,
+        "--socs",
+        &socs(),
+        "--install",
+        &bundle,
+        "--boot-image",
+        &other_uboot_image,
+        "--keys",
+        &keys,
+        "--time",
+        TIME,
+        "--data-size",
+        DATA_SIZE,
+        "--out",
+        out_hash.to_str().unwrap(),
+    ]);
+    let err = r.unwrap_err();
+    assert!(err.contains("different hash"), "{err}");
+    assert!(!out_hash.exists());
+
+    // 2. Passing an RPI tryboot boot image to a U-Boot board is refused.
+    let out_form = dir.join("out-form");
+    let (r, _) = run_raw(&[
+        "data-partition",
+        "--layout-of",
+        &board_str,
+        "--socs",
+        &socs(),
+        "--install",
+        &bundle,
+        "--boot-image",
+        &rpi.image,
+        "--keys",
+        &keys,
+        "--time",
+        TIME,
+        "--data-size",
+        DATA_SIZE,
+        "--out",
+        out_form.to_str().unwrap(),
+    ]);
+    let err = r.unwrap_err();
+    assert!(err.contains("not Uboot"), "{err}");
+    assert!(!out_form.exists());
+
+    // 3. Passing a U-Boot boot image to an RPI tryboot board is still refused.
+    let out_rpi = dir.join("out-rpi");
+    let (r, _) = run(&[
+        "data-partition",
+        "--layout-of",
+        &rpi.board,
+        "--socs",
+        &socs(),
+        "--install",
+        &rpi.bundle,
+        "--boot-image",
+        &uboot_image,
+        "--keys",
+        &rpi.keys,
+        "--time",
+        TIME,
+        "--data-size",
+        DATA_SIZE,
+        "--out",
+        out_rpi.to_str().unwrap(),
+    ]);
+    let err = r.unwrap_err();
+    assert!(err.contains("TRIAL   REC"), "{err}");
+    assert!(!out_rpi.exists());
+
+    // 4. A foreign/blank image is refused.
+    let blank = file_with_mode(&dir, "blank.img", &vec![0u8; 4096 * 512], 0o644);
+    let out_blank = dir.join("out-blank");
+    let (r, _) = run_raw(&[
+        "data-partition",
+        "--layout-of",
+        &board_str,
+        "--socs",
+        &socs(),
+        "--install",
+        &bundle,
+        "--boot-image",
+        &blank,
+        "--keys",
+        &keys,
+        "--time",
+        TIME,
+        "--data-size",
+        DATA_SIZE,
+        "--out",
+        out_blank.to_str().unwrap(),
+    ]);
+    assert!(r.is_err());
+    assert!(!out_blank.exists());
+}

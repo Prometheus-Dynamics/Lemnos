@@ -432,7 +432,7 @@ fn a_tree_verified_against_a_bay_of_another_build_is_refused_by_name() {
     let manifest = lemnos_slot_store::manifest::Manifest::parse(&manifest_text).unwrap();
     let mut other = payloads.clone();
     other[0][0] ^= 0xff;
-    let mut boot = Boot::on(Mem(boot_image("os-1", &other))).unwrap();
+    let mut boot = crate::offline::open_boot_image(&boot_image("os-1", &other)).unwrap();
     let err =
         crate::offline::check_bay_manifest(&mut boot, "os-1", &manifest.boot_files).unwrap_err();
     assert!(
@@ -441,7 +441,7 @@ fn a_tree_verified_against_a_bay_of_another_build_is_refused_by_name() {
         ),
         "{err}"
     );
-    let mut same = Boot::on(Mem(boot_image("os-1", &payloads))).unwrap();
+    let mut same = crate::offline::open_boot_image(&boot_image("os-1", &payloads)).unwrap();
     crate::offline::check_bay_manifest(&mut same, "os-1", &manifest.boot_files).unwrap();
 }
 

@@ -658,6 +658,61 @@ impl<D: Sectors + ReadAt> BayVolume<D> {
         self.layout.clone()
     }
 
+    /// Which bay set currently holds `slot`, if any.
+    pub fn set_of_slot(&mut self, slot: &str) -> Result<Option<u8>, String> {
+        bays::set_of_slot(&mut self.dev, slot).map_err(|e| e.to_string())
+    }
+
+    /// The slot id committed in bay `set`, if any.
+    pub fn slot_in_set(&mut self, set: u8) -> Result<Option<String>, String> {
+        let sets = bays::place_sets(&mut self.dev)?;
+        let lba = *sets
+            .get(usize::from(set))
+            .ok_or_else(|| format!("bay{set} does not exist"))?;
+        let info = bays::read_info(&mut self.dev, lba).map_err(|e| e.to_string())?;
+        Ok(info.and_then(|i| i.slot))
+    }
+
+    /// The bay set holding `slot` and its stored record (member sizes and hash prefixes).
+    pub fn bay_record(&mut self, slot: &str) -> Result<(u8, bays::Info), String> {
+        let set = bays::set_of_slot(&mut self.dev, slot)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("no bay holds {slot}"))?;
+        let sets = bays::place_sets(&mut self.dev)?;
+        let info = bays::read_info(&mut self.dev, sets[usize::from(set)])
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("bay{set} holds no record for {slot}"))?;
+        Ok((set, info))
+    }
+
+    /// Verifies the U-Boot boot-partition root markers (`slot-layout.toml`, `uboot-env.txt`,
+    /// `boot.cmd`, `reason.rec`, and layout version) without requiring Raspberry Pi `TRIAL   REC`
+    /// or `config.txt`. Refuses foreign or incomplete images by name.
+    pub fn check_uboot_markers(&mut self) -> Result<(), String> {
+        if self.layout.form != bays::Form::Uboot {
+            return Err(format!(
+                "the boot image's bays are in the {:?} form, not Uboot",
+                self.layout.form
+            ));
+        }
+        if let Some(why) = bays::records_version(&mut self.dev)? {
+            return Err(why);
+        }
+        bootfat::read_file(&mut self.dev, "slot-layout.toml", 65536)
+            .map_err(|e| format!("slot-layout.toml: {e}"))?;
+        let locator_bytes = bootfat::read_file(&mut self.dev, crate::uboot_env::LOCATOR, 65536)
+            .map_err(|e| format!("{}: {e}", crate::uboot_env::LOCATOR))?;
+        let locator_text = std::str::from_utf8(&locator_bytes)
+            .map_err(|_| format!("{}: is not UTF-8", crate::uboot_env::LOCATOR))?;
+        crate::uboot_env::Place::parse(locator_text)
+            .map_err(|e| format!("{}: {e}", crate::uboot_env::LOCATOR))?;
+        bootfat::read_file(&mut self.dev, "boot.cmd", 65536)
+            .map_err(|e| format!("boot.cmd: {e}"))?;
+        bootfat::locate(&mut self.dev, REASON_FILE, RECORD_BYTES)
+            .map_err(|e| format!("REASON  REC {e}"))?;
+        Ok(())
+    }
+
     /// The bay a slot's files are in (see [`bays::slot_bay_on`]).
     pub fn slot_bay(&mut self, slot: &str) -> Result<(String, Vec<(String, u64)>), String> {
         bays::slot_bay_on(&mut self.dev, &self.layout, slot)

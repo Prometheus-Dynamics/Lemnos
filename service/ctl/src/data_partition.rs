@@ -23,8 +23,7 @@ use crate::boot_partition::{board_parts, load_board};
 use lemnos_driver_system_slots::DEFAULT_RESERVE;
 use lemnos_driver_system_slots::offline::{self, FirstSlot, OfflineBoard, bundle_key_id};
 use lemnos_driver_system_slots::{TrustedKey, parse_keys};
-use lemnos_slot_store::boot_raw::Boot;
-use lemnos_slot_store::bootimage::Mem;
+use lemnos_slot_store::bays::Form;
 use lemnos_slot_store::json::Json;
 use lemnos_slot_store::manifest::{self, Manifest};
 use lemnos_slot_store::signing::{NOT_CHECKED_UNKNOWN_KEY, NOT_CHECKED_UNSIGNED};
@@ -397,15 +396,20 @@ fn verify(o: &Options, out: &mut dyn Write) -> Result<(), String> {
     verify_leftovers(&dir, &mut r);
     if let Some(image) = &o.boot_image {
         let bytes = std::fs::read(image).map_err(|e| format!("{image}: {e}"))?;
+        let expected_form = facts.as_ref().map(|f| f.layout.form);
+        let opened = offline::open_boot_image_for(&bytes, expected_form);
+        let is_uboot = matches!(&opened, Ok(boot) if boot.form() == Form::Uboot);
         let check = (|| {
-            let mut boot: Boot<Mem> = offline::open_boot_image(&bytes)?;
+            let mut boot = opened?;
             let text = std::fs::read_to_string(dir.join("slots").join(format!("{id}.json")))
                 .map_err(|e| format!("slots/{id}.json: {e}"))?;
             let manifest = Manifest::parse(&text).map_err(|e| format!("slots/{id}.json: {e}"))?;
             offline::check_bay_manifest(&mut boot, &id, &manifest.boot_files)
         })();
         r.check(check, &format!("the boot image's bay holds slot {id}"));
-        verify_switch_record(image, &mut r);
+        if !is_uboot && expected_form != Some(Form::Uboot) {
+            verify_switch_record(image, &mut r);
+        }
     }
     for line in &r.lines {
         writeln!(out, "{line}").map_err(|e| e.to_string())?;
