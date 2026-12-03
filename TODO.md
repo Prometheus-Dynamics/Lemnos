@@ -92,16 +92,25 @@ one thing it needs is named), **parked** (in `PARKED.md`).
 - [x] `STREAM-DROP-CLOSE` (`2f83c0ec`): `Hold::drop` flushes immediately on free session (`try_lock`),
   blocking waits flush queued closes on every turn wake, documented in `docs/client.md`, tested in
   `service/lemnosd/tests/stream_close.rs`.
-- [ ] `SIM-MEMORY-ISP` (low; after the current list, G4 last): memory-fed ISP sims for K230 and
-  RK (rkisp) in `lemnos-camera-sim`, built like `SimBuilder::pisp()`. A consumer's camera tests move
-  onto `lemnos-camera-sim`; its own `job_isp` (memory-fed ISP sims for those two) has no Lemnos
-  counterpart yet and stays on the consumer's side until this lands, then is deleted there.
-  Simulated silicon is Lemnos's. The consumer's sim and tests, at its `d90b1e47`:
-  `crates/camera/sim/src/job_isp.rs` (`SimJobIsp`; its `memory.rs` helper stays there),
-  `crates/isp/k230/tests/isp_sim.rs`, `crates/isp/rkisp/tests/job_sim.rs` (four call sites, all in
-  those two). `job_isp` was written before either block's memory-fed path ran on a board: where it is
-  looser than the hardware, match the hardware; the consumer's tests follow. On landing, name the
-  tests that must change.
+- [x] `SIM-MEMORY-ISP`: memory-fed ISP sims for K230 (`SimBuilder::k230isp()`) and RK
+  (`SimBuilder::rkisp(RkispGeneration)`) in `lemnos-camera-sim`, running the real `k230isp` and
+  `rkisp` drivers as `cam0-isp` over per-instance simulated hardware blocks via each driver's
+  `sim-hardware` hook (`testing/crates/camera-sim/src/k230isp.rs`, `src/rkisp.rs`,
+  `tests/memory_isp.rs`; read-back via `Sim::k230_jobs()` / `Sim::rkisp_jobs()`, `Memory::Memfd`
+  for shared memory streams and `Memory::DmaHeap` for `memory = "dma-buf"`). Consumer tests that
+  must tighten to match hardware when retiring `job_isp`:
+  - `crates/isp/k230/tests/isp_sim.rs`: open `"cam0-isp"` instead of `"isp0"`, inspect per-instance
+    `sim.k230_jobs()` instead of process-global `job_isp::seen()`, expect real `K230Isp` metadata
+    (`statistics_layout = LAYOUT_STATISTICS (0x0002)`, `config_bytes = CONFIG_BYTES (8196)`,
+    `max_width = max_height = 0`, `set_input` -> `NOT_SUPPORTED`), call `start()` before posting
+    jobs (stopped ISP drops nothing and runs nothing), and keep writes within `k230isp-sys`
+    `WRITABLE` (disallowed registers drop the whole job).
+  - `crates/isp/rkisp/tests/job_sim.rs`: open `"cam0-isp"` instead of `"isp0"`, inspect
+    per-instance `sim.rkisp_jobs()` instead of `job_isp::seen()`, expect real `Rkisp` metadata
+    (`max_outputs = 2`), configure `set_input(...)` and `set_output(0, ...)` and call `start()`
+    before posting jobs (`Rkisp::start()` refuses `INVALID_ARGUMENT` without both), and keep
+    parameter module masks within `Generation::module_bits()` (out-of-generation bits are flagged
+    bad).
 - [x] `COMPAT-PER-METHOD` (`07d6f06b`): per-method compatibility checks at call time, base hash at open.
 - [x] `CONTROLLER-FAKES-STARVED` (`94eab68f`, `e3a1b8e3`): `#[needs(may_be_down)]`, full-duty start/slew, release on failed input.
 - [x] `INA-BUS-HEALTH` (`3eaf33e0`): required `bus_warn_below_v`, 1 Hz tick watch with 3 s hysteresis, zero-alloc proof (`drivers/ina2xx/tests/watch_alloc.rs`).

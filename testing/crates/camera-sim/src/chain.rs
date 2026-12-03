@@ -239,6 +239,10 @@ pub struct Chain {
     log: Mutex<VecDeque<(Arc<str>, &'static str)>>,
     /// The instance's stream buffers are dma-bufs (else memfds).
     pub dma_buf: AtomicBool,
+    /// Jobs committed to this instance's simulated K230 ISP block, in order.
+    k230_jobs: Mutex<Vec<crate::k230isp::K230Job>>,
+    /// Jobs queued to this instance's simulated `rkisp` block, in order.
+    rkisp_jobs: Mutex<Vec<crate::rkisp::RkispJob>>,
 }
 
 /// How many calls the log keeps.
@@ -277,7 +281,59 @@ impl Chain {
             fed_by: Mutex::new(Vec::new()),
             log: Mutex::new(VecDeque::new()),
             dma_buf: AtomicBool::new(false),
+            k230_jobs: Mutex::new(Vec::new()),
+            rkisp_jobs: Mutex::new(Vec::new()),
         }
+    }
+
+    /// Records one committed K230 ISP job on this chain.
+    pub(crate) fn push_k230_job(&self, job: crate::k230isp::K230Job) {
+        self.k230_jobs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(job);
+    }
+
+    /// The K230 ISP jobs committed so far on this chain, in order.
+    #[must_use]
+    pub fn k230_jobs(&self) -> Vec<crate::k230isp::K230Job> {
+        self.k230_jobs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Forgets the K230 ISP jobs recorded so far on this chain.
+    pub fn clear_k230_jobs(&self) {
+        self.k230_jobs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+    }
+
+    /// Records one queued `rkisp` job on this chain.
+    pub(crate) fn push_rkisp_job(&self, job: crate::rkisp::RkispJob) {
+        self.rkisp_jobs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(job);
+    }
+
+    /// The `rkisp` jobs queued so far on this chain, in order.
+    #[must_use]
+    pub fn rkisp_jobs(&self) -> Vec<crate::rkisp::RkispJob> {
+        self.rkisp_jobs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Forgets the `rkisp` jobs recorded so far on this chain.
+    pub fn clear_rkisp_jobs(&self) {
+        self.rkisp_jobs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
     }
 
     /// Logs a contract call on a synthetic camera's part.

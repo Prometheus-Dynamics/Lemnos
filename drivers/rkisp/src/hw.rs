@@ -143,6 +143,9 @@ pub trait Hardware: Send {
 pub struct Settings {
     /// The ISP's media device driver name (`rkisp-vir0`), or `None` to use the only ISP.
     device: Option<String>,
+    /// The board file's `[board] id` the driver was bound on: a simulated board's hook finds its
+    /// board's block by it. Empty where nothing says.
+    board: String,
 }
 
 /// A media device driver name is at most 15 bytes (`media_device_info.driver`).
@@ -156,8 +159,54 @@ impl Settings {
         }
         Ok(Self {
             device: device.map(str::to_owned),
+            board: String::new(),
         })
     }
+
+    /// The same settings, bound on the board `board` (its `[board] id`).
+    #[must_use]
+    pub fn on_board(mut self, board: &str) -> Self {
+        self.board = board.to_owned();
+        self
+    }
+
+    /// The media device driver name, if one was set.
+    #[must_use]
+    pub fn device(&self) -> Option<&str> {
+        self.device.as_deref()
+    }
+
+    /// The board the driver was bound on, as its board file's `[board] id` names it.
+    #[must_use]
+    pub fn board(&self) -> &str {
+        &self.board
+    }
+}
+
+/// The hardware a simulated board stands in, in place of the vendor kernel's nodes: built for each
+/// driver the host binds. Compiled only with the `sim-hardware` feature, so a daemon built without
+/// it cannot be given any other block than the real one.
+#[cfg(feature = "sim-hardware")]
+type MakeHardware = fn(&Settings, crate::Generation) -> Box<dyn Hardware>;
+
+#[cfg(feature = "sim-hardware")]
+static SIMULATED: std::sync::OnceLock<MakeHardware> = std::sync::OnceLock::new();
+
+/// Makes every `rkisp` driver this crate binds from now on use `make` for its block instead of the
+/// vendor kernel's nodes. `false` if something was installed already. For a simulated board only.
+#[cfg(feature = "sim-hardware")]
+pub fn install_simulated(make: MakeHardware) -> bool {
+    SIMULATED.set(make).is_ok()
+}
+
+/// The block the driver bound with `settings` and `generation` talks to: the vendor kernel's
+/// nodes, or the simulated one.
+pub(crate) fn hardware(settings: Settings, _generation: crate::Generation) -> Box<dyn Hardware> {
+    #[cfg(feature = "sim-hardware")]
+    if let Some(make) = SIMULATED.get() {
+        return make(&settings, _generation);
+    }
+    Box::new(LinuxHardware::new(settings))
 }
 
 fn status(error: &Error) -> Status {

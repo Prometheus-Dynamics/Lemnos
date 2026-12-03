@@ -86,7 +86,7 @@ use lemnos_v4l2::subdev::{MbusCode, MbusFormat};
 
 use crate::generation::{Generation, OUTPUTS};
 use crate::graph;
-use crate::hw::{Done, Hardware, Image, LinuxHardware, QUEUES, Queue, Settings, Setup};
+use crate::hw::{self, Done, Hardware, Image, QUEUES, Queue, Settings, Setup};
 use crate::job::{self, Limits};
 
 const START: MethodId = MethodId {
@@ -477,13 +477,10 @@ impl Lifecycle for Rkisp {
     }
 
     fn start(needs: RkispNeeds, cfg: &Config<'_>) -> Result<Self> {
-        let settings = Settings::new(cfg.str("device"))?;
+        let settings = Settings::new(cfg.str("device"))?.on_board(cfg.board());
         let options = options(cfg)?;
-        Ok(Self::with_hardware(
-            Box::new(LinuxHardware::new(settings)),
-            needs,
-            options,
-        ))
+        let hw = hw::hardware(settings, options.generation);
+        Ok(Self::with_hardware(hw, needs, options))
     }
 
     fn describe(&self, out: &mut Description) {

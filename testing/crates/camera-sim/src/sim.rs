@@ -29,6 +29,8 @@ use lemnos_linux_stream::LinuxStreams;
 use lemnosd::{Config, Service};
 
 use crate::chain::{Chain, Control, Home, Meta, Pace, Registration, SensorFault};
+use crate::k230isp::K230Job;
+use crate::rkisp::RkispJob;
 use crate::scene::{self, Scene};
 use crate::synth::{Codes, SettingValue, SynthSensor, SynthState};
 use crate::{Model, SimBuffers, chain_board, instance_drivers};
@@ -69,6 +71,15 @@ pub enum Refusal {
     Value,
 }
 
+/// Which simulated ISP block an instance carries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Isp {
+    None,
+    Pisp,
+    K230,
+    Rk(lemnos_driver_rkisp::Generation),
+}
+
 /// A builder for one instance. The defaults: paced on the host clock, dma-heap buffers if the host
 /// has them (else memfds), the pattern scene, the reference sensor model.
 #[derive(Clone)]
@@ -80,7 +91,7 @@ pub struct SimBuilder {
     model: Model,
     auto_off_after: Option<u32>,
     synth: Vec<SynthSensor>,
-    pisp: bool,
+    isp: Isp,
     shared_back_end: bool,
     vary_bytes: bool,
     receiver_buffers: Option<u32>,
@@ -99,7 +110,7 @@ impl Default for SimBuilder {
             model: Model::B1,
             auto_off_after: None,
             synth: Vec::new(),
-            pisp: false,
+            isp: Isp::None,
             shared_back_end: false,
             vary_bytes: false,
             receiver_buffers: None,
@@ -169,7 +180,31 @@ impl SimBuilder {
     /// instance's own ([`crate::pisp`]): two instances share none.
     #[must_use]
     pub fn pisp(mut self) -> Self {
-        self.pisp = true;
+        self.isp = Isp::Pisp;
+        self
+    }
+
+    /// Puts the real `k230isp` driver (`cam0-isp`) in the instance over a simulated K230 ISP8000
+    /// block of the instance's own ([`crate::k230isp`]): two instances share no state.
+    ///
+    /// With [`Memory::Memfd`] (the default) its `config` and `statistics` streams use shared
+    /// memory; with [`Memory::DmaHeap`] both streams use `memory = "dma-buf"` from the host's
+    /// system dma-heap.
+    #[must_use]
+    pub fn k230isp(mut self) -> Self {
+        self.isp = Isp::K230;
+        self
+    }
+
+    /// Puts the real `rkisp` driver (`cam0-isp`) for `generation` in the instance over a simulated
+    /// Rockchip ISP block of the instance's own ([`crate::rkisp`]): two instances share no state.
+    ///
+    /// With [`Memory::Memfd`] (the default) its `config`, `statistics`, `output0` and `output1`
+    /// streams use shared memory; with [`Memory::DmaHeap`] all four streams use `memory = "dma-buf"`
+    /// from the host's system dma-heap.
+    #[must_use]
+    pub fn rkisp(mut self, generation: lemnos_driver_rkisp::Generation) -> Self {
+        self.isp = Isp::Rk(generation);
         self
     }
 
@@ -240,13 +275,35 @@ impl SimBuilder {
 
         let mut board = chain_board(REFERENCE_BOARD)?;
         board.board.id = name.clone();
-        if self.pisp && !crate::pisp::install() {
-            return Err("another simulated PiSP block was installed in this process".to_string());
+        match self.isp {
+            Isp::None => {}
+            Isp::Pisp => {
+                if !crate::pisp::install() {
+                    return Err(
+                        "another simulated PiSP block was installed in this process".to_string()
+                    );
+                }
+            }
+            Isp::K230 => {
+                if !crate::k230isp::install() {
+                    return Err(
+                        "another simulated K230 ISP block was installed in this process"
+                            .to_string(),
+                    );
+                }
+            }
+            Isp::Rk(_) => {
+                if !crate::rkisp::install() {
+                    return Err(
+                        "another simulated rkisp block was installed in this process".to_string(),
+                    );
+                }
+            }
         }
         // The instance's board: the sensor, the power switch and the receiver, and with `pisp` the
-        // front end and back end. Without them the receiver's link is left out, and the back end's
-        // hardware with it.
-        let pisp = self.pisp;
+        // front end and back end. Without `pisp` the receiver's link is left out, and the back
+        // end's hardware with it. For `k230isp` and `rkisp`, `cam0-isp` is added below.
+        let pisp = self.isp == Isp::Pisp;
         board.devices.retain(|d| {
             matches!(
                 d.id.as_str(),
@@ -269,6 +326,11 @@ impl SimBuilder {
         if !pisp {
             board.hardware.retain(|h| h.controller != "pisp-be");
         }
+        match self.isp {
+            Isp::K230 => board.devices.push(k230isp_device(self.memory)?),
+            Isp::Rk(generation) => board.devices.push(rkisp_device(generation, self.memory)?),
+            Isp::None | Isp::Pisp => {}
+        }
         let receiver_template = board
             .devices
             .iter()
@@ -276,7 +338,13 @@ impl SimBuilder {
             .cloned()
             .ok_or("the reference board has no cam0-receiver")?;
         if !self.synth.is_empty() {
-            synth_devices(&mut board, &chain, self.synth, pisp, self.shared_back_end)?;
+            synth_devices(
+                &mut board,
+                &chain,
+                self.synth,
+                self.isp,
+                self.shared_back_end,
+            )?;
         }
         if !self.unlinked_receivers.is_empty() {
             let mut leading = Vec::with_capacity(self.unlinked_receivers.len());
@@ -331,16 +399,22 @@ impl SimBuilder {
         let lines = lemnos_sim::SimBoard::new();
         lines.add_line("gpio:pinctrl-rp1:34");
         let backend = crate::Board::on(Home::Own(chain.clone()), lines);
+        let mut drivers = if pisp {
+            crate::drivers()
+        } else {
+            instance_drivers()
+        };
+        match self.isp {
+            Isp::K230 => drivers.push(lemnos_host::entry::<lemnos_driver_k230isp::K230Isp>()),
+            Isp::Rk(_) => drivers.push(lemnos_host::entry::<lemnos_driver_rkisp::Rkisp>()),
+            Isp::None | Isp::Pisp => {}
+        }
         let service = Service::start_with_buffers(
             Config {
                 socket: socket.clone(),
                 name,
                 board,
-                drivers: if pisp {
-                    crate::drivers()
-                } else {
-                    instance_drivers()
-                },
+                drivers,
                 backend: Box::new(backend),
                 options: lemnos_test_options::options(),
             },
@@ -532,6 +606,28 @@ impl Sim {
         self.chain.with_synth(camera, |s| s.writes())
     }
 
+    /// The jobs committed so far to this instance's simulated K230 ISP block, in order.
+    #[must_use]
+    pub fn k230_jobs(&self) -> Vec<K230Job> {
+        self.chain.k230_jobs()
+    }
+
+    /// Forgets the K230 ISP jobs recorded so far on this instance.
+    pub fn clear_k230_jobs(&self) {
+        self.chain.clear_k230_jobs();
+    }
+
+    /// The jobs queued so far to this instance's simulated `rkisp` block, in order.
+    #[must_use]
+    pub fn rkisp_jobs(&self) -> Vec<RkispJob> {
+        self.chain.rkisp_jobs()
+    }
+
+    /// Forgets the `rkisp` jobs recorded so far on this instance.
+    pub fn clear_rkisp_jobs(&self) {
+        self.chain.clear_rkisp_jobs();
+    }
+
     /// Opens the sensor and the receiver as a client of the socket, configures the receiver for the
     /// sensor's mode 0 and opens its `frames` stream. Nothing is started yet: [`Consumer::start`].
     ///
@@ -602,6 +698,69 @@ impl Drop for Sim {
     }
 }
 
+/// Builds the `cam0-isp` board device for `k230isp`.
+fn k230isp_device(memory: Memory) -> Result<lemnos_host::board::DeviceSpec, String> {
+    let mem = match memory {
+        Memory::Memfd => "",
+        Memory::DmaHeap => "memory = \"dma-buf\"\nheap = \"system\"\n",
+    };
+    let config_bytes = (lemnos_driver_k230isp::CONFIG_BYTES as u32).next_multiple_of(4096);
+    let stats_bytes = (lemnos_driver_k230isp::STATISTICS_BYTES as u32).next_multiple_of(4096);
+    let text = format!(
+        "id = \"cam0-isp\"\n\
+         driver = \"k230isp\"\n\
+         [streams.config]\n\
+         buffers = 4\n\
+         buffer_bytes = {config_bytes}\n\
+         job_slots = 8\n\
+         job_bytes = 128\n\
+         {mem}\
+         [streams.statistics]\n\
+         buffers = 4\n\
+         buffer_bytes = {stats_bytes}\n\
+         {mem}"
+    );
+    toml::from_str(&text).map_err(|e| format!("the k230isp device: {e}"))
+}
+
+/// Builds the `cam0-isp` board device for `rkisp` of `generation`.
+fn rkisp_device(
+    generation: lemnos_driver_rkisp::Generation,
+    memory: Memory,
+) -> Result<lemnos_host::board::DeviceSpec, String> {
+    let mem = match memory {
+        Memory::Memfd => "",
+        Memory::DmaHeap => "memory = \"dma-buf\"\nheap = \"system\"\n",
+    };
+    let config_bytes = generation.config_layout().bytes.next_multiple_of(4096);
+    let stats_bytes = generation.statistics_layout().bytes.next_multiple_of(4096);
+    let gen_name = generation.name();
+    let text = format!(
+        "id = \"cam0-isp\"\n\
+         driver = \"rkisp\"\n\
+         config = {{ generation = \"{gen_name}\" }}\n\
+         [streams.config]\n\
+         buffers = 4\n\
+         buffer_bytes = {config_bytes}\n\
+         job_slots = 8\n\
+         job_bytes = 128\n\
+         {mem}\
+         [streams.statistics]\n\
+         buffers = 4\n\
+         buffer_bytes = {stats_bytes}\n\
+         {mem}\
+         [streams.output0]\n\
+         buffers = 4\n\
+         buffer_bytes = 1536000\n\
+         {mem}\
+         [streams.output1]\n\
+         buffers = 4\n\
+         buffer_bytes = 614400\n\
+         {mem}"
+    );
+    toml::from_str(&text).map_err(|e| format!("the rkisp device: {e}"))
+}
+
 /// Puts the synthetic cameras on the instance's board in place of the register sensor and its
 /// power switch: for each, a `synth-sensor` linked to a copy of the reference receiver, both named
 /// by the camera, and its state on the chain.
@@ -609,9 +768,10 @@ fn synth_devices(
     board: &mut lemnos_host::board::BoardFile,
     chain: &Chain,
     sensors: Vec<SynthSensor>,
-    pisp: bool,
+    isp: Isp,
     shared_back_end: bool,
 ) -> Result<(), String> {
+    let pisp = isp == Isp::Pisp;
     let receiver = board
         .devices
         .iter()
@@ -631,7 +791,7 @@ fn synth_devices(
     board
         .hardware
         .retain(|h| h.controller == "csi0" || (pisp && h.controller == "pisp-be"));
-    if let (true, Some(back_end)) = (pisp, back_end) {
+    if let (true, Some(back_end)) = (isp != Isp::None, back_end) {
         board.devices.push(back_end);
     }
     for (n, data) in sensors.into_iter().enumerate() {

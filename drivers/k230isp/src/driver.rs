@@ -104,7 +104,7 @@ use lemnos_hal::blocks::StreamFrame;
 
 use crate::config::{self, CONFIG_BYTES, LAYOUT_WRITES};
 use crate::frames::NODE;
-use crate::hw::{Hardware, LinuxConfigSession, LinuxHardware, ModuleHardware, Settings};
+use crate::hw::{self, Hardware, LinuxConfigSession, ModuleHardware, Settings};
 use crate::stats::{self, LAYOUT_STATISTICS, STATISTICS_BYTES};
 
 const START: MethodId = MethodId {
@@ -286,7 +286,7 @@ impl Lifecycle for K230Isp {
                     block.to_owned(),
                 ))))
             }
-            (None, device) => Box::new(LinuxHardware::new(Settings::new(device)?)),
+            (None, device) => hw::hardware(Settings::new(device)?.on_board(cfg.board())),
             // Both ways at once, or no block: the board file is wrong, and nothing is guessed.
             _ => return Err(Status::INVALID_ARGUMENT),
         };

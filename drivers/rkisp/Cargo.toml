@@ -15,6 +15,9 @@ workspace = true
 default = ["device"]
 # The `camera.isp/1` driver.
 device = ["dep:lemnos-core", "dep:lemnos-hal", "dep:lemnos-contract-camera-isp"]
+# Lets a simulated board stand in for the block under the real driver (`testing/crates/camera-sim`).
+# Off in every shipped build.
+sim-hardware = ["device"]
 
 [dependencies]
 lemnos-abi = { path = "../../engine/abi", default-features = false }

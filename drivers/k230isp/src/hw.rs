@@ -46,6 +46,9 @@ pub trait Hardware: Send {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Settings {
     path: String,
+    /// The board file's `[board] id` the driver was bound on: a simulated board's hook finds its
+    /// board's block by it. Empty where nothing says.
+    board: String,
 }
 
 impl Settings {
@@ -53,11 +56,22 @@ impl Settings {
     pub fn new(path: Option<&str>) -> Result<Self> {
         match path {
             Some("") => Err(Status::INVALID_ARGUMENT),
-            Some(p) => Ok(Self { path: p.to_owned() }),
+            Some(p) => Ok(Self {
+                path: p.to_owned(),
+                board: String::new(),
+            }),
             None => Ok(Self {
                 path: DEVICE_PATH.to_owned(),
+                board: String::new(),
             }),
         }
+    }
+
+    /// The same settings, bound on the board `board` (its `[board] id`).
+    #[must_use]
+    pub fn on_board(mut self, board: &str) -> Self {
+        self.board = board.to_owned();
+        self
     }
 
     /// The device's path.
@@ -65,6 +79,38 @@ impl Settings {
     pub fn path(&self) -> &str {
         &self.path
     }
+
+    /// The board the driver was bound on, as its board file's `[board] id` names it.
+    #[must_use]
+    pub fn board(&self) -> &str {
+        &self.board
+    }
+}
+
+/// The hardware a simulated board stands in, in place of `vvcam-isp`: built for each driver the
+/// host binds. Compiled only with the `sim-hardware` feature, so a daemon built without it cannot
+/// be given any other block than the real one.
+#[cfg(feature = "sim-hardware")]
+type MakeHardware = fn(&Settings) -> Box<dyn Hardware>;
+
+#[cfg(feature = "sim-hardware")]
+static SIMULATED: std::sync::OnceLock<MakeHardware> = std::sync::OnceLock::new();
+
+/// Makes every `k230isp` driver this crate binds from now on use `make` for its block instead of
+/// `vvcam-isp`. `false` if something was installed already. For a simulated board only.
+#[cfg(feature = "sim-hardware")]
+pub fn install_simulated(make: MakeHardware) -> bool {
+    SIMULATED.set(make).is_ok()
+}
+
+/// The block the driver bound with `settings` talks to: `vvcam-isp`, or the simulated one.
+#[cfg(target_os = "linux")]
+pub(crate) fn hardware(settings: Settings) -> Box<dyn Hardware> {
+    #[cfg(feature = "sim-hardware")]
+    if let Some(make) = SIMULATED.get() {
+        return make(&settings);
+    }
+    Box::new(LinuxHardware::new(settings))
 }
 
 #[cfg(target_os = "linux")]

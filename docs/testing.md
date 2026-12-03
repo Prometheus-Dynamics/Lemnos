@@ -135,6 +135,12 @@ drivers over simulated buses, a receiver stand-in, and the PiSP blocks. It has t
   (source N is `camN-fe`); more than 4 is refused at bind with that cause, as on a board. A paused
   camera (`sim.camera/1` `pause`) sends its front end nothing: a queued job stays queued and makes no
   frame.
+  With `SimBuilder::k230isp()` or `SimBuilder::rkisp(generation)` the instance runs the real
+  `k230isp` or `rkisp` driver as `cam0-isp` over a per-instance simulated hardware block (installed
+  once per process via each driver's `sim-hardware` hook, routed by board name). With
+  `Memory::Memfd` (the default) its streams use shared memory; with `Memory::DmaHeap` they use
+  `memory = "dma-buf"` from the host's system dma-heap. Committed jobs are read back per instance via
+  `Sim::k230_jobs()` and `Sim::rkisp_jobs()`.
 - **The process's own chain** (the crate's root functions and `offboard-daemon`): one per process,
   with the PiSP blocks. The chain proof uses it.
 

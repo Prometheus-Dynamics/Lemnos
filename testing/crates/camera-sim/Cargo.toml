@@ -31,6 +31,11 @@ lemnos-driver-gpio-power-switch = { path = "../../../drivers/gpio-power-switch" 
 lemnos-driver-pisp = { path = "../../../drivers/pisp", features = ["sim-hardware"] }
 lemnos-driver-pisp-sys = { path = "../../../drivers/pisp-sys" }
 lemnos-driver-pisp-fe-sys = { path = "../../../drivers/pisp-fe-sys" }
+lemnos-driver-k230isp = { path = "../../../drivers/k230isp", features = ["sim-hardware"] }
+lemnos-driver-k230isp-sys = { path = "../../../drivers/k230isp-sys" }
+lemnos-driver-rkisp = { path = "../../../drivers/rkisp", features = ["sim-hardware"] }
+lemnos-driver-rkisp-sys = { path = "../../../drivers/rkisp-sys" }
+lemnos-v4l2 = { path = "../../../backends/v4l2" }
 
 [dev-dependencies]
 lemnos-driver-rp1-csi2 = { path = "../../../drivers/rp1-csi2" }

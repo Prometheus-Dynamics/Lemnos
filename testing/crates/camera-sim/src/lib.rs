@@ -32,8 +32,10 @@
 
 pub mod chain;
 pub mod control;
+pub mod k230isp;
 pub mod pisp;
 pub mod profile;
+pub mod rkisp;
 pub mod scene;
 pub mod sim;
 pub mod synth;
@@ -59,6 +61,9 @@ use lemnos_host::{DriverEntry, entry};
 use lemnos_sim::SimBoard;
 
 pub use chain::{Chain, Control, Faults, Home, Meta, Pace, SensorFault};
+pub use k230isp::K230Job;
+pub use lemnos_driver_rkisp::Generation as RkispGeneration;
+pub use rkisp::RkispJob;
 pub use sim::{
     ClockSource, Consumer, Event, Memory, Refusal, Sim, SimBuilder, SimFrame, StartOrFrame,
 };

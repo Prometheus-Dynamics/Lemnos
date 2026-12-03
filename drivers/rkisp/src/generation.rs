@@ -114,7 +114,7 @@ impl Generation {
         list.into_iter().find_map(Self::from_soc)
     }
 
-    /// The generation a board file names: `isp21`, `isp30` or `isp35`.
+    /// The generation a board file names: `isp21`, `isp30`, `isp35`, `isp32`, `isp32lite` or `isp39`.
     #[must_use]
     pub fn from_name(name: &str) -> Option<Self> {
         match name {
@@ -125,6 +125,19 @@ impl Generation {
             "isp32lite" => Some(Self::Isp32Lite),
             "isp39" => Some(Self::Isp39),
             _ => None,
+        }
+    }
+
+    /// The board-file name of this generation (the inverse of [`Generation::from_name`]).
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Isp21 => "isp21",
+            Self::Isp30 => "isp30",
+            Self::Isp35 => "isp35",
+            Self::Isp32 => "isp32",
+            Self::Isp32Lite => "isp32lite",
+            Self::Isp39 => "isp39",
         }
     }
 

@@ -22,6 +22,9 @@ device = [
     "dep:lemnos-linux-sys",
     "dep:libc",
 ]
+# Lets a simulated board stand in for the block under the real driver (`testing/crates/camera-sim`).
+# Off in every shipped build.
+sim-hardware = ["device"]
 
 [dependencies]
 lemnos-core = { path = "../../engine/core", features = ["std"], optional = true }
