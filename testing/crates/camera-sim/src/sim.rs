@@ -871,6 +871,18 @@ fn synth_devices(
             r.config
                 .insert("source".into(), toml::Value::String(source.to_string()));
         }
+        if data.has_embedded_registers() {
+            if let Some(mut embedded) = r.streams.get("frames").cloned() {
+                embedded.buffers = 4;
+                embedded.buffer_bytes = crate::synth::EMBEDDED_BYTES as u32;
+                embedded.planes = None;
+                r.streams.insert("embedded".into(), embedded);
+            }
+            r.config.insert(
+                "embedded_bytes".into(),
+                toml::Value::Integer(crate::synth::EMBEDDED_BYTES as i64),
+            );
+        }
         r.link = None;
         if let (true, Some(front_end)) = (pisp, front_end.as_ref()) {
             let mut fe = front_end.clone();

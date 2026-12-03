@@ -29,7 +29,10 @@ use lemnos_driver_pisp::be_hw as be;
 use lemnos_driver_pisp::be_job::{KernelJob, addr_output};
 use lemnos_driver_pisp::fe_hw as fe;
 use lemnos_driver_pisp::fe_job::{self, CONFIG_BYTES as FE_CONFIG_BYTES, Fixed, STATS_BYTES};
-use lemnos_driver_pisp::uapi::{BeTilesConfig, FeConfig, Wire};
+use lemnos_driver_pisp::uapi::{
+    AGC_STATS_NUM_BINS, AGC_STATS_NUM_ROW_SUMS, AWB_STATS_SIZE, BeTilesConfig, CDAF_STATS_SIZE,
+    FeConfig, RawStatistics, Wire, fe_enable,
+};
 use lemnos_driver_pisp_sys::CONFIG_BYTES as BE_CONFIG_BYTES;
 use lemnos_linux_sys::mmap::Mapping;
 
@@ -163,7 +166,6 @@ const REGION_SPAN: u64 = 0x0100_0000;
 /// The module's room for registered memory.
 const MAX_REGIONS: usize = 14;
 
-#[derive(Default)]
 struct FeState {
     configs: Option<Region>,
     regions: Vec<Option<Region>>,
@@ -176,6 +178,10 @@ struct FeState {
     finished: VecDeque<fe::Finished>,
     copy: Option<Box<[u8; FE_CONFIG_BYTES]>>,
     parsed: Box<FeConfig>,
+    /// Reusable decoded statistics struct (23 KiB, kept off the stack).
+    stats_raw: Box<RawStatistics>,
+    /// Reusable wire-encoded statistics buffer (`STATS_BYTES` bytes, kept off the stack).
+    stats_bytes: Box<[u8; STATS_BYTES]>,
     /// Output 0's picture, made at `go`.
     picture: Vec<u8>,
     sequence: u64,
@@ -186,6 +192,35 @@ struct FeState {
     device: String,
     /// Paced against the clock (an instance's [`Pace::Real`]): the next start due.
     real_next: Option<u64>,
+}
+
+impl Default for FeState {
+    fn default() -> Self {
+        Self {
+            configs: None,
+            regions: Vec::new(),
+            buffers: Vec::new(),
+            given: 0,
+            output0_bytes: 0,
+            fixed: None,
+            started: false,
+            pending: VecDeque::new(),
+            finished: VecDeque::new(),
+            copy: None,
+            parsed: Box::default(),
+            stats_raw: Box::default(),
+            stats_bytes: vec![0u8; STATS_BYTES]
+                .into_boxed_slice()
+                .try_into()
+                .expect("STATS_BYTES"),
+            picture: Vec::new(),
+            sequence: 0,
+            counters: Counters::default(),
+            home: Home::default(),
+            device: String::new(),
+            real_next: None,
+        }
+    }
 }
 
 /// The front end's block.
@@ -391,8 +426,10 @@ impl FeState {
         let mut next = 1;
         if shape.stats {
             let r = job.range[next];
-            let stats = vec![(job.identity as u8) | 1; STATS_BYTES.min(r.len as usize)];
-            ok &= r.len == STATS_BYTES as u64 && self.put(r.addr, &stats);
+            compute_stats(&self.picture, &fixed, &self.parsed, &mut self.stats_raw);
+            ok &= r.len == STATS_BYTES as u64
+                && self.stats_raw.write_to(&mut self.stats_bytes[..]).is_ok()
+                && self.put(r.addr, &self.stats_bytes[..]);
             next += 1;
         }
         if shape.output1 {
@@ -414,6 +451,98 @@ impl FeState {
             end_ns: due + SIM_READOUT_NS,
         });
         self.sequence += 1;
+    }
+}
+
+/// Computes PiSP front-end statistics (32x32 AWB zones, 1024-bin AGC histogram and 512 row sums,
+/// 8x8 CDAF focus grid) from the rendered 16-bit little-endian RGGB Bayer frame `picture`.
+fn compute_stats(picture: &[u8], fixed: &Fixed, cfg: &FeConfig, out: &mut RawStatistics) {
+    *out = RawStatistics::ZERO;
+    let width = usize::from(fixed.width);
+    let height = usize::from(fixed.height);
+    let stride = fixed.output_stride as usize;
+    let qw = width / 2;
+    let qh = height / 2;
+    if qw == 0 || qh == 0 {
+        return;
+    }
+
+    let enables = cfg.global.enables;
+    let blc_on = (enables & fe_enable::BLC) != 0;
+    let awb_on = (enables & fe_enable::AWB_STATS) != 0;
+    let agc_on = (enables & fe_enable::AGC_STATS) != 0;
+    let cdaf_on = (enables & fe_enable::CDAF_STATS) != 0;
+
+    let blc = &cfg.blc;
+    let awb = &cfg.awb_stats;
+    let in_awb_bounds = |r: u32, g: u32, b: u32| -> bool {
+        let ok = |v: u32, lo: u16, hi: u16| hi == 0 || (v >= u32::from(lo) && v <= u32::from(hi));
+        ok(r, awb.r_lo, awb.r_hi) && ok(g, awb.g_lo, awb.g_hi) && ok(b, awb.b_lo, awb.b_hi)
+    };
+
+    let sample = |x: usize, y: usize| -> u16 {
+        let Some(at) = y
+            .checked_mul(stride)
+            .and_then(|row| x.checked_mul(2).and_then(|col| row.checked_add(col)))
+        else {
+            return 0;
+        };
+        picture
+            .get(at..at + 2)
+            .map_or(0, |b| u16::from_le_bytes([b[0], b[1]]))
+    };
+
+    for qy in 0..qh {
+        let y0 = 2 * qy;
+        let y1 = y0 + 1;
+        let zy = qy * AWB_STATS_SIZE / qh;
+        let row_bucket = qy * AGC_STATS_NUM_ROW_SUMS / qh;
+        let fy = qy * CDAF_STATS_SIZE / qh;
+        let mut prev_y16 = 0u32;
+
+        for qx in 0..qw {
+            let x0 = 2 * qx;
+            let x1 = x0 + 1;
+            let mut r = sample(x0, y0);
+            let mut gr = sample(x1, y0);
+            let mut gb = sample(x0, y1);
+            let mut b = sample(x1, y1);
+
+            if blc_on {
+                r = r.saturating_sub(blc.black_level_r);
+                gr = gr.saturating_sub(blc.black_level_gr);
+                gb = gb.saturating_sub(blc.black_level_gb);
+                b = b.saturating_sub(blc.black_level_b);
+            }
+
+            let r = u32::from(r);
+            let g = (u32::from(gr) + u32::from(gb)) / 2;
+            let b = u32::from(b);
+
+            if awb_on && in_awb_bounds(r, g, b) {
+                let zx = qx * AWB_STATS_SIZE / qw;
+                let z = &mut out.awb.zones[zy * AWB_STATS_SIZE + zx];
+                z.r_sum = z.r_sum.saturating_add(r);
+                z.g_sum = z.g_sum.saturating_add(g);
+                z.b_sum = z.b_sum.saturating_add(b);
+                z.counted = z.counted.saturating_add(1);
+            }
+
+            let y16 = (r + 2 * g + b) / 4;
+            if agc_on {
+                let bin = ((y16 >> 6) as usize).min(AGC_STATS_NUM_BINS - 1);
+                out.agc.histogram[bin] = out.agc.histogram[bin].saturating_add(1);
+                out.agc.row_sums[row_bucket] = out.agc.row_sums[row_bucket].saturating_add(y16);
+            }
+
+            if cdaf_on && qx > 0 {
+                let diff = u64::from(y16.abs_diff(prev_y16));
+                let fx = qx * CDAF_STATS_SIZE / qw;
+                let slot = &mut out.cdaf.foms[fy * CDAF_STATS_SIZE + fx];
+                *slot = slot.saturating_add(diff);
+            }
+            prev_y16 = y16;
+        }
     }
 }
 

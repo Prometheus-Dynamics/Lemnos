@@ -101,6 +101,63 @@ const RESUME_FLIP_V: u8 = 1 << 3;
 /// it streams. A sensor fault is seen within one watch, as on the board.
 pub const SENSOR_WATCH_NS: u64 = 100_000_000;
 
+/// Magic header of synthetic sensor embedded register payloads.
+pub const EMBEDDED_MAGIC: [u8; 4] = *b"LEMB";
+/// Layout version of synthetic sensor embedded register payloads.
+pub const EMBEDDED_VERSION: u32 = 1;
+/// Wire length in bytes of one [`EmbeddedRegisters`] record.
+pub const EMBEDDED_BYTES: usize = 32;
+
+/// Registers carried in a synthetic sensor's embedded data buffer for one delivered frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EmbeddedRegisters {
+    pub sequence: u64,
+    pub exposure: u32,
+    pub analogue_gain: u32,
+    pub frame_length: u32,
+    pub line_time_ps: u32,
+}
+
+/// Encodes `reg` in little-endian wire layout ([`EMBEDDED_BYTES`] bytes) into `out`.
+/// Returns `None` if `out` is shorter than [`EMBEDDED_BYTES`].
+#[must_use]
+pub fn encode_embedded(reg: &EmbeddedRegisters, out: &mut [u8]) -> Option<usize> {
+    if out.len() < EMBEDDED_BYTES {
+        return None;
+    }
+    out[0..4].copy_from_slice(&EMBEDDED_MAGIC);
+    out[4..8].copy_from_slice(&EMBEDDED_VERSION.to_le_bytes());
+    out[8..16].copy_from_slice(&reg.sequence.to_le_bytes());
+    out[16..20].copy_from_slice(&reg.exposure.to_le_bytes());
+    out[20..24].copy_from_slice(&reg.analogue_gain.to_le_bytes());
+    out[24..28].copy_from_slice(&reg.frame_length.to_le_bytes());
+    out[28..32].copy_from_slice(&reg.line_time_ps.to_le_bytes());
+    Some(EMBEDDED_BYTES)
+}
+
+/// Decodes an [`EmbeddedRegisters`] record from `bytes`.
+/// Returns `None` if `bytes` is shorter than [`EMBEDDED_BYTES`], or its magic or version differs.
+#[must_use]
+pub fn decode_embedded(bytes: &[u8]) -> Option<EmbeddedRegisters> {
+    if bytes.len() < EMBEDDED_BYTES {
+        return None;
+    }
+    if bytes[0..4] != EMBEDDED_MAGIC {
+        return None;
+    }
+    let version = u32::from_le_bytes(bytes[4..8].try_into().ok()?);
+    if version != EMBEDDED_VERSION {
+        return None;
+    }
+    Some(EmbeddedRegisters {
+        sequence: u64::from_le_bytes(bytes[8..16].try_into().ok()?),
+        exposure: u32::from_le_bytes(bytes[16..20].try_into().ok()?),
+        analogue_gain: u32::from_le_bytes(bytes[20..24].try_into().ok()?),
+        frame_length: u32::from_le_bytes(bytes[24..28].try_into().ok()?),
+        line_time_ps: u32::from_le_bytes(bytes[28..32].try_into().ok()?),
+    })
+}
+
 /// One mode: its size, its line time and its top rate. The frame length's minimum is the whole
 /// line count whose rate is nearest the top rate.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -251,6 +308,9 @@ pub struct SynthSensor {
     receiver_source: Option<String>,
     /// Leave the sensor unlinked from any receiver (gives no chain in discovery).
     unlinked: bool,
+    /// Publish synthetic embedded registers (`EmbeddedData::Registers`) on the receiver's
+    /// `embedded` stream.
+    embedded: bool,
 }
 
 impl Default for SynthSensor {
@@ -277,6 +337,7 @@ impl Default for SynthSensor {
             identity: None,
             receiver_source: None,
             unlinked: false,
+            embedded: false,
         }
     }
 }
@@ -317,6 +378,14 @@ impl SynthSensor {
         self
     }
 
+    /// Enables synthetic sensor embedded registers (`EmbeddedData::Registers`), published on the
+    /// receiver's `embedded` stream for each delivered frame.
+    #[must_use]
+    pub fn embedded_registers(mut self) -> Self {
+        self.embedded = true;
+        self
+    }
+
     /// The receiver settings [`SynthSensor::starts`] asks for: `None` when it was not called.
     pub(crate) fn starts_setting(&self) -> Option<u32> {
         self.starts
@@ -330,6 +399,11 @@ impl SynthSensor {
     /// Whether [`SynthSensor::unlinked`] left this sensor without a receiver link.
     pub(crate) fn is_unlinked(&self) -> bool {
         self.unlinked
+    }
+
+    /// Whether [`SynthSensor::embedded_registers`] is enabled on this sensor.
+    pub(crate) fn has_embedded_registers(&self) -> bool {
+        self.embedded
     }
 
     /// Replaces the modes.
@@ -430,6 +504,9 @@ impl SynthSensor {
         if let Some(identity) = &self.identity {
             out.push(("identity", SettingValue::Str(identity.clone())));
         }
+        if self.embedded {
+            out.push(("embedded", SettingValue::Str("true".to_string())));
+        }
         out
     }
 
@@ -504,6 +581,17 @@ impl SynthSensor {
         }
         if let Some(identity) = cfg.str("identity") {
             sensor = sensor.identity(identity);
+        }
+        if let Some(embedded) = cfg.str("embedded") {
+            match embedded {
+                "true" => sensor = sensor.embedded_registers(),
+                "false" => {}
+                _ => {
+                    return Err(format!(
+                        "embedded {embedded:?}: expected \"true\" or \"false\""
+                    ));
+                }
+            }
         }
         Ok(sensor)
     }
@@ -806,6 +894,7 @@ const KEYS: &[Key] = &[
     Key::optional("sensitivity", Kind::List),
     Key::optional("modes", Kind::List),
     Key::optional("identity", Kind::Str),
+    Key::optional("embedded", Kind::Str),
 ];
 
 /// Which way the receiver's count was read.
@@ -1173,15 +1262,19 @@ impl SynthDriver {
 impl CameraSensor for SynthDriver {
     fn info(&mut self) -> Result<SensorInfo> {
         self.log_call("info");
-        let modes = self
-            .state(|s| s.sensor.modes.clone())
+        let (modes, embedded) = self
+            .state(|s| (s.sensor.modes.clone(), s.sensor.embedded))
             .ok_or(Status::NO_DEVICE)?;
         Ok(SensorInfo {
             modes: u16::try_from(modes.len()).unwrap_or(u16::MAX),
             array_width: modes.iter().map(|m| m.width).max().unwrap_or(0),
             array_height: modes.iter().map(|m| m.height).max().unwrap_or(0),
             test_patterns: TEST_PATTERNS,
-            embedded_data: EmbeddedData::None,
+            embedded_data: if embedded {
+                EmbeddedData::Registers
+            } else {
+                EmbeddedData::None
+            },
         })
     }
 

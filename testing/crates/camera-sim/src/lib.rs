@@ -67,6 +67,7 @@ pub use rkisp::RkispJob;
 pub use sim::{
     ClockSource, Consumer, Event, Memory, Refusal, Sim, SimBuilder, SimFrame, StartOrFrame,
 };
+pub use synth::{EMBEDDED_BYTES, EmbeddedRegisters, decode_embedded, encode_embedded};
 
 use chain::LEGACY;
 
@@ -579,6 +580,7 @@ struct Open {
     /// When it ends: sim ns on the clock the receiver steps by.
     due_ns: u64,
     abandon: bool,
+    embedded: Option<synth::EmbeddedRegisters>,
 }
 
 /// The most frames a receiver keeps begun and not ended. Starts beyond it end the oldest first, as
@@ -922,6 +924,7 @@ impl SimReceiver {
             }
         };
         let size = self.layout.map_or(0, |l| l.size);
+        let mut embedded_reg = None;
         let meta = match shows {
             Shows::Legacy => {
                 self.write_legacy(chain, buffer, size, at_ns);
@@ -966,6 +969,15 @@ impl SimReceiver {
                     .and_then(|c| chain.with_synth(c, |s| s.mode().map(|m| m.line_time_ps)))
                     .flatten()
                     .unwrap_or(0);
+                if self.embedded.is_some() {
+                    embedded_reg = Some(synth::EmbeddedRegisters {
+                        sequence: id,
+                        exposure: codes.exposure,
+                        analogue_gain: codes.analogue_gain,
+                        frame_length: codes.frame_length,
+                        line_time_ps: line_time,
+                    });
+                }
                 Some(synth_meta(chain, id, at_ns, codes, line_time))
             }
         };
@@ -992,6 +1004,9 @@ impl SimReceiver {
         self.latest_ns = at_ns;
         if !self.starts {
             self.publish(frame);
+            if let Some(reg) = embedded_reg {
+                self.publish_embedded(reg, frame.timestamp_ns);
+            }
             return true;
         }
         // The start is said now. In real time the frame ends one interval later, as on a board,
@@ -1020,6 +1035,7 @@ impl SimReceiver {
             frame,
             due_ns,
             abandon,
+            embedded: embedded_reg,
         });
         self.end_due(at_ns);
         true
@@ -1034,6 +1050,32 @@ impl SimReceiver {
             Ok(()) => self.counters.frames += 1,
             Err(_) => self.counters.errors += 1,
         }
+    }
+
+    /// Publishes embedded register data for a delivered frame when the `embedded` stream has a
+    /// free buffer. Skips silently if no consumer is attached or no buffer is free.
+    fn publish_embedded(&mut self, reg: synth::EmbeddedRegisters, timestamp_ns: u64) {
+        let Some(embedded) = self.embedded.as_mut() else {
+            return;
+        };
+        let Ok(Some(buffer)) = embedded.next_buffer() else {
+            return;
+        };
+        let mut bytes = [0u8; synth::EMBEDDED_BYTES];
+        if synth::encode_embedded(&reg, &mut bytes).is_none() {
+            return;
+        }
+        if embedded.write(buffer, 0, &bytes).is_err() {
+            return;
+        }
+        let _ = embedded.publish(StreamFrame {
+            buffer,
+            bytes: synth::EMBEDDED_BYTES as u32,
+            sequence: reg.sequence,
+            identity: 0,
+            timestamp_ns,
+            end_ns: 0,
+        });
     }
 
     /// Ends every open frame due by `now_ns`, oldest first.
@@ -1051,6 +1093,9 @@ impl SimReceiver {
         };
         if !(open.abandon || cut) {
             self.publish(open.frame);
+            if let Some(reg) = open.embedded {
+                self.publish_embedded(reg, open.frame.timestamp_ns);
+            }
             return;
         }
         if let Some(frames) = self.frames.as_mut() {
@@ -1251,10 +1296,17 @@ impl CameraReceiver for SimReceiver {
         self.log_call("feeds");
         Ok(0)
     }
-    fn embedded_stream(&mut self, _into: &mut [u8]) -> Result<usize> {
+    fn embedded_stream(&mut self, into: &mut [u8]) -> Result<usize> {
         self.log_call("embedded_stream");
-        let _ = &self.embedded;
-        Ok(0)
+        if self.embedded.is_none() {
+            return Ok(0);
+        }
+        let name = b"embedded";
+        debug_assert!(name.len() <= MAX_STREAM_NAME);
+        into.get_mut(..name.len())
+            .ok_or(Status::BUFFER_TOO_SMALL)?
+            .copy_from_slice(name);
+        Ok(name.len())
     }
     /// As `drivers/rp1-csi2/src/lib.rs`: `NOT_SUPPORTED` when unset; otherwise the configured
     /// wired source name (empty string for nothing wired).
