@@ -1396,6 +1396,7 @@ fn test_stop_waits(c: &mut Ctx, pool: &OwnedFd) {
     }
 
     // Stop again, then close: the DMA wait also holds for a stream's close.
+    fire(c, TCSI_FS);
     drained_by(c, "STOP again waits for DMA", 400, |c| {
         check!(stop(c) == 0, "STOP");
     });
@@ -1987,6 +1988,7 @@ fn test_own_buffers(c: &mut Ctx, heap: &str, dev: &str) {
     // Stopping with a frame in flight still waits for the DMA, and gives the buffers back.
     give_back(&mut s, 0);
     give_back(&mut s, 1);
+    wait_until(2000, || peek(c).addr0 != 0);
     fire(c, TCSI_FS);
     drained_by(c, "STOP waits for DMA on its own buffers", 800, |c| {
         check!(stop(c) == 0, "STOP");
@@ -2019,6 +2021,8 @@ fn test_own_buffers(c: &mut Ctx, heap: &str, dev: &str) {
             "all four fill, each in its own dma-buf ({seen:x})"
         );
     }
+    give_back(&mut s, 0);
+    wait_until(2000, || peek(c).addr0 != 0);
     fire(c, TCSI_FS);
     drained_by(
         c,

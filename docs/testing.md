@@ -130,7 +130,10 @@ drivers over simulated buses, a receiver stand-in, and the PiSP blocks. It has t
   With `SimBuilder::pisp()` the instance has the front end and back end too, on blocks of its own:
   the driver's simulated-block hook is installed once per process and puts each block on the chain of
   the board its driver was bound on, by the board's name. Each synthetic camera gets its own front end
-  (`camN-fe`), with its own sensor schedule, and `cam0-fe` links the back end (`cam0-isp`). With
+  (`camN-fe`), with its own sensor schedule, and `cam0-fe` links the back end (`cam0-isp`). Each
+  front-end job computes `RawStatistics` (32x32 AWB sums/counts, 1024-bin AGC histogram and 512 row
+  sums, 8x8 CDAF focus FOMs, and saturating `FE_ENABLE_BLC` subtraction) from the rendered 16-bit
+  Bayer frame so statistics follow exposure x gain in the hardware layout. With
   `SimBuilder::shared_back_end()` every camera's front end links it, and the back end lends from each
   (source N is `camN-fe`); more than 4 is refused at bind with that cause, as on a board. A paused
   camera (`sim.camera/1` `pause`) sends its front end nothing: a queued job stays queued and makes no
@@ -141,6 +144,11 @@ drivers over simulated buses, a receiver stand-in, and the PiSP blocks. It has t
   `Memory::Memfd` (the default) its streams use shared memory; with `Memory::DmaHeap` they use
   `memory = "dma-buf"` from the host's system dma-heap. Committed jobs are read back per instance via
   `Sim::k230_jobs()` and `Sim::rkisp_jobs()`.
+  With `SimBuilder::scaler()` and `SimBuilder::codec()` the instance adds a simulated
+  `image.scaler/1` (`scaler0`, `scale` job stream, 7 formats GREY/RG24/BG24/BGRA/NV12/NV21/YU12,
+  Area and Bilinear filters) and a simulated `codec.block/1` (`codec`, `"v4l2-stateless"`, `jobs`
+  job stream, per-instance `Sim::codec_jobs()` and race/refusal switches), both honoring
+  `Memory::Memfd` and `Memory::DmaHeap`.
 - **The process's own chain** (the crate's root functions and `offboard-daemon`): one per process,
   with the PiSP blocks. The chain proof uses it.
 
@@ -211,6 +219,12 @@ At 10 ms and 1x, a light of 1.0 at a sensitivity of 1.0 sits halfway between bla
 - **Varying lengths.** The receiver setting `vary_bytes` (`SimBuilder::vary_bytes`) makes frame `n`
   carry `height - (n mod 4)` lines, so its bytes differ from the buffer's size three frames in
   four. A reader that takes the buffer's size, not the frame's bytes, is caught.
+- **Embedded registers.** `SynthSensor::embedded_registers()` (`embedded = "true"`) sets
+  `SensorInfo::embedded_data` to `EmbeddedData::Registers` and adds an `embedded` stream to the
+  camera's receiver (`embedded_stream()` returns `"embedded"`). Each non-abandoned frame publishes a
+  sequence- and timestamp-matched 32-byte `"LEMB"` `EmbeddedRegisters` record (`decode_embedded`)
+  carrying the applied `exposure`, `analogue_gain`, `frame_length`, and `line_time_ps` in force on
+  that frame.
 
 **The rendering laws.** A consumer that checks brightness reads the law's number from
 `sim.camera/1` `info` and uses that number's formula. A new law takes the next number. A
