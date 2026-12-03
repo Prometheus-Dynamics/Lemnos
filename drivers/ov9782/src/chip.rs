@@ -292,16 +292,17 @@ const BLC_CLEAN: Blc = Blc {
 ///
 /// Under 2x vertical subsampling, the physical OB rows are also subsampled 2x (6 upper OB lines
 /// `0..=5`, 4 lower OB lines `0..=3`), so `BLC_CLEAN`'s 8-line OB window under-counts the dark
-/// pedestal and lifts the black floor. Keeping `0x3778 = 0x00` and `0x4507 = 0x00` eliminates the
-/// monochrome-binning 2x2 Bayer checkerboard, while the 4-line OB window `(0x02..=0x05, 0x00..=0x03)`
-/// paired with `0x4509 = 0x80` keeps both OB bounds inside the subsampled OB array and aligned to
-/// whole Bayer row pairs.
+/// pedestal and lifts the black floor. Keeping `0x3778 = 0x00`, `0x4507 = 0x00` and
+/// `0x4509 = 0x00` eliminates the 2x2 Bayer checkerboard on gain changes (`0x4509 = 0x80` caused
+/// gain-scaling 2x2 checkerboard on the reference board), while the 4-line OB window
+/// `(0x02..=0x05, 0x00..=0x03)` keeps both OB bounds inside the subsampled OB array and aligned to
+/// whole Bayer row pairs so the dark pedestal settles at `0x40`.
 const BLC_SUBSAMPLED: Blc = Blc {
     target: 0x40,
     up: (0x02, 0x05),
     down: (0x00, 0x03),
     read_4507: 0x00,
-    read_4509: 0x80,
+    read_4509: 0x00,
 };
 
 /// 1280x800: the whole active array.
@@ -352,8 +353,8 @@ const WINDOW_720: Window = Window {
 /// `format2` have their binning bits clear and the digital binning control is 0. Binning combined
 /// columns or rows across colour-filter sites, which mixed colours on a colour sensor. Differs from
 /// the reference 640x400 table, whose row increment `0x22` kept only same-colour rows: clears its
-/// monochrome-binning `0x3778 = 0x10` and `0x4507 = 0x03` to `0x00` (eliminating the 2x2 Bayer
-/// checkerboard on gain changes), keeps its 2x-subsampled 4-line OB window and `0x4509 = 0x80` via
+/// monochrome-binning `0x3778 = 0x10`, `0x4507 = 0x03` and `0x4509 = 0x80` to `0x00` (eliminating
+/// the 2x2 Bayer checkerboard on gain changes), keeps its 2x-subsampled 4-line OB window via
 /// [`BLC_SUBSAMPLED`] so the dark pedestal settles at `0x40`, and raises `vblank_min` from `22` to
 /// `90` lines.
 const WINDOW_400: Window = Window {
