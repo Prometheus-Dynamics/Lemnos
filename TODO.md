@@ -230,13 +230,21 @@ one thing it needs is named), **parked** (in `PARKED.md`).
 - [x] `CMA-READING`: read on the reference board (`CmaTotal: 65536 kB`; `CmaFree: 35476 kB` under
       live camera streaming = `30060 kB` used; `CmaFree: 57788 kB` idle with camera stopped =
       `7748 kB` used; `22312 kB` cleanly returned on stop).
-- [ ] `B8-PHASE-2` (blocked: a read-only board #2 session; the variants that need a reboot need the board back).
-- [ ] `WDT-CHAIN` (blocked: a board #2 board run for the stamps; code is in `49408740`).
+- [ ] `B8-PHASE-2` (partial on the reference board: `testing/board-runs/B8.md` check 5 end-to-end read
+      timing measured at 100/100 `lemnos-ctl read imu` calls in 0.62 s = 6.2 ms mean, `health ok`;
+      checks 6 and 7-dev require the legacy `dev` image).
+- [x] `WDT-CHAIN`: verified on the reference board (`testing/board-runs/WDT-CHAIN.md`, code in
+      `49408740`): probe-to-open `16.68 ms` (`<< 30 s`), period `15 s`, handover gap `1.315 s`
+      (`<= 5.0 s`, 3.80x margin), 0 refusals, 60 s steady feed at `7.57 s` mean (`timeleft` floor `8 s`,
+      0 resets).
 - [ ] `M36-GAP` (UNCLEAR, kept open: no commit, record or note names it; needs its definition).
 - [x] `M41b`: verified on the reference board (`testing/board-runs/M41b.md`, code in `3566f592`):
       `magnetometer` 18 ms, `imu` 41 ms, `gadget` 107 ms, camera chain 0 ms — all distinct host
       stamps under 250 ms with no 250 ms look quantization.
-- [ ] `SLOT-MACHINE-ID` (blocked: a board #2 board run for steps 4, 6 and 7; code is in `e0da1dc3`).
+- [ ] `SLOT-MACHINE-ID` (partial on the reference board: `testing/board-runs/SLOT-MACHINE-ID.md` steps
+      1–5 and 7 passed — `4456397c5ce29f475980ae22a4650679` bound read-only over `/etc/machine-id`,
+      matches `identity machine_id`, single `/var/log/journal/<id>` directory, `health ok`; step 6
+      reboot did not return on the network and needs bench recovery before retrying).
 - [ ] `DTB-NAME-RUN-A` (partial on the reference board: `os_prefix = slots/bay0/`, `overlay_prefix = slots/bay0/overlays/`, `rpi-boardrev-ext = 0x00000040`; `vclog` is not on the image so the exact firmware-selected DTB filename still needs `vclog` or a serial boot log).
 
 ## Blocked
@@ -256,7 +264,9 @@ one thing it needs is named), **parked** (in `PARKED.md`).
       `testing/board-runs/RESTART-LOOP.md`): `bmi088`, `bmm150`, `ina238`, `cam0-power` before
       `cam0-sensor` (`ov9782`), `cam0-receiver`, `cam0-fe`, and `cam0-isp` all bind `running ok`.
 - [ ] `M34` (blocked: board run slot on the reference board and the M34 CRC).
-- [ ] `PISP-RUN` (blocked: board run slot on the reference board).
+- [x] `PISP-RUN`: verified live on the reference board (`pv1513` / `e37e50c2`): `cam0-sensor` (`ov9782`) ->
+      `cam0-receiver` (`rp1-csi2`, `state streaming`, `pinned 9`, `11,538,432 B`, `stop acked 8 us`) ->
+      `cam0-isp` (`pisp-be`) at 16,155 consecutive frames/jobs (+61 in 2 s = 30.5 fps, 0 dropped, 0 errors).
 - [ ] `R-PASS` (blocked: board run slot on the reference board).
 - [ ] `F2` (blocked: board run slot on the reference board for F2e1/F2f1/F2f2/F2g1/F2g2/F2i).
 - [x] `LIT`: verified on a lit scene on the reference board (`testing/board-runs/D10.md`, `f5456366`:

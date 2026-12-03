@@ -1,6 +1,32 @@
 # WDT-CHAIN board check: the watchdog's chain from probe to steady feeding
 
-**Untested on board.** This record is the plan for the on-board check of the watchdog chain
+**PASSED on Raze #1** (2026-12-03, serial `0708c973b00a37bc`, kernel `7.3.5-v8`, `boot_id`
+`7efa357d-307c-4982-988d-8130420d7628`, slot
+`photonvision-pv2027-styx-2027.0.0-beta.1512-raze-edbf91b3`, read-only inspection with zero
+edits/restarts).
+
+## Board run result (2026-12-03, Raze #1)
+
+All stamps recorded from `journalctl -b 0 -o short-monotonic`, `/sys/class/watchdog/watchdog0/`,
+and `/proc/<lemnosd pid>/fd` on the running system (`watchdog.open_timeout=15` in `/proc/cmdline`):
+
+| Stamp | Observed value | Verdict |
+| --- | --- | --- |
+| S1. Watchdog driver probe | `[4.652097] bcm2835-wdt bcm2835-wdt: Broadcom BCM2835 watchdog timer` | PASS |
+| S2. `slot-init` open & arm | `[4.668777] slot-init: watchdog armed: 15 s (asked for 15 s); slot-init feeds it every 5000 ms while it works and never closes it with the magic character` | PASS (`S2 - S1 = 16.68 ms << 30 s`) |
+| S3. Period read back | `/sys/class/watchdog/watchdog0/timeout = 15`, `identity = Broadcom BCM2835 Watchdog timer`, `state = active`, `status = 0x8000` | PASS (`15 s <= 30 s`) |
+| S4. `slot-init` last feed / `switch_root` | `[4.668973] kernel: watchdog: watchdog0: watchdog left running` (immediately after `[4.668963] slot-init: machine id bound read-only over /etc/machine-id`) | PASS |
+| S5. `lemnosd` root-phase feed | `[5.983915] lemnosd[267]: lemnosd: root phase: watchdog: watchdog: /dev/watchdog0: held across the drop and fed` (held on `/proc/267/fd/{6,15} -> /dev/watchdog0`) | PASS |
+| S6. `lemnosd` first bind / healthy | `[6.006648] lemnosd[267]: lemnosd: watchdog: running ok 0 ms after bind`; `[6.108795] lemnosd[267]: lemnosd: /dev/watchdog0: healthy: kept as healthy in the service's descriptor store` | PASS (`+22.7 ms` to bind, `+124.9 ms` to healthy store) |
+| S7. Handover gap (`S5 - S4`) | `5.983915 - 4.668973 = 1.315 s` (systemd start `[5.808886]` = `1.140 s`, `lemnosd` root phase = `0.175 s`) | PASS (`1.315 s <= 15 / 3 = 5.000 s`, 3.80x margin) |
+| S8. Refusals | None (zero `WATCHDOG REFUSED` or `NO WATCHDOG` lines) | PASS |
+| S9. Steady feed over 60 s | Sampled `timeleft` every 1 s for `t=00..60 s`: 8 reloads (`8 -> 14`) at `t=04, 12, 19, 27, 34, 42, 49, 57 s` (mean `7.57 s`, matching `15 s / 2 = 7.5 s`), minimum `timeleft = 8 s`, zero resets | PASS |
+
+---
+
+Original plan (preserved verbatim):
+
+This record is the plan for the on-board check of the watchdog chain
 (`docs/slots.md`, "The watchdog chain"). Nothing here has run on a board. The host side is tested: the
 fake-device tests of `service/slot-init/src/dog.rs` and `drivers/hw-watchdog`, and the QEMU check
 (`testing/qemu/run-watchdog.sh`: the `normal` mode's hand-over gap with a stand-in, and the `daemon*` modes, which

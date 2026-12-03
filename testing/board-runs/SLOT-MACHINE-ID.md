@@ -1,6 +1,41 @@
 # SLOT-MACHINE-ID board check: the machine id survives reboots on a slot
 
-**Untested on board.** This record is the plan for the on-board check of the machine id (`docs/slots.md`,
+**PARTIAL on Raze #1** (2026-12-03, serial `0708c973b00a37bc`, kernel `7.3.5-v8`, `boot_id`
+`7efa357d-307c-4982-988d-8130420d7628`, slot
+`photonvision-pv2027-styx-2027.0.0-beta.1512-raze-edbf91b3`): steps 1–5 and 7 passed; step 6
+(reboot persistence via `lemnos-ctl call reboot reboot`) did not return on the network at
+`172.31.12.81` after 5+ minutes.
+
+## Board run result (2026-12-03, Raze #1)
+
+- **Step 1 (`ID1`)**: `cat /etc/machine-id` -> `4456397c5ce29f475980ae22a4650679` (32 lowercase hex
+  digits + newline). **PASS.**
+- **Step 2 (Read-only bind mount)**: `/proc/self/mountinfo` lists
+  `245 243 0:3 /run/lemnos/machine-id /etc/machine-id ro shared:151 master:3 - rootfs rootfs rw,...`;
+  `( : >> /etc/machine-id )` failed with `can't create /etc/machine-id: Read-only file system`.
+  **PASS.**
+- **Step 3 (Boot log)**: `journalctl -b 0 -k -o short-monotonic` shows
+  `[4.668963] localhost slot-init: machine id bound read-only over /etc/machine-id` and zero
+  `MACHINE-ID REFUSED` lines. **PASS.**
+- **Step 4 (`system.identity/1` contract)**: `lemnos-ctl call identity machine_id 64` ->
+  `4456397c5ce29f475980ae22a4650679` (matches `ID1`; `serial` = `0708c973b00a37bc`). **PASS.**
+- **Step 5 (`/var/log/journal/`)**: single directory `4456397c5ce29f475980ae22a4650679`. **PASS.**
+- **Step 7 (Health)**: `lemnos-ctl show identity` reports `state running`, `health ok` (no
+  `transient:` degradation). **PASS.**
+- **Step 6 (Clean reboot via `lemnos-ctl call reboot reboot`)**: issued at 05:41:05 local with zero
+  filesystem, config, or slot edits. Board did not return at `172.31.12.81` after 5+ minutes
+  (100% ping loss, `:5800` and `:9200` unreachable). Pre-reboot context noted for triage:
+  1. `lemnos-ctl call slots boots --json` showed 3 consecutive `outcome: "unknown"` boots
+     (`n=11, 12, 13`) with `os.loop_return=rpiboot` on `/proc/cmdline`.
+  2. `power` (`ina2xx`) reported `degraded` at `bus_mv = 4396 mV` (under 5000 mV warn limit) on
+     bench USB-C power before the reboot.
+  Needs physical bench check / power cycle before repeating step 6.
+
+---
+
+Original plan (preserved verbatim):
+
+This record is the plan for the on-board check of the machine id (`docs/slots.md`,
 "The machine id"). Nothing here has run on a board. The host side is tested: the derivation and its vector
 (`lemnos_identity::machine_id`), the refusals and the bind with the fake `Ops` (`service/slot-init/src/boot/tests.rs`),
 the driver's check of the id against the serial (`drivers/system-identity/src/tests.rs`). The QEMU guest cannot show
