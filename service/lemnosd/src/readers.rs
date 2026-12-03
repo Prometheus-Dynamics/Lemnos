@@ -174,10 +174,11 @@ impl Readers {
                     let result = host.call(point.device, point.method, args, &mut scratch);
                     let ended = clock.now_us();
                     state = self.lock();
-                    state.scheduler.finished(plan.device, started, ended);
                     let Ok(len) = result else {
+                        state.scheduler.failed(plan.device, started, ended);
                         continue;
                     };
+                    state.scheduler.finished(plan.device, started, ended);
                     recipients.clear();
                     recipients.extend(state.scheduler.subscribers(plan.device).map(|(id, _)| id));
                     let bytes = &scratch[..len];

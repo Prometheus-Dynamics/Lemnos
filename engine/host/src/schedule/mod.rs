@@ -5,4 +5,4 @@ pub mod rules;
 
 mod plan;
 
-pub use plan::{Action, DevicePace, Grant, ReadPlan, Refusal, Scheduler};
+pub use plan::{Action, DevicePace, Grant, ReadPlan, Refusal, SAMPLE_RETRY_CAP_US, Scheduler};

@@ -34,7 +34,10 @@ one thing it needs is named), **parked** (in `PARKED.md`).
       note `ESRCH` (seen on active FunctionFS descriptor writes) and `EBADFD`; same-namespace enable
       refusal logs the errno and reports `STILL_HELD` ("still held").
 - [ ] `HEALTH-UP` (next): the scope is not written down; name it when it is picked up.
-- [ ] `SAMPLE-RETRY` (next): the scope is not written down; name it when it is picked up.
+- [x] `SAMPLE-RETRY`: failing subscription reads in `service/lemnosd/src/readers.rs` back off
+      exponentially via `Scheduler::failed` (`engine/host/src/schedule/plan.rs`), capped at 8 s
+      (`SAMPLE_RETRY_CAP_US`, never shorter than the subscription period) and resetting
+      immediately on the first successful read (`service/lemnosd/tests/sample_retry.rs`).
 - [x] `BRIDGE-ENV-DOC`: `docs/boards.md`, `docs/building.md`, `docs/daemon.md` and `packaging/README.md`
       all state that `lemnos-ctl tree BOARD --bridge-env FILE` writes a fragment (`LEMNOS_ORION_LINKS`,
       `LEMNOS_ORION_FILES`, `LEMNOS_ORION_STREAMS`) to assemble after `lemnos-orion.env.example`.

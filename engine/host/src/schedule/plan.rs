@@ -50,6 +50,9 @@ struct Subscription {
     delivered: bool,
 }
 
+/// Maximum backoff wait between failed subscription reads (8 s, per the failure rule).
+pub const SAMPLE_RETRY_CAP_US: u64 = 8_000_000;
+
 #[derive(Default)]
 struct DeviceSchedule {
     pace: DevicePace,
@@ -57,6 +60,8 @@ struct DeviceSchedule {
     mask: u64,
     deadline_us: u64,
     cost_us: u64,
+    /// Consecutive failed reads, used for exponential backoff; cleared on the first success.
+    consecutive_failures: u32,
     /// Extra values wanted by a one-shot read, for the next read only.
     once_mask: u64,
     once: bool,
@@ -157,6 +162,9 @@ impl Scheduler {
             if schedule.period_us == 0 && period != 0 {
                 schedule.deadline_us = now_us;
             }
+            if period == 0 {
+                schedule.consecutive_failures = 0;
+            }
             schedule.period_us = period;
             schedule.mask = mask;
         }
@@ -202,16 +210,36 @@ impl Scheduler {
         }
     }
 
-    /// Records a finished read, and moves the device to its next deadline.
+    /// Records a finished read, resets any failure backoff, and moves the device to its next
+    /// deadline.
     pub fn finished(&mut self, device: u32, started_us: u64, ended_us: u64) {
+        let Some(schedule) = self.devices.get_mut(&device) else {
+            return;
+        };
+        schedule.cost_us = ended_us.saturating_sub(started_us);
+        schedule.consecutive_failures = 0;
+        schedule.once = false;
+        schedule.once_mask = 0;
+        if schedule.period_us != 0 {
+            schedule.deadline_us = advance(schedule.deadline_us, schedule.period_us, ended_us);
+        }
+    }
+
+    /// Records a failed read and backs off the next attempt exponentially from `period_us`,
+    /// capped at [`SAMPLE_RETRY_CAP_US`] (8 s, never shorter than `period_us`).
+    pub fn failed(&mut self, device: u32, started_us: u64, ended_us: u64) {
         let Some(schedule) = self.devices.get_mut(&device) else {
             return;
         };
         schedule.cost_us = ended_us.saturating_sub(started_us);
         schedule.once = false;
         schedule.once_mask = 0;
+        schedule.consecutive_failures = schedule.consecutive_failures.saturating_add(1);
         if schedule.period_us != 0 {
-            schedule.deadline_us = advance(schedule.deadline_us, schedule.period_us, ended_us);
+            let shift = schedule.consecutive_failures.min(31);
+            let doubled = schedule.period_us.saturating_mul(1u64 << shift);
+            let wait_us = doubled.min(SAMPLE_RETRY_CAP_US).max(schedule.period_us);
+            schedule.deadline_us = ended_us.saturating_add(wait_us);
         }
     }
 
@@ -430,5 +458,48 @@ mod tests {
         scheduler.remove_device(1);
         assert_eq!(scheduler.subscribers(1).count(), 0);
         assert!(!scheduler.should_deliver(grant.id, &[1]));
+    }
+
+    #[test]
+    fn failed_reads_back_off_exponentially_to_8s_cap_and_reset_on_success() {
+        let mut scheduler = with_device(DevicePace::default());
+        let period = 100_000; // 100 ms
+        scheduler.subscribe(1, 1, period, false, 0).unwrap();
+        let mut now = 0;
+        let expected_waits = [
+            200_000,
+            400_000,
+            800_000,
+            1_600_000,
+            3_200_000,
+            6_400_000,
+            SAMPLE_RETRY_CAP_US,
+            SAMPLE_RETRY_CAP_US,
+        ];
+        for wait in expected_waits {
+            assert_eq!(
+                scheduler.next(now),
+                Action::Read(ReadPlan { device: 1, mask: 1 })
+            );
+            scheduler.failed(1, now, now);
+            assert_eq!(scheduler.next(now), Action::WaitUntil(now + wait));
+            now += wait;
+        }
+        // First successful read immediately resets backoff to the normal period.
+        assert_eq!(
+            scheduler.next(now),
+            Action::Read(ReadPlan { device: 1, mask: 1 })
+        );
+        scheduler.finished(1, now, now);
+        assert_eq!(scheduler.next(now), Action::WaitUntil(now + period));
+    }
+
+    #[test]
+    fn failed_read_never_shortens_period_longer_than_cap() {
+        let mut scheduler = with_device(DevicePace::default());
+        let period = 10_000_000; // 10 s > 8 s cap
+        scheduler.subscribe(1, 1, period, false, 0).unwrap();
+        scheduler.failed(1, 0, 100);
+        assert_eq!(scheduler.next(100), Action::WaitUntil(100 + period));
     }
 }
