@@ -63,6 +63,7 @@ lemnos-driver-named-files = { path = "../../drivers/named-files" }
 lemnos-driver-nonai2d = { path = "../../drivers/nonai2d" }
 lemnos-driver-orientation = { path = "../../drivers/orientation" }
 lemnos-driver-orion-precheck = { path = "../../drivers/orion-precheck", optional = true }
+lemnos-driver-ov9282 = { path = "../../drivers/ov9282" }
 lemnos-driver-ov9782 = { path = "../../drivers/ov9782" }
 lemnos-driver-pisp = { path = "../../drivers/pisp" }
 lemnos-driver-pwm-channel-fan = { path = "../../drivers/pwm-channel-fan" }

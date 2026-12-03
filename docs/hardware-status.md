@@ -270,6 +270,7 @@ board: no production path on the board is known to take the controller's device 
 
 | Check | What a board has to show |
 |---|---|
+| [`OV9282.md`](../testing/board-runs/OV9282.md) | `ov9282`: **untested on hardware** — bring-up, chip ID `0x9281`, monochrome modes (1280x800, 1280x720, 640x400 RAW10/RAW8), exposure/gain/VTS group-hold latch, flips, and no-OTP-access bus trace |
 | [`D8.md`](../testing/board-runs/D8.md) | `ov9782`: bring-up, mode timing, exposure limits, flips, recovery |
 | [`F2g2.md`](../testing/board-runs/F2g2.md) | `ov9782`: the first chip-ID read waits 10 ms after the start (the datasheet's power-up time); the first start succeeds on the board or the board says why not |
 | [`D10.md`](../testing/board-runs/D10.md) | `ov9782`: which frame a posted exposure lands on |

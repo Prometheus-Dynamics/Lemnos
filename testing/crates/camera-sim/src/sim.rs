@@ -98,6 +98,8 @@ pub struct SimBuilder {
     /// Extra unlinked receivers prepended before the linked cameras (`unlinked0-receiver`, ...),
     /// each with an optional `CameraReceiver::source` value.
     unlinked_receivers: Vec<Option<String>>,
+    /// Override `cam0-sensor`'s driver name (e.g. `"ov9282"` instead of `"ov9782"`).
+    sensor_driver: Option<String>,
 }
 
 impl Default for SimBuilder {
@@ -115,11 +117,18 @@ impl Default for SimBuilder {
             vary_bytes: false,
             receiver_buffers: None,
             unlinked_receivers: Vec::new(),
+            sensor_driver: None,
         }
     }
 }
 
 impl SimBuilder {
+    /// Override `cam0-sensor`'s driver name (default: `"ov9782"`).
+    #[must_use]
+    pub fn sensor_driver(mut self, driver: impl Into<String>) -> Self {
+        self.sensor_driver = Some(driver.into());
+        self
+    }
     /// How the receiver makes its frames.
     #[must_use]
     pub fn pace(mut self, pace: Pace) -> Self {
@@ -264,6 +273,18 @@ impl SimBuilder {
         let name = format!("camera-sim-{}-{n}", std::process::id());
 
         let chain = Arc::new(Chain::instance(self.model));
+        if self.sensor_driver.as_deref() == Some("ov9282") {
+            chain.with_world(|w| {
+                if let Some(target) = w
+                    .buses
+                    .get_mut("i2c-10")
+                    .and_then(|bus| bus.targets.get_mut(&0x60))
+                {
+                    target.regs.insert(0x300a, 0x92);
+                    target.regs.insert(0x300b, 0x81);
+                }
+            });
+        }
         chain.set_pace(self.pace);
         chain.set_injected(self.clock == ClockSource::Injected);
         *chain.scene() = self.scene;
@@ -311,6 +332,11 @@ impl SimBuilder {
             ) || (pisp && matches!(d.id.as_str(), "cam0-fe" | "cam0-isp"))
         });
         for device in &mut board.devices {
+            if device.id == "cam0-sensor"
+                && let Some(driver) = &self.sensor_driver
+            {
+                device.driver.clone_from(driver);
+            }
             if device.id == "cam0-receiver" {
                 if !pisp {
                     device.link = None;
