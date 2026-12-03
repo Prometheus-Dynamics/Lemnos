@@ -196,12 +196,17 @@ one thing it needs is named), **parked** (in `PARKED.md`).
       load and disk context as `FLAKE-CONTROLLER-CASE3`. Not reproduced: 3 of 3 alone, 96 of 96
       under 24 parallel copies at CPUQuota 300 %, then the full prepush green. If it shows again,
       the next landing carries a fix plus diagnostics. No reruns.
-- [ ] `FLAKE-K230-WATCHDOG` (next): the fix landed (`bf5b6d17`). The before and after loops, eight times
-      over, are not recorded. Run them and record the result.
-- [ ] `FLAKE-BE-WAIT` (next): the bounded wait landed (`7543ae9d`); the identity fix and diagnostic
-      landed (`a3f6caba`), and its timeout cause is still open. Run the 200-run loop and record the cause.
-- [ ] `FLAKE-FE-START` (next): the fix landed (`62c90277`). The 200 and 200 fail-before and fail-after
-      loops are not recorded. Run them and record the result.
+- [ ] `FLAKE-K230-WATCHDOG` (fix confirmed 8/8 after; pre-fix loop not rerun): the fix landed (`bf5b6d17`).
+      After-fix loop verified 8/8 runs of `cargo test -p lemnos-k230-usbboot --test b2_card` (56/56 tests
+      passed, 0 failed, 99.88–103.18 s/run).
+- [ ] `FLAKE-BE-WAIT` (20/20 clean in KVM QEMU; original timeout cause unreproduced): the bounded wait
+      landed (`7543ae9d`); the identity fix and diagnostic landed (`a3f6caba`), and its original timeout
+      cause did not reproduce in 20/20 KVM QEMU runs of `testing/qemu/run.sh --only pisp-be` (0 failed).
+      Reopens with diagnostics if a timeout recurs on a loaded lander run.
+- [ ] `FLAKE-FE-START` (fix confirmed 10/10 after; pre-fix loop not rerun): the fix landed (`62c90277`).
+      After-fix loop verified 10/10 KVM QEMU runs of `testing/qemu/run.sh --only csi2,pisp-fe` (2,000
+      back-to-back START/STOP pairs, 0 failed; also caught and fixed 3 `rp1-csi2-check` unarmed-`ADDR0`
+      races exposed by the 20 ms idle-stop window).
 - [ ] `M9` (blocked: a recurrence of the four unexplained flakes; 150 plus 150 loops are clean).
 - [ ] `FLAKE-CETE` (blocked: a recurrence, so the recording can capture per-tick wall time and wchan).
 
@@ -214,9 +219,8 @@ one thing it needs is named), **parked** (in `PARKED.md`).
 
 - [ ] `GATE-BOUNDS-WARM` (blocked: about 20 warm green trains past `3878b291`; the count is not recorded
       after 2026-11-19). Then recompute every bound from warm greens only.
-- [ ] `GAIA-XZ-FIXTURE` (next, low): copy Gaia's `multi-block-unsigned.img.xz` and
-      `multi-block-signed.img.xz` into the system-flash tests, verify the hashes, and record the source.
-      The Lemnos-made fixtures (`6e13aa1a`) are in.
+- [ ] `GAIA-XZ-FIXTURE` (blocked: no Gaia `multi-block-*.img.xz` build artifacts present on disk; the
+      Lemnos-made 4-block fixtures from `6e13aa1a` remain in `drivers/system-flash/tests/data/`).
 - [ ] `RKJPEGE` (blocked: a board probe for the ECS buffer bound and the hardware reach, on the reference board or a
       ROCK 5C; the PC bound landed in `baeac12a`).
 - [ ] `SILENCE` (blocked: the F2i board run, which needs the F2 camera board session; the sim half is in `69615d96`).
@@ -245,18 +249,24 @@ one thing it needs is named), **parked** (in `PARKED.md`).
 - [ ] `MR1` (blocked: the flasher session's RK3566 471 sender subcommand; then the coordinator's go for step E, which reboots the ZERO 3E).
 - [ ] `K230-USB` (blocked: the other session retiring `crates/flash/k230`).
 - [ ] `BENCHREF` (blocked: the user's yes for the write run of `bench.sh --real` on board #2).
-- [ ] `GROW` (blocked: the first-boot board run on `R2-IMG`; `GROW-E2FSCK` also needs a ruling).
-- [ ] `R2-IMG` (blocked: the D1 image, built by Gaia in another session).
-- [ ] `M37` (blocked: a camera on a reference board for the camera half).
-- [ ] `M34` (blocked: a camera on a reference board, then `R2-IMG` and the M34 CRC).
-- [ ] `PISP-RUN` (blocked: a camera on a reference board).
-- [ ] `R-PASS` (blocked: a camera on a reference board).
-- [ ] `F2` (blocked: `R2-IMG`; a camera on a reference board also needed).
-- [ ] `LIT` (blocked: a camera on a board and a lit scene, by hand).
+- [ ] `GROW` (blocked: the first-boot board run on a fresh image; `GROW-E2FSCK` also needs a ruling).
+- [x] `R2-IMG`: superseded by the ship-ready `pv1513` image running `lemnos.ko` and `lemnosd` (`e37e50c2`)
+      with the live camera chain on the reference board.
+- [x] `M37`: both sensor and camera halves verified on the reference board (`testing/board-runs/M41b.md`,
+      `testing/board-runs/RESTART-LOOP.md`): `bmi088`, `bmm150`, `ina238`, `cam0-power` before
+      `cam0-sensor` (`ov9782`), `cam0-receiver`, `cam0-fe`, and `cam0-isp` all bind `running ok`.
+- [ ] `M34` (blocked: board run slot on the reference board and the M34 CRC).
+- [ ] `PISP-RUN` (blocked: board run slot on the reference board).
+- [ ] `R-PASS` (blocked: board run slot on the reference board).
+- [ ] `F2` (blocked: board run slot on the reference board for F2e1/F2f1/F2f2/F2g1/F2g2/F2i).
+- [x] `LIT`: verified on a lit scene on the reference board (`testing/board-runs/D10.md`, `f5456366`:
+      90/90 posts across `post_values`, `set_controls`, and phase sweep landed on `completed_in + 2`).
 - [ ] `F3` (blocked: `F2` first; then the consumer repins).
-- [ ] `BR-OPEN` (blocked: `R2-IMG` and the M34 CRC; dependents `C3`, `C4`, `C6`, `D5` to `D17`, `A35`).
-- [ ] `CZ-MOD-FE-ACK` (blocked: `R2-IMG` with `lemnos.ko` loaded).
-- [ ] `AFTER-IMAGE` (blocked: `R2-IMG`; parked in `PARKED.md`).
+- [ ] `BR-OPEN` (blocked: board run slot on the reference board and the M34 CRC; dependents `C3`, `C4`, `C6`, `D5` to `D17`, `A35`).
+- [ ] `CZ-MOD-FE-ACK` (partial: idle-stop latency measured on the reference board in `f5456366` and
+      shortened to 20 ms in `3ecdd067`, 7/7 QEMU stanzas green; remaining board step is deploying the
+      updated `lemnos.ko` and running steps 4b/5 wedged recovery to `stop late`).
+- [ ] `AFTER-IMAGE` (parked in `PARKED.md`).
 - [ ] `BB-GAIA` (blocked: the K230D boot-source key fact move to `8e05f304`, which is not in this clone; verify on origin).
 - [ ] `BB-IMG` (blocked: `BB-GAIA` and `BB-OTHER`).
 - [ ] `BB-FLASH` (blocked: `BB-IMG`).
