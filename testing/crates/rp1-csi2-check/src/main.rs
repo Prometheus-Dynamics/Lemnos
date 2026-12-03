@@ -905,19 +905,39 @@ fn test_frames(c: &mut Ctx, pool: &OwnedFd) {
         pop_frame(&mut s, &mut f) && f.buffer == 0,
         "frame on the returned buffer"
     );
+    // All four buffers are held by the consumer so ADDR0 is 0. On real RP1 silicon ("Nothing armed,
+    // nothing seen", D5.md), a frame start with ADDR0 == 0 raises no interrupt, moves no counter,
+    // and leaves no gap in the sequence once a buffer is returned.
+    let before = info(c);
     let r = peek(c);
+    check!(r.addr0 == 0, "no buffer armed: ADDR0 is 0 ({:#x})", r.addr0);
     fire(c, TCSI_FS);
     let i = info(c);
     check!(
-        i.dropped == 1,
-        "a frame start with no buffer armed is dropped ({})",
-        i.dropped
+        i.dropped == 0 && i.frames == before.frames,
+        "a frame start with no buffer armed is unseen: no drop, no count (dropped {} frames {} vs {})",
+        i.dropped,
+        i.frames,
+        before.frames
     );
     check!(
         peek(c).addr0 == r.addr0,
         "and the armed address is left alone"
     );
     check!(!pop_frame(&mut s, &mut f), "and no frame comes of it");
+    // Return buffer 0: the next frame carries the very next sequence number, with no gap.
+    give_back(&mut s, 0);
+    wait_until(2000, || peek(c).addr0 != 0);
+    expect_armed(c, &s, 0, "buffer 0 armed again");
+    fire(c, TCSI_FS);
+    fire(c, TCSI_FE_ACK);
+    check!(
+        pop_frame(&mut s, &mut f) && f.buffer == 0 && f.sequence == before.frames,
+        "no gap in sequence after unarmed start (buffer {} sequence {} expected {})",
+        f.buffer,
+        f.sequence,
+        before.frames
+    );
 
     stream_close(s);
     check!(
@@ -1213,13 +1233,18 @@ fn test_jobs(c: &mut Ctx, pool: &OwnedFd) {
         f.identity
     );
 
-    // The stream is job-driven now: no job, no buffer armed for this start.
+    // The stream is job-driven now: no job, ADDR0 is 0, so the channel sees no frame start,
+    // counts no drop, and leaves no gap in the sequence.
+    let before = info(c);
+    check!(peek(c).addr0 == 0, "no job armed: ADDR0 is 0");
     fire(c, TCSI_FS);
     let i = info(c);
     check!(
-        i.dropped == 1,
-        "a frame start with no job is dropped ({})",
-        i.dropped
+        i.dropped == 0 && i.frames == before.frames,
+        "a frame start with no job is unseen: no drop, no count (dropped {} frames {} vs {})",
+        i.dropped,
+        i.frames,
+        before.frames
     );
     // Nothing is armed for a job-driven stream with no job: no count to give.
     let fs = frame_starts(c);
@@ -1229,13 +1254,26 @@ fn test_jobs(c: &mut Ctx, pool: &OwnedFd) {
         fs.valid
     );
 
-    // A job whose frame goes wrong comes back with 0 bytes, identity intact.
+    // A job whose frame goes wrong comes back with 0 bytes, identity intact, and no sequence gap
+    // from the unarmed start above. Queue a second job so ADDR0 stays armed after the first FS,
+    // allowing the back-to-back FS to fire as on real silicon.
     give_back(&mut s, f.buffer);
     post(&mut s, &job_bytes(0xdef, 3));
-    fire(c, TCSI_FE_ACK); // that frame end (no buffer) lets the job be armed
+    post(&mut s, &job_bytes(0x111, 2));
+    check!(
+        ioc_on(Some(s.fd.as_fd()), KICK, &mut [0u8; 0]).is_ok(),
+        "jobs accepted"
+    );
+    wait_until(2000, || peek(c).addr0 != 0);
+    expect_armed(c, &s, 3, "job names buffer 3");
     fire(c, TCSI_FS);
-    // The frame on buffer 3 started at this count (nothing is armed now, so the ioctl gives none).
+    // The frame on buffer 3 started at this count (no gap from frame 0).
     let bad = info(c).frames;
+    check!(
+        bad == before.frames + 1,
+        "no gap in frame count after unarmed start ({bad} vs {})",
+        before.frames + 1
+    );
     fire(c, TCSI_FS); // a second start: the frame on buffer 3 went wrong
     check!(
         pop_frame(&mut s, &mut f) && f.buffer == 3 && f.bytes == 0 && f.identity == 0xdef,

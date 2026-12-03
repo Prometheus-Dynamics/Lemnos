@@ -70,10 +70,12 @@
 //! frame's sequence is the count at its start, less one, as the frame stream numbers it. A block
 //! with no buffer address raises no interrupt, and such a start is in no count (measured on the
 //! board: `testing/board-runs/D5.md`): the count is the sensor's starts only while every start
-//! shows. The count is unknown (`None`) before `start` and after `stop`, and while the block has no
-//! buffer armed (every buffer held by the consumer, or none given yet): then the block makes no frame
-//! start, the count cannot move, and a sensor watching it must not read that as the sensor going
-//! quiet. The kernel module answers `valid = 0` then, and the count is read again once a buffer is
+//! shows, so `counters().dropped` undercounts on hardware whenever no buffer is armed (the receiver
+//! does not know the sensor's dynamic or on-demand frame period and cannot synthesize drops from
+//! timestamp gaps). The count is unknown (`None`) before `start` and after `stop`, and while the
+//! block has no buffer armed (every buffer held by the consumer, or none given yet): then the block
+//! makes no frame start, the count cannot move, and a sensor watching it must not read that as the
+//! sensor going quiet. The kernel module answers `valid = 0` then, and the count is read again once a buffer is
 //! armed (`kernel/rs/rp1_csi2.rs`, `frame_starts`). A recovery restart makes a new module
 //! stream, whose count begins again at zero, so a read lower than the one before means a restart.
 //!

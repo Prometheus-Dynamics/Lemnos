@@ -911,7 +911,19 @@ unsafe fn tcsi_cmd(cmd: c_uint, arg: c_ulong) -> kernel::error::Result<c_long> {
         }
         TCSI_IOC_FIRE => {
             // SAFETY: `arg` is the caller's user address.
-            let status: u32 = unsafe { copy_in(arg)? };
+            let mut status: u32 = unsafe { copy_in(arg)? };
+            // Real RP1 CSI-2 silicon ("Nothing armed, nothing seen", testing/board-runs/D5.md):
+            // a channel whose ADDR0 is 0 raises no frame start and moves no counter. Mask FS (and
+            // EMB_FS) out when the channel's ADDR0 is 0 so the fake matches the board.
+            if (status & TCSI_FS) != 0 && dr(R_ADDR0) == 0 {
+                status &= !TCSI_FS;
+            }
+            if (status & TCSI_EMB_FS) != 0 && dr(r_emb(R_ADDR0)) == 0 {
+                status &= !TCSI_EMB_FS;
+            }
+            if status == 0 {
+                return Ok(0);
+            }
             // A start opens a frame and an end closes it. Both in one word are taken as the handler
             // takes them: in a frame, its end and the next one's start; between frames, one whole frame.
             // Either way the channel is where it was.
@@ -926,8 +938,8 @@ unsafe fn tcsi_cmd(cmd: c_uint, arg: c_ulong) -> kernel::error::Result<c_long> {
                 }
             }
             if (status & TCSI_FS) != 0 {
-                // A real sensor makes a frame whether or not a buffer is armed: the pattern is the frame's,
-                // taken here, so a frame with no buffer still counts (the driver's sequence number counts it too).
+                // Only reached when ADDR0 != 0 (see above): latch the armed buffer and step the
+                // frame pattern.
                 let pat = TCSI_PATTERN.load(Ordering::Relaxed).wrapping_add(1);
                 TCSI_PATTERN.store(pat, Ordering::Relaxed);
                 TCSI_FRAME_PATTERN.store(pat, Ordering::Relaxed);

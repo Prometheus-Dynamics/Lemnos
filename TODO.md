@@ -80,18 +80,15 @@ one thing it needs is named), **parked** (in `PARKED.md`).
 - [x] `SIM-IDENTITY` (`1b01d824`): synth sensor `identity` and receiver `source` (`testing/crates/camera-sim/tests/identity.rs`).
 - [x] `SIM-UNLINKED` (`1e308b48`): unlinked sensor and prepended unlinked receiver (`testing/crates/camera-sim/tests/unlinked.rs`).
 - [x] `GADGET-ENDPOINT-BUDGET` (`8ee7ba6c`): `usb-gadget` endpoint counting, SoC `endpoints_in`/`endpoints_out`, and `lemnos-ctl validate` refusal by device and controller name.
-- [ ] `FAKE-CSI2-NO-ADDR` (after `SIM-UNLINKED`; ahead of `GADGET-ENDPOINT-BUDGET`): the QEMU fake receiver
-  (`testing/qemu/test_block/block_csi2.rs`) raises a frame start whatever ADDR0 holds. The board raises
-  none while ADDR0 is 0, and its frame counter does not move (`testing/board-runs/D5.md`, "Nothing armed,
-  nothing seen"). So the fake shows a dropped start (the driver counts `dropped` and `frames`, and the
-  sequence skips one) where the board shows nothing. Make the fake match the board. Move
-  `rp1-csi2-check`'s two drop cases ("a frame start with no buffer armed is dropped", "a frame start
-  with no job is dropped") to the board's accounting: no start, no count, no gap in the sequence.
-  Question to answer in this row, with what the hardware allows: on the board a frame lost for want of
-  a buffer shows in no counter, so a consumer cannot tell the sensor's frames were lost. Can the driver
-  see it another way, for example a gap between frame-start times of more than 1.5 frame intervals,
-  and count it as `dropped_no_buffer`? If it can, that goes in with the fake fix. If it cannot, the
-  documents say that `dropped` undercounts on hardware.
+- [x] `FAKE-CSI2-NO-ADDR`: `testing/qemu/test_block/block_csi2.rs` now masks `TCSI_FS` / `TCSI_EMB_FS`
+      when the channel's `ADDR0 == 0` to match RP1 silicon (`testing/board-runs/D5.md`, "Nothing
+      armed, nothing seen"). `testing/crates/rp1-csi2-check/src/main.rs` moves both unarmed-start
+      cases (no buffer armed, no job armed) to the board's accounting (no drop, no count, no gap in
+      the sequence). Hardware question answered: `rp1-csi2` cannot synthesize `dropped_no_buffer`
+      from a `> 1.5x` frame-interval gap because the receiver has no sensor frame period (and
+      `frame_length` varies dynamically with auto-exposure or triggered modes); `docs/drivers.md` and
+      `drivers/rp1-csi2/src/lib.rs` now document that `counters().dropped` undercounts on hardware
+      while no buffer is armed.
 - [x] `STREAM-DROP-CLOSE` (`2f83c0ec`): `Hold::drop` flushes immediately on free session (`try_lock`),
   blocking waits flush queued closes on every turn wake, documented in `docs/client.md`, tested in
   `service/lemnosd/tests/stream_close.rs`.
