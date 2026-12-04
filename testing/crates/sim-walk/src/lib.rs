@@ -213,6 +213,14 @@ pub const NOT_WALKED: &[(&str, &str)] = &[
         "its chip (the VCM driver chip's register map) is not faked yet",
     ),
     (
+        "ov4688",
+        "its sensor register map, mode table and stream are not faked in sim-walk (covered by camera-sim)",
+    ),
+    (
+        "ov9282",
+        "its sensor register map, mode table and stream are not faked in sim-walk (covered by camera-sim)",
+    ),
+    (
         "ov9782",
         "its sensor register map, mode table and stream are not faked yet",
     ),
