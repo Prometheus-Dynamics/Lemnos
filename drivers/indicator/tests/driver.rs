@@ -229,3 +229,88 @@ fn a_failed_write_is_retried_on_a_backoff_that_is_capped_and_then_succeeds() {
 fn indicator_health(indicator: &lemnos_driver_indicator::Indicator) -> lemnos_core::Health {
     <lemnos_driver_indicator::Indicator as lemnos_core::Lifecycle>::health(indicator)
 }
+
+fn read_text(
+    indicator: &mut lemnos_driver_indicator::Indicator,
+    f: impl FnOnce(&mut lemnos_driver_indicator::Indicator, &mut [u8]) -> lemnos_core::Result<usize>,
+) -> String {
+    let mut buf = [0u8; 256];
+    let n = f(indicator, &mut buf).expect("readback succeeds");
+    std::str::from_utf8(&buf[..n]).unwrap().to_owned()
+}
+
+#[test]
+fn live_readback_reports_layer_state_pattern_brightness_progress_and_frame() {
+    use lemnos_contract_pixels::Pixels;
+    use lemnos_core::{CallerId, Lifecycle};
+
+    let fake = FakePixels::leak(4);
+    let mut indicator = driver(
+        fake,
+        &[
+            ("brightness", ConfigValue::Int(128)),
+            ("state.writing", ConfigValue::Str("bar #00ff00 off=#001000")),
+            ("locate", ConfigValue::Str("solid #ffffff")),
+        ],
+    );
+    tick(&mut indicator, 0);
+
+    // Idle default.
+    assert_eq!(read_text(&mut indicator, |i, b| i.layer(b)), "idle");
+    assert_eq!(read_text(&mut indicator, |i, b| i.state(b)), "idle");
+    assert_eq!(read_text(&mut indicator, |i, b| i.pattern(b)), "off");
+    assert_eq!(indicator.brightness().unwrap(), 128);
+    assert_eq!(indicator.progress().unwrap(), None);
+    assert!(!indicator.locating().unwrap());
+    let mut frame = [0u8; 16];
+    assert_eq!(indicator.frame(&mut frame).unwrap(), 16);
+    assert_eq!(frame, [0u8; 16]);
+
+    // Application layer via pixels/1.
+    Lifecycle::caller(&mut indicator, CallerId(7));
+    let app_bytes = [
+        10, 20, 30, 0, 40, 50, 60, 0, 70, 80, 90, 0, 100, 110, 120, 0,
+    ];
+    Pixels::set(&mut indicator, 0, &app_bytes).unwrap();
+    Pixels::show(&mut indicator).unwrap();
+    tick(&mut indicator, 10);
+    assert_eq!(read_text(&mut indicator, |i, b| i.layer(b)), "app");
+    assert_eq!(read_text(&mut indicator, |i, b| i.pattern(b)), "app");
+    assert_eq!(indicator.brightness().unwrap(), 255);
+    assert_eq!(indicator.frame(&mut frame).unwrap(), 16);
+    assert_eq!(frame, app_bytes);
+
+    // Named state with progress overrides app layer.
+    lemnos_contract_indicator::Indicator::set(&mut indicator, "writing", 500).unwrap();
+    tick(&mut indicator, 20);
+    assert_eq!(read_text(&mut indicator, |i, b| i.layer(b)), "state");
+    assert_eq!(read_text(&mut indicator, |i, b| i.state(b)), "writing");
+    let pat = read_text(&mut indicator, |i, b| i.pattern(b));
+    assert!(
+        lemnos_driver_indicator::pattern::parse(&pat, 255).is_ok(),
+        "pattern round-trips: {pat}"
+    );
+    assert_eq!(indicator.brightness().unwrap(), 128);
+    assert_eq!(indicator.progress().unwrap(), Some(500));
+    assert_eq!(indicator.frame(&mut frame).unwrap(), 16);
+    let last: Vec<u8> = fake.last().into_iter().flatten().collect();
+    assert_eq!(frame.as_slice(), last.as_slice());
+
+    // Locate override sits on top and ends cleanly.
+    indicator.locate(5).unwrap();
+    assert!(indicator.locating().unwrap());
+    assert_eq!(read_text(&mut indicator, |i, b| i.layer(b)), "locate");
+    tick(&mut indicator, 30);
+    assert_eq!(
+        read_text(&mut indicator, |i, b| i.pattern(b)),
+        "solid #ffffff brightness=128"
+    );
+    assert_eq!(indicator.frame(&mut frame).unwrap(), 16);
+    assert_eq!(frame[0..4], [128, 128, 128, 0]);
+
+    indicator.locate(0).unwrap();
+    tick(&mut indicator, 40);
+    assert!(!indicator.locating().unwrap());
+    assert_eq!(read_text(&mut indicator, |i, b| i.layer(b)), "state");
+    assert_eq!(read_text(&mut indicator, |i, b| i.state(b)), "writing");
+}

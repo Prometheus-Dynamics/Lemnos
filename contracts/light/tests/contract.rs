@@ -16,6 +16,8 @@ fn the_tag_and_numbers_are_stable() {
             ("set_brightness", 5),
             ("show_frame", 6),
             ("current", 7),
+            ("brightness", 8),
+            ("look", 9),
         ]
     );
 }

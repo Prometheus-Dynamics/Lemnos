@@ -62,4 +62,13 @@ pub trait Light {
     #[method(7, reading = colour_array)]
     #[added]
     fn current(&mut self, #[out(bytes)] into: &mut [u8]) -> Result<usize>;
+    /// The current runtime brightness (`0..=255`), scaling everything shown on the ring.
+    #[method(8, reading = range)]
+    #[added]
+    fn brightness(&mut self) -> Result<u8>;
+    /// Text description of the active base look (for example `"status.ok"`, `"fill #00ff00 brightness=255 solid"`,
+    /// or `"comet #0080ff period=1200 tail=4000 heads=1 base=100 brightness=255 solid"`).
+    #[method(9, reading = text)]
+    #[added]
+    fn look(&mut self, #[out(text)] into: &mut [u8]) -> Result<usize>;
 }

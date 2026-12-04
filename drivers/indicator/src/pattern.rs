@@ -100,6 +100,90 @@ impl Pattern {
             _ => None,
         }
     }
+
+    /// Formats this pattern into `out` in the canonical grammar accepted by [`parse`], without
+    /// heap allocation. Returns `None` when `out` is too small.
+    pub fn write_text(&self, out: &mut [u8]) -> Option<usize> {
+        use core::fmt::Write as _;
+        struct Buf<'a> {
+            out: &'a mut [u8],
+            len: usize,
+        }
+        impl core::fmt::Write for Buf<'_> {
+            fn write_str(&mut self, s: &str) -> core::fmt::Result {
+                let bytes = s.as_bytes();
+                let dst = self
+                    .out
+                    .get_mut(self.len..self.len + bytes.len())
+                    .ok_or(core::fmt::Error)?;
+                dst.copy_from_slice(bytes);
+                self.len += bytes.len();
+                Ok(())
+            }
+        }
+        let mut w = Buf { out, len: 0 };
+        let [r, g, b] = self.on.0;
+        let br = self.brightness;
+        let res = match self.kind {
+            Kind::Off => write!(w, "off"),
+            Kind::Solid => write!(w, "solid #{r:02x}{g:02x}{b:02x} brightness={br}"),
+            Kind::Blink { period_ms } => {
+                write!(
+                    w,
+                    "blink #{r:02x}{g:02x}{b:02x} period={period_ms} brightness={br}"
+                )
+            }
+            Kind::Chase { period_ms } => {
+                write!(
+                    w,
+                    "chase #{r:02x}{g:02x}{b:02x} period={period_ms} brightness={br}"
+                )
+            }
+            Kind::Bar { breath } => {
+                let [or, og, ob] = self.off.0;
+                match breath {
+                    Some(brth) => write!(
+                        w,
+                        "bar #{r:02x}{g:02x}{b:02x} off=#{or:02x}{og:02x}{ob:02x} breathe={} fast={} floor={} brightness={br}",
+                        brth.period_ms, brth.fast_ms, brth.floor
+                    ),
+                    None => write!(
+                        w,
+                        "bar #{r:02x}{g:02x}{b:02x} off=#{or:02x}{og:02x}{ob:02x} brightness={br}"
+                    ),
+                }
+            }
+            Kind::Breathe(brth) => write!(
+                w,
+                "breathe #{r:02x}{g:02x}{b:02x} period={} fast={} floor={} brightness={br}",
+                brth.period_ms, brth.fast_ms, brth.floor
+            ),
+            Kind::Fade { period_ms } => {
+                write!(
+                    w,
+                    "fade #{r:02x}{g:02x}{b:02x} period={period_ms} brightness={br}"
+                )
+            }
+            Kind::Bloom { period_ms } => {
+                write!(
+                    w,
+                    "bloom #{r:02x}{g:02x}{b:02x} period={period_ms} brightness={br}"
+                )
+            }
+            Kind::Comet { period_ms, tail } => write!(
+                w,
+                "comet #{r:02x}{g:02x}{b:02x} period={period_ms} tail={tail} brightness={br}"
+            ),
+            Kind::Halves { period_ms } => {
+                let [sr, sg, sb] = self.second.0;
+                write!(
+                    w,
+                    "halves #{r:02x}{g:02x}{b:02x} #{sr:02x}{sg:02x}{sb:02x} period={period_ms} brightness={br}"
+                )
+            }
+        };
+        res.ok().map(|()| w.len)
+    }
 }
 
 /// Why a pattern text was refused.

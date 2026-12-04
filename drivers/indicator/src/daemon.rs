@@ -37,6 +37,37 @@ const LOCATING: MethodId = MethodId {
     contract: 0,
     method: 4,
 };
+/// `indicator/1` readback methods (`#[added]`): live active layer, state, pattern, brightness,
+/// progress, and per-LED RGBW frame.
+const LAYER: MethodId = MethodId {
+    contract: 0,
+    method: 6,
+};
+const STATE: MethodId = MethodId {
+    contract: 0,
+    method: 7,
+};
+const PATTERN: MethodId = MethodId {
+    contract: 0,
+    method: 8,
+};
+const BRIGHTNESS: MethodId = MethodId {
+    contract: 0,
+    method: 9,
+};
+const PROGRESS: MethodId = MethodId {
+    contract: 0,
+    method: 10,
+};
+const FRAME: MethodId = MethodId {
+    contract: 0,
+    method: 11,
+};
+/// `pixels/1`'s `pixel_count`, the third contract the driver serves.
+const PIXEL_COUNT: MethodId = MethodId {
+    contract: 2,
+    method: 1,
+};
 /// The state the `lamp` test shows.
 const LAMP_STATE: &str = "receiving";
 /// `idle`, `done` and `link_lost` in [`STATES`].
@@ -283,6 +314,21 @@ impl Lifecycle for Indicator {
     fn describe(&self, out: &mut Description) {
         out.add(Item::action("self_test", RUN));
         out.add(Item::value("locating", LOCATING).dimensionless());
+        out.add(Item::value("layer", LAYER).dimensionless());
+        out.add(Item::value("state", STATE).dimensionless());
+        out.add(Item::value("pattern", PATTERN).dimensionless());
+        out.add(
+            Item::value("brightness", BRIGHTNESS)
+                .dimensionless()
+                .range(0, 255),
+        );
+        out.add(
+            Item::value("progress", PROGRESS)
+                .dimensionless()
+                .range(0, i64::from(FULL_PROGRESS)),
+        );
+        out.add(Item::value("pixel_count", PIXEL_COUNT).dimensionless());
+        out.add(Item::value("frame", FRAME).dimensionless());
     }
 
     fn health(&self) -> Health {
@@ -390,6 +436,26 @@ impl Bench for Lamp<'_> {
 }
 
 impl Indicator {
+    /// The layer on top as things stand (reflecting a pending `locate` request even before the
+    /// next tick runs).
+    fn active_top(&self) -> Top {
+        let locating = match self.locate_asked {
+            Some(seconds) => seconds != 0,
+            None => self.locate_until.is_some(),
+        };
+        if locating {
+            Top::Locate
+        } else if self.lamp {
+            Top::Lamp
+        } else if self.state != IDLE {
+            Top::State(self.state)
+        } else if self.app_live {
+            Top::App
+        } else {
+            Top::Idle
+        }
+    }
+
     /// The layer on top as things stand.
     fn top(&self) -> Top {
         if self.locate_until.is_some() {
@@ -645,4 +711,54 @@ impl IndicatorContract for Indicator {
         slot.copy_from_slice(bytes);
         Ok(bytes.len())
     }
+
+    fn layer(&mut self, into: &mut [u8]) -> Result<usize> {
+        let name = match self.active_top() {
+            Top::Idle => "idle",
+            Top::App => "app",
+            Top::State(_) => "state",
+            Top::Lamp => "lamp",
+            Top::Locate => "locate",
+        };
+        copy_bytes(name.as_bytes(), into)
+    }
+
+    fn state(&mut self, into: &mut [u8]) -> Result<usize> {
+        let name = STATES.get(self.state).copied().unwrap_or(STATES[IDLE]);
+        copy_bytes(name.as_bytes(), into)
+    }
+
+    fn pattern(&mut self, into: &mut [u8]) -> Result<usize> {
+        match self.pattern_of(self.active_top()) {
+            Some((pattern, _)) => pattern.write_text(into).ok_or(Status::BUFFER_TOO_SMALL),
+            None => copy_bytes(b"app", into),
+        }
+    }
+
+    fn brightness(&mut self) -> Result<u8> {
+        Ok(match self.pattern_of(self.active_top()) {
+            Some((pattern, _)) => pattern.brightness,
+            None => 255,
+        })
+    }
+
+    fn progress(&mut self) -> Result<Option<u16>> {
+        Ok((self.progress != NO_PROGRESS).then_some(self.progress))
+    }
+
+    fn frame(&mut self, into: &mut [u8]) -> Result<usize> {
+        let src = if self.active_top() == Top::App && self.app_dirty {
+            &self.app_shown
+        } else {
+            &self.frame
+        };
+        copy_bytes(src, into)
+    }
+}
+
+/// Copies `src` into `into`, or returns `BUFFER_TOO_SMALL`.
+fn copy_bytes(src: &[u8], into: &mut [u8]) -> Result<usize> {
+    let slot = into.get_mut(..src.len()).ok_or(Status::BUFFER_TOO_SMALL)?;
+    slot.copy_from_slice(src);
+    Ok(src.len())
 }

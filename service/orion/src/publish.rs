@@ -83,6 +83,9 @@ const KEPT_SLACK: Duration = Duration::from_secs(10);
 const LATEST: u32 = 2;
 /// The longest status text published. A longer reason is cut at a character boundary.
 const STATUS_MAX: usize = 256;
+/// The largest payload for a `values` topic that carries text or byte-array items (holds up to
+/// 512 RGBW entries or any text reading). Topics with only numeric/flag items stay at 8 bytes.
+const VALUES_VAR_MAX_PAYLOAD: usize = 2048;
 /// How long to wait with no devices and no facts for lemnosd to have some.
 const IDLE: Duration = Duration::from_secs(1);
 /// How soon a resource state Orion refused is written again.
@@ -358,9 +361,7 @@ fn say_values(device: &mut Published, time: SampleTime, live: bool) {
         return;
     };
     for &layout in &device.layout {
-        for (field, bytes, len) in samples(layout, Reading::Absent).into_iter().flatten() {
-            let _ = sample(values, field, time, &bytes[..len]);
-        }
+        let _ = publish_reading(values, layout, &Reading::Absent, time);
     }
     let _ = sample(values, device.live_field, time, &[u8::from(live)]);
     device.live = live;
@@ -649,13 +650,14 @@ struct Layout {
     placeholder: Placeholder,
 }
 
-/// What an item's field holds when the item has no value: NaN for a float, 0 for an integer, and
-/// `false` for a flag. Never a real value.
+/// What an item's field holds when the item has no value: NaN for a float, 0 for an integer,
+/// `false` for a flag, and empty bytes/text for variable-length items. Never a real value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Placeholder {
     Nan,
     Zero,
     Off,
+    Empty,
 }
 
 impl Layout {
@@ -664,6 +666,7 @@ impl Layout {
             Plain::Number { float: true } | Plain::Optional { float: true } => Placeholder::Nan,
             Plain::Number { float: false } | Plain::Optional { float: false } => Placeholder::Zero,
             Plain::Flag => Placeholder::Off,
+            Plain::Text | Plain::Bytes => Placeholder::Empty,
         };
         Self {
             number,
@@ -676,9 +679,9 @@ impl Layout {
 /// One sample: its field, its payload bytes and their length.
 type Sample = (usize, [u8; 8], usize);
 
-/// The samples a reading makes, at most two. A present optional number sends its number and
-/// `present` true. An absent one sends its placeholder and `present` false, so the last real value
-/// is never the live one while it is absent.
+/// The samples a fixed-size reading makes, at most two. A present optional number sends its number
+/// and `present` true. An absent one sends its placeholder and `present` false, so the last real
+/// value is never the live one while it is absent.
 fn samples(layout: Layout, reading: Reading) -> [Option<Sample>; 2] {
     match reading {
         Reading::Number(value) => [
@@ -690,6 +693,39 @@ fn samples(layout: Layout, reading: Reading) -> [Option<Sample>; 2] {
             Some(placeholder_sample(layout)),
             layout.present.map(|field| flag_sample(field, false)),
         ],
+        Reading::Text(_) | Reading::Bytes(_) => [None, None],
+    }
+}
+
+/// Publishes one reading (fixed-size or variable-length text/bytes) to `values`.
+fn publish_reading(
+    values: &mut Publisher,
+    layout: Layout,
+    reading: &Reading,
+    time: SampleTime,
+) -> Result<(), Error> {
+    match reading {
+        Reading::Text(text) => sample(
+            values,
+            layout.number,
+            time,
+            cut(text, VALUES_VAR_MAX_PAYLOAD).as_bytes(),
+        ),
+        Reading::Bytes(bytes) => sample(
+            values,
+            layout.number,
+            time,
+            &bytes[..bytes.len().min(VALUES_VAR_MAX_PAYLOAD)],
+        ),
+        Reading::Absent if layout.placeholder == Placeholder::Empty => {
+            sample(values, layout.number, time, &[])
+        }
+        other => {
+            for (field, bytes, len) in samples(layout, other.clone()).into_iter().flatten() {
+                sample(values, field, time, &bytes[..len])?;
+            }
+            Ok(())
+        }
     }
 }
 
@@ -698,6 +734,7 @@ fn placeholder_sample(layout: Layout) -> Sample {
         Placeholder::Nan => number_sample(layout.number, f64::NAN),
         Placeholder::Zero => number_sample(layout.number, 0.0),
         Placeholder::Off => flag_sample(layout.number, false),
+        Placeholder::Empty => (layout.number, [0u8; 8], 0),
     }
 }
 
@@ -1311,28 +1348,26 @@ impl Session {
                 }
             }
         }
-        for &(slot, item, reading, stamp) in &changes.readings {
-            let Some(device) = self.devices.get_mut(&slot) else {
+        for (slot, item, reading, stamp) in &changes.readings {
+            let Some(device) = self.devices.get_mut(slot) else {
                 continue;
             };
             let Some(values) = device.values.as_mut() else {
                 continue;
             };
-            let Some(&layout) = device.layout.get(item) else {
+            let Some(&layout) = device.layout.get(*item) else {
                 continue;
             };
-            let time = SampleTime::from_nanos(stamp);
+            let time = SampleTime::from_nanos(*stamp);
             if !device.live {
                 sample(values, device.live_field, time, &[1])?;
                 device.live = true;
             }
-            if let Some(slot_reading) = device.last_readings.get_mut(item) {
-                *slot_reading = Some(reading);
+            if let Some(slot_reading) = device.last_readings.get_mut(*item) {
+                *slot_reading = Some(reading.clone());
             }
             device.last_values_at = Some(Instant::now());
-            for (field, bytes, len) in samples(layout, reading).into_iter().flatten() {
-                sample(values, field, time, &bytes[..len])?;
-            }
+            publish_reading(values, layout, reading, time)?;
         }
         Ok(())
     }
@@ -1381,10 +1416,8 @@ impl Session {
             }
             sample(values, device.live_field, time, &[1])?;
             for (layout, reading) in device.layout.iter().copied().zip(&device.last_readings) {
-                if let Some(reading) = *reading {
-                    for (field, bytes, len) in samples(layout, reading).into_iter().flatten() {
-                        sample(values, field, time, &bytes[..len])?;
-                    }
+                if let Some(reading) = reading.as_ref() {
+                    publish_reading(values, layout, reading, time)?;
                 }
             }
             device.last_values_at = Some(now_instant);
@@ -1629,7 +1662,7 @@ fn describe(
         .iter()
         .map(|item| match item.plain {
             Plain::Optional { .. } => format!("{}.present", item.name),
-            Plain::Number { .. } | Plain::Flag => String::new(),
+            Plain::Number { .. } | Plain::Flag | Plain::Text | Plain::Bytes => String::new(),
         })
         .collect();
     let mut layout = Vec::with_capacity(spec.items.len());
@@ -1637,13 +1670,19 @@ fn describe(
         (None, 0)
     } else {
         let mut fields: Vec<Field<'_>> = Vec::with_capacity(spec.items.len() * 2 + 1);
+        let mut has_var = false;
         for (item, present) in spec.items.iter().zip(&presents) {
             let number = fields.len();
+            if matches!(item.plain, Plain::Text | Plain::Bytes) {
+                has_var = true;
+            }
             fields.push(Field {
                 name: &item.name,
                 ty: match item.plain {
                     Plain::Number { .. } | Plain::Optional { .. } => FieldType::Float,
                     Plain::Flag => FieldType::Bool,
+                    Plain::Text => FieldType::Text,
+                    Plain::Bytes => FieldType::Bytes,
                 },
                 unit: &item.unit,
                 type_name: "",
@@ -1658,7 +1697,7 @@ fn describe(
                     });
                     Some(fields.len() - 1)
                 }
-                Plain::Number { .. } | Plain::Flag => None,
+                Plain::Number { .. } | Plain::Flag | Plain::Text | Plain::Bytes => None,
             };
             layout.push(Layout::of(item.plain, number, flag));
         }
@@ -1671,10 +1710,15 @@ fn describe(
             unit: "",
             type_name: "",
         });
+        let max_payload = if has_var {
+            VALUES_VAR_MAX_PAYLOAD as u32
+        } else {
+            8
+        };
         (
             Some(
                 describing
-                    .topic_with(&class_topic(&VALUES, &fields, 8))
+                    .topic_with(&class_topic(&VALUES, &fields, max_payload))
                     .map_err(topic_refused)?,
             ),
             live_field,

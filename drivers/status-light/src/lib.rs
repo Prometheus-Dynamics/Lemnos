@@ -112,6 +112,18 @@ const LAYOUT: MethodId = MethodId {
     contract: 0,
     method: 1,
 };
+const CURRENT: MethodId = MethodId {
+    contract: 0,
+    method: 7,
+};
+const BRIGHTNESS: MethodId = MethodId {
+    contract: 0,
+    method: 8,
+};
+const LOOK: MethodId = MethodId {
+    contract: 0,
+    method: 9,
+};
 
 /// A status light on a `pixels/1` device.
 #[driver("status-light", provides = [LightContract])]
@@ -281,7 +293,23 @@ impl Lifecycle for StatusLight {
     }
 
     fn describe(&self, out: &mut Description) {
-        out.add(Item::value("layout", LAYOUT).unit(Unit::One, 0));
+        out.add(
+            Item::value("pixels", LAYOUT)
+                .field("pixels")
+                .unit(Unit::One, 0),
+        );
+        out.add(
+            Item::value("layers", LAYOUT)
+                .field("layers")
+                .unit(Unit::One, 0),
+        );
+        out.add(
+            Item::value("brightness", BRIGHTNESS)
+                .dimensionless()
+                .range(0, 255),
+        );
+        out.add(Item::value("look", LOOK).dimensionless());
+        out.add(Item::value("current", CURRENT).dimensionless());
     }
 
     fn health(&self) -> Health {
@@ -416,5 +444,17 @@ impl LightContract for StatusLight {
             slot[6..14].copy_from_slice(&owner.to_le_bytes());
         }
         Ok(need)
+    }
+
+    fn brightness(&mut self) -> Result<u8> {
+        Ok(self.brightness)
+    }
+
+    fn look(&mut self, into: &mut [u8]) -> Result<usize> {
+        let spec = match self.layers.top() {
+            Some(top) => top.spec,
+            None => Spec::Status(self.settings.default_look),
+        };
+        spec.write_text(into).ok_or(Status::BUFFER_TOO_SMALL)
     }
 }

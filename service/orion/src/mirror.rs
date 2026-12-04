@@ -442,7 +442,7 @@ impl Mirror {
         else {
             return;
         };
-        if item.value != Some(reading) {
+        if item.value.as_ref() != Some(&reading) {
             item.value = Some(reading);
             item.stamp = stamp;
             item.dirty = true;
@@ -500,7 +500,7 @@ impl Mirror {
             }
             for (index, item) in device.items.iter_mut().enumerate() {
                 if std::mem::take(&mut item.dirty)
-                    && let Some(value) = item.value
+                    && let Some(value) = item.value.clone()
                 {
                     into.readings.push((device.slot, index, value, item.stamp));
                 }

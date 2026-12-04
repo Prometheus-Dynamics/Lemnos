@@ -88,4 +88,32 @@ pub trait Indicator {
     #[added]
     #[method(5)]
     fn release(&mut self) -> Result<()>;
+    /// The top layer currently driving the hardware LEDs: `"idle"`, `"app"`, `"state"`,
+    /// `"lamp"`, or `"locate"`.
+    #[added]
+    #[method(6, reading = text)]
+    fn layer(&mut self, #[out(text)] into: &mut [u8]) -> Result<usize>;
+    /// The currently active named state (one of [`STATES`], `"idle"` when none is active).
+    #[added]
+    #[method(7, reading = text)]
+    fn state(&mut self, #[out(text)] into: &mut [u8]) -> Result<usize>;
+    /// The active pattern specification driving the LEDs (for example `"blink #ffffff period=250 brightness=255"`),
+    /// or `"app"` while the application's `pixels/1` frame layer is on top.
+    #[added]
+    #[method(8, reading = text)]
+    fn pattern(&mut self, #[out(text)] into: &mut [u8]) -> Result<usize>;
+    /// The active brightness (`0..=255`): the active pattern's brightness, or `255` while an
+    /// unscaled application frame is on top.
+    #[added]
+    #[method(9, reading = range)]
+    fn brightness(&mut self) -> Result<u8>;
+    /// The active state's progress in per mille (`0..=1000`), or `None` when none is set.
+    #[added]
+    #[method(10, reading = range)]
+    fn progress(&mut self) -> Result<Option<u16>>;
+    /// The per-LED RGBW frame currently rendered for the hardware strip (`4 * pixel_count` bytes:
+    /// `[r, g, b, w]` per LED, 0..=255). Returns its byte length, or `BUFFER_TOO_SMALL`.
+    #[added]
+    #[method(11, reading = colour_array)]
+    fn frame(&mut self, #[out(bytes)] into: &mut [u8]) -> Result<usize>;
 }

@@ -135,6 +135,66 @@ impl Spec {
         w.at
     }
 
+    /// Formats this look into `out` as plain UTF-8 text without heap allocation. Returns `None`
+    /// when `out` is too small.
+    pub fn write_text(&self, out: &mut [u8]) -> Option<usize> {
+        use core::fmt::Write as _;
+        struct Buf<'a> {
+            out: &'a mut [u8],
+            len: usize,
+        }
+        impl core::fmt::Write for Buf<'_> {
+            fn write_str(&mut self, s: &str) -> core::fmt::Result {
+                let bytes = s.as_bytes();
+                let dst = self
+                    .out
+                    .get_mut(self.len..self.len + bytes.len())
+                    .ok_or(core::fmt::Error)?;
+                dst.copy_from_slice(bytes);
+                self.len += bytes.len();
+                Ok(())
+            }
+        }
+        let mut w = Buf { out, len: 0 };
+        let res = match *self {
+            Spec::Status(status) => {
+                let name = match status {
+                    StatusLook::Ok => "status.ok",
+                    StatusLook::Warn => "status.warn",
+                    StatusLook::Error => "status.error",
+                    StatusLook::Busy => "status.busy",
+                    StatusLook::Off => "status.off",
+                };
+                w.write_str(name)
+            }
+            Spec::Fill {
+                color,
+                brightness,
+                envelope,
+            } => write!(
+                w,
+                "fill #{:02x}{:02x}{:02x}{:02x} brightness={brightness} ",
+                color.r, color.g, color.b, color.w
+            )
+            .and_then(|()| write_envelope(&mut w, envelope)),
+            Spec::Comet {
+                color,
+                brightness,
+                period_ms,
+                tail,
+                heads,
+                base,
+                envelope,
+            } => write!(
+                w,
+                "comet #{:02x}{:02x}{:02x}{:02x} period={period_ms} tail={tail} heads={heads} base={base} brightness={brightness} ",
+                color.r, color.g, color.b, color.w
+            )
+            .and_then(|()| write_envelope(&mut w, envelope)),
+        };
+        res.ok().map(|()| w.len)
+    }
+
     /// The ranges a look may use (the ones a look file takes).
     fn check(&self) -> Result<()> {
         match *self {
@@ -180,6 +240,18 @@ fn check_envelope(envelope: Envelope) -> Result<()> {
                 Err(BAD)
             }
         }
+    }
+}
+
+fn write_envelope(w: &mut impl core::fmt::Write, envelope: Envelope) -> core::fmt::Result {
+    match envelope {
+        Envelope::Solid => w.write_str("solid"),
+        Envelope::Blink { period_ms, duty } => {
+            write!(w, "blink period={period_ms} duty={duty}")
+        }
+        Envelope::Breathe {
+            period_ms, depth, ..
+        } => write!(w, "breathe period={period_ms} depth={depth}"),
     }
 }
 

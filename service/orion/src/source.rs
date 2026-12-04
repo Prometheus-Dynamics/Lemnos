@@ -56,6 +56,8 @@ struct PlannedItem {
     shape: OwnedShape,
     field: Option<String>,
     exponent: i8,
+    plain: Plain,
+    out_buffer: bool,
 }
 
 /// How to turn one subscription's reply into a value for one item.
@@ -67,6 +69,8 @@ struct Route {
     shape: OwnedShape,
     field: Option<String>,
     exponent: i8,
+    plain: Plain,
+    out_buffer: bool,
     /// Whether a reply that did not read has been logged, so a bad device logs once.
     reported: bool,
 }
@@ -244,12 +248,17 @@ fn session(
         let Some(route) = routes.get_mut(&value.subscription) else {
             continue;
         };
-        match values::read(
-            &route.shape,
-            route.field.as_deref(),
-            route.exponent,
-            &reply[..value.len],
-        ) {
+        let decoded = if route.out_buffer {
+            values::read_out(route.plain, &reply[..value.len])
+        } else {
+            values::read(
+                &route.shape,
+                route.field.as_deref(),
+                route.exponent,
+                &reply[..value.len],
+            )
+        };
+        match decoded {
             Ok(reading) => {
                 let stamp = value.stamp_ns;
                 shared.with(|mirror| mirror.set_reading(route.device, route.item, reading, stamp));
@@ -315,6 +324,8 @@ fn sync_subscriptions(
                             shape: item.shape.clone(),
                             field: item.field.clone(),
                             exponent: item.exponent,
+                            plain: item.plain,
+                            out_buffer: item.out_buffer,
                             reported: false,
                         },
                     );
@@ -401,6 +412,8 @@ fn discover(
                         shape: method.returns.clone(),
                         field: item.field.clone(),
                         exponent: item.exponent,
+                        plain,
+                        out_buffer: method.has_out_buffer,
                     });
                     items.push(ItemSpec {
                         name: item.name.clone(),
@@ -493,9 +506,11 @@ fn facts_method(description: &DeviceDescription) -> Option<u16> {
 }
 
 /// The contract tag and method that read a value item, and what it publishes as, when the
-/// item can be published: a reader takes no arguments, has no out-buffer, starts no job, and
-/// replies with a number, a flag or an optional number. Otherwise the reason it cannot be, which
-/// the resource labels with the item.
+/// item can be published: a reader takes no arguments, starts no job, and either has no
+/// out-buffer and replies with a number, a flag or an optional number, or has an out-buffer
+/// with a `text` or `colour_array` reading (excluding `system.identity/1`, whose facts go on
+/// `hello.*` and whose `machine_id` is local/operator call-only). Otherwise the reason it
+/// cannot be, which the resource labels with the item.
 fn plan<'a>(
     description: &'a DeviceDescription,
     item: &OwnedItem,
@@ -509,8 +524,23 @@ fn plan<'a>(
             contract.tag, item.method
         ));
     };
-    if !method.params.is_empty() || method.has_out_buffer || method.job {
+    if !method.params.is_empty() || method.job {
         return Err("takes arguments, has an out-buffer or is a job: not a reader".to_owned());
+    }
+    if method.has_out_buffer {
+        if contract.tag == hello::IDENTITY_TAG || item.field.is_some() {
+            return Err("takes arguments, has an out-buffer or is a job: not a reader".to_owned());
+        }
+        let plain = match (&method.returns, item.reading) {
+            (OwnedShape::Str, Some(lemnos_core::Reading::Text)) => Plain::Text,
+            (OwnedShape::Bytes, Some(lemnos_core::Reading::ColourArray)) => Plain::Bytes,
+            _ => {
+                return Err(
+                    "takes arguments, has an out-buffer or is a job: not a reader".to_owned(),
+                );
+            }
+        };
+        return Ok((contract.tag.as_str(), method, plain));
     }
     let Some(plain) = plain_of(&method.returns, item.field.as_deref()) else {
         return Err(
@@ -755,6 +785,48 @@ mod tests {
         };
         assert_eq!(plain("maybe"), Ok(Plain::Optional { float: true }));
         assert!(plain("flag").is_err());
+    }
+
+    #[test]
+    fn subscribable_text_and_colour_array_out_buffers_are_planned_except_identity() {
+        let mut description = description();
+        description.contracts[0]
+            .methods
+            .push(method(6, 0, OwnedShape::Str, true));
+        description.contracts[0]
+            .methods
+            .push(method(7, 0, OwnedShape::Bytes, true));
+        let mut text_item = item(ItemKind::Value, "layer", 6, None);
+        text_item.reading = Some(lemnos_core::Reading::Text);
+        let mut bytes_item = item(ItemKind::Value, "frame", 7, None);
+        bytes_item.reading = Some(lemnos_core::Reading::ColourArray);
+        description.items.push(text_item);
+        description.items.push(bytes_item);
+
+        let text = description
+            .items
+            .iter()
+            .find(|i| i.name == "layer")
+            .unwrap();
+        let bytes = description
+            .items
+            .iter()
+            .find(|i| i.name == "frame")
+            .unwrap();
+        assert_eq!(plan(&description, text).map(|(_, _, p)| p), Ok(Plain::Text));
+        assert_eq!(
+            plan(&description, bytes).map(|(_, _, p)| p),
+            Ok(Plain::Bytes)
+        );
+
+        // system.identity/1 out-buffer methods (including machine_id) are never published on values.
+        description.contracts[0].tag = hello::IDENTITY_TAG.to_owned();
+        let text = description
+            .items
+            .iter()
+            .find(|i| i.name == "layer")
+            .unwrap();
+        assert!(plan(&description, text).is_err());
     }
 
     #[test]

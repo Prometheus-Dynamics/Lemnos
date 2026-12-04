@@ -8,10 +8,12 @@ use core::fmt;
 use lemnos_wire::OwnedShape;
 
 /// A value as Orion carries it.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Reading {
     Number(f64),
     Flag(bool),
+    Text(String),
+    Bytes(Vec<u8>),
     /// An optional number the device does not give now (`None` in its reply).
     Absent,
 }
@@ -29,6 +31,10 @@ pub enum Plain {
     Optional {
         float: bool,
     },
+    /// UTF-8 text from a subscribable out-buffer text reading.
+    Text,
+    /// Raw bytes from a subscribable out-buffer byte reading (such as a colour array).
+    Bytes,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,6 +47,8 @@ pub enum ReadError {
     NotBool(u8),
     /// An option tag that is neither 0 (none) nor 1 (some).
     NotOption(u8),
+    /// A text reading's reply is not valid UTF-8.
+    NotUtf8,
     /// The shape has no plain value (see [`plain_of`]).
     Unsupported,
 }
@@ -52,6 +60,7 @@ impl fmt::Display for ReadError {
             Self::NoField => f.write_str("the reply has no such field"),
             Self::NotBool(byte) => write!(f, "{byte} isn't a bool"),
             Self::NotOption(byte) => write!(f, "{byte} isn't an option tag"),
+            Self::NotUtf8 => f.write_str("the reply is not valid UTF-8"),
             Self::Unsupported => f.write_str("the shape has no plain value"),
         }
     }
@@ -127,6 +136,17 @@ pub fn read(
     };
     let scale = 10f64.powi(i32::from(exponent));
     read_value(shape, scale, &mut cursor)
+}
+
+/// Reads a raw out-buffer reply for a [`Plain::Text`] or [`Plain::Bytes`] item.
+pub fn read_out(plain: Plain, reply: &[u8]) -> Result<Reading, ReadError> {
+    match plain {
+        Plain::Text => core::str::from_utf8(reply)
+            .map(|text| Reading::Text(text.to_owned()))
+            .map_err(|_| ReadError::NotUtf8),
+        Plain::Bytes => Ok(Reading::Bytes(reply.to_vec())),
+        _ => Err(ReadError::Unsupported),
+    }
 }
 
 /// Reads one value of `shape` from the cursor, scaled by `scale`.
@@ -354,6 +374,22 @@ mod tests {
         assert_eq!(
             read(&OwnedShape::U32, None, 0, &[1, 2]),
             Err(ReadError::Short)
+        );
+    }
+
+    #[test]
+    fn out_buffer_text_and_bytes_readings_decode() {
+        assert_eq!(
+            read_out(Plain::Text, b"locate"),
+            Ok(Reading::Text("locate".to_owned()))
+        );
+        assert_eq!(
+            read_out(Plain::Text, &[0xff, 0xfe]),
+            Err(ReadError::NotUtf8)
+        );
+        assert_eq!(
+            read_out(Plain::Bytes, &[1, 2, 3, 4]),
+            Ok(Reading::Bytes(vec![1, 2, 3, 4]))
         );
     }
 }

@@ -433,6 +433,78 @@ fn the_out_buffer_methods_the_simulator_hosts_answer_through_the_bridge() {
 
     // indicator: its states, as the contract lists them.
     assert_eq!(said(call("lights", "states")), STATES.join(","));
+
+    // Live LED ring state readback over Orion `lemnos.lights.values`:
+    // fields in describe() order:
+    // 0: locating (Bool), 1: layer (Text), 2: state (Text), 3: pattern (Text),
+    // 4: brightness (Float), 5: progress (Float), 6: progress.present (Bool),
+    // 7: pixel_count (Float), 8: frame (Bytes), 9: live (Bool).
+    let mut sub = dashboard
+        .subscribe("lemnos.lights.values")
+        .expect("subscribe to lemnos.lights.values");
+    let wait_text = |sub: &mut Subscriber, field: u16, want: &str| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if let Some(bytes) = latest(sub, field)
+                && bytes == want.as_bytes()
+            {
+                return;
+            }
+        }
+        panic!(
+            "lemnos.lights.values field {field} did not become {want:?} (last: {:?})",
+            latest(sub, field).map(|b| String::from_utf8_lossy(&b).into_owned())
+        );
+    };
+    let wait_bytes = |sub: &mut Subscriber, field: u16, check: &dyn Fn(&[u8]) -> bool| -> Vec<u8> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if let Some(bytes) = latest(sub, field)
+                && check(&bytes)
+            {
+                return bytes;
+            }
+        }
+        panic!(
+            "lemnos.lights.values field {field} did not satisfy predicate (last: {:?})",
+            latest(sub, field)
+        );
+    };
+    wait_text(&mut sub, 1, "idle");
+    wait_text(&mut sub, 2, "idle");
+    wait_text(&mut sub, 3, "off");
+    let _ = wait_bytes(&mut sub, 7, &|b| {
+        b.len() == 8 && f64::from_le_bytes(b.try_into().unwrap()) == 4.0
+    });
+    let _ = wait_bytes(&mut sub, 8, &|b| b == [0u8; 16]);
+
+    // Switch to a named state with progress: live values update immediately.
+    let _ = said(call("lights", "indicator/1:set writing 500"));
+    wait_text(&mut sub, 1, "state");
+    wait_text(&mut sub, 2, "writing");
+    let _ = wait_bytes(&mut sub, 5, &|b| {
+        b.len() == 8 && f64::from_le_bytes(b.try_into().unwrap()) == 500.0
+    });
+    let _ = wait_bytes(&mut sub, 6, &|b| b == [1u8]);
+    let frame = wait_bytes(&mut sub, 8, &|b| b.len() == 16 && b.iter().any(|&x| x != 0));
+    assert_eq!(frame.len(), 16, "4 RGBW LEDs");
+
+    // Locate override: locating=true, layer="locate", and a fresh reconnecting subscriber sees it.
+    let _ = said(call("lights", "locate 10"));
+    wait_text(&mut sub, 1, "locate");
+    let _ = wait_bytes(&mut sub, 0, &|b| b == [1u8]);
+    drop(sub);
+
+    // Simulate a UI reload / reconnect: a brand-new subscriber syncs immediately to live state.
+    let mut sub2 = dashboard
+        .subscribe("lemnos.lights.values")
+        .expect("re-subscribe to lemnos.lights.values");
+    wait_text(&mut sub2, 1, "locate");
+    wait_text(&mut sub2, 2, "writing");
+    let _ = wait_bytes(&mut sub2, 0, &|b| b == [1u8]);
+    let _ = said(call("lights", "locate 0"));
+    wait_text(&mut sub2, 1, "state");
+    let _ = wait_bytes(&mut sub2, 0, &|b| b == [0u8]);
 }
 
 /// The payload of a topic's newest sample of `field`, if it has one.

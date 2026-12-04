@@ -156,6 +156,39 @@ fn reading_needs_no_ownership_and_makes_the_reader_no_owner() {
 }
 
 #[test]
+fn brightness_and_look_report_live_state() {
+    use lemnos_driver_status_light::{Envelope, MAX_LEN, Rgbw, Spec};
+    let fake = FakePixels::leak(4);
+    let mut light = driver(fake, &plain(4));
+    let mut buf = [0u8; 128];
+    assert_eq!(light.brightness().unwrap(), 255);
+    let n = light.look(&mut buf).unwrap();
+    assert_eq!(std::str::from_utf8(&buf[..n]).unwrap(), "status.ok");
+
+    light.set_brightness(120).unwrap();
+    assert_eq!(light.brightness().unwrap(), 120);
+
+    by(&mut light, 5);
+    let fill = Spec::Fill {
+        color: Rgbw::rgb(0x10_20_30),
+        brightness: 200,
+        envelope: Envelope::Solid,
+    };
+    let mut encoded = [0u8; MAX_LEN];
+    let len = fill.encode(&mut encoded);
+    light.show(0, 1, &encoded[..len]).unwrap();
+    let n = light.look(&mut buf).unwrap();
+    assert_eq!(
+        std::str::from_utf8(&buf[..n]).unwrap(),
+        "fill #10203000 brightness=200 solid"
+    );
+
+    light.clear_all().unwrap();
+    let n = light.look(&mut buf).unwrap();
+    assert_eq!(std::str::from_utf8(&buf[..n]).unwrap(), "status.ok");
+}
+
+#[test]
 fn a_buffer_too_small_for_the_ring_is_refused() {
     let fake = FakePixels::leak(2);
     let mut light = driver(fake, &plain(2));

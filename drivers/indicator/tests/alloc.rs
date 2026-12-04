@@ -52,6 +52,8 @@ fn steady_state_allocates_nothing() {
     // Warm up: the first draw and every state's first change.
     settle(&mut indicator, 0, 10_000);
     let ((), count) = allocations(|| {
+        let mut text = [0u8; 256];
+        let mut raw = [0u8; 24 * 4];
         for (state, progress) in [
             ("receiving", NO_PROGRESS),
             ("verifying", NO_PROGRESS),
@@ -66,6 +68,12 @@ fn steady_state_allocates_nothing() {
             indicator.set(state, progress).unwrap();
             let mut now = 0;
             let mut next = tick(&mut indicator, now);
+            let _ = indicator.layer(&mut text).unwrap();
+            let _ = indicator.state(&mut text).unwrap();
+            let _ = indicator.pattern(&mut text).unwrap();
+            let _ = indicator.brightness().unwrap();
+            let _ = indicator.progress().unwrap();
+            let _ = indicator.frame(&mut raw).unwrap();
             for _ in 0..2_000 {
                 let Some(at) = next else { break };
                 now = at;
