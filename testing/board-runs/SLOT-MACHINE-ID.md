@@ -1,10 +1,26 @@
 # SLOT-MACHINE-ID board check: the machine id survives reboots on a slot
 
-**PARTIAL on Raze #1** (2026-12-03, serial `0708c973b00a37bc`, kernel `7.3.5-v8`, `boot_id`
-`7efa357d-307c-4982-988d-8130420d7628`, slot
-`photonvision-pv2027-styx-2027.0.0-beta.1512-raze-edbf91b3`): steps 1–5 and 7 passed; step 6
-(reboot persistence via `lemnos-ctl call reboot reboot`) did not return on the network at
-`172.31.12.81` after 5+ minutes.
+**PARTIAL on Raze #1 and Raze #2**: steps 1–5 and 7 passed on both boards (`4456397c5ce29f475980ae22a4650679`
+on Raze #1; `dca6dc837fafca90a391f2fde9c20a6e` on Raze #2); step 6 (reboot persistence) did not return
+on Raze #1 and was skipped on Raze #2 due to bench USB-C supply voltage (`4.503 V < 4.7 V`).
+
+## Board run result (2026-12-03, Raze #2)
+
+Board: `raze-e5226d57`, serial `a317bcbee5226d57`, kernel `7.3.5-v8`, `boot_id`
+`b1a877ca-0db0-458b-8d0e-cdc1fce0ae51`, slot `raze-bench-2026.1.0-dev.1879-76ed357a`, Lemnos
+`46143a55`:
+
+- **Step 1 (`ID1`)**: `cat /etc/machine-id` -> `dca6dc837fafca90a391f2fde9c20a6e` (32 lowercase hex digits). **PASS.**
+- **Step 2 (Read-only bind mount)**: `/proc/self/mountinfo` lists
+  `28 27 0:3 /run/lemnos/machine-id /etc/machine-id ro shared:3 - rootfs rootfs rw,...`;
+  `( : >> /etc/machine-id )` failed with `can't create /etc/machine-id: Read-only file system` (`rc=1`). **PASS.**
+- **Step 3 (Boot log)**: `[4.734536] localhost slot-init: machine id bound read-only over /etc/machine-id`,
+  zero `MACHINE-ID REFUSED` lines. **PASS.**
+- **Step 4 (`system.identity/1`)**: `lemnos-ctl call identity machine_id 64` -> `dca6dc837fafca90a391f2fde9c20a6e`
+  (matches `ID1`; `serial` = `a317bcbee5226d57`). **PASS.**
+- **Step 5 (`/var/log/journal/`)**: single directory `dca6dc837fafca90a391f2fde9c20a6e`. **PASS.**
+- **Step 7 (Health)**: `lemnos-ctl show identity` reports `state running`, `health ok`. **PASS.**
+- **Step 6 (Reboot)**: skipped because `ina2xx` reported `bus_voltage = 4.503 V` (`< 4.7 V` reboot threshold).
 
 ## Board run result (2026-12-03, Raze #1)
 

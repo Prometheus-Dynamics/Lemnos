@@ -1,10 +1,8 @@
 # CZ-MOD-FE-ACK: the rp1-csi2 stop is confirmed by the frame end after FORCE, or by idle
 
-Status: **partly run on board** (passes 2 and 3, against the module before CSI2-STOP-CONFIRMED). The
-rule as it now stands (CSI2-STOP-CONFIRMED) is **confirmed in QEMU, untested on board**. It is run by the
-RAZE runner, after the module is loaded the way M34 loads it: through modprobe with `options lemnos`,
-never insmod (docs/device-tree.md), with the receiver owned (`owned=` names the receiver's compatible, as
-M34's load line does).
+Status: **verified on Raze #2 for `3ecdd067` (steps 1, 2/3/4a, 6 + `fe_dma` active stop); steps
+4b/5 wedged recovery remain QEMU-only.** The `CSI2-STOP-CONFIRMED` 20 ms idle confirmation window
+(`3ecdd067`) is now verified live on real RP1 CSI-2 silicon (below).
 
 ## The rule (CSI2-STOP-CONFIRMED)
 A stop writes FORCE and zeroes `ADDR0`, with an active bound of four frame times (at least 250 ms)
@@ -122,4 +120,29 @@ vertical blanking `~8.9 ms`, `bound_us = 250000`).
 
 **Root cause of `252–284 ms` stops:** Not a `drivers/rp1-csi2` defect. In `kernel/rs/rp1_csi2.rs` (`stop_locked` / `fe_ack_wait`), RP1 CSI-2 raises `FE_ACK` in `0–6 us` when `FORCE` lands during active readout (`mid != 0`), but raises no `FE_ACK` when `FORCE` lands between frames (`mid == 0`, ~53% of every 60 fps frame, or after sensor stop). For `mid == 0`, `fe_ack_wait` previously slept the full `bound_us = max(4 * frame_us, LRC_STOP_MIN_US = 250_000)` via `wait_for_completion_timeout(..., __usecs_to_jiffies(250_000))`; coarse jiffies + scheduler timer slack added `+2..+34 ms`, producing `252–284 ms` on every `stop=idle`.
 
-**Kernel fix (confirmed in QEMU, untested on board until next kernel module deployment):** `kernel/rs/rp1_csi2.rs` now uses a shorter idle confirmation window (`stop_idle_bound_us = max(2 * frame_us, LRC_STOP_IDLE_MIN_US = 20_000)`, capped at `bound_us / 2`) for channels already between frames (`armed & !mid`), while upgrading any channel that receives a racing `FS` during that window to the full `bound_us` before masking IRQs. Active-frame stops still complete in `~5 us`, idle stops complete in `~20–28 ms` (cleanly inside `bound_us = 250_000`), and any racing frame start still waits the full bound and wedges safely if no `FE_ACK` arrives.
+**Kernel fix (confirmed in QEMU and now verified on Raze #2 below):** `kernel/rs/rp1_csi2.rs` (`3ecdd067`) uses a shorter idle confirmation window (`stop_idle_bound_us = max(2 * frame_us, LRC_STOP_IDLE_MIN_US = 20_000)`, capped at `bound_us / 2`) for channels already between frames (`armed & !mid`), while upgrading any channel that receives a racing `FS` during that window to the full `bound_us` before masking IRQs.
+
+### 2026-12-03 (Raze #2 — `3ecdd067` 20 ms `stop=idle` window live on RP1 silicon)
+
+Run on Raze #2 (`raze-e5226d57`, serial `a317bcbee5226d57`, kernel `7.3.5-v8`, `boot_id`
+`b1a877ca-0db0-458b-8d0e-cdc1fce0ae51`, slot `raze-bench-2026.1.0-dev.1879-76ed357a`, Lemnos
+`46143a55`, `throttled=0x0 none`, `/sys/class/misc/lemnos-rp1-csi2-1f00110000.csi/{dma,fe_dma}`).
+
+1. **Step 1 (live streaming `dma` witness)**: `lemnos-stream-replay --seconds 3` delivered `178`
+   frames in `3.0 s` (`58.6 fps`, `0` dropped, `0` errors). Mid-stream `dma` read:
+   `state streaming`, `pinned 9`, `pinned_bytes 11538432`. Post-stop `dma` read:
+   `state idle`, `pinned 0`, `pinned_bytes 0`, `stop idle`, `stop_us 21449`, `bound_us 250000`.
+2. **Steps 2/3/4a (10/10 stream-and-stop cycles, sensor-first stop)**: `lemnos-stream-replay --seconds 1`
+   × 10 cycles (`57` frames/cycle, `0` silent seconds, `0` refusals):
+   - `10 / 10` **`state idle`**, **`pinned 0`**, **`pinned_bytes 0`**, **`stop idle`**, `bound_us 250000`.
+   - `stop_us` across the 10 cycles: `22991, 26754, 26294, 22807, 22933, 22361, 26449, 22474, 23040, 26286` us
+     (min **`22.4 ms`**, max **`26.8 ms`**, vs `252–284 ms` before `3ecdd067` — **~11–12x faster**).
+3. **Step 6 (5/5 idle start+stop cycles with no sensor stream)**:
+   - `5 / 5` **`state idle`**, **`pinned 0`**, **`pinned_bytes 0`**, **`stop idle`**, `bound_us 250000`.
+   - `stop_us` across the 5 cycles: `21020, 21271, 21793, 21376, 25568` us (min **`21.0 ms`**, max **`25.6 ms`**).
+4. **Front-end `fe_dma` active stop**: during `lemnos-chain-proof`, `fe_dma` read `state streaming`,
+   `pinned 5`, `pinned_bytes 8212480`; after stop `fe_dma` read `state idle`, `pinned 0`,
+   `pinned_bytes 0`, **`stop acked`**, **`stop_us 5183`** (`5.2 ms`, `bound_us 200000`).
+5. **Steps 4b/5 (forced mid-frame wedge + late `FE_ACK` recovery)**: not triggered on hardware
+   (every sensor-first stop landed cleanly in `stop=idle` with `0` pinned buffers; late-ACK
+   recovery remains verified in QEMU `csi2` + `pisp-fe` tests).
