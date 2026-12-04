@@ -10,10 +10,10 @@ if [ "$(nice)" -lt "$GATE_NICE" ]; then exec nice -n "$((GATE_NICE - $(nice)))" 
 export CARGO_INCREMENTAL="${CARGO_INCREMENTAL:-0}"
 
 # Every step has a CPU budget, written beside it in CPU-seconds, and no step has a wall-clock bound. A budget is
-# 3 times the largest CPU (or wall, where larger) that the step used in any green train on the lander, and never
-# less than 180 CPU-s: the floor for a cold cache (a fresh target dir compiles the dependencies first). The
-# figures are from the lander's gate.log of the 141 green trains. A step that passes its budget is killed with
-# its whole process group, and so is one that stops making progress (no CPU and nothing runnable for
+# 3 times the largest CPU that the step used in any warm green train on the lander (56 warm green trains,
+# ltrain 13-91, past 3878b291), and never less than 180 CPU-s: the floor for a cold cache (a fresh target dir
+# compiles the dependencies first). Only qemu-seen keeps its 60 CPU-s bound. A step that passes its budget is
+# killed with its whole process group, and so is one that stops making progress (no CPU and nothing runnable for
 # GATE_STALL_SAMPLES samples). Either way the gate fails and names the step. Load does not change either test:
 # a slow step under load keeps using CPU or stays runnable. The process control is in scripts/gate-bounds.sh.
 GATE_KILL_GRACE=3
@@ -144,6 +144,8 @@ step lockfile 180 lockfile
 # GATE_PART picks a part of the gate, so CI can run the parts side by side (.github/workflows/next.yml):
 #   unset or "all"   everything, in order (what to run locally)
 #   "checks"         everything except the workspace tests
+#   "docs"           only the checks and tests that read docs/ or testing/board-runs/ (used by the lander
+#                    when only documentation or board-run records changed on an already-green code tree)
 #   "tests:K/N"      the workspace tests of shard K of N
 #   "cheap"          only the steps marked `cheap` below: the ones that take seconds (scripts/prepush.sh runs
 #                    this part before a push, so a train's red can only come from what needs the whole gate).
@@ -156,6 +158,26 @@ step lockfile 180 lockfile
 part="${GATE_PART:-all}"
 case "$part" in
   all | checks | cheap) ;;
+  docs)
+    doc_reading_tests() {
+      cargo test -q -p lemnos-wire --lib &&
+      cargo test -q -p lemnos-orion --lib &&
+      cargo test -q -p lemnos-ctl --lib --test board_files &&
+      cargo test -q -p lemnos-devtree --test permissions_agree
+    }
+    step boundaries 180 scripts/check-boundaries.sh
+    step documents 180 scripts/check-docs.py
+    step kernel-config 180 scripts/check-kernel-config.py
+    step shipped 180 scripts/check-shipped.sh
+    step "doc-reading tests" 900 doc_reading_tests
+    if [ -n "$ram_dir" ]; then
+      echo "gate: RAM directory peak $(cat "$gate_out/ram.peak") KiB (sampled each second; $ram_free KiB were free)"
+      step_tmp_check "the tests' RAM directory" "$ram_dir" || exit 1
+    fi
+    echo "gate: wall $SECONDS s"
+    echo "gate passed (part $part)"
+    exit 0
+    ;;
   tests:[1-9]*/[1-9]*)
     k="${part#tests:}"; n="${k#*/}"; k="${k%/*}"
     if [ "$k" -gt "$n" ]; then echo "GATE_PART=$part: shard $k of $n does not exist" >&2; exit 1; fi
@@ -188,11 +210,11 @@ case "$part" in
     if [ "${#shard[@]}" -eq 0 ]; then echo "GATE_PART=$part: the shard has no package" >&2; exit 1; fi
     echo "shard $k of $n: $((${#shard[@]} / 2)) of ${#packages[@]} packages"
     # No shard has its own green time yet: a shard gets the bound of the whole workspace test step.
-    step "tests, shard $k of $n" 7437 cargo test "${shard[@]}"
+    step "tests, shard $k of $n" 5658 cargo test "${shard[@]}"
     echo "gate part $part passed"
     exit 0
     ;;
-  *) echo "GATE_PART=$part: expected all, checks, cheap or tests:K/N" >&2; exit 1 ;;
+  *) echo "GATE_PART=$part: expected all, checks, cheap, docs or tests:K/N" >&2; exit 1 ;;
 esac
 
 # The steps run in four lanes at once. Cargo holds a target directory's lock for the whole of each
@@ -238,7 +260,7 @@ cargo_lane() {
   lane_home cargo
   # lane_step <label> <bound> <command...>
   lane_step() { [ "$part" = cheap ] && [ "${cheap_ok:-0}" != 1 ] && return 0; n=$((n + 1)); unit "c$(printf %03d "$n")" "$@"; }
-  lane_step clippy 1032 cargo clippy --workspace --all-targets -- -D warnings
+  lane_step clippy 1059 cargo clippy --workspace --all-targets -- -D warnings
   # The tail lane builds beside the running tests, so a thread per core oversubscribes the cores and
   # the contention is paid in CPU time. Measured warm on 18 cores (lander, fcaae491, 2 runs each):
   # 18 threads 133 s / 1538 CPU-s, 12 threads 143 s / 1363 CPU-s, 9 threads 159 s / 1299 CPU-s.
@@ -276,11 +298,11 @@ cargo_lane() {
     touch "$gate_out/tests.over"
     return "$rc"
   }
-  [ "$part" = checks ] || lane_step tests 7437 workspace_tests
+  [ "$part" = checks ] || lane_step tests 5658 workspace_tests
   # cargo-nextest does not run doc tests, so they run here, on the tests' build. (The plain form runs
   # them with the tests.)
   if [ "$part" != checks ] && [ "$use_nextest" = 1 ]; then
-    lane_step "doc tests" 348 cargo test --workspace --doc
+    lane_step "doc tests" 180 cargo test --workspace --doc
   fi
 
   lane_step "counters on" 180 cargo test -q -p lemnos-measure --features perf,alloc-count
@@ -292,7 +314,7 @@ cargo_lane() {
   lane_step "usb gadget, std" 180 cargo test -q -p lemnos-driver-usb-gadget --features std
   lane_step "client on tokio" 180 cargo clippy -q -p lemnos-client --all-targets --features tokio -- -D warnings
   lane_step "client on tokio" 180 cargo test -q -p lemnos-client --features tokio
-  lane_step "C surface, shared form" 204 cargo test -q -p lemnos-capi --features shared
+  lane_step "C surface, shared form" 369 cargo test -q -p lemnos-capi --features shared
   # The vendor-header layouts: with no header given, the tool says per variant which header it needs and
   # compares nothing (the drivers' own layout assertions are compiled and tested above).
   lane_step "layout headers, not run in the gate" 180 cargo run -q -p lemnos-layout-check
@@ -301,7 +323,7 @@ cargo_lane() {
   # every warning class an error, and apply to a base built from their SoC map (testing/devtree/check.sh).
   cheap devtree 180 testing/devtree/check.sh
   # Every command in the documents runs against the simulated board, and every link leads somewhere.
-  cheap documents 222 scripts/check-docs.py
+  cheap documents 180 scripts/check-docs.py
   # The mdev.conf that `lemnos-ctl tree --mdev` writes is run by BusyBox 1.37.0 and 1.38.0 (their
   # mdev, built from the pinned release tarballs), in a namespace, and each node's owner, group and mode
   # are checked against the udev rule for the same device. CI builds them first (BUSYBOX_DIR, cached).
@@ -344,9 +366,9 @@ tail_lane() {
   done
 
   # The crates used as plain libraries, alone and without their driver halves.
-  lane_step libraries 1695 scripts/check-libraries.sh
+  lane_step libraries 507 scripts/check-libraries.sh
   # The shipped programs (packaging/shipped.txt) agree: see scripts/check-products.sh.
-  lane_step products 606 scripts/check-products.sh
+  lane_step products 720 scripts/check-products.sh
 }
 
 # The sets the workspace tests never build: each crate's tests in the exact set it ships with, and
@@ -362,7 +384,7 @@ features_lane() {
   if [ "$part" != checks ] && [ "$part" != cheap ]; then
     until [ -f "$gate_out/tests.running" ] || [ -f "$gate_out/tests.over" ]; do sleep 0.2; done
   fi
-    lane_step features 1449 scripts/check-features.sh
+    lane_step features 1296 scripts/check-features.sh
 }
 
 side_lane() {
@@ -399,7 +421,7 @@ side_lane() {
   cheap lock-checks 180 testing/lock-checks/check.sh
   # How a step's exit status crosses between the gate's processes: written whole by a rename, so a poller never
   # reads it empty; anything but a number is a named harness fault (testing/gate-bounds/status.sh; t74).
-  cheap gate-status 180 testing/gate-bounds/status.sh
+  cheap gate-status 327 testing/gate-bounds/status.sh
   # The lander's QEMU census (scripts/land/qemu-seen.sh): one word per process through the quiet watch's split, and a
   # pid gone mid-read silent (two real qemu-named sleeps it starts and stops by pid).
   cheap qemu-seen 60 bash scripts/land/qemu-seen-test.sh
@@ -439,7 +461,7 @@ side_lane() {
   # (testing/uboot/build-uboot.sh, cached in UBOOT_DIR), with the disk image as the SD card, runs the script over disk images with the slot files and
   # the uboot-env partition, boot by boot, and checks the slot each boot starts, the environment it leaves, and
   # the guards (the boot-count ladder, the rescue at 8, and the no-partition case). CI caches UBOOT_DIR.
-  lane_step uboot 1878 testing/uboot/check.sh
+  lane_step uboot 2265 testing/uboot/check.sh
 }
 
 # The lanes start; the main shell prints each finished step, in its lane's order, as it finishes.

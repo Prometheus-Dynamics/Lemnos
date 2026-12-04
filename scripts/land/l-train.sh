@@ -15,9 +15,9 @@ RMT=$LAND_REMOTE; RN=refs/land/remote
 BASE_REF=${LTRAIN_BASE:-$RN/next}
 cred=(-c credential.helper= -c 'credential.helper=!gh auth git-credential')
 # The gate's backstop (seconds). It is 4 x the sum of the gate's step budgets (scripts/gate.sh, CPU-seconds, with
-# loop bodies counted per run): 27291 x 4 = 109164. A progressing gate never reaches it; a step that stops
+# loop bodies counted per run): 21261 x 4 = 85044. A progressing gate never reaches it; a step that stops
 # progressing is killed by its own watch long before. Its only other job is to stop a gate the watch cannot see.
-GATE_BACKSTOP_S=109164
+GATE_BACKSTOP_S=85044
 . "$HERE/gate-attempts.sh"
 . "$HERE/watchdog-modes.sh"
 export QUEUE_STOP_FILE="$LAND_STATE_DIR/QUEUE-STOPPED"
@@ -211,7 +211,21 @@ part() { # <name> <key> <command...>: runs it unless already green for its key; 
 quiet_pid=$!
 # The notes checks: what reads the notes, run every train (seconds).
 ( { scripts/check-boundaries.sh && python3 scripts/check-docs.py --list >/dev/null; } > "$L/notes.log" 2>&1; echo $? > "$L/notes.rc" ) &
-( part gate "$gate_key" gate_attempts "$L" bash -c 'CARGO_HOME=$6 GATE_LANE_HOMES=$7 CARGO_TARGET_DIR=$0/target CARGO_BUILD_JOBS=$3 BUSYBOX_DIR=$1 taskset -c $4 /usr/bin/time -o "$2/gate.time" -f "%e %U %S" timeout -k 30 $5 ./scripts/gate.sh; r=$?; [ $r = 124 -o $r = 137 ] && echo "lander: gate exceeded its bound of $5 s (killed)"; exit $r' "$W" "$LAND_BUSYBOX_DIR" "$L" "$LAND_JOBS_GATE" "$LAND_CPUS_GATE" "$GATE_BACKSTOP_S" "$LAND_CARGO_HOME" "$lane_homes" ) &
+# When code_key is already green from an earlier full gate, only docs/ and/or testing/board-runs/
+# changed: run GATE_PART=docs (boundaries, check-docs, kernel-config, shipped, and the four
+# doc-reading Rust tests) instead of the full four-lane Rust gate (LAND-LANES).
+gate_part() {
+  local gpart=""
+  if [ -f "$T/green/$code_key.code-gate" ]; then
+    gpart=docs
+    echo "gate: code key $code_key is already green; running GATE_PART=docs" > "$L/gate-mode.log"
+  fi
+  gate_attempts "$L" bash -c 'GATE_PART=$8 CARGO_HOME=$6 GATE_LANE_HOMES=$7 CARGO_TARGET_DIR=$0/target CARGO_BUILD_JOBS=$3 BUSYBOX_DIR=$1 taskset -c $4 /usr/bin/time -o "$2/gate.time" -f "%e %U %S" timeout -k 30 $5 ./scripts/gate.sh; r=$?; [ $r = 124 -o $r = 137 ] && echo "lander: gate exceeded its bound of $5 s (killed)"; exit $r' "$W" "$LAND_BUSYBOX_DIR" "$L" "$LAND_JOBS_GATE" "$LAND_CPUS_GATE" "$GATE_BACKSTOP_S" "$LAND_CARGO_HOME" "$lane_homes" "$gpart"
+  local rc=$?
+  [ "$rc" = 0 ] && [ -z "$gpart" ] && touch "$T/green/$code_key.code-gate"
+  return "$rc"
+}
+( part gate "$gate_key" gate_part ) &
 qemu_part() { local d; d=$(kernel modules kernel.config) || return 1
   # LAND_SCRATCH: where the harness writes (its work dir and cargo target), when the stack's own disk is unwell.
   local sc=$LAND_SCRATCH; mkdir -p "$sc/qemu-tmp" "$sc/qemu-modules"

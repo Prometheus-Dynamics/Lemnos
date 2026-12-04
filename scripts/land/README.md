@@ -65,7 +65,7 @@ A train runs five lanes at once, each with its own CPU set and its own bound:
 - `notes`: `scripts/check-boundaries.sh` and `scripts/check-docs.py --list`, every train (seconds).
 
 - `gate`: `scripts/gate.sh` in the stack worktree, with `CARGO_BUILD_JOBS` from `LAND_JOBS_GATE`, on
-  `LAND_CPUS_GATE`, and `CARGO_HOME` set to the gate's own home (`LAND_CARGO_HOME`, below). Bound: 109164 s, 4 x the sum of the gate's step budgets (a backstop; each step is bounded by its CPU budget and its progress watch).
+  `LAND_CPUS_GATE`, and `CARGO_HOME` set to the gate's own home (`LAND_CARGO_HOME`, below). Bound: 85044 s, 4 x the sum of the gate's step budgets (a backstop; each step is bounded by its CPU budget and its progress watch). When `code_key` is already green from a full gate, a train that only touches `docs/` or `testing/board-runs/` runs `GATE_PART=docs` instead of the full four-lane gate.
 - `qemu`: the modules QEMU harness, on `LAND_CPUS_QEMU`. Its kernel comes from `LAND_QK_DIR`, built when missing.
   Its modules are kept under `$LAND_SCRATCH/qemu-modules` by the hash of all they are built from
   (`LEMNOS_QEMU_MODULES`), so a train that does not change them builds none. Every stanza runs each train:
@@ -90,12 +90,15 @@ download makes no progress the gate can see, and its stall rule cannot tell that
 `qemu`, `off` and `ccomp` lanes keep `~/.cargo`.
 
 Each lane writes its exit status to `<n>/<lane>.rc`. No ceremony runs: a part is keyed by the paths it
-reads, and one already green for its key is not run again. The notes (`TODO.md`, `PARKED.md`, `notes/`,
-`testing/board-runs/`) are read only by the `notes` lane, so the gate's key is the tree without them. `docs/`
-is read by the gate's tests and checks and by nothing the other lanes run, so the `qemu`, `off` and `ccomp`
-key is the tree without the notes and `docs/` (`ccomp`'s also holds the base). A notes-only commit runs only
-the `notes` lane; a docs-only one runs it and the gate. When every lane is 0 the stack is pushed; otherwise the train prints the first failure lines of each
-red lane and pushes nothing.
+reads, and one already green for its key is not run again. The notes (`TODO.md`, `PARKED.md`, `notes/`)
+are read only by the `notes` lane, so the gate's key is the tree without them. `docs/` and
+`testing/board-runs/` are read by the gate's document checks and doc-reading tests and by nothing the
+other lanes run, so the `qemu`, `off` and `ccomp` key (`code_key`) is the tree without the notes,
+`testing/board-runs/` and `docs/` (`ccomp`'s also holds the base). A notes-only commit runs only the
+`notes` lane; a docs- or board-runs-only commit on an already-green `code_key` runs the `notes` lane
+and `GATE_PART=docs` (boundaries, `check-docs.py`, `check-kernel-config.py`, `check-shipped.sh`, and
+the four doc-reading Rust test crates). When every lane is 0 the stack is pushed; otherwise the train
+prints the first failure lines of each red lane and pushes nothing.
 
 ## Consumer compile
 
