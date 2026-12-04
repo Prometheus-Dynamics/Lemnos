@@ -47,12 +47,16 @@ const CONTRACTS: &[ContractInfo] = &[
     <dyn lemnos_contract_sim_camera::SimCamera as Contract>::INFO,
     <dyn lemnos_contract_system_flash::Flash as Contract>::INFO,
     <dyn lemnos_contract_system_identity::SystemIdentity as Contract>::INFO,
+    <dyn lemnos_contract_system_netdev::SystemNetdev as Contract>::INFO,
     <dyn lemnos_contract_system_reboot::Reboot as Contract>::INFO,
     <dyn lemnos_contract_system_slots::Slots as Contract>::INFO,
     <dyn lemnos_contract_system_stats::SystemStats as Contract>::INFO,
+    <dyn lemnos_contract_system_storage::SystemStorage as Contract>::INFO,
     <dyn lemnos_contract_system_throttled::SystemThrottled as Contract>::INFO,
+    <dyn lemnos_contract_system_usb::SystemUsb as Contract>::INFO,
     <dyn lemnos_contract_temperature::Temperature as Contract>::INFO,
     <dyn lemnos_contract_usb_function::UsbFunction as Contract>::INFO,
+    <dyn lemnos_contract_voltage::Voltage as Contract>::INFO,
 ];
 
 /// Contract tag and base hash. One row per contract, in tag order.
@@ -88,14 +92,18 @@ const PINNED: &[(&str, u64)] = &[
     ("sim.camera/1", 0x8478fc4ef340ccc6),
     ("system.flash/1", 0xcab60ed5d1098774),
     ("system.identity/1", 0xbdb6627ca69d645f),
+    ("system.netdev/1", 0x42b553af3bf028c5),
     ("system.reboot/1", 0xface08cdca5b68c0),
     ("system.security-precondition/1", 0x436bdf18d866e921),
     ("system.security/1", 0xe060a86af2d91c75),
     ("system.slots/1", 0xab19a1e7d0b755c6),
     ("system.stats/1", 0x6e93b511f8a6b439),
+    ("system.storage/1", 0x9ccc8f9d78d768b1),
     ("system.throttled/1", 0x997345d4e9dfce6b),
+    ("system.usb/1", 0x37d9749d039eea2a),
     ("temperature/1", 0xc77f0ded2da1235c),
     ("usb.function/1", 0x16930250d8e9aeaf),
+    ("voltage/1", 0x3366c342f80e13f4),
 ];
 
 fn table() -> Vec<(&'static str, u64)> {

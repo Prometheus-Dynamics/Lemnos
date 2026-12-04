@@ -39,6 +39,7 @@ pub fn drivers() -> Vec<DriverEntry> {
         entry::<lemnos_driver_k230_vpu::K230Vpu>(),
         entry::<lemnos_driver_k230isp::K230Isp>(),
         entry::<lemnos_driver_k230isp::K230IspFrames>(),
+        entry::<lemnos_driver_linux_iio::LinuxIioImu>(),
         entry::<lemnos_driver_linux_netdev::LinuxNetdev>(),
         entry::<lemnos_driver_linux_storage::LinuxStorage>(),
         entry::<lemnos_driver_linux_usb::LinuxUsb>(),

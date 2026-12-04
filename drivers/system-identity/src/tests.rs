@@ -548,3 +548,17 @@ fn host_owned_skips_slot_init_machine_id_degradation() {
     id.machine_id = tree.0.join("etc/machine-id");
     assert!(matches!(id.health(), Health::Ok));
 }
+
+#[test]
+fn family_config_overrides_board_id_and_falls_back_when_unset() {
+    let entries = [("family", ConfigValue::Str("custom-family"))];
+    let config = Config::new(&entries).on_board("board-id").for_host_owned();
+    assert!(Identity::check_config(&config).is_ok());
+    let mut id = Identity::start(IdentityNeeds {}, &config).unwrap();
+    let mut buf = [0u8; 64];
+    assert_eq!(text(id.family(&mut buf), &buf), "custom-family");
+
+    let fallback_cfg = Config::new(&[]).on_board("board-id").for_host_owned();
+    let mut fallback = Identity::start(IdentityNeeds {}, &fallback_cfg).unwrap();
+    assert_eq!(text(fallback.family(&mut buf), &buf), "board-id");
+}

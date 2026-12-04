@@ -1697,12 +1697,16 @@ dependencies = [
  "lemnos-contract-sim-camera",
  "lemnos-contract-system-flash",
  "lemnos-contract-system-identity",
+ "lemnos-contract-system-netdev",
  "lemnos-contract-system-reboot",
  "lemnos-contract-system-slots",
  "lemnos-contract-system-stats",
+ "lemnos-contract-system-storage",
  "lemnos-contract-system-throttled",
+ "lemnos-contract-system-usb",
  "lemnos-contract-temperature",
  "lemnos-contract-usb-function",
+ "lemnos-contract-voltage",
  "lemnos-core",
  "lemnos-devtree",
  "lemnos-driver-named-files",
@@ -2677,6 +2681,16 @@ dependencies = [
  "lemnos-contract-net-phy",
  "lemnos-core",
  "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-linux-iio"
+version = "2.0.1-dev"
+dependencies = [
+ "lemnos-contract-accelerometer",
+ "lemnos-contract-gyroscope",
+ "lemnos-core",
  "lemnos-measure",
 ]
 
@@ -4827,6 +4841,7 @@ dependencies = [
  "lemnos-driver-k230-capture",
  "lemnos-driver-k230-vpu",
  "lemnos-driver-k230isp",
+ "lemnos-driver-linux-iio",
  "lemnos-driver-linux-netdev",
  "lemnos-driver-linux-storage",
  "lemnos-driver-linux-usb",

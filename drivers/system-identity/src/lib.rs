@@ -4,6 +4,7 @@
 //! says otherwise:
 //!
 //! - `data` (default `"/data"`): the data partition, where the running slot is read from.
+//! - `family`: overrides the `family` fact (defaults to `[board] id`, `Config::board()`).
 //! - `name` and `revision`: the board's display name and revision. The `model` fact is the name,
 //!   then a space and the revision when given.
 //! - `serial` (required for a serial): the source kind, one of `"device-tree"`, `"cpuinfo"`,
@@ -86,6 +87,7 @@ pub struct Identity {
 /// Every setting the driver reads. All are optional: with no `serial` source the device is
 /// degraded, not refused.
 const KEYS: &[Key] = &[
+    Key::optional("family", Kind::Str),
     Key::optional("name", Kind::Str),
     Key::optional("revision", Kind::Str),
     Key::optional("data", Kind::Str),
@@ -115,8 +117,12 @@ impl Lifecycle for Identity {
             let _ = facts.set(name, value);
         };
 
-        if !cfg.board().is_empty() {
-            set(&mut facts, "family", cfg.board());
+        let family = cfg
+            .str("family")
+            .filter(|f| !f.is_empty())
+            .unwrap_or_else(|| cfg.board());
+        if !family.is_empty() {
+            set(&mut facts, "family", family);
         }
         let source = serial_source(cfg).map_err(|error| {
             cfg.refuse(

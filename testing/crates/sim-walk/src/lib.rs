@@ -194,6 +194,10 @@ pub const NOT_WALKED: &[(&str, &str)] = &[
         "scans /sys/bus/usb/devices directly (covered by its own fake-sysfs and alloc tests)",
     ),
     (
+        "linux-iio-imu",
+        "reads /sys/bus/iio/devices channels directly (covered by its own fake-sysfs, alloc, and host-owned stack tests)",
+    ),
+    (
         "coral-loader",
         "the USB accelerator's firmware protocol is not faked yet",
     ),

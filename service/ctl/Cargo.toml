@@ -87,12 +87,16 @@ lemnos-contract-self-test = { path = "../../contracts/self-test" }
 lemnos-contract-sim-camera = { path = "../../contracts/sim-camera" }
 lemnos-contract-system-flash = { path = "../../contracts/system-flash" }
 lemnos-contract-system-identity = { path = "../../contracts/system-identity" }
+lemnos-contract-system-netdev = { path = "../../contracts/system-netdev" }
 lemnos-contract-system-reboot = { path = "../../contracts/system-reboot" }
 lemnos-contract-system-slots = { path = "../../contracts/system-slots" }
 lemnos-contract-system-stats = { path = "../../contracts/system-stats" }
+lemnos-contract-system-storage = { path = "../../contracts/system-storage" }
 lemnos-contract-system-throttled = { path = "../../contracts/system-throttled" }
+lemnos-contract-system-usb = { path = "../../contracts/system-usb" }
 lemnos-contract-temperature = { path = "../../contracts/temperature" }
 lemnos-contract-usb-function = { path = "../../contracts/usb-function" }
+lemnos-contract-voltage = { path = "../../contracts/voltage" }
 lemnosd = { path = "../lemnosd" }
 lemnos-fake-devices = { path = "../../testing/crates/fake-devices" }
 lemnos-sim = { path = "../../backends/sim" }
