@@ -2,8 +2,52 @@
 
 use std::ffi::CString;
 use std::io;
+use std::os::fd::{AsRawFd, BorrowedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
+
+/// Space and inode counters for one mounted filesystem.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct FsStats {
+    /// Total filesystem capacity in bytes.
+    pub total_bytes: u64,
+    /// Bytes available to unprivileged writers (`f_bavail * f_frsize`).
+    pub available_bytes: u64,
+    /// Total free bytes (`f_bfree * f_frsize`).
+    pub free_bytes: u64,
+    /// Total inode count (`f_files`).
+    pub inodes_total: u64,
+    /// Inodes available to unprivileged writers (`f_favail`).
+    pub inodes_free: u64,
+    /// True when the mount has `ST_RDONLY` set.
+    pub readonly: bool,
+}
+
+#[allow(clippy::useless_conversion)]
+fn from_statvfs(stat: &libc::statvfs) -> FsStats {
+    let frsize = u64::from(stat.f_frsize);
+    FsStats {
+        total_bytes: u64::from(stat.f_blocks).saturating_mul(frsize),
+        available_bytes: u64::from(stat.f_bavail).saturating_mul(frsize),
+        free_bytes: u64::from(stat.f_bfree).saturating_mul(frsize),
+        inodes_total: u64::from(stat.f_files),
+        inodes_free: u64::from(stat.f_favail),
+        readonly: (stat.f_flag & libc::ST_RDONLY) != 0,
+    }
+}
+
+/// Queries filesystem counters for an already-open file or directory descriptor with no heap
+/// allocation.
+pub fn fstatvfs(fd: BorrowedFd<'_>) -> io::Result<FsStats> {
+    // SAFETY: `statvfs` is plain data; all zeros is a valid value of it.
+    let mut stat: libc::statvfs = unsafe { core::mem::zeroed() };
+    // SAFETY: `fd` is a valid borrowed descriptor and `stat` is a writable `libc::statvfs`.
+    let rc = unsafe { libc::fstatvfs(fd.as_raw_fd(), &mut stat) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(from_statvfs(&stat))
+}
 
 fn stat(path: &Path) -> io::Result<libc::statvfs> {
     let path = CString::new(path.as_os_str().as_bytes())
@@ -48,5 +92,14 @@ mod tests {
     fn a_directory_is_in_a_filesystem_of_some_size() {
         let total = total_bytes(&std::env::temp_dir()).unwrap();
         assert!(total >= free_bytes(&std::env::temp_dir()).unwrap());
+    }
+
+    #[test]
+    fn fstatvfs_matches_path_query() {
+        let dir = std::fs::File::open(std::env::temp_dir()).unwrap();
+        let stats = fstatvfs(std::os::fd::AsFd::as_fd(&dir)).unwrap();
+        assert!(stats.total_bytes > 0);
+        assert!(stats.total_bytes >= stats.available_bytes);
+        assert!(!stats.readonly);
     }
 }

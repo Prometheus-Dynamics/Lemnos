@@ -170,6 +170,30 @@ pub const NOT_WALKED: &[(&str, &str)] = &[
         "the `lemnos/` names are snapshots of the image's own paths (data, boot, sys_block, module): the walk has no fake of them yet",
     ),
     (
+        "hwmon-power",
+        "reads /sys/class/hwmon power/voltage/current attributes directly (covered by its own fake-sysfs and alloc tests)",
+    ),
+    (
+        "hwmon-temperature",
+        "reads /sys/class/hwmon temperature attributes directly (covered by its own fake-sysfs and alloc tests)",
+    ),
+    (
+        "hwmon-voltage",
+        "reads /sys/class/hwmon voltage attributes directly (covered by its own fake-sysfs and alloc tests)",
+    ),
+    (
+        "linux-storage",
+        "reads mounted filesystem statvfs and /sys/block attributes directly (covered by its own fake-sysfs and alloc tests)",
+    ),
+    (
+        "linux-netdev",
+        "reads /sys/class/net and SocketCAN attributes directly (covered by its own fake-sysfs and alloc tests)",
+    ),
+    (
+        "linux-usb",
+        "scans /sys/bus/usb/devices directly (covered by its own fake-sysfs and alloc tests)",
+    ),
+    (
         "coral-loader",
         "the USB accelerator's firmware protocol is not faked yet",
     ),

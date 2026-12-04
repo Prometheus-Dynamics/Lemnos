@@ -12,6 +12,7 @@ pub mod aio;
 pub mod blockdev;
 pub mod confined;
 pub mod descriptor;
+pub mod dir;
 pub mod dma_buf;
 pub mod dma_heap;
 pub mod eventfd;

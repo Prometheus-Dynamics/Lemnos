@@ -1,0 +1,20 @@
+[package]
+name = "lemnos-driver-linux-netdev"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Zero-allocation Linux /sys/class/net and SocketCAN telemetry driver serving system.netdev/1"
+
+[lints]
+workspace = true
+
+[dependencies]
+lemnos-contract-system-netdev = { path = "../../contracts/system-netdev" }
+lemnos-core = { path = "../../engine/core" }
+
+[dev-dependencies]
+lemnos-measure = { path = "../../engine/measure", features = ["alloc-count"] }
+
+[package.metadata.lemnos]
+driver = "LinuxNetdev"

@@ -1556,6 +1556,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "lemnos-contract-system-netdev"
+version = "2.0.1-dev"
+dependencies = [
+ "lemnos-core",
+]
+
+[[package]]
 name = "lemnos-contract-system-reboot"
 version = "2.0.1-dev"
 dependencies = [
@@ -1577,7 +1584,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "lemnos-contract-system-storage"
+version = "2.0.1-dev"
+dependencies = [
+ "lemnos-core",
+]
+
+[[package]]
 name = "lemnos-contract-system-throttled"
+version = "2.0.1-dev"
+dependencies = [
+ "lemnos-core",
+]
+
+[[package]]
+name = "lemnos-contract-system-usb"
 version = "2.0.1-dev"
 dependencies = [
  "lemnos-core",
@@ -1606,6 +1627,13 @@ dependencies = [
 
 [[package]]
 name = "lemnos-contract-usb-function"
+version = "2.0.1-dev"
+dependencies = [
+ "lemnos-core",
+]
+
+[[package]]
+name = "lemnos-contract-voltage"
 version = "2.0.1-dev"
 dependencies = [
  "lemnos-core",
@@ -2249,6 +2277,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "lemnos-driver-hwmon-sensor"
+version = "2.0.1-dev"
+dependencies = [
+ "lemnos-contract-power-monitor",
+ "lemnos-contract-temperature",
+ "lemnos-contract-voltage",
+ "lemnos-core",
+ "lemnos-measure",
+]
+
+[[package]]
 name = "lemnos-driver-icm42688"
 version = "2.0.1-dev"
 dependencies = [
@@ -2638,6 +2677,35 @@ dependencies = [
  "lemnos-contract-net-phy",
  "lemnos-core",
  "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-linux-netdev"
+version = "2.0.1-dev"
+dependencies = [
+ "lemnos-contract-system-netdev",
+ "lemnos-core",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-linux-storage"
+version = "2.0.1-dev"
+dependencies = [
+ "lemnos-contract-system-storage",
+ "lemnos-core",
+ "lemnos-linux-sys",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-linux-usb"
+version = "2.0.1-dev"
+dependencies = [
+ "lemnos-contract-system-usb",
+ "lemnos-core",
+ "lemnos-linux-sys",
  "lemnos-measure",
 ]
 
@@ -4752,12 +4820,16 @@ dependencies = [
  "lemnos-driver-host-clock",
  "lemnos-driver-hw-watchdog",
  "lemnos-driver-hwmon-fan",
+ "lemnos-driver-hwmon-sensor",
  "lemnos-driver-ina2xx",
  "lemnos-driver-indicator",
  "lemnos-driver-isp600",
  "lemnos-driver-k230-capture",
  "lemnos-driver-k230-vpu",
  "lemnos-driver-k230isp",
+ "lemnos-driver-linux-netdev",
+ "lemnos-driver-linux-storage",
+ "lemnos-driver-linux-usb",
  "lemnos-driver-m2m-decode",
  "lemnos-driver-named-files",
  "lemnos-driver-nonai2d",

@@ -22,6 +22,8 @@ pub struct Paths {
     pub boot: PathBuf,
     /// The block devices, for the storage life estimates.
     pub sys_block: PathBuf,
+    /// The USB sysfs device directory (`/sys/bus/usb/devices` by default), for `lemnos/usb`.
+    pub usb_devices: PathBuf,
     /// The lemnos module's directory (its `parameters` are the kernel name).
     pub module: PathBuf,
     /// The image's generated files, when the board file names them.
@@ -35,6 +37,7 @@ pub fn produce(name: Name, paths: &Paths) -> Result<Vec<u8>> {
     let bytes = match name {
         Name::Boots => boots_file(paths),
         Name::Storage => storage(paths),
+        Name::Usb => usb_topology(paths, name.bound()),
         Name::TrialReason => trial_reason(paths),
         Name::TreeOverlay => tree_file(paths.tree_overlay.as_deref(), name.bound()),
         Name::TreeBoot => tree_file(paths.tree_boot.as_deref(), name.bound()),
@@ -80,6 +83,50 @@ fn storage(paths: &Paths) -> Result<Vec<u8>> {
                 }
             }
         }
+    }
+    Ok(out.into_bytes())
+}
+
+/// Attached USB devices under `paths.usb_devices`, one sorted line per device with `idVendor` and
+/// `idProduct`. Stops cleanly if the output would exceed `bound` so `lemnos/usb` stays bounded.
+fn usb_topology(paths: &Paths, bound: usize) -> Result<Vec<u8>> {
+    let entries = fs::read_dir(&paths.usb_devices).map_err(|_| Status::NOT_FOUND)?;
+    let mut names: Vec<String> = entries
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| !name.contains(':'))
+        .collect();
+    names.sort();
+
+    let mut out = String::new();
+    for name in names {
+        let dir = paths.usb_devices.join(&name);
+        let (Some(vid), Some(pid)) = (
+            read_trimmed(&dir.join("idVendor")),
+            read_trimmed(&dir.join("idProduct")),
+        ) else {
+            continue;
+        };
+        let mut line = format!("{name} {vid}:{pid}");
+        for (key, attr) in [
+            ("speed", "speed"),
+            ("power", "bMaxPower"),
+            ("manufacturer", "manufacturer"),
+            ("product", "product"),
+        ] {
+            if let Some(value) = read_trimmed(&dir.join(attr)) {
+                let clean: String = value
+                    .chars()
+                    .map(|c| if c.is_control() { ' ' } else { c })
+                    .collect();
+                let _ = write!(line, " {key}={clean}");
+            }
+        }
+        line.push('\n');
+        if out.len() + line.len() > bound {
+            break;
+        }
+        out.push_str(&line);
     }
     Ok(out.into_bytes())
 }

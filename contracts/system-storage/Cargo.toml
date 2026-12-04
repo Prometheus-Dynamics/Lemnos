@@ -1,0 +1,13 @@
+[package]
+name = "lemnos-contract-system-storage"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "The system.storage/1 contract: mounted filesystem capacity, inodes, block I/O, and media wear"
+
+[lints]
+workspace = true
+
+[dependencies]
+lemnos-core = { path = "../../engine/core" }

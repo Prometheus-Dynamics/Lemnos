@@ -18,6 +18,7 @@ use std::fmt::Write;
 pub enum Name {
     Boots,
     Storage,
+    Usb,
     TrialReason,
     TreeOverlay,
     TreeBoot,
@@ -26,9 +27,10 @@ pub enum Name {
 }
 
 /// Every name, in the order the index lists them.
-pub const NAMES: [Name; 7] = [
+pub const NAMES: [Name; 8] = [
     Name::Boots,
     Name::Storage,
+    Name::Usb,
     Name::TrialReason,
     Name::TreeOverlay,
     Name::TreeBoot,
@@ -45,6 +47,7 @@ impl Name {
         match self {
             Name::Boots => "lemnos/boots",
             Name::Storage => "lemnos/storage",
+            Name::Usb => "lemnos/usb",
             Name::TrialReason => "lemnos/trial-reason",
             Name::TreeOverlay => "lemnos/tree/overlay.dts",
             Name::TreeBoot => "lemnos/tree/boot.txt",
@@ -58,6 +61,7 @@ impl Name {
         match self {
             Name::Boots => lemnos_slot_store::boots::FILE_BOUND,
             Name::Storage => 4 << 10,
+            Name::Usb => 16 << 10,
             Name::TrialReason => 4 << 10,
             Name::TreeOverlay => 256 << 10,
             Name::TreeBoot => 64 << 10,

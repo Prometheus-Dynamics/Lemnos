@@ -859,6 +859,7 @@ boot in it yet) is not listed and is refused when asked for.
 | --- | --- | --- | --- |
 | `lemnos/boots` | the boot history (`docs/slots.md`, "Boot history") | 16 KiB | no |
 | `lemnos/storage` | statvfs of the data and boot partitions; `life_time` and `pre_eol_info` of each `mmcblk*` device | 4 KiB | no |
+| `lemnos/usb` | attached USB devices under `/sys/bus/usb/devices` (bus-port, VID:PID, speed, `bMaxPower`, manufacturer, product), sorted by entry name | 16 KiB | no |
 | `lemnos/trial-reason` | the boot partition's `trial-reason`, when present | 4 KiB | no |
 | `lemnos/tree/overlay.dts` | the file `tree_overlay` names | 256 KiB | no |
 | `lemnos/tree/boot.txt` | the file `tree_boot` names | 64 KiB | no |

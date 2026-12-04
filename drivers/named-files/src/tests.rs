@@ -33,11 +33,13 @@ impl Fake {
         let data = self.path("data");
         let boot = self.path("boot");
         let sys_block = self.path("sys/block");
+        let usb_devices = self.path("sys/bus/usb/devices");
         let module = self.path("sys/module/lemnos");
         let mut entries = vec![
             ("data", ConfigValue::Str(&data)),
             ("boot", ConfigValue::Str(&boot)),
             ("sys_block", ConfigValue::Str(&sys_block)),
+            ("usb_devices", ConfigValue::Str(&usb_devices)),
             ("module", ConfigValue::Str(&module)),
         ];
         entries.extend_from_slice(extra);
@@ -246,6 +248,7 @@ fn check_config_accepts_every_setting_and_refuses_an_unknown_one_by_name() {
         ("data", ConfigValue::Str("/data")),
         ("boot", ConfigValue::Str("/boot/firmware")),
         ("sys_block", ConfigValue::Str("/sys/block")),
+        ("usb_devices", ConfigValue::Str("/sys/bus/usb/devices")),
         ("module", ConfigValue::Str("/sys/module/lemnos")),
         ("tree_overlay", ConfigValue::Str("/x/overlay")),
         ("tree_boot", ConfigValue::Str("/x/boot")),
@@ -266,5 +269,26 @@ fn check_config_refuses_a_path_given_as_a_number() {
     assert_eq!(
         refusal(&[("boot", ConfigValue::Int(1))]).unwrap().key,
         "boot"
+    );
+}
+
+#[test]
+fn usb_topology_lists_attached_devices_sorted_and_ignores_interfaces() {
+    let fake = Fake::new("usb");
+    fake.write("sys/bus/usb/devices/1-1/idVendor", "046d\n");
+    fake.write("sys/bus/usb/devices/1-1/idProduct", "c52b\n");
+    fake.write("sys/bus/usb/devices/1-1/speed", "12\n");
+    fake.write("sys/bus/usb/devices/1-1/bMaxPower", "98mA\n");
+    fake.write("sys/bus/usb/devices/1-1/manufacturer", "Acme\n");
+    fake.write("sys/bus/usb/devices/1-1/product", "USB Receiver\n");
+    fake.write("sys/bus/usb/devices/1-1:1.0/bInterfaceClass", "03\n");
+    let mut driver = fake.start(&[]);
+
+    let handle = driver.open("lemnos/usb").unwrap();
+    let body = String::from_utf8(read_all(&mut driver, handle, 64)).unwrap();
+    driver.close(handle).unwrap();
+    assert_eq!(
+        body,
+        "1-1 046d:c52b speed=12 power=98mA manufacturer=Acme product=USB Receiver\n"
     );
 }
