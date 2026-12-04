@@ -78,6 +78,9 @@ pub struct Identity {
     missing_serial: bool,
     /// The file the machine id is read from (`MACHINE_ID_PATH`; a test's own file).
     machine_id: PathBuf,
+    /// On a host-owned board (vendor OS without slot-init), `/etc/machine-id` is the host OS's
+    /// own id, so the slot-init derivation check is skipped.
+    host_owned: bool,
 }
 
 /// Every setting the driver reads. All are optional: with no `serial` source the device is
@@ -174,6 +177,7 @@ impl Lifecycle for Identity {
             data,
             missing_serial,
             machine_id: PathBuf::from(MACHINE_ID_PATH),
+            host_owned: cfg.host_owned(),
         })
     }
 
@@ -198,7 +202,8 @@ impl Lifecycle for Identity {
     fn health(&self) -> Health {
         if self.missing_serial {
             Health::Degraded("no serial")
-        } else if self.facts.get("serial").is_some()
+        } else if !self.host_owned
+            && self.facts.get("serial").is_some()
             && read_machine_id(&self.machine_id).is_some()
             && self.bound_id().is_none()
         {

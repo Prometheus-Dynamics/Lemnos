@@ -120,6 +120,7 @@ fn check_sim_word<'a>(cfg: &Config<'a>) -> core::result::Result<Option<u32>, Con
 
 impl Lifecycle for RpiThrottled {
     type Needs = RpiThrottledNeeds;
+    const HOST_OWNED: lemnos_core::HostOwned = lemnos_core::HostOwned::ReadsOnly;
 
     fn check_config<'a>(cfg: &Config<'a>) -> core::result::Result<(), ConfigError<'a>> {
         cfg.check_keys(KEYS)?;

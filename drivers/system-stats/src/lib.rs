@@ -63,6 +63,7 @@ impl SystemStats {
 
 impl Lifecycle for SystemStats {
     type Needs = SystemStatsNeeds;
+    const HOST_OWNED: lemnos_core::HostOwned = lemnos_core::HostOwned::ReadsOnly;
 
     fn check_config<'a>(cfg: &Config<'a>) -> core::result::Result<(), ConfigError<'a>> {
         cfg.check_keys(KEYS)?;

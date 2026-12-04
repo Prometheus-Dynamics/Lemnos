@@ -529,3 +529,22 @@ fn an_id_with_no_serial_source_configured_is_not_answered_and_not_degraded() {
     assert_eq!(id.machine_id(&mut buf).err(), Some(Status::NOT_FOUND));
     assert!(matches!(id.health(), Health::Ok));
 }
+
+/// On a host-owned board (vendor OS without slot-init), `/etc/machine-id` is the host OS's own id,
+/// not `derive(serial)`. Health stays `Ok` rather than reporting `TRANSIENT`.
+#[test]
+fn host_owned_skips_slot_init_machine_id_degradation() {
+    let tree = Tree::new("machine-id-host-owned");
+    tree.write("cmdline", b"serialno=0000000000ABCDEF\n");
+    let cmdline = tree.path("cmdline");
+    let entries = [
+        ("serial", ConfigValue::Str("cmdline")),
+        ("serial_key", ConfigValue::Str("serialno")),
+        ("serial_path", ConfigValue::Str(&cmdline)),
+    ];
+    let config = Config::new(&entries).on_board("alpha-1").for_host_owned();
+    let mut id = Identity::start(IdentityNeeds {}, &config).unwrap();
+    tree.write("etc/machine-id", b"5a1c0ffee5a1c0ffee5a1c0ffee5a1c0\n");
+    id.machine_id = tree.0.join("etc/machine-id");
+    assert!(matches!(id.health(), Health::Ok));
+}
