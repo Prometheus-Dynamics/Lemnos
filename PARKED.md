@@ -20,3 +20,11 @@ leaves this file when its work is merged, or when it is dropped.
 - Shm ring, revoke acknowledgement: a cut reader may still be reading a frame when its buffer is
   reused, the same residual as our own cut. The producer-side view of holders is merged (`R1a`).
   Needs a reader-side acknowledgement, which re-opens the ring crate; after the camera path.
+- `ORION-OPTIONAL-FIELD`: Orion's `FieldType` has no optional/absent variant; the bridge's
+  `<item>.present` field works and is tested (`service/orion`). Revisit only if Orion adds an
+  optional field type.
+- `WEDGE-QUIET-HOST`: host-initiated USB gadget recovery when a non-NCM function's IN path wedges
+  while the host waits on a read (the network watch in `USB-IN-STALL` only sees NCM traffic).
+  Requires cross-repo protocol agreement with the flasher and link-tool owner before building.
+- `EEPROM-COMPARE`: comparing `[boot.eeprom]` against the running bootloader (`docs/boards.md`
+  treats `[boot.eeprom]` as description-only). Candidate only, not approved.
