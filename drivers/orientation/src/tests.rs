@@ -546,6 +546,16 @@ fn check_config_accepts_a_full_valid_config() {
         ("mount_roll_deg", ConfigValue::Int(0)),
         ("mount_pitch_deg", ConfigValue::Float(0.0)),
         ("mount_yaw_deg", ConfigValue::Float(0.0)),
+        ("mag_mount_roll_deg", ConfigValue::Float(0.0)),
+        ("mag_mount_pitch_deg", ConfigValue::Float(0.0)),
+        ("mag_mount_yaw_deg", ConfigValue::Float(90.0)),
+        ("mag_bias_x_ut", ConfigValue::Float(65.0)),
+        ("mag_bias_y_ut", ConfigValue::Float(-4.0)),
+        ("mag_bias_z_ut", ConfigValue::Float(-25.0)),
+        ("gyro_bias_x", ConfigValue::Float(0.003)),
+        ("gyro_bias_y", ConfigValue::Float(-0.004)),
+        ("gyro_bias_z", ConfigValue::Float(0.001)),
+        ("auto_gyro_bias", ConfigValue::Bool(true)),
         ("declination_deg", ConfigValue::Float(-2.0)),
     ];
     assert!(Orientation::check_config(&Config::new(&full)).is_ok());
@@ -804,4 +814,52 @@ fn a_strong_field_does_not_move_the_heading_and_a_plausible_one_resumes_it() {
     // near 0.55 rad over 30 s), so the check is that it has turned toward the new heading.
     assert!(last.z > 0.2, "heading {} after recovery", last.z);
     assert_eq!(o.health(), Health::Ok);
+}
+
+#[test]
+fn driver_auto_gyro_bias_and_mag_calibration_keys_work() {
+    // 6-axis with auto_gyro_bias cancels constant z bias while sitting still.
+    let b = level_bench();
+    let bias = vec3(0.002, -0.003, 0.01);
+    let mut o = driver(
+        b,
+        false,
+        &[
+            ("mode", ConfigValue::Str("6axis")),
+            ("auto_gyro_bias", ConfigValue::Bool(true)),
+        ],
+    );
+    let mut yaw_at_8s = 0.0;
+    for t in regular(10 * MS, 20_000 * MS) {
+        let r = read_at(b, &mut o, t, vec3(0.0, 0.0, G), bias);
+        if t == 8_000 * MS {
+            yaw_at_8s = r.z;
+        }
+    }
+    let final_yaw = read_at(b, &mut o, 20_010 * MS, vec3(0.0, 0.0, G), bias).z;
+    assert!(
+        (final_yaw - yaw_at_8s).abs() < 0.005,
+        "yaw drifted {} rad after settling",
+        final_yaw - yaw_at_8s
+    );
+
+    // 9-axis with mag_bias_*_ut and mag_mount_yaw_deg removes hard-iron bias and chip rotation.
+    let b2 = level_bench();
+    let psi = 0.5_f32;
+    let clean = field_at(50.0, psi);
+    // Rotate clean field by -90° yaw into magnetometer frame, then add +65 µT hard-iron on X.
+    let raw_mag = vec3(clean.y + 65.0e-6, -clean.x, clean.z);
+    b2.set(MAG, Some(raw_mag));
+    let mut o2 = driver(
+        b2,
+        true,
+        &[
+            ("mode", ConfigValue::Str("9axis")),
+            ("mag_bias_x_ut", ConfigValue::Float(65.0)),
+            ("mag_mount_yaw_deg", ConfigValue::Float(90.0)),
+        ],
+    );
+    let r2 = o2.read().expect("reads");
+    assert!((r2.z - psi).abs() < 0.02, "heading {} for {psi}", r2.z);
+    assert_eq!(o2.health(), Health::Ok);
 }

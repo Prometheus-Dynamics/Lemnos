@@ -69,6 +69,14 @@ pub struct OrientationConfig {
     pub declination_rad: f32,
     /// Dip reference (rad). `None` learns it from the magnetometer.
     pub dip_rad: Option<f32>,
+    /// Magnetometer frame to IMU sensor frame rotation.
+    pub mag_mount: Quat,
+    /// Magnetometer hard-iron offset (µT, magnetometer frame), subtracted before `mag_mount`.
+    pub mag_bias_ut: Vec3,
+    /// Initial gyroscope zero-rate bias (rad/s, sensor frame), subtracted before integration.
+    pub gyro_bias: Vec3,
+    /// When true, continuously tracks gyro zero-rate bias while still (cancels yaw drift in 6-axis mode).
+    pub auto_gyro_bias: bool,
 }
 
 impl Default for OrientationConfig {
@@ -82,6 +90,10 @@ impl Default for OrientationConfig {
             mount: Quat::IDENTITY,
             declination_rad: 0.0,
             dip_rad: None,
+            mag_mount: Quat::IDENTITY,
+            mag_bias_ut: [0.0; 3],
+            gyro_bias: [0.0; 3],
+            auto_gyro_bias: false,
         }
     }
 }
@@ -101,7 +113,8 @@ pub struct Output {
     pub gravity: Vec3,
     /// Calibrated body acceleration minus gravity, m/s².
     pub linear_acceleration: Vec3,
-    /// The integral term's gyro bias estimate, rad/s, sensor frame (zero for Madgwick).
+    /// Gyroscope bias estimate (rad/s, sensor frame): static or stillness-tracked bias,
+    /// plus the Mahony integral term's estimate.
     pub gyro_bias: Vec3,
     /// The magnetometer is not used now: disturbed, untrusted, implausible (outside 15 to 80 µT),
     /// or absent.
@@ -118,6 +131,17 @@ const MAG_FRESH_US: u64 = 500_000;
 const GAP_US: u64 = 500_000;
 /// Integral term limit (rad/s).
 const INTEGRAL_MAX: f32 = 0.5;
+/// Maximum automatic stillness gyro bias magnitude per axis (rad/s).
+const AUTO_GYRO_BIAS_MAX: f32 = 0.1;
+/// Continuous stillness required before automatic gyro bias tracking updates (µs).
+const AUTO_GYRO_BIAS_HOLD_US: u64 = 500_000;
+/// Time constant for stillness gyro bias tracking when `auto_gyro_bias` is enabled (s).
+const AUTO_GYRO_BIAS_TAU_S: f32 = 1.5;
+/// Maximum sample-to-sample accelerometer change considered still for bias tracking (m/s²).
+const AUTO_GYRO_ACCEL_DELTA_MAX: f32 = 0.15;
+/// Maximum `|sin(yaw_err)|` allowed to feed the Mahony integral term (`~14.5°`).
+/// Prevents a disturbed or uncalibrated magnetometer from winding up `self.integral`.
+const MAG_INTEGRAL_SIN_MAX: f32 = 0.25;
 /// Accelerometer trust: full within this relative error of gravity...
 const ACCEL_FULL: f32 = 0.1;
 /// ...zero beyond this, linear between.
@@ -157,6 +181,12 @@ pub struct Orientation {
     last_t: u64,
     /// Mahony integral term (sensor frame); the gyro bias is its negation.
     integral: Vec3,
+    /// Static + optional stillness-tracked gyro zero-rate bias (rad/s, sensor frame).
+    still_gyro_bias: Vec3,
+    /// Continuous time spent still (µs), for gating automatic gyro bias tracking.
+    still_us: u64,
+    /// Previous accelerometer reading (m/s², sensor frame), for stillness delta checks.
+    prev_accel: Vec3,
     accel: Vec3,
     accel_dir: Vec3,
     accel_w: f32,
@@ -186,6 +216,9 @@ impl Orientation {
             valid: false,
             last_t: 0,
             integral: [0.0; 3],
+            still_gyro_bias: config.gyro_bias,
+            still_us: 0,
+            prev_accel: [0.0; 3],
             accel: [0.0; 3],
             accel_dir: [0.0; 3],
             accel_w: 0.0,
@@ -217,7 +250,10 @@ impl Orientation {
     /// One IMU sample at `t_us`: calibrated gyroscope (rad/s) and
     /// accelerometer (m/s²), sensor frame.
     pub fn update_imu(&mut self, t_us: u64, gyro: Vec3, accel: Vec3) {
-        self.take_inputs(gyro, accel);
+        let accel_delta = norm(math::sub(accel, self.prev_accel));
+        let gyro_corr = math::sub(gyro, self.still_gyro_bias);
+        self.take_inputs(gyro_corr, accel);
+        self.prev_accel = accel;
 
         if !self.valid {
             // Start from the first usable accelerometer sample: an unusable one
@@ -226,6 +262,7 @@ impl Orientation {
                 self.init(t_us);
                 self.valid = true;
                 self.last_t = t_us;
+                self.still_us = 0;
                 self.refresh_output();
             }
             return;
@@ -243,6 +280,7 @@ impl Orientation {
             // sample does. An accelerometer with no usable tilt (shaken, or far from 1 g) cannot seed
             // it: as the first read does, this read says AGAIN, and last_t stays put so that the next
             // usable sample is still a gap and re-seeds.
+            self.still_us = 0;
             if self.accel_w > 0.0 {
                 self.reseed(t_us);
                 self.waiting = false;
@@ -256,6 +294,24 @@ impl Orientation {
         self.last_t = t_us;
         self.reseeded = false;
         let dt = dt_us as f32 * 1e-6;
+
+        if self.config.auto_gyro_bias {
+            if self.still && accel_delta < AUTO_GYRO_ACCEL_DELTA_MAX {
+                self.still_us = self.still_us.saturating_add(dt_us);
+                if self.still_us >= AUTO_GYRO_BIAS_HOLD_US {
+                    let alpha = clamp(dt / AUTO_GYRO_BIAS_TAU_S, 0.0, 0.25);
+                    for i in 0..3 {
+                        let updated =
+                            self.still_gyro_bias[i] + alpha * (gyro[i] - self.still_gyro_bias[i]);
+                        self.still_gyro_bias[i] =
+                            clamp(updated, -AUTO_GYRO_BIAS_MAX, AUTO_GYRO_BIAS_MAX);
+                    }
+                }
+            } else {
+                self.still_us = 0;
+            }
+        }
+        let gyro = math::sub(gyro, self.still_gyro_bias);
 
         let mag_fresh = self.mag_fresh();
         let mag = if self.config.mode == Mode::NineAxis && mag_fresh && self.mag_ok {
@@ -295,7 +351,8 @@ impl Orientation {
         gyro: Vec3,
         accel: Vec3,
     ) {
-        self.take_inputs(gyro, accel);
+        let gyro_corr = math::sub(gyro, self.still_gyro_bias);
+        self.take_inputs(gyro_corr, accel);
         self.update_mag(t_us, field_ut, trusted);
     }
 
@@ -304,6 +361,10 @@ impl Orientation {
     /// gravity of the last IMU sample; use `update_mag_with_imu` when the field and the IMU sample are
     /// taken together.
     pub fn update_mag(&mut self, t_us: u64, field_ut: Vec3, trusted: bool) {
+        let field_ut = self
+            .config
+            .mag_mount
+            .rotate(math::sub(field_ut, self.config.mag_bias_ut));
         self.mag_seen = true;
         self.mag_t = t_us;
         self.mag_pending = None;
@@ -460,21 +521,37 @@ impl Orientation {
         // estimate one step ahead of a steady turn, by gyro * dt: a rate-dependent error.
         let q = integrate(self.q, gyro, dt);
         let v = q.conj().rotate([0.0, 0.0, 1.0]);
-        let mut e = [0.0_f32; 3];
+        let mut e_accel = [0.0_f32; 3];
         if self.accel_w > 0.0 {
-            e = math::add(e, scale(cross(self.accel_dir, v), self.accel_w));
+            e_accel = scale(cross(self.accel_dir, v), self.accel_w);
         }
+        // Decouple magnetometer heading correction onto the world vertical axis only:
+        // in world frame `[hx, hy, 0] x [bx, 0, 0] = [0, 0, -hy * bx]`, rotated back to sensor
+        // frame as `scale(v, -h[1] * bx)`. Unlike `cross(m, w)`, this injects zero roll/pitch
+        // tilt torque when yaw error and magnetic dip are both nonzero.
+        let mut e_mag = [0.0_f32; 3];
+        let mut e_mag_for_integral = [0.0_f32; 3];
         if let Some(m) = mag {
-            let w = Self::mag_reference(q, m);
-            e = math::add(e, cross(m, w));
+            let h = q.rotate(m);
+            let bx = sqrt(h[0] * h[0] + h[1] * h[1]);
+            if bx > 1e-6 {
+                e_mag = scale(v, -h[1] * bx);
+                // Gate magnetometer integral windup to small steady heading errors so an
+                // uncalibrated or disturbed field fighting a large turn cannot poison gyro bias.
+                if h[0] > 0.0 && abs(h[1]) <= MAG_INTEGRAL_SIN_MAX * bx {
+                    e_mag_for_integral = e_mag;
+                }
+            }
         }
+        let e_prop = math::add(e_accel, e_mag);
+        let e_int = math::add(e_accel, e_mag_for_integral);
         let cfg = self.config;
         if cfg.ki > 0.0 {
-            for (i, ei) in self.integral.iter_mut().zip(e.iter()) {
+            for (i, ei) in self.integral.iter_mut().zip(e_int.iter()) {
                 *i = clamp(*i + cfg.ki * ei * dt, -INTEGRAL_MAX, INTEGRAL_MAX);
             }
         }
-        let omega = math::add(math::add(gyro, scale(e, cfg.kp)), self.integral);
+        let omega = math::add(math::add(gyro, scale(e_prop, cfg.kp)), self.integral);
         self.q = integrate(self.q, omega, dt);
     }
 
@@ -568,8 +645,8 @@ impl Orientation {
         let gravity = qwb.conj().rotate([0.0, 0.0, STANDARD_GRAVITY]);
         let accel_body = mount.rotate(self.accel);
         let gyro_bias = match self.config.algorithm {
-            Algorithm::Mahony => scale(self.integral, -1.0),
-            Algorithm::Madgwick => [0.0; 3],
+            Algorithm::Mahony => math::sub(self.still_gyro_bias, self.integral),
+            Algorithm::Madgwick => self.still_gyro_bias,
         };
         self.out = Output {
             valid: self.valid,

@@ -469,3 +469,132 @@ fn a_strong_field_stops_the_heading_and_its_recovery_resumes_it() {
     assert!(!o.output().magnetic_disturbance);
     assert_eq!(o.output().magnetometer_confidence, 1000);
 }
+
+#[test]
+fn mahony_mag_heading_error_does_not_tilt_roll_or_pitch() {
+    // A level board facing north suddenly sees a 90° yaw discrepancy in a field with 63° dip.
+    // The magnetometer must only correct heading around world vertical, never inject tilt torque
+    // into roll or pitch.
+    let mut o = Orientation::new(nine_axis(1.0, 0.05));
+    let a = [0.0, 0.0, G];
+    o.update_mag(0, FIELD, true);
+    o.update_imu(0, [0.0; 3], a);
+
+    // Same field magnitude and dip, rotated 90° in yaw (board thinks yaw=0, mag says yaw=-90°).
+    let yawed_field = [0.0, 20.0, -40.0];
+    let mut max_tilt_deg = 0.0_f32;
+    for k in 1..=200u64 {
+        let t_us = k * 10_000;
+        o.update_mag(t_us, yawed_field, true);
+        o.update_imu(t_us, [0.0; 3], a);
+        let out = o.output();
+        max_tilt_deg = math::max(max_tilt_deg, deg(abs(out.roll)));
+        max_tilt_deg = math::max(max_tilt_deg, deg(abs(out.pitch)));
+    }
+    assert!(
+        max_tilt_deg < 0.01,
+        "magnetometer yaw error tilted roll/pitch by {max_tilt_deg} deg"
+    );
+    assert!(
+        deg(o.output().yaw) < -15.0,
+        "yaw did not move toward magnetometer heading: {} deg",
+        deg(o.output().yaw)
+    );
+}
+
+#[test]
+fn large_magnetic_disagreement_does_not_wind_up_gyro_bias() {
+    // A body-fixed hard-iron-dominated field (< 80 µT) stays constant in body axes while the board
+    // turns 90°. Large heading disagreement must not wind up the Mahony integral into a fake gyro bias.
+    let mut o = Orientation::new(nine_axis(1.0, 0.05));
+    let a = [0.0, 0.0, G];
+    let body_fixed_field = [65.0, 0.0, -25.0];
+    o.update_mag(0, body_fixed_field, true);
+    o.update_imu(0, [0.0; 3], a);
+
+    // Turn 90° about z over 1 s, then hold still for 2 s with the magnetometer still stuck at +X.
+    for k in 1..=300u64 {
+        let t_us = k * 10_000;
+        let gz = if k <= 100 {
+            core::f32::consts::FRAC_PI_2
+        } else {
+            0.0
+        };
+        o.update_mag(t_us, body_fixed_field, true);
+        o.update_imu(t_us, [0.0, 0.0, gz], a);
+    }
+    let out = o.output();
+    assert!(
+        abs(out.gyro_bias[2]) < 0.01,
+        "gyro z bias wound up to {} rad/s",
+        out.gyro_bias[2]
+    );
+}
+
+#[test]
+fn mag_bias_and_mag_mount_correct_hard_iron_and_rotated_magnetometer() {
+    let mag_mount = Quat::from_euler_deg(0.0, 0.0, 90.0);
+    let mag_bias_ut = [65.0, -5.0, 10.0];
+    let cfg = OrientationConfig {
+        mode: Mode::NineAxis,
+        mag_mount,
+        mag_bias_ut,
+        ..OrientationConfig::default()
+    };
+    let mut o = Orientation::new(cfg);
+
+    // True board pose: level, yaw = 45°.
+    let q_true = Quat::from_euler_deg(0.0, 0.0, 45.0);
+    let field_imu = sensor_field(q_true, FIELD);
+    // Raw magnetometer reading before mag_mount and with hard-iron bias added.
+    let field_raw = math::add(mag_mount.conj().rotate(field_imu), mag_bias_ut);
+    o.update_mag(0, field_raw, true);
+    o.update_imu(0, [0.0; 3], [0.0, 0.0, G]);
+
+    let out = o.output();
+    assert!(!out.magnetic_disturbance);
+    assert!(
+        (deg(out.yaw) - 45.0).abs() < 0.5,
+        "yaw {} deg, want 45",
+        deg(out.yaw)
+    );
+}
+
+#[test]
+fn auto_gyro_bias_cancels_six_axis_yaw_drift_while_still() {
+    let bias = [0.003_f32, -0.004, 0.01];
+    let cfg = OrientationConfig {
+        mode: Mode::SixAxis,
+        auto_gyro_bias: true,
+        ..OrientationConfig::default()
+    };
+    let mut o = Orientation::new(cfg);
+    let a = [0.0, 0.0, G];
+
+    // Sit still for 8 s so the stillness bias tracker converges.
+    for k in 0..=800u64 {
+        o.update_imu(k * 10_000, bias, a);
+    }
+    let yaw_at_8s = o.output().yaw;
+    assert!(
+        (o.output().gyro_bias[2] - bias[2]).abs() < 0.001,
+        "estimated z bias {}",
+        o.output().gyro_bias[2]
+    );
+
+    // Stay still for another 12 s: yaw drift must stay negligible (vs 0.12 rad without tracking).
+    for k in 801..=2000u64 {
+        o.update_imu(k * 10_000, bias, a);
+    }
+    let drift = abs(o.output().yaw - yaw_at_8s);
+    assert!(drift < 0.005, "still yaw drifted by {drift} rad over 12 s");
+
+    // Now turn 1 rad about z at 0.5 rad/s for 2 s: bias stays frozen and the turn is exact.
+    let yaw_before_turn = o.output().yaw;
+    let turn_gyro = math::add(bias, [0.0, 0.0, 0.5]);
+    for k in 2001..=2200u64 {
+        o.update_imu(k * 10_000, turn_gyro, a);
+    }
+    let turned = o.output().yaw - yaw_before_turn;
+    assert!((turned - 1.0).abs() < 0.01, "turned {turned} rad, want 1.0");
+}

@@ -58,8 +58,10 @@
 //!
 //! # Calibration
 //!
-//! This driver doesn't calibrate anything. It uses what the sensor drivers report as it is,
-//! so calibrating them is up to whoever is using them.
+//! By default this driver uses what the sensor drivers report as it is. Board files can pass
+//! static magnetometer hard-iron offsets (`mag_bias_*_ut`), a magnetometer-to-IMU axis rotation
+//! (`mag_mount_*_deg`), static gyroscope zero-rate bias (`gyro_bias_*`), or enable stillness
+//! gyroscope bias tracking (`auto_gyro_bias = true`) to hold 6-axis yaw steady while at rest.
 //!
 //! # Configuration
 //!
@@ -71,6 +73,10 @@
 //! | `kp`, `ki` | 1.0, 0.05 | Mahony gains. |
 //! | `beta` | 0.1 | Madgwick gain. |
 //! | `mount_roll_deg`, `mount_pitch_deg`, `mount_yaw_deg` | 0 | Sensor to body rotation. |
+//! | `mag_mount_roll_deg`, `mag_mount_pitch_deg`, `mag_mount_yaw_deg` | 0 | Magnetometer to IMU sensor rotation (9-axis). |
+//! | `mag_bias_x_ut`, `mag_bias_y_ut`, `mag_bias_z_ut` | 0 | Magnetometer hard-iron offset in µT, subtracted before `mag_mount` (9-axis). |
+//! | `gyro_bias_x`, `gyro_bias_y`, `gyro_bias_z` | 0 | Initial gyroscope zero-rate bias in rad/s (sensor frame). |
+//! | `auto_gyro_bias` | `false` | Track gyroscope zero-rate bias while still to cancel 6-axis yaw drift. |
 //! | `declination_deg` | 0 | Magnetic to true north (9-axis). |
 //! | `dip_deg` | learned | Dip reference (9-axis). |
 //!
@@ -145,6 +151,16 @@ const KEYS: &[Key] = &[
     Key::optional("mount_roll_deg", Kind::Float),
     Key::optional("mount_pitch_deg", Kind::Float),
     Key::optional("mount_yaw_deg", Kind::Float),
+    Key::optional("mag_mount_roll_deg", Kind::Float),
+    Key::optional("mag_mount_pitch_deg", Kind::Float),
+    Key::optional("mag_mount_yaw_deg", Kind::Float),
+    Key::optional("mag_bias_x_ut", Kind::Float),
+    Key::optional("mag_bias_y_ut", Kind::Float),
+    Key::optional("mag_bias_z_ut", Kind::Float),
+    Key::optional("gyro_bias_x", Kind::Float),
+    Key::optional("gyro_bias_y", Kind::Float),
+    Key::optional("gyro_bias_z", Kind::Float),
+    Key::optional("auto_gyro_bias", Kind::Bool),
     Key::optional("declination_deg", Kind::Float),
 ];
 
@@ -300,6 +316,14 @@ fn number(cfg: &Config<'_>, key: &str, default: f32) -> Result<f32> {
     }
 }
 
+/// A boolean setting, or `default` when it is not set.
+fn flag(cfg: &Config<'_>, key: &str, default: bool) -> Result<bool> {
+    match cfg.get(key) {
+        None => Ok(default),
+        Some(_) => cfg.bool(key).ok_or(Status::INVALID_ARGUMENT),
+    }
+}
+
 /// The filter's settings from the configuration.
 fn filter_config(cfg: &Config<'_>, nine_axis: bool) -> Result<OrientationConfig> {
     // The names are checked by `check_config`; this is the match over them.
@@ -329,5 +353,21 @@ fn filter_config(cfg: &Config<'_>, nine_axis: bool) -> Result<OrientationConfig>
         ),
         declination_rad: number(cfg, "declination_deg", 0.0)? * DEG,
         dip_rad,
+        mag_mount: Quat::from_euler_deg(
+            number(cfg, "mag_mount_roll_deg", 0.0)?,
+            number(cfg, "mag_mount_pitch_deg", 0.0)?,
+            number(cfg, "mag_mount_yaw_deg", 0.0)?,
+        ),
+        mag_bias_ut: [
+            number(cfg, "mag_bias_x_ut", 0.0)?,
+            number(cfg, "mag_bias_y_ut", 0.0)?,
+            number(cfg, "mag_bias_z_ut", 0.0)?,
+        ],
+        gyro_bias: [
+            number(cfg, "gyro_bias_x", 0.0)?,
+            number(cfg, "gyro_bias_y", 0.0)?,
+            number(cfg, "gyro_bias_z", 0.0)?,
+        ],
+        auto_gyro_bias: flag(cfg, "auto_gyro_bias", false)?,
     })
 }
