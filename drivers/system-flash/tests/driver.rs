@@ -1485,3 +1485,58 @@ fn a_writer_that_fails_part_way_ends_the_job_naming_the_byte_and_nothing_reports
         "bytes after the failure were written"
     );
 }
+
+/// The image builder's four-block stream (`gaia-multi-block-*.img.xz`, rev `74509393`).
+const GAIA_MULTI_LEN: u64 = 202_375_175;
+const GAIA_MULTI_SHA: &str = "1930cb1b01d0e4ba608a743e78cd123ef516d415502bf1a7907bfc1d2aeef4e9";
+
+#[test]
+fn the_builder_four_block_unsigned_image_is_written_and_verified() {
+    let rig = Rig::new("gaia-multi-block", GAIA_MULTI_LEN + 4096);
+    let stream_bytes = fixture("gaia-multi-block-unsigned.img.xz");
+    let mut driver = ready(&rig, GAIA_MULTI_SHA, GAIA_MULTI_LEN);
+    let job = driver.write(stream_bytes.len() as u64, FORMAT_XZ).unwrap();
+    stream(&mut driver, &stream_bytes, 4096).unwrap();
+    assert_eq!(
+        job_result(&mut driver, job),
+        (Status::OK, written(GAIA_MULTI_LEN, 1))
+    );
+    assert_eq!(
+        sha_hex(&rig.file_bytes()[..GAIA_MULTI_LEN as usize]),
+        GAIA_MULTI_SHA
+    );
+
+    let check = driver.verify().unwrap();
+    let (status, reply, _) = run_to_end(&mut driver, check);
+    assert_eq!((status, reply), (Status::OK, checked(GAIA_MULTI_LEN)));
+    assert!(info(&mut driver).contains("\"state\":\"verified\""));
+}
+
+#[test]
+fn the_builder_four_block_signed_image_verifies_and_is_written_under_require_signed() {
+    let mut rig = Rig::new("gaia-multi-block-signed", GAIA_MULTI_LEN + 4096);
+    rig.trust(&[vector_key()]);
+    rig.require_signed = true;
+    let mut driver = rig.start();
+    driver.caller(CallerId(1));
+    let record = record_by(&vector_key(), rig.board, GAIA_MULTI_LEN, GAIA_MULTI_SHA);
+    driver
+        .manifest(
+            &manifest_json(rig.board, GAIA_MULTI_LEN, GAIA_MULTI_SHA, None),
+            &record,
+        )
+        .unwrap();
+    assert!(info(&mut driver).contains("\"signed\":\"verified\""));
+
+    let stream_bytes = fixture("gaia-multi-block-signed.img.xz");
+    let job = driver.write(stream_bytes.len() as u64, FORMAT_XZ).unwrap();
+    stream(&mut driver, &stream_bytes, 4096).unwrap();
+    assert_eq!(
+        job_result(&mut driver, job),
+        (Status::OK, written(GAIA_MULTI_LEN, 0))
+    );
+    assert_eq!(
+        sha_hex(&rig.file_bytes()[..GAIA_MULTI_LEN as usize]),
+        GAIA_MULTI_SHA
+    );
+}

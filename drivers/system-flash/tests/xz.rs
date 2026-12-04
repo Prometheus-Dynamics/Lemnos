@@ -424,3 +424,35 @@ fn a_flipped_byte_inside_a_later_block_fails_its_check() {
     input[middle] ^= 0x40;
     assert!(digest_both(&input, 4096).is_err());
 }
+
+/// The image builder's four-block stream (`gaia-multi-block-unsigned.img.xz` and
+/// `gaia-multi-block-signed.img.xz`, produced by `gaia-flash-image` at rev `74509393`: three
+/// 64 MiB blocks and a 1 MiB + 7 B fourth block, CRC64, 8 MiB dictionary, sized headers).
+const GAIA_MULTI_LEN: u64 = 202_375_175;
+const GAIA_MULTI_SHA: &str = "1930cb1b01d0e4ba608a743e78cd123ef516d415502bf1a7907bfc1d2aeef4e9";
+
+#[test]
+fn the_builder_four_block_unsigned_and_signed_streams_decode_bounded() {
+    let unsigned = data("gaia-multi-block-unsigned.img.xz");
+    for piece in [7, 4096] {
+        let (result, peak) = peak_bytes(|| digest_both(&unsigned, piece));
+        let (count, digest, record) = result.unwrap_or_else(|e| panic!("piece {piece}: {e:?}"));
+        assert_eq!(
+            (count, digest.as_str()),
+            (GAIA_MULTI_LEN, GAIA_MULTI_SHA),
+            "unsigned piece {piece}"
+        );
+        assert!(record.is_empty(), "unsigned stream had a second stream");
+        assert!(
+            peak <= (8 << 20) + (256 << 10),
+            "unsigned piece {piece}: peak {peak} bytes"
+        );
+    }
+
+    let signed = data("gaia-multi-block-signed.img.xz");
+    let (result, peak) = peak_bytes(|| digest_both(&signed, 4096));
+    let (count, digest, record) = result.unwrap();
+    assert_eq!((count, digest.as_str()), (GAIA_MULTI_LEN, GAIA_MULTI_SHA));
+    assert_eq!(record.len(), 108);
+    assert!(peak <= (8 << 20) + (256 << 10), "signed: peak {peak} bytes");
+}

@@ -8,9 +8,11 @@
 # threaded-record.xz, multi-block.img.xz and multi-block-signed.img.xz. The tests never run xz or
 # openssl.
 #
-# Not written here: threaded-64m.img.xz, which the image builder made from its own raw image. Its
-# sha256 is checked below. `xz -6 --check=crc64 --block-size=64MiB -T2` on that raw image gives the
-# same bytes. The raw image is not in the repository.
+# Not written here: threaded-64m.img.xz, gaia-multi-block-unsigned.img.xz and
+# gaia-multi-block-signed.img.xz, which the image builder made from its own raw images. Their
+# sha256s are checked below. The raw images are not in the repository.
+# gaia-multi-block-*.img.xz were dumped by the image builder (`gaia-flash-image` at rev 74509393,
+# test `a_multi_block_image_is_read_back_whole_unsigned_and_signed`).
 set -eu
 DIR=$(cd "$(dirname "$0")" && pwd)
 OUT=${1:-$DIR}
@@ -20,11 +22,15 @@ PYTHON=${PYTHON:-python3}
 XZ_CMD="xz -6 --check=crc64 --block-size=64MiB -T2"
 
 echo "xz: $(xz --version | head -1)"
-if [ -f "$DIR/threaded-64m.img.xz" ]; then
-  want=87de9f1d5b4f15861242925106a7661459fa614b1a9e0f450ce8ea747d1deff0
-  got=$(sha256sum "$DIR/threaded-64m.img.xz" | cut -d' ' -f1)
-  [ "$got" = "$want" ] || { echo "threaded-64m.img.xz: sha256 $got, expected $want" >&2; exit 1; }
-fi
+check_builder_fixture() { # $1 = filename, $2 = expected sha256
+  if [ -f "$DIR/$1" ]; then
+    got=$(sha256sum "$DIR/$1" | cut -d' ' -f1)
+    [ "$got" = "$2" ] || { echo "$1: sha256 $got, expected $2" >&2; exit 1; }
+  fi
+}
+check_builder_fixture threaded-64m.img.xz 87de9f1d5b4f15861242925106a7661459fa614b1a9e0f450ce8ea747d1deff0
+check_builder_fixture gaia-multi-block-unsigned.img.xz b667d9daee141482d2e58e479f70a427eab014234487b05b48244997596a7ef6
+check_builder_fixture gaia-multi-block-signed.img.xz 19e0511907b2b1e668c04daa630f4613cbaf39b4fc9bf12eedfdeab6d1aa11b9
 
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/make-fixtures.XXXXXX")
 trap 'rm -rf "$TMP"' EXIT
