@@ -142,6 +142,8 @@ struct DmaState {
     next: u32,
     buffers: BTreeMap<u32, Vec<u8>>,
     owned_by_device: BTreeMap<u32, bool>,
+    /// Each buffer's device address.
+    addresses: BTreeMap<u32, u64>,
     /// Where the next buffer is, for memory made with [`MockDma::at`].
     address: Option<u64>,
 }
@@ -174,6 +176,34 @@ impl MockDma {
                 buffer[offset..offset + data.len()].copy_from_slice(data);
             }
         });
+    }
+
+    /// Reads as the block would, whoever holds the buffer. `None` when the range is not in it.
+    pub fn device_read(&self, id: u32, offset: usize, out: &mut [u8]) -> Option<()> {
+        with(&self.state, |s| {
+            let buffer = s.buffers.get(&id)?;
+            out.copy_from_slice(buffer.get(offset..offset.checked_add(out.len())?)?);
+            Some(())
+        })
+    }
+
+    /// The buffer holding `device_address`, and the address's offset in it, as a block that
+    /// follows an address finds it.
+    pub fn buffer_at(&self, device_address: u64) -> Option<(u32, usize)> {
+        with(&self.state, |s| {
+            s.addresses.iter().find_map(|(&id, &start)| {
+                let len = s.buffers.get(&id)?.len() as u64;
+                let offset = device_address.checked_sub(start)?;
+                (offset < len).then_some((id, offset as usize))
+            })
+        })
+    }
+
+    /// Whether the block holds buffer `id`: it was last synced for the device.
+    pub fn device_holds(&self, id: u32) -> bool {
+        with(&self.state, |s| {
+            s.owned_by_device.get(&id).copied().unwrap_or(false)
+        })
     }
 
     pub fn live_buffers(&self) -> usize {
@@ -217,6 +247,7 @@ impl DmaBuffers for MockDma {
                 }
                 None => u64::from(id) << 32,
             };
+            s.addresses.insert(id, device_address);
             Ok(DmaBuffer {
                 id,
                 len,
@@ -228,6 +259,7 @@ impl DmaBuffers for MockDma {
     fn release(&mut self, id: u32) -> Result<(), ErrorKind> {
         with(&self.state, |s| {
             s.owned_by_device.remove(&id);
+            s.addresses.remove(&id);
             s.buffers.remove(&id).map(|_| ()).ok_or(ErrorKind::NotFound)
         })
     }

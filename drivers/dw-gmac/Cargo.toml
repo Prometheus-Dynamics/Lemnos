@@ -1,0 +1,22 @@
+[package]
+name = "lemnos-driver-dw-gmac"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Synopsys DesignWare Ethernet MAC (GMAC 3.x) with descriptor DMA and its MDIO bus, as a net-link link over any Clause 22 PHY"
+
+[lints]
+workspace = true
+
+[dependencies]
+lemnos-contract-net-link = { path = "../../contracts/net-link", default-features = false }
+lemnos-contract-net-phy = { path = "../../contracts/net-phy", default-features = false }
+lemnos-core = { path = "../../engine/core", default-features = false }
+lemnos-hal = { path = "../../engine/hal", default-features = false }
+
+[dev-dependencies]
+lemnos-driver-mdio-phy = { path = "../mdio-phy" }
+lemnos-hal = { path = "../../engine/hal", features = ["mock"] }
+lemnos-measure = { path = "../../engine/measure", features = ["alloc-count"] }

@@ -229,6 +229,7 @@ run on its chip.
 | Lens focus | `focus` | `dw9807` |
 | Ethernet PHYs on MDIO | `net-phy`, `net-link` | `dp83848`, `ip101`, `ksz8081`, `lan8720`, `rtl8201`, `mdio-phy` |
 | Ethernet MAC and PHY on SPI | `net-link` | `dm9051`, `enc28j60`, `ksz8851`, `w5500` |
+| Ethernet MAC with descriptor DMA | `net-link` (`EthernetFrames`, `NetLink`), PHYs over `MdioBus` | `dw-gmac` |
 | USB device controller | the backend's USB port (`lemnos-mcu`) | `dwc2-device` |
 | USB serial port and network link | `net-link` (`EthernetFrames`, `NetLink`) | `usb-cdc` |
 | Camera sensors | `camera-sensor` (`CameraControl`) | `ar0144`, `ar0234`, `gc0308`, `gc032a`, `gc2053`, `gc2145`, `hm01b0`, `imx219`, `imx258`, `imx290`, `imx296`, `imx327`, `imx335`, `imx415`, `imx462`, `imx477`, `imx519`, `imx585`, `imx662`, `imx678`, `imx708`, `mt9v034`, `nt99141`, `ov13850`, `ov2311`, `ov2640`, `ov2710`, `ov2735`, `ov3660`, `ov5640`, `ov5647`, `ov5693`, `ov7251`, `ov7670`, `ov7725`, `ov8856`, `sc035hgs`, `sc202cs`, `sc2210`, `sc2310`, `sc2336`, `sc3336`, `sc4336` |
@@ -238,6 +239,10 @@ microcontroller backend's USB port: with `lemnos_mcu::usb::Function` over it, an
 runs on the chip. `usb-cdc` is one such function: a serial port (CDC-ACM) and an Ethernet link
 (CDC-NCM) at once, which `net-link`'s USB-NCM link manager turns into a link that gives the host an
 address with no setup on the host.
+
+`dw-gmac` drives the Synopsys DesignWare Ethernet MAC and its descriptor DMA through two register
+windows and the hal's DMA memory. Its MDIO master is an `MdioBus`, so the PHY drivers (`ip101`,
+`lan8720`, `mdio-phy`) run on it, and it owns the PHY's driver and follows its link.
 
 The daemon's own sensor drivers `ov9782`, `ov9282` and `ov4688` each keep their chip in a `chip`
 module written the same way, so firmware can use it too. `ov9282`'s is the driver for the OV9281

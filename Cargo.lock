@@ -2037,6 +2037,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "lemnos-driver-dw-gmac"
+version = "2.0.1-dev"
+dependencies = [
+ "lemnos-contract-net-link",
+ "lemnos-contract-net-phy",
+ "lemnos-core",
+ "lemnos-driver-mdio-phy",
+ "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
 name = "lemnos-driver-dw9807"
 version = "2.0.1-dev"
 dependencies = [
