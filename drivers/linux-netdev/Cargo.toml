@@ -12,6 +12,7 @@ workspace = true
 [dependencies]
 lemnos-contract-system-netdev = { path = "../../contracts/system-netdev" }
 lemnos-core = { path = "../../engine/core" }
+lemnos-linux-sys = { path = "../../backends/linux-sys" }
 
 [dev-dependencies]
 lemnos-measure = { path = "../../engine/measure", features = ["alloc-count"] }

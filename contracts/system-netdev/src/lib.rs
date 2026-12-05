@@ -1,8 +1,9 @@
 //! The `system.netdev/1` contract: Linux network and SocketCAN interface state and counters.
 //!
 //! Covers Ethernet, USB NCM, Wi-Fi, loopback, and SocketCAN (`ARPHRD_CAN = 280`) interfaces from
-//! `/sys/class/net/<iface>` with fixed-point integers and flags so steady-state reads allocate
-//! nothing.
+//! `/sys/class/net/<iface>`, and a CAN controller's state from its link message on the routing
+//! socket, with fixed-point integers and flags so steady-state reads allocate nothing. A driver
+//! describes the `can_*` fields only for a CAN controller; elsewhere they are 0 and not items.
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -63,13 +64,16 @@ pub struct NetdevStats {
     pub tx_dropped: u64,
     /// True when `if_type == ARPHRD_CAN` (`280`).
     pub is_can: bool,
-    /// SocketCAN state (`CAN_STATE_*`; `CAN_STATE_UNKNOWN` when non-CAN or unavailable).
+    /// The CAN controller's state (`CAN_STATE_*`, from `IFLA_CAN_STATE`); `CAN_STATE_UNKNOWN` when
+    /// not a CAN controller or its state could not be read.
     pub can_state: u8,
-    /// SocketCAN TX error counter (0 when non-CAN or unavailable).
+    /// The controller's transmit error counter (`IFLA_CAN_BERR_COUNTER`); 0 when the kernel gives
+    /// none (the interface down, or a controller without counters) or not a CAN controller.
     pub can_tx_errors: u32,
-    /// SocketCAN RX error counter (0 when non-CAN or unavailable).
+    /// The controller's receive error counter, as `can_tx_errors`.
     pub can_rx_errors: u32,
-    /// SocketCAN bus-off event count (0 when non-CAN or unavailable).
+    /// How many times the controller went bus-off (`can_device_stats.bus_off`); 0 when not a CAN
+    /// controller.
     pub can_bus_off: u32,
 }
 

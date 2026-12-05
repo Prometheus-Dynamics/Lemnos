@@ -1,6 +1,7 @@
 //! Linux uAPI structures and safe wrappers over the system calls Lemnos needs: i2c-dev, spidev,
-//! GPIO uAPI v2, netlink uevents, inotify, poll, signalfd, dma-heap, dma-buf, mappings, V4L2, the
-//! media controller, descriptor passing, eventfd, native AIO and FunctionFS.
+//! GPIO uAPI v2, netlink uevents, routing-socket link queries, inotify, poll, signalfd, dma-heap,
+//! dma-buf, mappings, V4L2, the media controller, descriptor passing, eventfd, native AIO and
+//! FunctionFS.
 //!
 //! One of the few crates allowed `unsafe`. Every block states why it is sound in a `SAFETY`
 //! comment, and everything public here is safe to call. Chip-specific layouts arrive with the
@@ -37,6 +38,7 @@ pub mod privilege;
 pub mod process;
 pub mod rootfs;
 pub mod rp1_pio;
+pub mod rtnetlink;
 pub mod sandbox;
 pub mod scm;
 pub mod seccomp;
