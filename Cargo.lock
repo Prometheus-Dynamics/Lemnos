@@ -2922,6 +2922,7 @@ dependencies = [
  "lemnos-contract-gyroscope",
  "lemnos-core",
  "lemnos-measure",
+ "libc",
 ]
 
 [[package]]

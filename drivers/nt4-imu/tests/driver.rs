@@ -184,6 +184,58 @@ fn a_lost_server_is_reconnected_on_a_capped_backoff() {
     assert_eq!(imu.health(), Health::Ok);
 }
 
+/// The publisher goes away (its host daemon restarts) and comes back. While it is gone, health says
+/// the driver is reconnecting and the reads answer TIMED_OUT once the last sample is older than
+/// stale_ms. The same driver connects again on its own and serves the new readings.
+#[test]
+fn a_publisher_that_goes_away_and_comes_back_is_read_again() {
+    let fake = Fake::start();
+    let addr = fake.addr.to_string();
+    let mut imu = start(&config(&addr, &[("stale_ms", ConfigValue::Int(100))])).unwrap();
+    fake.sample([0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+    let at = tick_until(&mut imu, 0, |imu| Gyroscope::read(imu).is_ok());
+
+    // It goes: the connection closes and the next three are turned away.
+    fake.set(|s| {
+        s.refuse_next = 3;
+        s.close = true;
+    });
+    let lost_at = tick_until(&mut imu, at + 10, |imu| {
+        matches!(imu.health(), Health::Failed(_))
+    });
+    let Health::Failed(why) = imu.health() else {
+        unreachable!()
+    };
+    assert!(why.contains("reconnecting"), "{why}");
+    let stale = lost_at.max(at + 101);
+    tick(&mut imu, stale);
+    assert_eq!(Gyroscope::read(&mut imu), Err(Status::TIMED_OUT));
+    assert_eq!(Accelerometer::read(&mut imu), Err(Status::TIMED_OUT));
+    assert!(matches!(imu.health(), Health::Failed(_)));
+
+    // It comes back: the driver connects again within the doubled waits, with no restart.
+    let mut now = stale;
+    while fake.set(|s| s.upgraded) < 2 {
+        now += 50;
+        tick(&mut imu, now);
+        assert!(now < lost_at + 2_000, "not connected again by {now} ms");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    fake.wait_for("the subscription again", |s| {
+        s.texts
+            .iter()
+            .filter(|t| t.contains("\"/imu/data\""))
+            .count()
+            == 2
+    });
+    fake.sample([0.0, 1.0, 0.0], [0.0, 2.0, 0.0]);
+    tick_until(&mut imu, now + 10, |imu| {
+        Gyroscope::read(imu).is_ok_and(|v| (v.y - 2.0 * DEG).abs() < 1e-4)
+    });
+    assert!(Accelerometer::read(&mut imu).is_ok_and(|v| (v.y - G).abs() < 1e-4));
+    assert_eq!(imu.health(), Health::Ok);
+}
+
 /// A publisher that never pauses (here every 2 ms, the reference IMU's rate) does not hold the
 /// bind: it ends as soon as the topic is announced.
 #[test]

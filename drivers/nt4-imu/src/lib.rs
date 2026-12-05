@@ -50,7 +50,9 @@
 //!
 //! `start` connects, subscribes and waits up to half a second for the server to announce the topic.
 //! No server at the address, or no such topic, refuses the bind as absent (`NO_DEVICE`), and the
-//! daemon tries again. A topic that is not a struct is refused as failed.
+//! daemon tries again. A topic that is not a struct is refused as failed. A process that may not
+//! open an Internet socket (a systemd unit without `AF_INET` makes the socket call fail with
+//! `EAFNOSUPPORT`) is refused as failed with `NOT_PERMITTED`, and the reason says so.
 //!
 //! # Failure
 //!
@@ -211,6 +213,9 @@ enum Lost {
     Closed,
     /// The server sent something this client cannot read.
     Garbled,
+    /// The system refused this process the socket or the connection: under a service that does
+    /// not allow `AF_INET`, opening the socket fails with `EAFNOSUPPORT`.
+    Blocked,
 }
 
 impl Lost {
@@ -222,12 +227,29 @@ impl Lost {
             Self::Garbled => {
                 "the NT4 server sent a frame or message this driver cannot read; reconnecting"
             }
+            Self::Blocked => {
+                "this process may not open an Internet socket (address family not supported by \
+                 protocol, or permission denied): the service must allow AF_INET; reconnecting"
+            }
+        }
+    }
+
+    /// How `start` refuses the bind when the first connection fails this way.
+    const fn refusal(self) -> (Status, RefusalKind) {
+        match self {
+            Self::NoServer => (Status::NO_DEVICE, RefusalKind::Absent),
+            Self::Blocked => (Status::NOT_PERMITTED, RefusalKind::Failed),
+            Self::NotNt4 | Self::Closed | Self::Garbled => (Status::IO, RefusalKind::Failed),
         }
     }
 }
 
 fn io_lost(error: &io::Error) -> Lost {
+    if error.raw_os_error() == Some(libc::EAFNOSUPPORT) {
+        return Lost::Blocked;
+    }
     match error.kind() {
+        io::ErrorKind::PermissionDenied => Lost::Blocked,
         io::ErrorKind::ConnectionRefused | io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => {
             Lost::NoServer
         }
@@ -893,16 +915,18 @@ impl Lifecycle for Nt4Imu {
         ) {
             Ok(link) => link,
             Err(Lost::NoServer) => {
+                let (status, kind) = Lost::NoServer.refusal();
                 return Err(cfg.refuse(
-                    Status::NO_DEVICE,
-                    RefusalKind::Absent,
+                    status,
+                    kind,
                     format_args!("no NT4 server at {}", settings.server),
                 ));
             }
             Err(why) => {
+                let (status, kind) = why.refusal();
                 return Err(cfg.refuse(
-                    Status::IO,
-                    RefusalKind::Failed,
+                    status,
+                    kind,
                     format_args!("NT4 server at {}: {}", settings.server, why.words()),
                 ));
             }
@@ -1073,5 +1097,41 @@ impl Gyroscope for Nt4Imu {
 
     fn read_batch_stamped(&mut self, into: &mut [u8]) -> Result<usize> {
         self.batch(1, into, true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Lost, RefusalKind, Status, io_lost};
+    use std::io;
+
+    /// A unit that does not allow `AF_INET` makes the socket call fail with `EAFNOSUPPORT`: the
+    /// bind is refused as failed with `NOT_PERMITTED`, and the reason names the cause.
+    #[test]
+    fn a_blocked_internet_socket_refuses_the_bind_and_says_why() {
+        for error in [
+            io::Error::from_raw_os_error(libc::EAFNOSUPPORT),
+            io::Error::from_raw_os_error(libc::EPERM),
+            io::Error::from_raw_os_error(libc::EACCES),
+        ] {
+            let why = io_lost(&error);
+            assert_eq!(why, Lost::Blocked, "{error}");
+            assert_eq!(why.refusal(), (Status::NOT_PERMITTED, RefusalKind::Failed));
+        }
+        let words = Lost::Blocked.words();
+        assert!(
+            words.contains("address family not supported by protocol"),
+            "{words}"
+        );
+        assert!(words.contains("AF_INET"), "{words}");
+        // The other causes keep their refusals.
+        assert_eq!(
+            io_lost(&io::Error::from(io::ErrorKind::ConnectionRefused)).refusal(),
+            (Status::NO_DEVICE, RefusalKind::Absent)
+        );
+        assert_eq!(
+            io_lost(&io::Error::from(io::ErrorKind::ConnectionReset)).refusal(),
+            (Status::IO, RefusalKind::Failed)
+        );
     }
 }
