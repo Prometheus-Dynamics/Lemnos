@@ -7,7 +7,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use lemnos_devtree::check::{self, Live, gpio_level};
+use lemnos_devtree::check::{self, GpioLook, Live};
 use lemnos_devtree::{SocMap, generate};
 use lemnos_host::board;
 
@@ -357,13 +357,16 @@ fn live_check(
     dir: &Path,
     board_text: &str,
     map_text: &str,
-    debug: Option<&str>,
+    line: Option<GpioLook>,
 ) -> check::Findings {
     let board = board::parse(board_text).unwrap();
     let map = SocMap::parse(map_text).unwrap();
-    if let Some(text) = debug {
-        fs::write(dir.join("gpio"), text).unwrap();
-    }
+    // GPIO4 line 11, as the character device would show it; any other line, and every line when
+    // `line` is None, is an error that names the chip.
+    let look = move |label: &str, number: u32| match (&line, label, number) {
+        (Some(found), "gpio4", 11) => Ok(found.clone()),
+        _ => Err(format!("no GPIO chip labelled {label:?} under /dev")),
+    };
     check::check(
         &board,
         &map,
@@ -372,7 +375,7 @@ fn live_check(
             sys: &dir.join("sys"),
             gpio_chips: &[("gpio4".to_string(), 32)],
             udc: &dir.join("udc"),
-            gpio_debug: &dir.join("gpio"),
+            gpio_line: &look,
             regulators: &dir.join("regulators"),
         },
     )
@@ -409,86 +412,114 @@ fn a_phy_that_still_has_its_base_supply_is_named() {
     );
 }
 
+const SWITCHED: &str = "vbus = \"gpio:gpio4:11\"\nvbus_off = \"low\"\nvbus_reason = \"fixture: switched by GPIO4 line 11\"\n";
+
+/// The line as the overlay's gpio-hog holds it: an output, named by the hog's line name.
+fn hog() -> GpioLook {
+    GpioLook::Held {
+        consumer: "vcc-otg-en".into(),
+        output: true,
+    }
+}
+
 #[test]
-fn a_switched_line_at_its_off_level_passes() {
+fn a_hogged_switched_line_is_a_note_that_its_level_is_not_readable() {
+    // The overlay hogs the line, so the kernel holds it and its level can't be read without taking
+    // it: a note that names the holder, not a problem.
     let dir = fixture("line-off");
     rk3576_live(&dir, Some(40));
-    let board_text = RK3576_BOARD.replace(
-        RK3576_UNDRIVEN,
-        "vbus = \"gpio:gpio4:11\"\nvbus_off = \"low\"\nvbus_reason = \"fixture: switched by GPIO4 line 11\"\n",
-    );
-    // gpio4 starts at GPIO 128 in the listing; line 11 is global 139.
-    let listing = "gpiochip4: GPIOs 128-159, parent: platform/fec50000.gpio, gpio4:\n gpio-139 (vcc-otg-en          ) out lo\n";
-    let findings = live_check(&dir, &board_text, RK3576_MAP, Some(listing));
+    let board_text = RK3576_BOARD.replace(RK3576_UNDRIVEN, SWITCHED);
+    let findings = live_check(&dir, &board_text, RK3576_MAP, Some(hog()));
     assert!(vbus_problems(&findings).is_empty(), "{findings:?}");
+    assert!(
+        findings.notes.iter().any(|n| n.contains(
+            "VBUS line gpio:gpio4:11: level not readable (owned by vcc-otg-en); its off level is low"
+        )),
+        "{findings:?}"
+    );
 }
 
 #[test]
-fn a_switched_line_reading_the_wrong_level_is_named() {
-    let dir = fixture("line-high");
+fn a_hogged_switched_line_held_as_an_input_is_named() {
+    let dir = fixture("line-input");
     rk3576_live(&dir, Some(40));
-    let board_text = RK3576_BOARD.replace(
-        RK3576_UNDRIVEN,
-        "vbus = \"gpio:gpio4:11\"\nvbus_off = \"low\"\nvbus_reason = \"fixture: switched by GPIO4 line 11\"\n",
-    );
-    let listing = "gpiochip4: GPIOs 128-159, parent: platform/fec50000.gpio, gpio4:\n gpio-139 (vcc-otg-en          ) out hi\n";
-    let findings = live_check(&dir, &board_text, RK3576_MAP, Some(listing));
+    let board_text = RK3576_BOARD.replace(RK3576_UNDRIVEN, SWITCHED);
+    let input = GpioLook::Held {
+        consumer: "something-else".into(),
+        output: false,
+    };
+    let findings = live_check(&dir, &board_text, RK3576_MAP, Some(input));
     assert!(
-        vbus_problems(&findings)
-            .iter()
-            .any(|p| p.contains("reads hi, but the board says its off level is low")),
+        vbus_problems(&findings).iter().any(|p| p.contains(
+            "should be driven low by a gpio-hog of the overlay, but it is held as an input \
+             (level not readable (owned by something-else))"
+        )),
         "{findings:?}"
     );
 }
 
 #[test]
-fn an_unreadable_gpio_listing_is_named_for_a_switched_line() {
-    let dir = fixture("no-debugfs");
+fn a_line_that_cannot_be_looked_at_is_named_for_a_switched_line() {
+    let dir = fixture("no-chip");
     rk3576_live(&dir, Some(42));
-    let board_text = RK3576_BOARD.replace(
-        RK3576_UNDRIVEN,
-        "vbus = \"gpio:gpio4:11\"\nvbus_off = \"low\"\nvbus_reason = \"fixture: switched by GPIO4 line 11\"\n",
-    );
+    let board_text = RK3576_BOARD.replace(RK3576_UNDRIVEN, SWITCHED);
     let findings = live_check(&dir, &board_text, RK3576_MAP, None);
+    let problems = vbus_problems(&findings);
     assert!(
-        vbus_problems(&findings)
+        problems
             .iter()
-            .any(|p| p.contains("cannot read the GPIO levels")),
+            .any(|p| p.contains("VBUS line gpio:gpio4:11: no GPIO chip labelled \"gpio4\"")),
         "{findings:?}"
+    );
+    // Nothing points at debugfs or at root: the daemon reads lines through the character device.
+    let all = format!("{findings:?}");
+    assert!(
+        !all.contains("debug") && !all.contains("run as root"),
+        "{all}"
     );
 }
 
 #[test]
-fn an_unlisted_hogged_switched_line_is_named_because_the_hog_did_not_apply() {
-    // The overlay hogs a switched line the board holds, so the kernel lists it as requested. A line
-    // that is not listed means the overlay is not applied on this boot.
+fn a_free_hogged_switched_line_is_named_because_the_hog_did_not_apply() {
+    // The overlay hogs a switched line the board holds, so the kernel holds it. A line no one holds
+    // means the overlay is not applied on this boot.
     let dir = fixture("unrequested");
     rk3576_live(&dir, Some(42));
-    let board_text = RK3576_BOARD.replace(
-        RK3576_UNDRIVEN,
-        "vbus = \"gpio:gpio4:11\"\nvbus_off = \"low\"\nvbus_reason = \"fixture: switched by GPIO4 line 11\"\n",
+    let board_text = RK3576_BOARD.replace(RK3576_UNDRIVEN, SWITCHED);
+    let findings = live_check(
+        &dir,
+        &board_text,
+        RK3576_MAP,
+        Some(GpioLook::Free { high: false }),
     );
-    let listing = "gpiochip4: GPIOs 128-159, parent: platform/fec50000.gpio, gpio4:\n";
-    let findings = live_check(&dir, &board_text, RK3576_MAP, Some(listing));
     assert!(
-        vbus_problems(&findings).iter().any(|p| p
-            .contains("held low by a gpio-hog of the overlay")
-            && p.contains("not listed")),
+        vbus_problems(&findings)
+            .iter()
+            .any(|p| p.contains("held low by a gpio-hog of the overlay")
+                && p.contains("no one holds it (it reads low)")
+                && p.contains("not applied on this boot")),
         "{findings:?}"
     );
 }
 
+/// A board whose `[[lines]]` hold on GPIO4 line 11 is not hogged: a device uses the line, so the
+/// boot path holds it until the driver takes it.
+fn boot_only_board() -> String {
+    format!(
+        "{RK3576_BOARD}\n[[lines]]\nline = \"gpio:gpio4:11\"\nboot = \"low\"\nreason = \"fixture: off until the switch takes it\"\n\n[[devices]]\nid = \"switch\"\ndriver = \"gpio-power-switch\"\nuses = {{ line = \"gpio:gpio4:11\" }}\n"
+    )
+}
+
 #[test]
-fn a_line_the_boot_path_alone_holds_is_a_note_until_a_driver_requests_it() {
-    // A device uses the line, so no hog is made: the boot path holds it, and the line is read once
-    // the driver requests it. Nothing is listed yet, which is no problem.
+fn a_line_the_boot_path_alone_holds_is_read_as_is_and_passes_at_its_boot_level() {
     let dir = fixture("boot-only");
     rk3576_live(&dir, Some(42));
-    let board_text = format!(
-        "{RK3576_BOARD}\n[[lines]]\nline = \"gpio:gpio4:11\"\nboot = \"low\"\nreason = \"fixture: off until the switch takes it\"\n\n[[devices]]\nid = \"switch\"\ndriver = \"gpio-power-switch\"\nuses = {{ line = \"gpio:gpio4:11\" }}\n"
+    let findings = live_check(
+        &dir,
+        &boot_only_board(),
+        RK3576_MAP,
+        Some(GpioLook::Free { high: false }),
     );
-    let listing = "gpiochip4: GPIOs 128-159, parent: platform/fec50000.gpio, gpio4:\n";
-    let findings = live_check(&dir, &board_text, RK3576_MAP, Some(listing));
     assert!(
         !findings
             .problems
@@ -497,10 +528,61 @@ fn a_line_the_boot_path_alone_holds_is_a_note_until_a_driver_requests_it() {
         "{findings:?}"
     );
     assert!(
-        findings
-            .notes
+        !findings.notes.iter().any(|n| n.contains("gpio:gpio4:11")),
+        "{findings:?}"
+    );
+}
+
+#[test]
+fn a_line_the_boot_path_alone_holds_reading_the_wrong_level_is_named() {
+    let dir = fixture("boot-only-high");
+    rk3576_live(&dir, Some(42));
+    let findings = live_check(
+        &dir,
+        &boot_only_board(),
+        RK3576_MAP,
+        Some(GpioLook::Free { high: true }),
+    );
+    assert!(
+        findings.problems.iter().any(|p| p
+            .contains("[[lines]] gpio:gpio4:11: reads high, but the board's boot level is low")),
+        "{findings:?}"
+    );
+}
+
+#[test]
+fn a_boot_line_someone_else_holds_is_a_note_that_names_the_holder() {
+    let dir = fixture("boot-only-held");
+    rk3576_live(&dir, Some(42));
+    let held = GpioLook::Held {
+        consumer: "regulator-x".into(),
+        output: true,
+    };
+    let findings = live_check(&dir, &boot_only_board(), RK3576_MAP, Some(held));
+    assert!(
+        !findings
+            .problems
             .iter()
-            .any(|n| n.contains("gpio:gpio4:11: boot low by the boot path only")),
+            .any(|p| p.contains("gpio:gpio4:11")),
+        "{findings:?}"
+    );
+    assert!(
+        findings.notes.iter().any(|n| n.contains(
+            "[[lines]] gpio:gpio4:11: boot low by the boot path only (no gpio-hog); level not \
+             readable (owned by regulator-x)"
+        )),
+        "{findings:?}"
+    );
+    // A holder with no name, such as a pin mux, is said so.
+    let nameless = GpioLook::Held {
+        consumer: String::new(),
+        output: false,
+    };
+    let findings = live_check(&dir, &boot_only_board(), RK3576_MAP, Some(nameless));
+    assert!(
+        findings.notes.iter().any(|n| n.contains(
+            "level not readable (owned by a kernel user with no name, such as a pin mux)"
+        )),
         "{findings:?}"
     );
 }
@@ -537,55 +619,32 @@ fn a_port_whose_board_states_nothing_is_named_by_the_check_too() {
 }
 
 #[test]
-fn gpio_listing_is_read_by_its_chip_base_and_line() {
-    let dir = fixture("listing");
-    let file = dir.join("gpio");
-    fs::write(
-        &file,
-        "gpiochip0: GPIOs 0-31, parent: platform/fd8a0000.gpio, gpio0:\n gpio-11  (a) in hi\ngpiochip4: GPIOs 128-159, parent: platform/fec50000.gpio, can sleep, gpio4:\n gpio-139 (b) out lo\n",
-    )
-    .unwrap();
-    assert_eq!(
-        gpio_level(&file, "gpio4", 11).unwrap().as_deref(),
-        Some("lo")
+fn an_unhogged_switched_line_reading_its_on_level_is_named() {
+    // A board that does not generate has no hogs (another line names a chip the map lacks), so the
+    // VBUS line is free and read as-is: a level other than the off level is named.
+    let dir = fixture("line-high");
+    rk3576_live(&dir, Some(40));
+    let board_text = format!(
+        "{}\n[[lines]]\nline = \"gpio:nope:1\"\nboot = \"low\"\nreason = \"fixture: a chip the map lacks\"\n",
+        RK3576_BOARD.replace(RK3576_UNDRIVEN, SWITCHED)
     );
-    assert_eq!(
-        gpio_level(&file, "gpio0", 11).unwrap().as_deref(),
-        Some("hi")
+    let findings = live_check(
+        &dir,
+        &board_text,
+        RK3576_MAP,
+        Some(GpioLook::Free { high: true }),
     );
-    assert_eq!(gpio_level(&file, "gpio4", 12).unwrap(), None);
-    assert_eq!(gpio_level(&file, "gpio9", 11).unwrap(), None);
-}
-
-#[test]
-fn gpio_listing_with_counted_chips_is_read_by_the_line_within_its_chip() {
-    // The listing as a bcm2712 board's 7.3 kernel gives it: each header counts its lines and gives
-    // no global range, and lines are numbered within the chip. A hog's consumer is its line name,
-    // cut at 20 characters. Two chips list a gpio-45; only the named chip's counts.
-    let dir = fixture("listing-counted");
-    let file = dir.join("gpio");
-    fs::write(
-        &file,
-        "gpiochip10: 32 GPIOs, parent: platform/107d508500.gpio, gpio-brcmstb@107d508500:\n \
-         gpio-13  (-                   )\n \
-         gpio-45  (-                   ) out lo \n\
-         gpiochip0: 54 GPIOs, parent: platform/1f000d0000.gpio, pinctrl-rp1:\n \
-         gpio-13  (GPIO13              )\n \
-         gpio-44  (RP1_STAT_LED        |PWR                 ) out hi ACTIVE LOW\n \
-         gpio-45  (FAN_PWM             |the fan header's lin) out hi \n \
-         gpio-46  (-                   |micclk1_hog         ) out hi \n",
-    )
-    .unwrap();
-    assert_eq!(
-        gpio_level(&file, "pinctrl-rp1", 45).unwrap().as_deref(),
-        Some("hi")
+    assert!(
+        findings
+            .problems
+            .iter()
+            .any(|p| p.contains("the board does not generate")),
+        "{findings:?}"
     );
-    assert_eq!(
-        gpio_level(&file, "gpio-brcmstb@107d508500", 45)
-            .unwrap()
-            .as_deref(),
-        Some("lo")
+    assert!(
+        vbus_problems(&findings).iter().any(|p| p.contains(
+            "VBUS line gpio:gpio4:11 reads high, but the board says its off level is low"
+        )),
+        "{findings:?}"
     );
-    assert_eq!(gpio_level(&file, "pinctrl-rp1", 13).unwrap(), None);
-    assert_eq!(gpio_level(&file, "pinctrl-rp1", 47).unwrap(), None);
 }

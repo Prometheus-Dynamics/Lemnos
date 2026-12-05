@@ -21,11 +21,36 @@ pub struct Live<'a> {
     pub gpio_chips: &'a [(String, u32)],
     /// The USB device controllers the kernel lists, as `/sys/class/udc` shows them.
     pub udc: &'a Path,
-    /// The kernel's GPIO state, as debugfs shows it (`/sys/kernel/debug/gpio`): the level of each
-    /// line a driver has requested. Read for a board's VBUS line.
-    pub gpio_debug: &'a Path,
+    /// Looks at a GPIO line, by its chip's label and its line, through the GPIO character device:
+    /// who holds it, or its level when no one does. Read for the board's held lines and VBUS lines.
+    /// The daemon and `lemnos-ctl` give the backend's `look_at_gpio`.
+    pub gpio_line: &'a dyn Fn(&str, u32) -> Result<GpioLook, String>,
     /// The kernel's regulators, as `/sys/class/regulator` shows them (`name`, `state`, `num_users`).
     pub regulators: &'a Path,
+}
+
+/// What a GPIO line shows: held by someone, whose level can't be read without taking it, or free,
+/// with the level on its pin.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GpioLook {
+    /// A driver, a gpio-hog or a pin mux holds the line. `consumer` is the name the kernel keeps
+    /// for it, empty when it gives none; `output` is the direction the kernel reports.
+    Held { consumer: String, output: bool },
+    /// No one holds the line, and it reads `high` (or low) on the pin.
+    Free { high: bool },
+}
+
+/// `level not readable (owned by …)`, for a line someone else holds.
+fn not_readable(consumer: &str) -> String {
+    if consumer.is_empty() {
+        "level not readable (owned by a kernel user with no name, such as a pin mux)".into()
+    } else {
+        format!("level not readable (owned by {consumer})")
+    }
+}
+
+fn level_word(high: bool) -> &'static str {
+    if high { "high" } else { "low" }
 }
 
 /// What the check found: each problem names what is wrong and where, and each note is a fact the
@@ -357,8 +382,9 @@ fn vbus(
     }
 }
 
-/// The level a `vbus` line reads, against its off level: a mismatch is a problem; a line no driver
-/// has requested cannot be read here, which is a note for a meter.
+/// The level a `vbus` line reads, against its off level: a mismatch is a problem. A line the overlay
+/// hogs must be held as an output; its level can't be read without taking it, which is a note. A
+/// line someone else holds is a note too.
 fn hold(
     line: &str,
     off: &str,
@@ -376,21 +402,31 @@ fn hold(
         problems.push(format!("{who}: VBUS line {line:?} is not gpio:LABEL:LINE"));
         return;
     };
-    let want = if off == "high" { "hi" } else { "lo" };
-    match gpio_level(live.gpio_debug, label, number) {
+    let want_high = off == "high";
+    match (live.gpio_line)(label, number) {
         Err(why) => problems.push(format!("{who}: VBUS line {line}: {why}")),
-        Ok(None) if hogged => problems.push(format!(
-            "{who}: VBUS line {line} is held {off} by a gpio-hog of the overlay, which the kernel lists \
-             as requested; it is not listed, so the overlay is not applied on this boot"
+        Ok(GpioLook::Free { high }) if hogged => problems.push(format!(
+            "{who}: VBUS line {line} is held {off} by a gpio-hog of the overlay, so the kernel holds it; \
+             no one holds it (it reads {}), so the overlay is not applied on this boot",
+            level_word(high)
         )),
-        Ok(None) => notes.push(format!(
-            "{who}: VBUS line {line} is held {off} from power-on by the boot path only (no gpio-hog); no \
-             driver has requested it, so its level cannot be read here: measure VBUS in device mode"
+        Ok(GpioLook::Free { high }) if high == want_high => {}
+        Ok(GpioLook::Free { high }) => problems.push(format!(
+            "{who}: VBUS line {line} reads {}, but the board says its off level is {off}: VBUS may \
+             be on",
+            level_word(high)
         )),
-        Ok(Some(level)) if level == want => {}
-        Ok(Some(level)) => problems.push(format!(
-            "{who}: VBUS line {line} reads {level}, but the board says its off level is {off}: VBUS may \
-             be on"
+        Ok(GpioLook::Held {
+            consumer,
+            output: false,
+        }) if hogged => problems.push(format!(
+            "{who}: VBUS line {line} should be driven {off} by a gpio-hog of the overlay, but it is \
+             held as an input ({})",
+            not_readable(&consumer)
+        )),
+        Ok(GpioLook::Held { consumer, .. }) => notes.push(format!(
+            "{who}: VBUS line {line}: {}; its off level is {off}: measure VBUS in device mode",
+            not_readable(&consumer)
         )),
     }
 }
@@ -430,77 +466,6 @@ fn regulator(name: &str, who: &str, plan: &VbusPlan, live: &Live<'_>, notes: &mu
         notes.push(format!(
             "{who}: always-on regulator {name:?} is enabled (num_users {users}); {says}: measure VBUS"
         ));
-    }
-}
-
-/// The level of a GPIO line, from the kernel's debugfs GPIO listing: `lo` or `hi`, or `None` when no
-/// driver has requested the line (so the listing has no entry for it). The listing names each line
-/// by its global number, the chip's base plus the line, under the chip's header with its label.
-pub fn gpio_level(debug: &Path, label: &str, line: u32) -> Result<Option<String>, String> {
-    let text = fs::read_to_string(debug).map_err(|e| {
-        format!(
-            "cannot read the GPIO levels from {} ({e}); run as root with debugfs mounted",
-            debug.display()
-        )
-    })?;
-    let mut base = None;
-    for raw in text.lines() {
-        if let Some(header) = chip_header(raw) {
-            let header = header.trim_end_matches(':');
-            let chip = header.rsplit(", ").find(|part| *part != "can sleep");
-            base = match chip {
-                Some(chip) if chip == label => chip_base(header),
-                _ => None,
-            };
-            continue;
-        }
-        let Some(first) = base else {
-            continue;
-        };
-        let Some(rest) = raw.trim_start().strip_prefix("gpio-") else {
-            continue;
-        };
-        let number = rest
-            .split(|c: char| !c.is_ascii_digit())
-            .next()
-            .and_then(|n| n.parse::<u32>().ok());
-        if number != Some(first + line) {
-            continue;
-        }
-        let after = rest.rfind(')').map(|i| &rest[i + 1..]).unwrap_or_default();
-        return Ok(after
-            .split_whitespace()
-            .find(|word| matches!(*word, "lo" | "hi"))
-            .map(str::to_string));
-    }
-    Ok(None)
-}
-
-/// A chip's header line in the kernel's GPIO listing, without its end. Two forms: the older one
-/// gives the chip's global range (`gpiochip0: GPIOs 512-565, parent: …, pinctrl-rp1:`), and the
-/// one kernels give since the global numbers went (`gpiochip0: 54 GPIOs, parent: …, pinctrl-rp1:`)
-/// gives a count, with its lines numbered from 0.
-fn chip_header(raw: &str) -> Option<&str> {
-    let header = raw.trim_end();
-    let (name, rest) = header.split_once(": ")?;
-    let numbered = name.strip_prefix("gpiochip")?;
-    let is_header = numbered.bytes().all(|b| b.is_ascii_digit())
-        && (rest.starts_with("GPIOs ")
-            || rest
-                .split_once(" GPIOs")
-                .is_some_and(|(count, _)| count.bytes().all(|b| b.is_ascii_digit())));
-    is_header.then_some(header)
-}
-
-/// The number of a chip's first line as its lines are listed: the start of the range in the older
-/// header, and 0 in the counted one, whose lines are numbered within the chip.
-fn chip_base(header: &str) -> Option<u32> {
-    match header.split_once(": GPIOs ") {
-        Some((_, range)) => range
-            .split(|c: char| !c.is_ascii_digit())
-            .next()
-            .and_then(|first| first.parse::<u32>().ok()),
-        None => Some(0),
     }
 }
 
@@ -611,9 +576,10 @@ fn gpios_at(map: &SocMap, path: &str) -> Option<Vec<u16>> {
         .map(|set| set.gpios.clone())
 }
 
-/// The boot holds of the board's `[[lines]]`, live. A line the overlay hogs is listed by the kernel,
-/// and its level must be the boot level; a line held by the boot path alone is a note: no driver has
-/// requested it yet, so its level is read once a driver does, or by a meter.
+/// The boot holds of the board's `[[lines]]`, live, through the GPIO character device. A line the
+/// overlay hogs is held by the kernel as an output; its level can't be read without taking it, which
+/// is a note. A line the boot path alone holds is free until its driver takes it, so its level is read
+/// and must be the boot level.
 fn check_boot_holds(
     board: &BoardFile,
     live: &Live<'_>,
@@ -625,14 +591,6 @@ fn check_boot_holds(
         let Some(level) = line.boot.as_deref() else {
             continue;
         };
-        if !hogged.contains(&line.line) {
-            notes.push(format!(
-                "[[lines]] {}: boot {level} by the boot path only (no gpio-hog: a device uses the line, or \
-                 the map gives no node for its chip); the level is read once a driver requests it",
-                line.line
-            ));
-            continue;
-        }
         let parsed = line
             .line
             .strip_prefix("gpio:")
@@ -642,18 +600,45 @@ fn check_boot_holds(
             problems.push(format!("[[lines]] {}: not gpio:LABEL:LINE", line.line));
             continue;
         };
-        let want = if level == "high" { "hi" } else { "lo" };
-        match gpio_level(live.gpio_debug, label, number) {
-            Err(why) => problems.push(format!("[[lines]] {}: {why}", line.line)),
-            Ok(None) => problems.push(format!(
-                "[[lines]] {}: held {level} by a gpio-hog of the overlay, which the kernel lists as \
-                 requested; it is not listed, so the overlay is not applied on this boot",
-                line.line
+        let want_high = level == "high";
+        let name = &line.line;
+        let look = (live.gpio_line)(label, number);
+        if hogged.contains(name) {
+            match look {
+                Err(why) => problems.push(format!("[[lines]] {name}: {why}")),
+                Ok(GpioLook::Free { high }) => problems.push(format!(
+                    "[[lines]] {name}: held {level} by a gpio-hog of the overlay, so the kernel holds \
+                     it; no one holds it (it reads {}), so the overlay is not applied on this boot",
+                    level_word(high)
+                )),
+                Ok(GpioLook::Held {
+                    consumer,
+                    output: false,
+                }) => problems.push(format!(
+                    "[[lines]] {name}: should be driven {level} by a gpio-hog of the overlay, but it \
+                     is held as an input ({})",
+                    not_readable(&consumer)
+                )),
+                Ok(GpioLook::Held { consumer, .. }) => notes.push(format!(
+                    "[[lines]] {name}: boot {level} by a gpio-hog of the overlay; {}",
+                    not_readable(&consumer)
+                )),
+            }
+            continue;
+        }
+        match look {
+            Err(why) => notes.push(format!(
+                "[[lines]] {name}: boot {level} by the boot path only (no gpio-hog); its level is not \
+                 read: {why}"
             )),
-            Ok(Some(found)) if found == want => {}
-            Ok(Some(found)) => problems.push(format!(
-                "[[lines]] {}: reads {found}, but the board's boot level is {level}",
-                line.line
+            Ok(GpioLook::Free { high }) if high == want_high => {}
+            Ok(GpioLook::Free { high }) => problems.push(format!(
+                "[[lines]] {name}: reads {}, but the board's boot level is {level}",
+                level_word(high)
+            )),
+            Ok(GpioLook::Held { consumer, .. }) => notes.push(format!(
+                "[[lines]] {name}: boot {level} by the boot path only (no gpio-hog); {}",
+                not_readable(&consumer)
             )),
         }
     }

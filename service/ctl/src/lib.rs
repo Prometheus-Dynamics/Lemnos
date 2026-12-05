@@ -618,7 +618,6 @@ fn live_problems(
     let tree = base.join("proc/device-tree");
     let sys = base.join("sys/bus/platform/devices");
     let udc = base.join("sys/class/udc");
-    let gpio_debug = base.join("sys/kernel/debug/gpio");
     let regulators = base.join("sys/class/regulator");
     let chips: Vec<(String, u32)> = lemnos_linux::gpio_chips(&dev)
         .into_iter()
@@ -632,7 +631,15 @@ fn live_problems(
             sys: &sys,
             gpio_chips: &chips,
             udc: &udc,
-            gpio_debug: &gpio_debug,
+            gpio_line: &|label, line| {
+                use lemnos_devtree::check::GpioLook;
+                lemnos_linux::look_at_gpio(&dev, label, line).map(|look| match look {
+                    lemnos_linux::LineLook::Held { consumer, output } => {
+                        GpioLook::Held { consumer, output }
+                    }
+                    lemnos_linux::LineLook::Free { high } => GpioLook::Free { high },
+                })
+            },
             regulators: &regulators,
         },
     ))

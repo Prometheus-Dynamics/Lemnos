@@ -169,6 +169,7 @@ listed in [Drivers and contracts](drivers.md#library-crates) and in [`TODO.md`](
 | [`E24.md`](../testing/board-runs/E24.md) | `hw-watchdog`: arming, feed cadence, the reset when feeding stops |
 | [`E29.md`](../testing/board-runs/E29.md) | A guest board on the operating system's own drivers: reads work, writes are refused, nothing changes on stop |
 | [`NETDEV-CAN.md`](../testing/board-runs/NETDEV-CAN.md) | `linux-netdev` on real CAN controllers: the state, error counters and bus-off count it reads over the routing socket match `ip -details -statistics link show`; a bus brought down reads stopped; only CAN controllers have `can_*` items. Unit tests against kernel answers built byte for byte; untested on board |
+| [`GPIO-LOOK.md`](../testing/board-runs/GPIO-LOOK.md) | The start check reads GPIO lines through the GPIO character device, never debugfs: a hogged line is a note, `level not readable (owned by <consumer>)`, logged once per start; a free line is read as-is and let go. Rules tested against a stand-in reader, the reader in the QEMU modules run on gpio-sim; untested on board |
 | [`NT4-IMU.md`](../testing/board-runs/NT4-IMU.md) | `nt4-imu`: an IMU a host daemon publishes as an NT4 struct topic, bound under the daemon with the `nt4.conf` drop-in; readings at rest and turning, a restart of the publisher, the bind refused without the drop-in. Bound from another machine on the board's network only |
 
 ## The kernel module

@@ -118,6 +118,19 @@ pub fn gpio_chips(dev: &Path) -> Vec<GpioChip> {
     chips
 }
 
+/// Looks at line `line` of the GPIO chip labelled `label` under `dev`, through the character device
+/// ([`crate::gpio::look_at_line`]). The error names what could not be found or read.
+pub fn look_at_gpio(dev: &Path, label: &str, line: u32) -> Result<crate::gpio::LineLook, String> {
+    let Some(number) = gpio_chip_number(dev, label) else {
+        return Err(format!(
+            "no GPIO chip labelled {label:?} under {}",
+            dev.display()
+        ));
+    };
+    let path = dev.join(format!("gpiochip{number}"));
+    crate::gpio::look_at_line(&path, line).map_err(|e| format!("{}: {e}", path.display()))
+}
+
 /// The number of the GPIO chip labelled `label`, found by reading each `/dev/gpiochipN` under
 /// `dev`. A chip that cannot be opened or read is skipped.
 pub(crate) fn gpio_chip_number(dev: &Path, label: &str) -> Option<u32> {

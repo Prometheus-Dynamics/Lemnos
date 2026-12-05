@@ -187,8 +187,26 @@ by the node's parent). The Raspberry Pi kernel (raspberrypi/linux `rpi-7.2.y`) d
 (`gpiochip_add_hog` from `of_gpio_notify`; its hog scan is at `drivers/gpio/gpiolib-of.c:1085`), and
 its hog handling was not compared line by line. A hog's `line-name` is the consumer label the kernel
 keeps for it (`of_gpiochip_add_hog`: the name is `line-name`, or the node's name when it is absent).
-A requested line is listed in `/sys/kernel/debug/gpio` as `gpio-N (line-name) out hi` (`gpiolib.c`,
-`gpiolib_dbg_show`), which is how the start check reads a hog.
+The GPIO character device's line information (`GPIO_V2_GET_LINEINFO_IOCTL`, `gpio_desc_to_lineinfo`
+in `drivers/gpio/gpiolib-cdev.c`, v7.3) marks a hogged or requested line `USED`, gives its direction, and
+gives the requester's label as its consumer, which is how the start check sees a hog. It does not give a
+held line's level, and no other user can request the line to read it. The start check never reads
+debugfs: it is a debugging interface, not mounted on the images, and its format is not stable.
+
+**How the start check reads a line.** Through the character device only (`lemnos_linux::look_at_gpio`):
+
+- a line someone holds (a hog, a driver, or a pin mux, which the kernel reports with no consumer) is a
+  note, `level not readable (owned by <consumer>)`. A hogged line held as an input is a problem;
+- a line no one holds is requested as-is for one read and released. An as-is request sets no direction
+  and no bias (`linereq_create` changes the direction only when the request asks for one), so the read
+  leaves the line as it was. Releasing it calls the pin controller's free hook. On RP1
+  (`drivers/pinctrl/pinctrl-rp1.c`, `rp1_pmx_free`) a pad in its GPIO function keeps its output while
+  `persist_gpio_outputs` is set, which is the default; a pad in another function is put back to a GPIO
+  input. The check reads only the lines the board says it holds, which are GPIO outputs by the board's
+  own statement.
+
+The check runs once, at the daemon's start (and on `lemnos-ctl validate`), so a note is logged once,
+never on a refresh.
 
 **Why the VBUS regulator is disabled.** `drivers/regulator/fixed.c` (v6.12) requests a regulator's
 `enable-gpios` with `gpiod_get_optional()` and a non-exclusive flag, and a line a hog owns is refused a
@@ -359,10 +377,12 @@ device port, with its PHY's live `phy-supply`:
 
 - absent, or the stand-in: no VBUS problem;
 - any other supply: a problem, unless the board holds VBUS by a line that reads its off level;
-- a `vbus` line is read from the kernel's GPIO listing (`/sys/kernel/debug/gpio`, which needs root and
-  debugfs). A level other than the off level is named (`reads hi, but the board says its off level is
-  low`). A line no driver has requested is not listed there: a note asks for a meter. A listing that
-  cannot be read is named;
+- a `vbus` line is looked at through the GPIO character device (see
+  [How the start check reads a line](#holds-from-power-on)). The overlay hogs it, so the kernel holds it
+  and its level can't be read: a note names the holder and asks for a meter. A hogged line that no one
+  holds means the overlay is not applied, and a hogged line held as an input is named. A line that is
+  free (a board that does not generate has no hogs) is read as-is, and a level other than the off level is
+  named (`reads high, but the board says its off level is low`). A chip that is not there is named;
 - an always-on regulator the base names is found by its name under `/sys/class/regulator`; an enabled
   one is a note, with what the board says about it;
 - a statement the generator would refuse is a problem.

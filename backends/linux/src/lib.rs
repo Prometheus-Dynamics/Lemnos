@@ -46,12 +46,12 @@ pub use gadget::{
     prepare as prepare_gadget, prepare_for_helper, teardown as teardown_gadget,
     unbind as unbind_gadget,
 };
-pub use gpio::GpioLine;
+pub use gpio::{GpioLine, LineLook};
 pub use i2c::I2cBus;
 pub use module::{ModuleClocks, ModuleDma, ModuleInterrupt, ModuleRegisters, ModuleReset};
 pub use pwm::SysfsPwm;
 pub use spi::{SpiMode, Spidev};
-pub use stable::{GpioChip, gpio_chips};
+pub use stable::{GpioChip, gpio_chips, look_at_gpio};
 pub use uart::TtyUart;
 
 /// The hardware of the machine this runs on.

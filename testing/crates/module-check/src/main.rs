@@ -606,6 +606,51 @@ fn check_line(
     report.check(board.line(&name).is_ok(), "dropping it let go");
 }
 
+/// The start check's look at a line through the character device (`look_at_gpio`): a free line read
+/// as-is at its pull and let go, a line someone holds named by its holder and not read, and the
+/// errors. On the stock route, where a board's line is a character-device request.
+fn check_look(report: &mut Report, board: &mut LinuxBoard, chip: &str, dir: &str) {
+    use lemnos_linux::{LineLook, look_at_gpio};
+    let dev = std::path::Path::new("/dev");
+    let Some(label) = lemnos_linux::gpio_chips(dev)
+        .into_iter()
+        .find(|c| c.number.to_string() == chip)
+        .map(|c| c.label)
+    else {
+        report.check(false, "the simulated chip found by its number");
+        return;
+    };
+    report.check(sim_pull(dir, 2, "pull-up"), "line 2 pulled up");
+    report.check(
+        look_at_gpio(dev, &label, 2) == Ok(LineLook::Free { high: true }),
+        "look: a free line reads its pull, high",
+    );
+    report.check(sim_pull(dir, 2, "pull-down"), "line 2 pulled down");
+    report.check(
+        look_at_gpio(dev, &label, 2) == Ok(LineLook::Free { high: false }),
+        "look: a free line reads its pull, low",
+    );
+    let held = board.line(&format!("gpiochip{chip}:2"));
+    report.check(held.is_ok(), "look: the line was let go after the read");
+    report.check(
+        matches!(
+            look_at_gpio(dev, &label, 2),
+            Ok(LineLook::Held { ref consumer, output: false }) if consumer == "lemnos"
+        ),
+        "look: a held line is named by its holder, its level not read",
+    );
+    drop(held);
+    report.check(
+        look_at_gpio(dev, &label, 99).is_err(),
+        "look: a line past the chip is an error",
+    );
+    report.check(
+        look_at_gpio(dev, "no-such-chip", 0)
+            .is_err_and(|e| e.contains("no GPIO chip labelled \"no-such-chip\"")),
+        "look: a chip that is not there is named",
+    );
+}
+
 fn check_pwm(report: &mut Report, board: &mut LinuxBoard, through_module: bool) {
     let Some(chip) = test_pwm() else {
         report.check(false, "test PWM chip found");
@@ -1091,6 +1136,9 @@ fn main() -> ExitCode {
     check_pio_i2c(&mut report, &mut board, module);
     check_spi(&mut report, &mut board, spi_module);
     check_line(&mut report, &mut board, module, chip, dir);
+    if !module {
+        check_look(&mut report, &mut board, chip, dir);
+    }
     check_pwm(&mut report, &mut board, module);
     check_dma(&mut report, &mut board, module);
     check_block(&mut report, &mut board, module);

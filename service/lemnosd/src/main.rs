@@ -58,7 +58,8 @@ fn soc_map(board: &lemnos_host::board::BoardFile) -> Option<lemnos_devtree::SocM
 
 /// Prints each way the live device tree differs from the board file, from its SoC map. Run in the root
 /// phase after its claim and before the drop, so a node the root phase gave to the module is checked
-/// as it now is, and the GPIO listing in debugfs (root only) can be read.
+/// as it now is. GPIO lines are read through the GPIO character device, never debugfs. Runs once, at
+/// the start.
 fn report_live_tree(board: &lemnos_host::board::BoardFile, map: Option<&lemnos_devtree::SocMap>) {
     let Some(map) = map else {
         return;
@@ -72,7 +73,7 @@ fn report_live_tree(board: &lemnos_host::board::BoardFile, map: Option<&lemnos_d
         sys: std::path::Path::new("/sys/bus/platform/devices"),
         gpio_chips: &chips,
         udc: std::path::Path::new("/sys/class/udc"),
-        gpio_debug: std::path::Path::new("/sys/kernel/debug/gpio"),
+        gpio_line: &|label, line| look_at_gpio(std::path::Path::new("/dev"), label, line),
         regulators: std::path::Path::new("/sys/class/regulator"),
     };
     let findings = lemnos_devtree::check(board, map, &live);
@@ -82,6 +83,19 @@ fn report_live_tree(board: &lemnos_host::board::BoardFile, map: Option<&lemnos_d
     for note in &findings.notes {
         log_info(&format!("live tree note: {note}"));
     }
+}
+
+/// A GPIO line, as the backend sees it through the character device, in the check's terms.
+fn look_at_gpio(
+    dev: &std::path::Path,
+    label: &str,
+    line: u32,
+) -> Result<lemnos_devtree::check::GpioLook, String> {
+    use lemnos_devtree::check::GpioLook;
+    lemnos_linux::look_at_gpio(dev, label, line).map(|look| match look {
+        lemnos_linux::LineLook::Held { consumer, output } => GpioLook::Held { consumer, output },
+        lemnos_linux::LineLook::Free { high } => GpioLook::Free { high },
+    })
 }
 
 fn complain(text: &str) -> ExitCode {

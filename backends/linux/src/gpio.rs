@@ -258,6 +258,56 @@ impl RawLine for GpioLine {
     }
 }
 
+/// What one GPIO line shows to a reader that never takes it from its holder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LineLook {
+    /// Someone holds the line: a driver, a gpio-hog or a pin mux. `consumer` is the name the kernel
+    /// keeps for the holder, empty when it gives none. Its level can't be read without taking it.
+    Held { consumer: String, output: bool },
+    /// No one holds the line. It was requested as-is (no direction, no bias) for one read and
+    /// released. `high` is the level on the pin.
+    Free { high: bool },
+}
+
+/// Looks at line `offset` of the chip at `path` through the character device: the kernel's line
+/// information, and, for a line no one holds, its level from an as-is request that is released at
+/// once. An as-is request leaves the line's direction and value alone (`linereq_create` sets a
+/// direction only when the request asks for one). A line someone takes between the two steps is
+/// reported as held. Proved on gpio-sim in the QEMU modules run; untested on board
+/// (`testing/board-runs/GPIO-LOOK.md`).
+pub fn look_at_line(path: impl AsRef<Path>, offset: u32) -> io::Result<LineLook> {
+    let chip = File::open(path)?;
+    if offset >= sys::chip_info(chip.as_fd())?.lines {
+        return Err(invalid("no such line on this chip"));
+    }
+    let info = sys::line_info(chip.as_fd(), offset)?;
+    let held = |info: &sys::LineInfo| LineLook::Held {
+        consumer: text(&info.consumer),
+        output: info.flags & flag::OUTPUT != 0,
+    };
+    if info.flags & flag::USED != 0 {
+        return Ok(held(&info));
+    }
+    let request = build_request("lemnos-look", &[(offset, LineSettings::as_is())])?;
+    let fd = match sys::request_lines(chip.as_fd(), &request) {
+        Ok(fd) => fd,
+        Err(e) if e.kind() == io::ErrorKind::ResourceBusy => {
+            return Ok(held(&sys::line_info(chip.as_fd(), offset)?));
+        }
+        Err(e) => return Err(e),
+    };
+    let values = sys::get_values(fd.as_fd(), 1)?;
+    Ok(LineLook::Free {
+        high: values & 1 != 0,
+    })
+}
+
+/// A NUL-terminated name from the kernel, as text.
+fn text(raw: &[u8]) -> String {
+    let end = raw.iter().position(|b| *b == 0).unwrap_or(raw.len());
+    String::from_utf8_lossy(&raw[..end]).into_owned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -205,6 +205,14 @@ fn node(tree: &Path, path: &str, phandle: Option<u32>, status: Option<&str>, pin
     }
 }
 
+/// Every GPIO line as a gpio-hog leaves it: held by the kernel as an output.
+fn held_by_hog(_label: &str, _line: u32) -> Result<check::GpioLook, String> {
+    Ok(check::GpioLook::Held {
+        consumer: "held".into(),
+        output: true,
+    })
+}
+
 fn run_check(dir: &Path, board_text: &str, map_text: &str) -> Vec<String> {
     let board = board::parse(board_text).unwrap();
     let map = SocMap::parse(map_text).unwrap();
@@ -216,7 +224,7 @@ fn run_check(dir: &Path, board_text: &str, map_text: &str) -> Vec<String> {
             sys: &dir.join("sys"),
             gpio_chips: &[("gpio-test".to_string(), 16)],
             udc: &dir.join("udc"),
-            gpio_debug: &dir.join("gpio"),
+            gpio_line: &held_by_hog,
             regulators: &dir.join("regulators"),
         },
     )
@@ -512,12 +520,8 @@ fn a_stable_gpio_name_needs_its_chip_on_the_machine_with_the_line_in_range() {
     let tree = dir.join("tree");
     node(&tree, "/bus/i2c@1000", None, Some("okay"), None);
     node(&tree, "/pins/i2c0a", Some(0x10), None, None);
-    // The board holds line 9 high by a gpio-hog, which the kernel lists: GPIO 9 of the chip, high.
-    fs::write(
-        dir.join("gpio"),
-        "gpiochip0: GPIOs 0-15, parent: platform/fixture.gpio, gpio-test:\n gpio-9   (held) out hi\n",
-    )
-    .unwrap();
+    // The board holds line 9 high by a gpio-hog, which the kernel holds as an output
+    // (`held_by_hog`).
     let problems = run_check(&dir, ALL_KINDS_BOARD, ALL_KINDS_MAP);
     assert!(
         !problems.iter().any(|p| p.contains("gpio-test")),
@@ -535,7 +539,7 @@ fn a_stable_gpio_name_needs_its_chip_on_the_machine_with_the_line_in_range() {
             sys: &dir.join("sys"),
             gpio_chips: &small,
             udc: &dir.join("udc"),
-            gpio_debug: &dir.join("gpio"),
+            gpio_line: &held_by_hog,
             regulators: &dir.join("regulators"),
         },
     )
@@ -556,7 +560,7 @@ fn a_stable_gpio_name_needs_its_chip_on_the_machine_with_the_line_in_range() {
             sys: &dir.join("sys"),
             gpio_chips: &other,
             udc: &dir.join("udc"),
-            gpio_debug: &dir.join("gpio"),
+            gpio_line: &held_by_hog,
             regulators: &dir.join("regulators"),
         },
     )
