@@ -635,8 +635,11 @@ In Rust: `FrameStream::producer()` is `ProducerState::Running`, `Retrying { sinc
 `Unknown(n)` (atomic loads). `next_or_end` returns `Next::Stalled(state)` once for each failure the
 reader sees, when no frame is pending (frames from before it come first), and then `Next::TimedOut`
 while it lasts; `Next::Resumed { state: Carried::Kept | Carried::Lost }` once after it and before
-the first frame after the stall. A stall that begins and ends between two calls of a reader that
-never saw it is not reported. `next_frame` and `is_open` are unchanged: a stall is no frame and
+the first frame after the stall. The reader looks at the producer again after it takes a frame while
+told of a stall: when the look before the take still saw the stall and the look after it sees the
+producer back, the frame is held behind `Resumed` and given next (`try_next`
+gives it too). A stall that begins and ends between two calls of a reader that never saw it is not
+reported. `next_frame` and `is_open` are unchanged: a stall is no frame and
 `next_frame` waits on. The reason text is not in shared memory: the session's device call gives the
 device's state and reason (`Session::list`; `stream.device()` is its index). A device's reason is
 cleared when it recovers, which can be before the list is read, so the host keeps each device's last

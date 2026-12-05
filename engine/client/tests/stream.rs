@@ -1734,6 +1734,103 @@ fn a_stall_is_told_once_then_timeouts_then_resumed_before_the_first_frame() {
     ));
 }
 
+/// The Linux platform, which marks the producer back on the host the first time the consumer
+/// begins reading a frame after `arm`: inside the take, after the reader's look at the producer
+/// and before its look after the take. That is the one place the host's two writes (back, then
+/// the frame) can fall in a real run, made certain here with no timing.
+struct BackDuringTake {
+    host: std::sync::Mutex<StreamHost>,
+    armed: std::sync::atomic::AtomicBool,
+}
+
+impl std::fmt::Debug for BackDuringTake {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("BackDuringTake")
+    }
+}
+
+impl StreamPlatform for BackDuringTake {
+    fn recv_with_descriptors(
+        &self,
+        socket: BorrowedFd<'_>,
+        buf: &mut [u8],
+        fds: &mut Vec<OwnedFd>,
+    ) -> std::io::Result<usize> {
+        LinuxStreams.recv_with_descriptors(socket, buf, fds)
+    }
+
+    fn wait_readable(&self, fd: BorrowedFd<'_>, timeout: Duration) -> std::io::Result<bool> {
+        LinuxStreams.wait_readable(fd, timeout)
+    }
+
+    fn writable_descriptor(&self, fd: BorrowedFd<'_>) -> bool {
+        LinuxStreams.writable_descriptor(fd)
+    }
+
+    fn dma_sync(&self, _: BorrowedFd<'_>, access: Access, begin: bool) -> std::io::Result<()> {
+        if access == Access::Read && begin && self.armed.swap(false, Ordering::SeqCst) {
+            self.host.lock().unwrap().producer(0, 0, 1);
+        }
+        Ok(())
+    }
+}
+
+/// The reader looks at the producer, finds it still stalled, and then takes a frame the host
+/// published after marking it back. `Resumed` still comes first and the frame right after it
+/// (docs/streams.md: once after the stall and before the first frame after it), through
+/// `next_or_end` and through `try_next`.
+#[test]
+fn a_return_marked_between_the_look_and_the_take_still_comes_before_the_frame() {
+    let (layout, host, fds) = good_handles(3);
+    let (_fake, mut session) = handles_host(layout, claimed_for(3, 1), fds);
+    let platform = Arc::new(BackDuringTake {
+        host: std::sync::Mutex::new(host),
+        armed: std::sync::atomic::AtomicBool::new(false),
+    });
+    let mut stream = session
+        .open_stream_writable(7, "s", Arc::clone(&platform) as _)
+        .unwrap();
+    let host = |f: &mut dyn FnMut(&mut StreamHost)| f(&mut platform.host.lock().unwrap());
+
+    for round in 0..2u64 {
+        host(&mut |h| h.producer(1, 40 + round, 0));
+        assert!(matches!(
+            stream.next_or_end(Duration::from_secs(5)).unwrap(),
+            Next::Stalled(_)
+        ));
+        // The frame is in the ring while the words still say stalled: the reader's first look
+        // finds the stall, the take finds the frame, and the host marks the producer back in
+        // between (the armed platform, inside the take).
+        let sequence = 10 + round;
+        host(&mut |h| assert!(h.push((round % 3) as u32, 128, sequence, 0, 0)));
+        platform.armed.store(true, Ordering::SeqCst);
+        assert!(matches!(
+            stream.next_or_end(Duration::from_secs(5)).unwrap(),
+            Next::Resumed {
+                state: Carried::Lost
+            }
+        ));
+        assert!(
+            !platform.armed.load(Ordering::SeqCst),
+            "the host marked it back in the take"
+        );
+        let frame = if round == 0 {
+            match stream.next_or_end(Duration::from_secs(5)).unwrap() {
+                Next::Frame(frame) => frame,
+                other => panic!("{other:?}"),
+            }
+        } else {
+            stream.try_next().unwrap().expect("the frame held back")
+        };
+        assert_eq!(frame.sequence(), sequence);
+        stream.release(frame).unwrap();
+        assert!(matches!(
+            stream.next_or_end(Duration::from_millis(10)).unwrap(),
+            Next::TimedOut
+        ));
+    }
+}
+
 #[test]
 fn a_sleeping_reader_wakes_on_each_edge_though_no_frame_comes() {
     let (mut host, fds) = good();

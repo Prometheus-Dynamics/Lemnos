@@ -432,6 +432,9 @@ pub struct FrameStream {
     /// The producer's edges this reader has looked at, and whether it was told of a stall.
     seen_edges: u64,
     told_stalled: bool,
+    /// A frame taken while the reader was told of a stall, held back because the producer was
+    /// found back after the take: `Resumed` went first, and this frame is the next thing given.
+    held_back: Option<HeldFrame>,
     device: u32,
     name: String,
     consumer: Consumer,
@@ -570,6 +573,7 @@ impl FrameStream {
         Ok(Self {
             seen_edges: 0,
             told_stalled: false,
+            held_back: None,
             device,
             name: name.to_string(),
             consumer,
@@ -779,6 +783,9 @@ impl FrameStream {
     /// [`Error::StreamAtLimit`], not `None`: the reader has to give a frame back before it can
     /// read on.
     pub fn try_next(&mut self) -> Result<Option<HeldFrame>, Error> {
+        if let Some(frame) = self.held_back.take() {
+            return Ok(Some(frame));
+        }
         loop {
             match self.take()? {
                 Some(Taken::Frame(frame)) => return Ok(Some(frame)),
@@ -980,23 +987,17 @@ impl FrameStream {
     fn wait(&mut self, timeout: Duration, starts: bool) -> Result<Waited, Error> {
         let deadline = Instant::now() + timeout;
         loop {
+            // The frame held back behind a `Resumed`: taken before anything after it.
+            if let Some(frame) = self.held_back.take() {
+                return Ok(Waited::Next(Next::Frame(frame)));
+            }
             // The end is read before the ring: a frame published before the end is then in the
             // ring when the end is seen, so it is not passed over.
             let end = self.end();
             // Back, before any frame after the stall: the first one is then known as new.
             if end.is_none()
-                && self.told_stalled
-                && let Some(words) = self.consumer.producer()
-                && words.edges != self.seen_edges
-                && words.state == producer::RUNNING
+                && let Some(state) = self.back_from_stall()
             {
-                self.seen_edges = words.edges;
-                self.told_stalled = false;
-                let state = if words.recovery == producer::KEPT {
-                    Carried::Kept
-                } else {
-                    Carried::Lost
-                };
                 return Ok(Waited::Next(Next::Resumed { state }));
             }
             // A start before the frame ring: it was announced before its frame was published.
@@ -1004,7 +1005,16 @@ impl FrameStream {
                 return Ok(Waited::Started(start));
             }
             match self.take()? {
-                Some(Taken::Frame(frame)) => return Ok(Waited::Next(Next::Frame(frame))),
+                Some(Taken::Frame(frame)) => {
+                    // The look above can come just before the host marks the producer back and
+                    // publishes: the frame is then after the stall, and `Resumed` goes first. The
+                    // host marks it back before it publishes, so a look after the take sees it.
+                    if let Some(state) = self.back_from_stall() {
+                        self.held_back = Some(frame);
+                        return Ok(Waited::Next(Next::Resumed { state }));
+                    }
+                    return Ok(Waited::Next(Next::Frame(frame)));
+                }
                 Some(Taken::JobEnd { identity, reason }) => {
                     return Ok(Waited::Next(Next::JobEnded { identity, reason }));
                 }
@@ -1036,6 +1046,25 @@ impl FrameStream {
             }
             self.sleep_for_frame(left, starts)?;
         }
+    }
+
+    /// Whether a reader told of a stall finds the producer back now: a new edge, and running. If
+    /// so it is no longer stalled, and this says what the producer kept.
+    fn back_from_stall(&mut self) -> Option<Carried> {
+        if !self.told_stalled {
+            return None;
+        }
+        let words = self.consumer.producer()?;
+        if words.edges == self.seen_edges || words.state != producer::RUNNING {
+            return None;
+        }
+        self.seen_edges = words.edges;
+        self.told_stalled = false;
+        Some(if words.recovery == producer::KEPT {
+            Carried::Kept
+        } else {
+            Carried::Lost
+        })
     }
 
     /// Sleeps on the doorbell for at most `timeout`, unless a frame (or, with `starts`, a frame
