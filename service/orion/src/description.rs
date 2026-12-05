@@ -65,30 +65,15 @@
 //! reader this format is held to; [`write_records`] writes records back in the same form, so a text
 //! read and written again is the same text.
 
-use std::fmt::Write as _;
-
-use lemnos_core::{ItemKind, Reading, UnitState};
+use lemnos_core::describe::{self, DeviceRecord, ItemRecord, MethodRecord, Refused};
 use lemnos_wire::text::shape_name;
 use lemnos_wire::{
-    DeviceDescription, MAX_RUNNING_JOBS as MAX_JOBS, OwnedItem, OwnedMethod, RunningJob,
+    DeviceDescription, MAX_RUNNING_JOBS as MAX_JOBS, OwnedItem, OwnedMethod, OwnedShape,
 };
 
-/// The first line of every description: the format's version.
-pub const VERSION_LINE: &str = "describe 1";
-/// The most text a reader takes.
-pub const MAX_TEXT: usize = 60 * 1024;
-/// The longest line a reader takes, in bytes, without its newline.
-pub const MAX_LINE: usize = 4 * 1024;
-/// The most records a reader takes, the version line excluded.
-pub const MAX_RECORDS: usize = 4096;
-/// The most keys a record holds.
-pub const MAX_KEYS: usize = 64;
-/// The most `contract` records.
-pub const MAX_CONTRACTS: usize = 256;
-/// The most `method` records.
-pub const MAX_METHODS: usize = 2048;
-/// The most `item` records.
-pub const MAX_ITEMS: usize = 2048;
+pub use lemnos_core::describe::{
+    MAX_CONTRACTS, MAX_ITEMS, MAX_KEYS, MAX_LINE, MAX_METHODS, MAX_RECORDS, MAX_TEXT, VERSION_LINE,
+};
 
 /// The text of a description: its version line, then its records, each ended by a newline.
 /// `generation` is the device's description generation, from the same place its topic takes it;
@@ -112,13 +97,16 @@ pub fn render(
         ));
     }
     for (index, contract) in description.contracts.iter().enumerate() {
-        lines.push(format!(
-            "contract index={index} tag={} kind={} hash={:#018x} methods={}",
-            quote(&contract.tag)?,
-            quote(&contract.kind)?,
-            contract.hash,
-            contract.methods.len(),
-        ));
+        lines.push(record(|out| {
+            describe::contract(
+                out,
+                index,
+                &contract.tag,
+                &contract.kind,
+                contract.hash,
+                contract.methods.len(),
+            )
+        })?);
     }
     let methods: usize = description.contracts.iter().map(|c| c.methods.len()).sum();
     if methods > MAX_METHODS {
@@ -138,7 +126,9 @@ pub fn render(
     // The long jobs open on the device, from the host's job table: one record each, after the
     // items, none when there are none.
     for job in description.jobs.iter().take(MAX_JOBS) {
-        lines.push(job_record(job));
+        lines.push(record(|out| {
+            describe::job(out, job.id, job.done, job.total, job.percent())
+        })?);
     }
     if lines.len() > MAX_RECORDS {
         return Err(too_many("records", lines.len(), MAX_RECORDS));
@@ -162,22 +152,18 @@ pub fn render(
     Ok(out)
 }
 
-/// One `job` record: `job id=0x1a2b00000003 state=running done=10 total=25 percent=40`.
-fn job_record(job: &RunningJob) -> String {
-    let mut line = format!(
-        "job id={:#x} state=running done={} total={}",
-        job.id, job.done, job.total
-    );
-    if let Some(percent) = job.percent() {
-        let _ = write!(line, " percent={percent}");
-    }
-    line
-}
-
 fn too_many(what: &str, count: usize, max: usize) -> String {
     format!(
         "the description has {count} {what}; a reader takes at most {max}, and the description is refused whole, never cut"
     )
+}
+
+/// One record, written by the shared writer (`lemnos_core::describe`) a board with no operating
+/// system writes its description with too.
+fn record(write: impl FnOnce(&mut String) -> Result<(), Refused>) -> Result<String, String> {
+    let mut out = String::new();
+    write(&mut out).map_err(|refused| refused.to_string())?;
+    Ok(out)
 }
 
 /// Text in the format's quotes: the escapes the module documents, nothing else changed.
@@ -187,52 +173,15 @@ fn too_many(what: &str, count: usize, max: usize) -> String {
 /// When the text holds a control character other than tab, newline and carriage return, which the
 /// format has no escape for.
 pub fn quote(text: &str) -> Result<String, String> {
-    let mut out = String::with_capacity(text.len() + 2);
-    out.push('"');
-    for c in text.chars() {
-        match c {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if c.is_control() => {
-                return Err(format!(
-                    "a text value holds the control character {c:?}, which the format has no escape for"
-                ));
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    Ok(out)
+    record(|out| describe::quote(out, text))
 }
 
-fn option_text(text: Option<&str>) -> Result<String, String> {
-    text.map_or_else(|| Ok("none".to_owned()), quote)
-}
+/// A wire shape as the format names it.
+struct Named<'a>(&'a OwnedShape);
 
-/// Appends ` key=value` when the value is given.
-fn number<T: std::fmt::Display>(out: &mut String, key: &str, value: Option<T>) {
-    if let Some(value) = value {
-        let _ = write!(out, " {key}={value}");
-    }
-}
-
-/// Appends ` key=value` for a real number, when it is given and finite. Its shortest round-trip form
-/// reads back to the same bits; a NaN or an infinity has no form the format takes, so it is absent.
-fn real(out: &mut String, key: &str, value: Option<f64>) {
-    if let Some(value) = value.filter(|v| v.is_finite()) {
-        let _ = write!(out, " {key}={value:?}");
-    }
-}
-
-fn state_name(state: Option<u8>) -> &'static str {
-    match state {
-        Some(0) => "running",
-        Some(1) => "retrying",
-        Some(2) => "off",
-        _ => "unknown",
+impl std::fmt::Display for Named<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&shape_name(self.0))
     }
 }
 
@@ -241,90 +190,74 @@ fn device_record(
     generation: Option<u64>,
     lease_seconds: Option<u64>,
 ) -> Result<String, String> {
-    let mut out = String::from("device");
-    number(&mut out, "generation", generation);
-    number(&mut out, "lease_seconds", lease_seconds);
-    let address = description
-        .address
-        .map_or_else(|| "none".to_owned(), |a| format!("{a:#04x}"));
-    let _ = write!(
-        out,
-        " label={} kind={} bus={} address={address} location={} state={} reason={} live={} refusal={}",
-        quote(&description.label)?,
-        quote(&description.kind)?,
-        quote(&description.bus)?,
-        quote(&description.location)?,
-        state_name(description.state),
-        quote(&description.reason)?,
-        if description.live { "true" } else { "false" },
-        description.refusal.code(),
-    );
-    Ok(out)
+    record(|out| {
+        describe::device(
+            out,
+            &DeviceRecord {
+                generation,
+                lease_seconds,
+                label: &description.label,
+                kind: &description.kind,
+                bus: &description.bus,
+                address: description.address,
+                location: &description.location,
+                state: description.state,
+                reason: &description.reason,
+                live: description.live,
+                refusal: description.refusal.code(),
+            },
+        )
+    })
 }
 
 fn method_record(contract: usize, method: &OwnedMethod) -> Result<String, String> {
-    let params: Vec<String> = method
-        .params
-        .iter()
-        .map(|param| format!("{}:{}", param.name, shape_name(&param.shape)))
-        .collect();
-    Ok(format!(
-        "method contract={contract} id={} name={} params={} returns={} out_buffer={} job={}",
-        method.id,
-        quote(&method.name)?,
-        quote(&params.join(" "))?,
-        quote(&shape_name(&method.returns))?,
-        method.has_out_buffer,
-        method.job,
-    ))
+    record(|out| {
+        describe::method(
+            out,
+            MethodRecord {
+                contract,
+                id: method.id,
+                name: &method.name,
+                params: method
+                    .params
+                    .iter()
+                    .map(|param| (param.name.as_str(), Named(&param.shape))),
+                returns: Named(&method.returns),
+                out_buffer: method.has_out_buffer,
+                job: method.job,
+            },
+        )
+    })
 }
 
 fn item_record(item: &OwnedItem) -> Result<String, String> {
-    let kind = match item.kind {
-        ItemKind::Value => "value",
-        ItemKind::Control => "control",
-        ItemKind::Action => "action",
-    };
-    let unit_state = match item.unit_state {
-        UnitState::Known => "known",
-        UnitState::Dimensionless => "dimensionless",
-        UnitState::Unknown => "unknown",
-    };
-    let reading = match item.reading {
-        Some(Reading::Number) => "number",
-        Some(Reading::Range) => "range",
-        Some(Reading::Switch) => "switch",
-        Some(Reading::Text) => "text",
-        Some(Reading::ColourArray) => "colour_array",
-        Some(Reading::ThreeAxes) => "three_axes",
-        Some(Reading::Events) => "events",
-        None => "unknown",
-    };
-    let mut out = format!(
-        "item kind={kind} name={} unit={} unit_state={unit_state} exponent={}",
-        quote(&item.name)?,
-        quote(&item.unit)?,
-        item.exponent,
-    );
-    number(&mut out, "min", item.min);
-    number(&mut out, "max", item.max);
-    real(&mut out, "real_min", item.real_min);
-    real(&mut out, "real_max", item.real_max);
-    real(&mut out, "real_step", item.real_step);
-    real(&mut out, "real_warn_low", item.real_warn_low);
-    real(&mut out, "real_warn_high", item.real_warn_high);
-    number(&mut out, "step", item.step);
-    number(&mut out, "warn_low", item.warn_low);
-    number(&mut out, "warn_high", item.warn_high);
-    let _ = write!(
-        out,
-        " contract={} method={} field={} reading={reading} group={}",
-        item.contract,
-        item.method,
-        option_text(item.field.as_deref())?,
-        option_text(item.group.as_deref())?,
-    );
-    Ok(out)
+    record(|out| {
+        describe::item(
+            out,
+            &ItemRecord {
+                kind: item.kind,
+                name: &item.name,
+                unit: &item.unit,
+                unit_state: item.unit_state,
+                exponent: item.exponent,
+                min: item.min,
+                max: item.max,
+                real_min: item.real_min,
+                real_max: item.real_max,
+                real_step: item.real_step,
+                real_warn_low: item.real_warn_low,
+                real_warn_high: item.real_warn_high,
+                step: item.step,
+                warn_low: item.warn_low,
+                warn_high: item.warn_high,
+                contract: item.contract,
+                method: item.method,
+                field: item.field.as_deref(),
+                reading: item.reading,
+                group: item.group.as_deref(),
+            },
+        )
+    })
 }
 
 /// One `key=value` pair of a record. `quoted` is whether the value was written in quotes, so that
@@ -552,7 +485,8 @@ pub fn write_records(records: &[Record]) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lemnos_wire::OwnedContract;
+    use lemnos_core::{ItemKind, Reading, UnitState};
+    use lemnos_wire::{OwnedContract, RunningJob};
 
     fn item(real_min: Option<f64>, real_max: Option<f64>, real_step: Option<f64>) -> OwnedItem {
         OwnedItem {

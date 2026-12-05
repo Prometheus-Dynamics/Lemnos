@@ -992,7 +992,7 @@ that the reply is larger than 61440 bytes and that the method has no paged form.
 pieces. `lemnos-ctl`, on the board's own socket, carries a frame of 1 MiB and reads such a reply
 whole. A method whose reply can exceed 60 KiB needs a paged form to be called through the bridge.
 
-**The description through `.call`.** `.call describe`, with no arguments, answers the device's description as text in format version 1. `lemnos_orion::description::render` writes it and `lemnos_orion::description::parse` reads it, both in `service/orion/src/description.rs`.
+**The description through `.call`.** `.call describe`, with no arguments, answers the device's description as text in format version 1. `lemnos_orion::description::render` writes it and `lemnos_orion::description::parse` reads it, both in `service/orion/src/description.rs`. The records themselves are written by `lemnos_core::describe`, which has no allocator and no operating system under it: a microcontroller board writes the same text with `lemnos_host_static::Table::write_description` (see [`docs/mcu.md`](mcu.md)), and `service/orion/tests/board_description.rs` checks the two agree byte for byte for every built-in driver.
 
 **The grammar.**
 

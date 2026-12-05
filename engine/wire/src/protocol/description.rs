@@ -6,8 +6,8 @@
 //! record carries is written with [`encode_shape`], whose codes are in [`shape_code`].
 
 use lemnos_core::{
-    ContractInfo, Decode, Description, Encode, Item, ItemKind, Manifest, MethodId, MethodInfo,
-    Reader, Reading, Result, Shape, Status, Tail, UnitState, Writer,
+    ContractInfo, Decode, Description, Encode, ItemKind, Manifest, MethodId, Reader, Reading,
+    Result, Shape, Status, Tail, UnitState, Writer,
 };
 
 use super::refusal::Refusal;
@@ -622,55 +622,7 @@ fn decode_shape(from: &mut Reader<'_>, depth: u32) -> Result<OwnedShape> {
     })
 }
 
-/// The kind a device gets from its contracts: the first one that is not `other`.
-#[must_use]
-pub fn device_kind(manifest: &Manifest) -> &'static str {
-    manifest
-        .provides
-        .iter()
-        .map(|contract| contract.kind)
-        .find(|kind| *kind != "other")
-        .unwrap_or("other")
-}
-
-/// The reading an item shows as: the item's own, else its method's (the contract's), else one
-/// its shape suggests: a control is a range, a switch a switch, a string text.
-#[must_use]
-pub fn effective_reading(manifest: &Manifest, item: &Item) -> Reading {
-    if let Some(reading) = item.reading {
-        return reading;
-    }
-    let MethodId { contract, method } = item.method;
-    let info = manifest
-        .provides
-        .get(usize::from(contract))
-        .and_then(|c| c.methods.iter().find(|m| m.id == method));
-    if let Some(reading) = info.and_then(|m| m.reading) {
-        return reading;
-    }
-    if item.kind == ItemKind::Control {
-        return Reading::Range;
-    }
-    shape_reading(info, item.field)
-}
-
-fn shape_reading(info: Option<&MethodInfo>, field: Option<&str>) -> Reading {
-    let Some(info) = info else {
-        return Reading::Number;
-    };
-    let shape = match (&info.returns, field) {
-        (Shape::Record(fields), Some(field)) => fields
-            .iter()
-            .find(|f| f.name == field)
-            .map_or(&info.returns, |f| &f.shape),
-        (shape, _) => shape,
-    };
-    match shape {
-        Shape::Bool => Reading::Switch,
-        Shape::Str => Reading::Text,
-        _ => Reading::Number,
-    }
-}
+pub use lemnos_core::describe::{device_kind, effective_reading};
 
 fn encode_contract(contract: &ContractInfo, out: &mut Writer<'_>) -> Result<()> {
     DescContract {

@@ -5,6 +5,8 @@ use lemnos_core::{
     UsbDeviceHandle, UsbFunctionHandle,
 };
 
+use lemnos_core::describe::{self, Header, Refused};
+
 use crate::Entry;
 
 /// The longest wait between two retries, whatever the options say.
@@ -231,6 +233,62 @@ impl Table {
         self.entry(device)?.describe(out)
     }
 
+    /// Writes the device's description as the text `describe 1` (`docs/daemon.md`, "The
+    /// description through `.call`"): the same text, record for record, that lemnosd's bridge
+    /// answers for a device of a Linux board, written by the same record writer
+    /// (`lemnos_core::describe`). The label is the device's id, and the bus the one its spec names.
+    /// A running device gives its driver's items, address and location. One that is not running
+    /// says why: `retrying` with `bind failed: <the status in words>`, `off` with `manual` after
+    /// [`Table::off`], or `unknown` before its first bind. Returns the bytes written.
+    ///
+    /// `NOT_FOUND` for no such device. `BUFFER_TOO_SMALL` when the text does not fit `out` or
+    /// passes a bound of the format, and `INVALID_ARGUMENT` for a text the format cannot hold;
+    /// then what reached `out` is not a description and is to be discarded. Nothing allocates.
+    pub fn write_description(
+        &self,
+        device: u32,
+        generation: Option<u64>,
+        lease_seconds: Option<u64>,
+        out: &mut dyn core::fmt::Write,
+    ) -> Result<usize> {
+        let entry = self.entry(device)?;
+        let mut reason = Reason::new();
+        let (state, refusal) = match entry.state() {
+            State::Running => (Some(0), 0),
+            State::Backoff { reason: why, .. } => {
+                let _ = core::fmt::Write::write_fmt(
+                    &mut reason,
+                    format_args!("bind failed: {}", lemnos_core::status_words(why)),
+                );
+                let absent = matches!(why, Status::NO_DEVICE | Status::NOT_FOUND);
+                (Some(1), if absent { 1 } else { 2 })
+            }
+            State::Off => {
+                let _ = core::fmt::Write::write_str(&mut reason, "manual");
+                (Some(2), 0)
+            }
+            State::Unbound => (None, 0),
+        };
+        let mut running = Description::new();
+        let live = state == Some(0) && entry.describe(&mut running).is_ok();
+        let spec = entry.spec();
+        let header = Header {
+            generation,
+            lease_seconds,
+            label: spec.id,
+            bus: spec.bus.unwrap_or(""),
+            state,
+            reason: reason.text(),
+            refusal,
+        };
+        describe::write_text(out, &header, &entry.manifest(), live.then_some(&running)).map_err(
+            |refused| match refused {
+                Refused::Control(_) => Status::INVALID_ARGUMENT,
+                Refused::Bound(_) | Refused::Sink => Status::BUFFER_TOO_SMALL,
+            },
+        )
+    }
+
     /// The device's health, with the devices it uses passed up.
     pub fn health(&self, device: u32) -> Health {
         self.health_at(device, MAX_DEPTH)
@@ -405,5 +463,37 @@ impl Provider for Binding<'_> {
         clocks -> ClocksHandle;
         reset -> ResetHandle;
         stream -> StreamHandle;
+    }
+}
+
+/// A device's reason, short enough to hold without an allocator: `bind failed: ` and the longest
+/// status in words fit.
+struct Reason {
+    buf: [u8; 80],
+    len: usize,
+}
+
+impl Reason {
+    const fn new() -> Self {
+        Self {
+            buf: [0; 80],
+            len: 0,
+        }
+    }
+
+    fn text(&self) -> &str {
+        core::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
+    }
+}
+
+impl core::fmt::Write for Reason {
+    fn write_str(&mut self, text: &str) -> core::fmt::Result {
+        let end = self.len + text.len();
+        self.buf
+            .get_mut(self.len..end)
+            .ok_or(core::fmt::Error)?
+            .copy_from_slice(text.as_bytes());
+        self.len = end;
+        Ok(())
     }
 }

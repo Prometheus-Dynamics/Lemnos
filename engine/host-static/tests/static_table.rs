@@ -347,3 +347,95 @@ fn devices_are_found_by_id_and_tag_and_describe_themselves() {
     TABLE.describe(SENSOR, &mut description).unwrap();
     assert!(description.find("acceleration.z").is_some());
 }
+
+#[test]
+fn a_device_writes_its_description_text_into_a_buffer_with_nothing_allocated() {
+    use lemnos_core::describe::SliceSink;
+
+    table!(TABLE, CLOCK);
+    static TRANSACTIONS: AtomicU32 = AtomicU32::new(0);
+    let i2c = i2c0!(&TRANSACTIONS);
+    let mut buses = Buses::new().with_i2c(&i2c);
+    TABLE.start(&mut buses);
+    let mut buf = [0u8; 8192];
+
+    let (written, count) = allocations(|| {
+        let mut sink = SliceSink::new(&mut buf);
+        TABLE
+            .write_description(SENSOR, Some(3), None, &mut sink)
+            .map(|n| (n, sink.bytes().len()))
+    });
+    assert_eq!(count, 0, "allocations while writing a description");
+    let (n, len) = written.unwrap();
+    assert_eq!(n, len);
+    let text = core::str::from_utf8(&buf[..n]).unwrap();
+    let mut lines = text.lines();
+    assert_eq!(lines.next(), Some("describe 1"));
+    let device = lines.next().unwrap();
+    assert!(
+        device.starts_with("device generation=3 label=\"sensor\" kind=\"sensor\" bus=\"i2c0\" "),
+        "{device}"
+    );
+    assert!(
+        device.ends_with(" state=running reason=\"\" live=true refusal=0"),
+        "{device}"
+    );
+    assert!(
+        text.contains("\ncontract index=0 tag=\"accelerometer/"),
+        "{text}"
+    );
+    assert!(text.contains("\nitem kind=value "), "{text}");
+    assert!(text.ends_with('\n'));
+
+    // Switched off: the manifest's contracts and methods, no items, and why.
+    TABLE.off(SENSOR).unwrap();
+    let mut sink = SliceSink::new(&mut buf);
+    TABLE
+        .write_description(SENSOR, None, None, &mut sink)
+        .unwrap();
+    let text = sink.text();
+    assert!(
+        text.contains(
+            " address=none location=\"\" state=off reason=\"manual\" live=false refusal=0\n"
+        ),
+        "{text}"
+    );
+    assert!(text.contains("\nmethod contract=0 id=1 "), "{text}");
+    assert!(!text.contains("\nitem "), "{text}");
+
+    let mut sink = SliceSink::new(&mut buf);
+    assert_eq!(
+        TABLE.write_description(7, None, None, &mut sink),
+        Err(Status::NOT_FOUND)
+    );
+    let mut small = [0u8; 64];
+    let mut sink = SliceSink::new(&mut small);
+    assert_eq!(
+        TABLE.write_description(SENSOR, None, None, &mut sink),
+        Err(Status::BUFFER_TOO_SMALL)
+    );
+}
+
+#[test]
+fn a_device_whose_bind_fails_says_why_in_its_description() {
+    use lemnos_core::describe::SliceSink;
+
+    table!(TABLE, CLOCK);
+    // No bus at all: the sensor cannot bind and waits to retry.
+    let mut buses = Buses::new();
+    TABLE.start(&mut buses);
+    let mut buf = [0u8; 8192];
+    let mut sink = SliceSink::new(&mut buf);
+    TABLE
+        .write_description(SENSOR, None, None, &mut sink)
+        .unwrap();
+    let text = sink.text();
+    let device = text.lines().nth(1).unwrap();
+    // The missing bus is `NO_DEVICE`: an absent device.
+    assert!(
+        device.ends_with(
+            " state=retrying reason=\"bind failed: no such device\" live=false refusal=1"
+        ),
+        "{device}"
+    );
+}

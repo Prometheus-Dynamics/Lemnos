@@ -18,6 +18,7 @@ extern crate std;
 mod codec;
 mod config;
 mod contract;
+pub mod describe;
 mod description;
 mod driver;
 mod fixed;
@@ -74,6 +75,33 @@ pub const fn status_of(kind: ErrorKind) -> Status {
         ErrorKind::InvalidInput | ErrorKind::Configuration => Status::INVALID_ARGUMENT,
         ErrorKind::Unsupported => Status::NOT_SUPPORTED,
         _ => Status::IO,
+    }
+}
+
+/// A status in words, as a device's reason says it: `bind failed: not found`.
+pub const fn status_words(status: Status) -> &'static str {
+    match status {
+        Status::NOT_PERMITTED => "not permitted",
+        Status::NOT_FOUND => "not found",
+        Status::INTERRUPTED => "interrupted",
+        Status::IO => "an I/O error",
+        Status::AGAIN => "try again later",
+        Status::NO_MEMORY => "out of memory",
+        Status::ACCESS => "permission denied",
+        Status::BUSY => "busy",
+        Status::NO_DEVICE => "no such device",
+        Status::INVALID_ARGUMENT => "invalid argument",
+        Status::NOT_SUPPORTED => "not supported",
+        Status::TIMED_OUT => "timed out",
+        Status::CANCELLED => "cancelled",
+        Status::STALE_HANDLE => "stale handle",
+        Status::VERSION_MISMATCH => "version mismatch",
+        Status::BUFFER_TOO_SMALL => "buffer too small",
+        Status::PANIC => "the driver panicked",
+        Status::LAYOUT_MISMATCH => "layout mismatch",
+        Status::TORN => "a frame's buffer was reused while it was read",
+        Status::FAILED_PRECONDITION => "a step the device needs first has not been taken",
+        _ => "failed with an unnamed error",
     }
 }
 

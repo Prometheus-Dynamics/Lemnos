@@ -3845,33 +3845,9 @@ impl Binding<'_> {
     }
 }
 
-/// A status a bind was refused with, said in words: the name of the errno or code, as a person
-/// reads it. A driver that gives its own reason never reaches this.
-fn status_words(status: Status) -> &'static str {
-    match status {
-        Status::NOT_PERMITTED => "not permitted",
-        Status::NOT_FOUND => "not found",
-        Status::INTERRUPTED => "interrupted",
-        Status::IO => "an I/O error",
-        Status::AGAIN => "try again later",
-        Status::NO_MEMORY => "out of memory",
-        Status::ACCESS => "permission denied",
-        Status::BUSY => "busy",
-        Status::NO_DEVICE => "no such device",
-        Status::INVALID_ARGUMENT => "invalid argument",
-        Status::NOT_SUPPORTED => "not supported",
-        Status::TIMED_OUT => "timed out",
-        Status::CANCELLED => "cancelled",
-        Status::STALE_HANDLE => "stale handle",
-        Status::VERSION_MISMATCH => "version mismatch",
-        Status::BUFFER_TOO_SMALL => "buffer too small",
-        Status::PANIC => "the driver panicked",
-        Status::LAYOUT_MISMATCH => "layout mismatch",
-        Status::TORN => "a frame's buffer was reused while it was read",
-        Status::FAILED_PRECONDITION => "a step the device needs first has not been taken",
-        _ => "failed with an unnamed error",
-    }
-}
+// A status a bind was refused with is said in words by `lemnos_core::status_words`, which a
+// board with no operating system uses too. A driver that gives its own reason never reaches it.
+use lemnos_core::status_words;
 
 /// Absent for a device that is not here (no such device, not found); failed for any other status.
 fn status_kind(status: Status) -> RefusalKind {

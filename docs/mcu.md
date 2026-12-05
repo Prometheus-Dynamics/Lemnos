@@ -48,6 +48,15 @@ uses another calls it directly, in the caller's stack frame.
 The table also answers what the daemon answers: `find` a device by tag, `describe` it, its
 `state`, `health` and `link`, and `off` and `on`.
 
+`Table::write_description` writes a device's description as the text `describe 1`, the same text
+lemnosd's bridge answers for a device of a Linux board (`docs/daemon.md`, "The description through
+`.call`"), into any `core::fmt::Write`; `lemnos_core::describe::SliceSink` is one over a byte
+buffer. Both write their records with `lemnos_core::describe`, and
+`service/orion/tests/board_description.rs` checks, for every built-in driver, that the two texts
+are the same byte for byte. A board's label is the device's id. A device that is not running says
+`retrying` with `bind failed: <the status in words>`, `off` with `manual`, or `unknown` before its
+first bind. Nothing allocates.
+
 ## The backend
 
 `lemnos-mcu` wraps what the firmware's HAL provides:
