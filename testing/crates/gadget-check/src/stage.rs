@@ -600,10 +600,7 @@ fn lines(log: &str, check: &mut impl FnMut(bool, &str) -> bool) -> bool {
         | u32::from(lemnos_usb_echo::LATE) << 16
         | u32::from(LENGTH);
     let waiting = format!("lemnosd: gadget: {}: {word}", note::STAGE_WAITING);
-    let count = log
-        .lines()
-        .filter(|l| lemnos_linux_sys::stderr::unstamped(l) == waiting)
-        .count();
+    let count = log.lines().filter(|l| unprefixed(l) == waiting).count();
     check(
         count == 1,
         &format!("the stage is logged once by its request, {word:#010x} ({count} lines)"),
@@ -622,12 +619,16 @@ fn lines(log: &str, check: &mut impl FnMut(bool, &str) -> bool) -> bool {
 
 /// The line that says how the stage ended: abandoned by the host's next request, or ended late.
 fn ended_line(log: &str) -> Option<&str> {
-    log.lines()
-        .map(lemnos_linux_sys::stderr::unstamped)
-        .find(|l| {
-            l.starts_with("lemnosd: gadget: ")
-                && (l.contains(note::STAGE_ABANDONED) || l.contains(note::STAGE_ENDED_LATE))
-        })
+    log.lines().map(unprefixed).find(|l| {
+        l.starts_with("lemnosd: gadget: ")
+            && (l.contains(note::STAGE_ABANDONED) || l.contains(note::STAGE_ENDED_LATE))
+    })
+}
+
+/// A daemon line without its monotonic stamp and its log level (`[   48.885861] <6>`), either of
+/// which may be absent: the notes are matched on what follows them.
+fn unprefixed(line: &str) -> &str {
+    lemnos_linux_sys::stderr::strip_level(lemnos_linux_sys::stderr::unstamped(line))
 }
 
 /// `ETIMEDOUT`, which usbfs gives a control transfer that ran out its timeout.
@@ -669,6 +670,8 @@ mod tests {
         let line = waiting_line();
         assert!(counted_once(&format!("[   48.885861] {line}\n")));
         assert!(counted_once(&format!("{line}\n")));
+        assert!(counted_once(&format!("[   48.885861] <6>{line}\n")));
+        assert!(counted_once(&format!("<6>{line}\n")));
         assert!(!counted_once(&format!(
             "[   48.885861] {line}\n[   49.000001] {line}\n"
         )));
