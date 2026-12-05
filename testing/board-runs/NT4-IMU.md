@@ -1,9 +1,10 @@
 # NT4-IMU board run: the IMU a host daemon publishes over NT4
 
 Status: runs under `lemnosd` on the SystemCore (2026-12-05, package dev.1131, `lemnosd` at
-`12207369`). Steps 1 to 3 and 8 below ran on the board. Steps 5 to 7 cannot run there, because the
-SystemCore's Orion refuses a shell, and they are covered by tests instead. The table at the end
-says which covers what.
+`12207369`; then package dev.1134, `lemnosd` at `81c061c1`). Steps 1 to 3, 5 and 8 below ran on the
+board. Steps 6 and 7 cannot run there, because the SystemCore's Orion refuses a shell, and they are
+covered by tests instead. Only step 4's turn by hand is left. The table at the end says which covers
+what.
 
 ## Run on the board (2026-12-05, package dev.1131)
 
@@ -19,8 +20,25 @@ own SystemCore drop-in for `AF_INET`. Over Orion:
   items, which name `read` and no batch. Since then a contract marks such a method `#[reads]`
   (both batches are marked), and a refusal names the method and why. The bridge test
   `a_batch_read_on_a_host_owned_device_is_served_through_the_bridge`
-  (`service/orion/tests/orion_bridge.rs`) failed with the board's words before the fix. Step 5
-  waits for the next SystemCore package.
+  (`service/orion/tests/orion_bridge.rs`) failed with the board's words before the fix. Fixed on
+  the board with package dev.1134, below.
+
+## Stamped batches on the board (2026-12-05, package dev.1134)
+
+The HeliOS coordinator installed package dev.1134 (`lemnosd` at `81c061c1`, with the `#[reads]`
+fix) and called `read_batch_stamped` through `lemnos.imu.call` over Orion, the board at rest:
+
+- `gyroscope/1` and `accelerometer/1` each answered `Succeeded`, by the default size and by 64
+  bytes (two records, exactly);
+- every record is 29 bytes, mode 0 (the sample's own time), stamps rising 1.95 to 2.06 ms apart:
+  the publisher's 500 a second;
+- accel about (0.21, 0.17, 9.868) m/s², gyro within about ±0.009 rad/s on each axis.
+
+The proof tool printed the first 750 bytes of each default batch, so 25 records were decoded from
+each; the bytes after them are the start of a 26th record, cut by the print. The run read one batch
+from each contract and one 64-byte batch, not batches every 100 ms for 10 s as step 5 says. Whether
+each stamp came before the time the batch was read was not checked on the board; the tests below
+check it.
 
 ## Why the driver exists
 
@@ -97,7 +115,7 @@ Take the board lock for the whole run. Report every package install and restart.
 | 2. `AF_INET` drop-in | Board, dev.1131 (HeliOS's own SystemCore drop-in; Lemnos's `nt4.conf` is scored by `scripts/check-packaging.sh`). |
 | 3. `imu` Ready in the list | Board, dev.1131. Also `service/lemnosd/tests/host_owned_stack.rs`. |
 | 4. Readings at rest, turn by hand | At rest: board, dev.1131 (over Orion) and the PC run. The turn: not run. Units and axes: `a_sample_is_served_in_si_units_from_the_fields_the_schema_places`, `another_layout_and_si_units_are_read_as_the_schema_and_config_say` (`drivers/nt4-imu/tests/driver.rs`). |
-| 5. Stamped batches | The PC run above, and `drivers/nt4-imu/tests/stamps.rs`: `batches_carry_each_samples_own_time`, `stamps_never_go_back_or_ahead_of_when_the_sample_came`, `a_batch_takes_what_fits_and_skips_what_was_overwritten`, `the_quickest_time_sync_answer_sets_the_offset`. |
+| 5. Stamped batches | Board, dev.1134 (over Orion, one batch from each contract). The PC run above, and `drivers/nt4-imu/tests/stamps.rs`: `batches_carry_each_samples_own_time`, `stamps_never_go_back_or_ahead_of_when_the_sample_came`, `a_batch_takes_what_fits_and_skips_what_was_overwritten`, `the_quickest_time_sync_answer_sets_the_offset`. |
 | 6. The publisher goes away and comes back | `a_publisher_that_goes_away_and_comes_back_is_read_again` (health says reconnecting, reads answer `TIMED_OUT` after `stale_ms`, readings back without a restart) and `a_lost_server_is_reconnected_on_a_capped_backoff` (waits double from 100 ms, capped at 8 s), in `tests/driver.rs`; `a_reconnect_forgets_the_old_offset` in `tests/stamps.rs` (the time sync answers are dropped and the new server's clock is used). |
 | 7. `AF_INET` blocked | `a_blocked_internet_socket_refuses_the_bind_and_says_why` (`drivers/nt4-imu/src/lib.rs`): `EAFNOSUPPORT`, the error a unit without `AF_INET` gives, refuses the bind as failed with `NOT_PERMITTED`, and the reason names the cause. That the daemon keeps answering when a bind is refused is `pure_userspace_host_owned_stack_binds_and_absent_imus_refuse_cleanly` (`service/lemnosd/tests/host_owned_stack.rs`). |
 | 8. `lemnos.imu.values` over Orion | Board, dev.1131. |
