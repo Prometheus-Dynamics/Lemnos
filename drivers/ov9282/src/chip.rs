@@ -14,7 +14,12 @@
 //!    (lines 84-85), `OV9282_FLIP_BIT = 0x04` (line 98), and `OV9282_GATED_CLOCK = 0x20`
 //!    (line 101).
 //! 2. OmniVision OV9282 register map: group hold (`0x3208` with `0x00`/`0x10`/`0xa0`),
-//!    OTP program guard (`0x3d80`), frame-off count (`0x4242`), and test patterns (`0x5e00`).
+//!    OTP program guard (`0x3d80`), frame-off count (`0x4242`), test patterns (`0x5e00`), the
+//!    strobe output (`0x3006` bit 3, `0x3920`, `0x3925..=0x3928`) and the `FSIN` external
+//!    trigger (`0x3006`, `0x302c`, `0x302f`, `0x3030`, `0x303f`, `0x3823`, `0x4f00`).
+//!
+//! The OV9281 has the same register map and answers the same chip ID (`0x9281`): this crate is
+//! the driver for both.
 
 #[cfg(feature = "async")]
 use lemnos_contract_camera_sensor::{
@@ -99,6 +104,87 @@ pub const FIRST_FRAMES_MASKED: u8 = 1;
 pub const MIPI_CTRL00: u16 = 0x4800;
 /// Gate the CSI-2 clock lane between lines (Linux v7.3.5 `ov9282.c:101`, `OV9282_GATED_CLOCK`).
 pub const GATED_CLOCK: u8 = 0x20;
+
+/// System control 06: the `VSYNC` and `STROBE` pad output enables.
+pub const SC_CTRL_06: u16 = 0x3006;
+/// [`SC_CTRL_06`] free-running: `VSYNC` out (what [`COMMON`] writes).
+pub const SC_CTRL_06_FREE_RUN: u8 = 0x04;
+/// [`SC_CTRL_06`] bit 3: the `STROBE` pad drives.
+pub const SC_CTRL_06_STROBE_EN: u8 = 0x08;
+/// Low-power sleep period, high byte, used in `FSIN` trigger mode.
+pub const LP_SLEEP_HI: u16 = 0x302c;
+/// Low-power sleep period, low byte.
+pub const LP_SLEEP_LO: u16 = 0x302f;
+/// Low-power control.
+pub const LP_CTRL: u16 = 0x3030;
+/// [`LP_CTRL`] free-running (what [`COMMON`] writes).
+pub const LP_CTRL_FREE_RUN: u8 = 0x10;
+/// [`LP_CTRL`] bit 2: an `FSIN` edge wakes the sensor for a frame.
+pub const LP_CTRL_FSIN_WAKEUP: u8 = 0x04;
+/// Frames taken for each `FSIN` edge.
+pub const FRAME_ON_NUM: u16 = 0x303f;
+/// External VSYNC timing.
+pub const TIMING_EXT_VSYNC: u16 = 0x3823;
+/// [`TIMING_EXT_VSYNC`]: lock the frame timing to the external edge.
+pub const TIMING_EXT_VSYNC_EN: u8 = 0x30;
+/// Strobe pulse control ([`COMMON`] writes `0xff`).
+pub const PWM_CTRL_20: u16 = 0x3920;
+/// The strobe's frame span, four bytes, most significant first (`0x3925..=0x3928`).
+pub const STROBE_FRAME_SPAN: u16 = 0x3925;
+/// The strobe frame span after reset.
+pub const DEFAULT_STROBE_FRAME_SPAN: u32 = 0x0000_001a;
+/// Power-save control: `0x01` holds the sensor asleep between `FSIN` edges.
+pub const PSV_CTRL: u16 = 0x4f00;
+
+/// The `STROBE` output: whether the pad drives, and its frame span.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct StrobeConfig {
+    /// The pad drives ([`SC_CTRL_06`] bit 3, [`PWM_CTRL_20`] = `0xff`).
+    pub enabled: bool,
+    /// The pulse's frame span ([`STROBE_FRAME_SPAN`]).
+    pub frame_span: u32,
+}
+
+impl StrobeConfig {
+    /// The pad does not drive; the span is the reset value.
+    #[must_use]
+    pub const fn disabled() -> Self {
+        Self {
+            enabled: false,
+            frame_span: DEFAULT_STROBE_FRAME_SPAN,
+        }
+    }
+
+    /// The pad drives a pulse of `frame_span`.
+    #[must_use]
+    pub const fn enabled(frame_span: u32) -> Self {
+        Self {
+            enabled: true,
+            frame_span,
+        }
+    }
+}
+
+impl Default for StrobeConfig {
+    fn default() -> Self {
+        Self::disabled()
+    }
+}
+
+/// What starts a frame: the sensor's own timing, or an edge on the `FSIN` pin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum TriggerMode {
+    /// The sensor's own frame timing.
+    #[default]
+    FreeRunning,
+    /// An edge on `FSIN` takes `frames_per_trigger` frames (`1..=255`).
+    ExternalFsin {
+        /// Frames taken for each edge ([`FRAME_ON_NUM`]).
+        frames_per_trigger: u8,
+        /// Lock the frame timing to the edge ([`TIMING_EXT_VSYNC`]).
+        ext_vsync_sync: bool,
+    },
+}
 
 /// Test pattern control register (OmniVision OV9282 register map; cleared in Linux v7.3.5
 /// `ov9282.c:292`).
@@ -837,6 +923,8 @@ pub struct Ov9282I2c<B> {
     flip_horizontal: bool,
     flip_vertical: bool,
     test_pattern: u8,
+    strobe: StrobeConfig,
+    trigger: TriggerMode,
 }
 
 impl<B> Ov9282I2c<B> {
@@ -857,7 +945,32 @@ impl<B> Ov9282I2c<B> {
             flip_horizontal: false,
             flip_vertical: false,
             test_pattern: 0,
+            strobe: StrobeConfig::disabled(),
+            trigger: TriggerMode::FreeRunning,
         })
+    }
+
+    /// The strobe output as last set; disabled after [`configure_mode`](Self::configure_mode).
+    pub const fn strobe(&self) -> StrobeConfig {
+        self.strobe
+    }
+
+    /// The trigger mode as last set; free-running after [`configure_mode`](Self::configure_mode).
+    pub const fn trigger_mode(&self) -> TriggerMode {
+        self.trigger
+    }
+
+    /// [`SC_CTRL_06`] for a trigger mode and a strobe setting.
+    const fn sc_ctrl_06(trigger: TriggerMode, strobe: StrobeConfig) -> u8 {
+        let base = match trigger {
+            TriggerMode::FreeRunning => SC_CTRL_06_FREE_RUN,
+            TriggerMode::ExternalFsin { .. } => 0x00,
+        };
+        if strobe.enabled {
+            base | SC_CTRL_06_STROBE_EN
+        } else {
+            base
+        }
     }
 
     /// Configured 7-bit I2C address.
@@ -1036,6 +1149,9 @@ impl<B: I2c> Ov9282I2c<B> {
         self.frame_length = frame_length;
         self.exposure = exposure;
         self.analogue_gain = gain;
+        // COMMON wrote the free-running values of SC_CTRL_06 and LP_CTRL.
+        self.strobe = StrobeConfig::disabled();
+        self.trigger = TriggerMode::FreeRunning;
         Ok(entry)
     }
 
@@ -1173,6 +1289,66 @@ impl<B: I2c> Ov9282I2c<B> {
         Ok(())
     }
 
+    /// Sets the `STROBE` output: its frame span, then the pad's enable.
+    pub fn set_strobe(&mut self, config: StrobeConfig) -> Result<()> {
+        self.write_multi(STROBE_FRAME_SPAN, config.frame_span, 4)?;
+        self.write_reg(PWM_CTRL_20, if config.enabled { 0xff } else { 0x00 })?;
+        self.write_reg(SC_CTRL_06, Self::sc_ctrl_06(self.trigger, config))?;
+        self.strobe = config;
+        Ok(())
+    }
+
+    /// Stops the `STROBE` pad driving.
+    pub fn disable_strobe(&mut self) -> Result<()> {
+        self.set_strobe(StrobeConfig::disabled())
+    }
+
+    /// Reads the strobe's frame span back from the sensor.
+    pub fn read_strobe_frame_span(&mut self) -> Result<u32> {
+        let high = read_u16(&mut self.bus, self.address, STROBE_FRAME_SPAN)?;
+        let low = read_u16(&mut self.bus, self.address, STROBE_FRAME_SPAN + 2)?;
+        Ok(u32::from(high) << 16 | u32::from(low))
+    }
+
+    /// Chooses what starts a frame. `ExternalFsin` with no frames per edge is refused with
+    /// [`Status::INVALID_ARGUMENT`]. Entering it leaves the sensor in standby, armed for the
+    /// first edge.
+    pub fn set_trigger_mode(&mut self, mode: TriggerMode) -> Result<()> {
+        match mode {
+            TriggerMode::FreeRunning => {
+                self.write_reg(PSV_CTRL, 0x00)?;
+                self.write_reg(LP_CTRL, LP_CTRL_FREE_RUN)?;
+                self.write_reg(TIMING_EXT_VSYNC, 0x00)?;
+                self.write_reg(SC_CTRL_06, Self::sc_ctrl_06(mode, self.strobe))?;
+            }
+            TriggerMode::ExternalFsin {
+                frames_per_trigger,
+                ext_vsync_sync,
+            } => {
+                if frames_per_trigger == 0 {
+                    return Err(Status::INVALID_ARGUMENT);
+                }
+                self.write_reg(PSV_CTRL, 0x01)?;
+                self.write_reg(LP_CTRL, LP_CTRL_FSIN_WAKEUP)?;
+                self.write_reg(FRAME_ON_NUM, frames_per_trigger)?;
+                self.write_reg(LP_SLEEP_HI, 0x00)?;
+                self.write_reg(LP_SLEEP_LO, 0x7f)?;
+                self.write_reg(
+                    TIMING_EXT_VSYNC,
+                    if ext_vsync_sync {
+                        TIMING_EXT_VSYNC_EN
+                    } else {
+                        0x00
+                    },
+                )?;
+                self.write_reg(SC_CTRL_06, Self::sc_ctrl_06(mode, self.strobe))?;
+                self.write_reg(MODE_SELECT, STANDBY)?;
+            }
+        }
+        self.trigger = mode;
+        Ok(())
+    }
+
     /// Writes one register via [`write`] (refuses [`OTP_PROGRAM`]).
     pub fn write_reg(&mut self, register: u16, value: u8) -> Result<()> {
         write(&mut self.bus, self.address, register, value)
@@ -1302,6 +1478,9 @@ impl<B: lemnos_hal::asynch::i2c::I2c> Ov9282I2c<B> {
         self.frame_length = frame_length;
         self.exposure = exposure;
         self.analogue_gain = gain;
+        // COMMON wrote the free-running values of SC_CTRL_06 and LP_CTRL.
+        self.strobe = StrobeConfig::disabled();
+        self.trigger = TriggerMode::FreeRunning;
         Ok(entry)
     }
 
@@ -1435,6 +1614,71 @@ impl<B: lemnos_hal::asynch::i2c::I2c> Ov9282I2c<B> {
         let reg_val = Self::pattern_reg(pattern)?;
         self.write_reg_async(TEST_PATTERN, reg_val).await?;
         self.test_pattern = pattern;
+        Ok(())
+    }
+
+    /// Async twin of [`set_strobe`](Self::set_strobe).
+    pub async fn set_strobe_async(&mut self, config: StrobeConfig) -> Result<()> {
+        self.write_multi_async(STROBE_FRAME_SPAN, config.frame_span, 4)
+            .await?;
+        self.write_reg_async(PWM_CTRL_20, if config.enabled { 0xff } else { 0x00 })
+            .await?;
+        self.write_reg_async(SC_CTRL_06, Self::sc_ctrl_06(self.trigger, config))
+            .await?;
+        self.strobe = config;
+        Ok(())
+    }
+
+    /// Async twin of [`disable_strobe`](Self::disable_strobe).
+    pub async fn disable_strobe_async(&mut self) -> Result<()> {
+        self.set_strobe_async(StrobeConfig::disabled()).await
+    }
+
+    /// Async twin of [`read_strobe_frame_span`](Self::read_strobe_frame_span).
+    pub async fn read_strobe_frame_span_async(&mut self) -> Result<u32> {
+        let high = read_u16_async(&mut self.bus, self.address, STROBE_FRAME_SPAN).await?;
+        let low = read_u16_async(&mut self.bus, self.address, STROBE_FRAME_SPAN + 2).await?;
+        Ok(u32::from(high) << 16 | u32::from(low))
+    }
+
+    /// Async twin of [`set_trigger_mode`](Self::set_trigger_mode).
+    pub async fn set_trigger_mode_async(&mut self, mode: TriggerMode) -> Result<()> {
+        match mode {
+            TriggerMode::FreeRunning => {
+                self.write_reg_async(PSV_CTRL, 0x00).await?;
+                self.write_reg_async(LP_CTRL, LP_CTRL_FREE_RUN).await?;
+                self.write_reg_async(TIMING_EXT_VSYNC, 0x00).await?;
+                self.write_reg_async(SC_CTRL_06, Self::sc_ctrl_06(mode, self.strobe))
+                    .await?;
+            }
+            TriggerMode::ExternalFsin {
+                frames_per_trigger,
+                ext_vsync_sync,
+            } => {
+                if frames_per_trigger == 0 {
+                    return Err(Status::INVALID_ARGUMENT);
+                }
+                self.write_reg_async(PSV_CTRL, 0x01).await?;
+                self.write_reg_async(LP_CTRL, LP_CTRL_FSIN_WAKEUP).await?;
+                self.write_reg_async(FRAME_ON_NUM, frames_per_trigger)
+                    .await?;
+                self.write_reg_async(LP_SLEEP_HI, 0x00).await?;
+                self.write_reg_async(LP_SLEEP_LO, 0x7f).await?;
+                self.write_reg_async(
+                    TIMING_EXT_VSYNC,
+                    if ext_vsync_sync {
+                        TIMING_EXT_VSYNC_EN
+                    } else {
+                        0x00
+                    },
+                )
+                .await?;
+                self.write_reg_async(SC_CTRL_06, Self::sc_ctrl_06(mode, self.strobe))
+                    .await?;
+                self.write_reg_async(MODE_SELECT, STANDBY).await?;
+            }
+        }
+        self.trigger = mode;
         Ok(())
     }
 

@@ -1,8 +1,10 @@
 use lemnos_core::Status;
 use lemnos_driver_ov9282::chip::{
-    ANALOGUE_GAIN, BAYER, CHIP_ID, CHIP_ID_EXPECTED, DEFAULT_ADDRESS, EXPOSURE, FRAME_LENGTH,
-    GROUP_ACCESS, GROUP_LAUNCH, MODE_SELECT, MODES, OTP_PROGRAM, Ov9282I2c, SOFT_RESET,
-    SOFT_RESET_CMD, STANDBY, STREAMING, TEST_PATTERN, gain_q8_to_code,
+    ANALOGUE_GAIN, BAYER, CHIP_ID, CHIP_ID_EXPECTED, DEFAULT_ADDRESS, DEFAULT_STROBE_FRAME_SPAN,
+    EXPOSURE, FRAME_LENGTH, FRAME_ON_NUM, GROUP_ACCESS, GROUP_LAUNCH, LP_CTRL, LP_SLEEP_HI,
+    LP_SLEEP_LO, MODE_SELECT, MODES, OTP_PROGRAM, Ov9282I2c, PSV_CTRL, PWM_CTRL_20, SC_CTRL_06,
+    SOFT_RESET, SOFT_RESET_CMD, STANDBY, STREAMING, STROBE_FRAME_SPAN, StrobeConfig, TEST_PATTERN,
+    TIMING_EXT_VSYNC, TriggerMode, gain_q8_to_code,
 };
 use lemnos_hal::mock::MockI2c;
 use lemnos_hal::register::AddressWidth;
@@ -445,4 +447,130 @@ fn sensor_timing_info_tracks_live_vts_and_allocates_nothing() {
         assert_eq!(m, v);
     });
     assert_eq!(allocs, 0);
+}
+
+/// The strobe pad and the `FSIN` trigger share `SC_CTRL_06`: each keeps the other's bit, a mode
+/// program puts both back to free-running, and steady-state changes allocate nothing.
+#[test]
+fn strobe_and_fsin_trigger_share_sc_ctrl_06_and_reset_with_the_mode() {
+    let bus = mock_ov9282();
+    let mut cam = Ov9282I2c::new(bus.clone(), DEFAULT_ADDRESS, true).unwrap();
+    cam.configure_mode(0).unwrap();
+    assert_eq!(bus.register(DEFAULT_ADDRESS, SC_CTRL_06), 0x04);
+    assert_eq!(cam.strobe(), StrobeConfig::disabled());
+    assert_eq!(cam.trigger_mode(), TriggerMode::FreeRunning);
+    let psv_after_mode = bus.register(DEFAULT_ADDRESS, PSV_CTRL);
+
+    // The strobe: span, pulse control, then the pad's enable beside VSYNC out.
+    cam.set_strobe(StrobeConfig::enabled(0x0012_3456)).unwrap();
+    assert_eq!(
+        bus.value(DEFAULT_ADDRESS, STROBE_FRAME_SPAN, 4),
+        0x0012_3456
+    );
+    assert_eq!(bus.register(DEFAULT_ADDRESS, PWM_CTRL_20), 0xff);
+    assert_eq!(bus.register(DEFAULT_ADDRESS, SC_CTRL_06), 0x0c);
+    assert_eq!(cam.read_strobe_frame_span(), Ok(0x0012_3456));
+
+    // No frames per edge is refused, and nothing is written for it.
+    assert_eq!(
+        cam.set_trigger_mode(TriggerMode::ExternalFsin {
+            frames_per_trigger: 0,
+            ext_vsync_sync: false,
+        }),
+        Err(Status::INVALID_ARGUMENT)
+    );
+    assert_eq!(bus.register(DEFAULT_ADDRESS, PSV_CTRL), psv_after_mode);
+    assert_eq!(bus.register(DEFAULT_ADDRESS, LP_CTRL), 0x10);
+    assert_eq!(cam.trigger_mode(), TriggerMode::FreeRunning);
+
+    // FSIN: asleep between edges, two frames an edge, standby until the first; the strobe bit stays.
+    cam.stream_on().unwrap();
+    let fsin = TriggerMode::ExternalFsin {
+        frames_per_trigger: 2,
+        ext_vsync_sync: true,
+    };
+    cam.set_trigger_mode(fsin).unwrap();
+    assert_eq!(bus.register(DEFAULT_ADDRESS, PSV_CTRL), 0x01);
+    assert_eq!(bus.register(DEFAULT_ADDRESS, LP_CTRL), 0x04);
+    assert_eq!(bus.register(DEFAULT_ADDRESS, FRAME_ON_NUM), 2);
+    assert_eq!(bus.register(DEFAULT_ADDRESS, LP_SLEEP_HI), 0x00);
+    assert_eq!(bus.register(DEFAULT_ADDRESS, LP_SLEEP_LO), 0x7f);
+    assert_eq!(bus.register(DEFAULT_ADDRESS, TIMING_EXT_VSYNC), 0x30);
+    assert_eq!(bus.register(DEFAULT_ADDRESS, SC_CTRL_06), 0x08);
+    assert_eq!(bus.register(DEFAULT_ADDRESS, MODE_SELECT), STANDBY);
+    assert_eq!(cam.trigger_mode(), fsin);
+
+    // The strobe off under FSIN leaves the trigger's value; free-running brings VSYNC out back.
+    cam.disable_strobe().unwrap();
+    assert_eq!(bus.register(DEFAULT_ADDRESS, PWM_CTRL_20), 0x00);
+    assert_eq!(bus.register(DEFAULT_ADDRESS, SC_CTRL_06), 0x00);
+    assert_eq!(
+        bus.value(DEFAULT_ADDRESS, STROBE_FRAME_SPAN, 4),
+        DEFAULT_STROBE_FRAME_SPAN
+    );
+    cam.set_trigger_mode(TriggerMode::FreeRunning).unwrap();
+    assert_eq!(bus.register(DEFAULT_ADDRESS, PSV_CTRL), 0x00);
+    assert_eq!(bus.register(DEFAULT_ADDRESS, LP_CTRL), 0x10);
+    assert_eq!(bus.register(DEFAULT_ADDRESS, TIMING_EXT_VSYNC), 0x00);
+    assert_eq!(bus.register(DEFAULT_ADDRESS, SC_CTRL_06), 0x04);
+
+    // A mode program writes the free-running table, and the driver's view follows it.
+    cam.set_strobe(StrobeConfig::enabled(7)).unwrap();
+    cam.set_trigger_mode(fsin).unwrap();
+    cam.configure_mode(1).unwrap();
+    assert_eq!(bus.register(DEFAULT_ADDRESS, SC_CTRL_06), 0x04);
+    assert_eq!(bus.register(DEFAULT_ADDRESS, LP_CTRL), 0x10);
+    assert_eq!(cam.strobe(), StrobeConfig::disabled());
+    assert_eq!(cam.trigger_mode(), TriggerMode::FreeRunning);
+
+    bus.set_logging(false);
+    let (_, allocs) = allocations(|| {
+        cam.set_strobe(StrobeConfig::enabled(0x40)).unwrap();
+        cam.set_trigger_mode(fsin).unwrap();
+        cam.set_trigger_mode(TriggerMode::FreeRunning).unwrap();
+        cam.disable_strobe().unwrap();
+    });
+    assert_eq!(allocs, 0);
+}
+
+#[cfg(feature = "async")]
+#[test]
+fn async_strobe_and_fsin_trigger_write_the_same_registers() {
+    use lemnos_hal::mock::block_on;
+
+    let bus = mock_ov9282().with_pending_polls(1);
+    let mut cam = Ov9282I2c::new(bus.clone(), DEFAULT_ADDRESS, true).unwrap();
+    block_on(async {
+        cam.configure_mode_async(0).await.unwrap();
+        cam.set_strobe_async(StrobeConfig::enabled(0x0102_0304))
+            .await
+            .unwrap();
+        assert_eq!(cam.read_strobe_frame_span_async().await, Ok(0x0102_0304));
+        assert_eq!(bus.register(DEFAULT_ADDRESS, SC_CTRL_06), 0x0c);
+        assert_eq!(
+            cam.set_trigger_mode_async(TriggerMode::ExternalFsin {
+                frames_per_trigger: 0,
+                ext_vsync_sync: false,
+            })
+            .await,
+            Err(Status::INVALID_ARGUMENT)
+        );
+        cam.set_trigger_mode_async(TriggerMode::ExternalFsin {
+            frames_per_trigger: 1,
+            ext_vsync_sync: false,
+        })
+        .await
+        .unwrap();
+        assert_eq!(bus.register(DEFAULT_ADDRESS, PSV_CTRL), 0x01);
+        assert_eq!(bus.register(DEFAULT_ADDRESS, FRAME_ON_NUM), 1);
+        assert_eq!(bus.register(DEFAULT_ADDRESS, TIMING_EXT_VSYNC), 0x00);
+        assert_eq!(bus.register(DEFAULT_ADDRESS, SC_CTRL_06), 0x08);
+        assert_eq!(bus.register(DEFAULT_ADDRESS, MODE_SELECT), STANDBY);
+        cam.disable_strobe_async().await.unwrap();
+        cam.set_trigger_mode_async(TriggerMode::FreeRunning)
+            .await
+            .unwrap();
+        assert_eq!(bus.register(DEFAULT_ADDRESS, SC_CTRL_06), 0x04);
+        assert_eq!(bus.register(DEFAULT_ADDRESS, LP_CTRL), 0x10);
+    });
 }
