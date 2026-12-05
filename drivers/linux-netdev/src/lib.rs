@@ -16,8 +16,15 @@
 //! message has CAN data at bind. A virtual CAN interface (`vcan`, `vxcan`) has none, and other
 //! interfaces are not CAN at all, so neither gets items that could only read 0.
 //!
-//! The CAN path is untested on board: its check is `testing/board-runs/NETDEV-CAN.md`. The
-//! routing socket itself is checked against this machine's kernel (`lemnos_linux_sys::rtnetlink`).
+//! A CAN controller's health follows its state: error-active and sleeping are ok; error-warning,
+//! error-passive, bus-off and stopped are degraded, with the reason in words (the counters are in
+//! the items). A controller in error-passive with its transmit counter at 128 and no receive errors
+//! is the controller with no other node to acknowledge its frames: its transmit counter stops at
+//! 128 there, and the reason asks whether another node is on the bus.
+//!
+//! The state and counters ran on a board's CAN controllers on 2026-12-05
+//! (`testing/board-runs/NETDEV-CAN.md`); the health rule is untested on board. The routing socket
+//! itself is checked against this machine's kernel (`lemnos_linux_sys::rtnetlink`).
 //!
 //! Settings from the device's `config` in the board file:
 //!
@@ -129,6 +136,35 @@ fn can_state_of(kernel: u32) -> u8 {
     }
 }
 
+/// Why a CAN controller in `reading`'s state is degraded; `None` when it is ok (error-active,
+/// sleeping, or a state the kernel did not name).
+fn can_health(reading: &CanReading) -> Option<&'static str> {
+    match reading.state {
+        CAN_STATE_ERROR_WARNING => Some(CAN_WARNING),
+        CAN_STATE_ERROR_PASSIVE if reading.tx_errors == 128 && reading.rx_errors == 0 => {
+            Some(CAN_PASSIVE_NO_ACK)
+        }
+        CAN_STATE_ERROR_PASSIVE if reading.rx_errors >= 128 => Some(CAN_PASSIVE_RX),
+        CAN_STATE_ERROR_PASSIVE => Some(CAN_PASSIVE_TX),
+        CAN_STATE_BUS_OFF => Some(CAN_BUS_OFF),
+        CAN_STATE_STOPPED => Some(CAN_STOPPED),
+        _ => None,
+    }
+}
+
+/// A CAN controller's health reasons, one per degraded state.
+pub const CAN_WARNING: &str =
+    "error-warning: an error counter has reached 96; frames still go, but errors are piling up";
+pub const CAN_PASSIVE_NO_ACK: &str =
+    "error-passive: TX errors 128, no acknowledge seen; is another node on the bus?";
+pub const CAN_PASSIVE_TX: &str =
+    "error-passive: TX errors past 128; the controller's frames are failing on the bus";
+pub const CAN_PASSIVE_RX: &str =
+    "error-passive: RX errors past 128; noise on the bus, or a bit rate that differs?";
+pub const CAN_BUS_OFF: &str =
+    "bus-off: too many TX errors; the controller is off the bus until it is restarted";
+pub const CAN_STOPPED: &str = "stopped: the controller is not on the bus (its interface is down)";
+
 /// A CAN interface's controller, asked over the routing socket at each read.
 struct Can {
     links: Box<dyn LinkSource>,
@@ -136,6 +172,8 @@ struct Can {
     reply: Box<[u8; REPLY]>,
     /// The last read could not get the controller's state.
     failed: bool,
+    /// What the last read that got it said.
+    last: CanReading,
 }
 
 impl Can {
@@ -146,7 +184,8 @@ impl Can {
             .ok()
             .and_then(|len| parse_can_link(&self.reply[..len]));
         self.failed = reading.is_none();
-        reading.unwrap_or_default()
+        self.last = reading.unwrap_or_default();
+        self.last
     }
 }
 
@@ -218,6 +257,7 @@ impl LinuxNetdev {
                 name: interface.to_string(),
                 reply: Box::new([0; REPLY]),
                 failed: false,
+                last: CanReading::default(),
             };
             // A virtual CAN interface has no controller, and so no CAN data: no `can_*` items.
             // An interface whose link message can't be read now is taken to have one: its items
@@ -360,6 +400,8 @@ impl Lifecycle for LinuxNetdev {
             Health::Degraded("netdev stats read failed")
         } else if self.can.as_ref().is_some_and(|can| can.failed) {
             Health::Degraded("the CAN controller's state could not be read over the routing socket")
+        } else if let Some(why) = self.can.as_ref().and_then(|can| can_health(&can.last)) {
+            Health::Degraded(why)
         } else {
             Health::Ok
         }
@@ -688,7 +730,7 @@ mod tests {
         assert_eq!(s.can_tx_errors, 12);
         assert_eq!(s.can_rx_errors, 4);
         assert_eq!(s.can_bus_off, 1, "can_device_stats.bus_off, not bus_error");
-        assert!(matches!(drv.health(), Health::Ok));
+        assert!(matches!(drv.health(), Health::Degraded(CAN_WARNING)));
         assert_eq!(
             can_items(&drv),
             ["can_state", "can_tx_errors", "can_rx_errors", "can_bus_off"]
@@ -732,7 +774,43 @@ mod tests {
         let s = drv.read().unwrap();
         assert_eq!(s.can_state, CAN_STATE_STOPPED);
         assert_eq!((s.can_tx_errors, s.can_rx_errors), (0, 0));
-        assert!(matches!(drv.health(), Health::Ok));
+        assert!(matches!(drv.health(), Health::Degraded(CAN_STOPPED)));
+    }
+
+    /// Health follows the state: error-active and sleeping are ok, and every other named state is
+    /// degraded with its reason. Error-passive with TX at 128 and no RX errors is the lone node.
+    #[test]
+    fn a_can_controllers_health_follows_its_state() {
+        let net = FakeNet::new("health");
+        can_sysfs(&net, "can0");
+        let links = FakeLinks::new("can0", can_link(0, Some((0, 0)), 0));
+        let mut drv = LinuxNetdev::open_with(&net.0, "can0", links.source()).unwrap();
+        for (kernel, counters, want) in [
+            (0, (0, 0), None),
+            (1, (96, 0), Some(CAN_WARNING)),
+            (2, (128, 0), Some(CAN_PASSIVE_NO_ACK)),
+            (2, (136, 0), Some(CAN_PASSIVE_TX)),
+            (2, (0, 128), Some(CAN_PASSIVE_RX)),
+            (3, (256, 0), Some(CAN_BUS_OFF)),
+            (4, (0, 0), Some(CAN_STOPPED)),
+            (5, (0, 0), None),
+            (6, (0, 0), None),
+            (0, (3, 0), None),
+        ] {
+            links.answer(Ok(can_link(kernel, Some(counters), 0)));
+            drv.read().unwrap();
+            let health = drv.health();
+            match want {
+                None => assert!(
+                    matches!(health, Health::Ok),
+                    "{kernel} {counters:?}: {health:?}"
+                ),
+                Some(why) => assert!(
+                    matches!(health, Health::Degraded(w) if w == why),
+                    "{kernel} {counters:?}: {health:?}"
+                ),
+            }
+        }
     }
 
     /// A virtual CAN interface has no controller: no `can_*` items, and nothing degraded.
