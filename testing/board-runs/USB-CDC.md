@@ -5,7 +5,8 @@ Status: **untested on hardware** (untested on board).
 Host verification passed in `drivers/usb-cdc` (`cargo test -p lemnos-driver-usb-cdc`: 8 tests
 against the hal's USB function double, including a DHCP offer through an NTB to a host that plugs
 in, and the zero-allocation framing proof) and `cargo check -p lemnos-driver-usb-cdc --target
-riscv32imafc-unknown-none-elf`.
+riscv32imafc-unknown-none-elf` and, with the Espressif toolchain (cargo 1.97.0.0), `cargo +esp check -p lemnos-driver-usb-cdc -p lemnos-mcu
+--target xtensa-esp32s3-none-elf -Z build-std=core,alloc`.
 
 ## Steps for the board session
 

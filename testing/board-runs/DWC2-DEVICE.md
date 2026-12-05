@@ -4,7 +4,8 @@ Status: **untested on hardware** (untested on board).
 
 Host verification passed in `drivers/dwc2-device` (`cargo test -p lemnos-driver-dwc2-device`:
 14 tests against a register model of the core, the zero-allocation steady-state proof included)
-and `cargo check -p lemnos-driver-dwc2-device --target riscv32imafc-unknown-none-elf`.
+and `cargo check -p lemnos-driver-dwc2-device --target riscv32imafc-unknown-none-elf` and, with the Espressif toolchain (cargo 1.97.0.0), `cargo +esp check -p lemnos-driver-dwc2-device -p lemnos-mcu
+--target xtensa-esp32s3-none-elf -Z build-std=core,alloc`.
 
 The boards it is for: the ESP32-S3 boards (the OTG core at full speed on its internal
 transceiver) and the ESP32-P4 board (the high-speed OTG core on its UTMI+ PHY). The firmware brings
