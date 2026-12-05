@@ -31,7 +31,7 @@ its readings with `src/layout.rs` and `src/modules.rs`.
 ## Licences
 
 The headers are `(GPL-2.0+ WITH Linux-syscall-note) OR MIT`; the generated modules use them under
-MIT, as their headers say. The rest is `MIT OR Apache-2.0`.
+MIT, as their headers say. The rest is `GPL-2.0-or-later`.
 
 ## Provenance
 

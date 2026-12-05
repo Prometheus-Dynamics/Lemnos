@@ -120,4 +120,4 @@ scripts/gate.sh
 [`AGENTS.md`](AGENTS.md) has the working rules for changing this repository, and
 [`TODO.md`](TODO.md) lists what is still open.
 
-Licensed under MIT or Apache-2.0, at your option. The kernel module is GPL-2.0-only.
+Licensed under GPL-2.0-or-later ([`LICENSE`](LICENSE)). The kernel module is GPL-2.0-only.

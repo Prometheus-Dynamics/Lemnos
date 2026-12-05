@@ -6,7 +6,7 @@ on:
       - next
     # The gate runs the documents' commands and checks their links, so a document counts.
     paths-ignore:
-      - "LICENSE-*"
+      - "LICENSE"
   pull_request:
     branches:
       - next

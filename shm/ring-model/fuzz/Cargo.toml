@@ -3,7 +3,7 @@
 name = "shm-ring-fuzz"
 version = "0.0.0"
 edition = "2024"
-license = "MIT OR Apache-2.0"
+license = "GPL-2.0-or-later"
 publish = false
 
 [package.metadata]

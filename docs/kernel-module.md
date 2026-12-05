@@ -325,4 +325,4 @@ The module is tested in a virtual machine, on blocks with nothing behind them, w
 lock and memory checking on. See [Testing](testing.md#the-qemu-harness). It has not been loaded on
 a board in this form: see [Hardware status](hardware-status.md).
 
-The module is GPL-2.0-only. The rest of the repository is MIT or Apache-2.0.
+The module is GPL-2.0-only. The rest of the repository is GPL-2.0-or-later.

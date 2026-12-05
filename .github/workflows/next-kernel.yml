@@ -9,7 +9,7 @@ on:
     # Markdown and the licence files are skipped; the QEMU harness reads none of them (M12).
     paths-ignore:
       - "**/*.md"
-      - "LICENSE-*"
+      - "LICENSE"
   pull_request:
     branches:
       - next
@@ -18,7 +18,7 @@ on:
     # Markdown and the licence files are skipped; the QEMU harness reads none of them (M12).
     paths-ignore:
       - "**/*.md"
-      - "LICENSE-*"
+      - "LICENSE"
   workflow_dispatch:
 
 # Every commit landed on next gets its own conclusion: a push to next has a group of its own (its SHA) and
