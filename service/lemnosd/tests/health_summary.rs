@@ -114,3 +114,15 @@ fn daemon_health_reports_liveness_and_device_state_and_health_counts() {
         h.alive && h.total == 3 && h.off == 1 && h.failed == 2
     });
 }
+
+/// No probe runs on a board without a keep-alive device, so the socket's answer is stamped by the
+/// health request itself: a client that keeps its connection past the 5 s answer bound and asks
+/// then is told the daemon is alive.
+#[test]
+fn a_health_request_on_an_old_connection_says_alive_without_a_probe() {
+    let board = "[[devices]]\nid = \"a\"\ndriver = \"health-summary-knob\"\n";
+    let running = start_board(board, vec![entry::<Knob>()], SimBoard::new(), None);
+    let client = Client::connect(&running.socket, "health-old").expect("connect");
+    std::thread::sleep(Duration::from_secs(6));
+    assert!(client.health().expect("health").alive);
+}

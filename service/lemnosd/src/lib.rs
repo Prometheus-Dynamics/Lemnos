@@ -375,13 +375,16 @@ impl Service {
             "lemnosd-readers",
             Box::new(move || reading.readers.run(&reading.host, &reading.clock)),
         )?);
-        let probing = Arc::clone(&core);
-        let probed = Arc::clone(&liveness);
-        threads.push(spawn(
-            "lemnosd-liveness",
-            Box::new(move || liveness::probe(&probing, &probed, &socket)),
-        )?);
         if keeps_alive {
+            // The probe connects every second, which allocates, so it runs only where a keep-alive
+            // device needs the daemon's health without anyone asking. A health request is its own
+            // proof that the socket answers (see `Client::health`).
+            let probing = Arc::clone(&core);
+            let probed = Arc::clone(&liveness);
+            threads.push(spawn(
+                "lemnosd-liveness",
+                Box::new(move || liveness::probe(&probing, &probed, &socket)),
+            )?);
             // The watchdogs this start holds are kept as healthy once the daemon is healthy, so a
             // restart may feed them during its start (see `privilege::mark_healthy`).
             let marking = Arc::clone(&core);

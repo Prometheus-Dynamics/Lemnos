@@ -518,8 +518,11 @@ impl Client {
         true
     }
 
-    /// The daemon's own liveness and device health summary.
+    /// The daemon's own liveness and device health summary. The request came through the
+    /// serving thread, so the socket answered now: that is stamped before the answer, and no probe
+    /// is needed for it.
     fn health(&self, id: u32) -> Keep {
+        self.core.liveness.answered();
         let devices = self.core.host.devices();
         let total = u32::try_from(devices.len()).unwrap_or(u32::MAX);
         let mut running = 0u32;

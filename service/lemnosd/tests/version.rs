@@ -3,6 +3,8 @@
 
 use std::process::Command;
 
+use lemnos_linux_sys::stderr::{strip_level, unstamped};
+
 /// The line the build made, as `--version` and the first stderr line print it.
 fn expected() -> String {
     format!(
@@ -37,6 +39,16 @@ fn version_flag_prints_the_line_and_exits_zero() {
     assert!(out.stderr.is_empty(), "version wrote to stderr");
 }
 
+/// What a standard error line says once its stamp and its priority prefix are taken off.
+fn body(line: &str) -> &str {
+    strip_level(unstamped(line))
+}
+
+/// The version line as standard error carries it: at the info priority, `<6>`.
+fn expected_logged() -> String {
+    format!("<6>{}", expected())
+}
+
 /// A start with a board that does not exist writes the version line first, then its refusal, and
 /// touches no hardware: `--check` reads the board file and stops.
 #[test]
@@ -50,16 +62,9 @@ fn first_stderr_line_carries_the_commit() {
     let stderr = String::from_utf8(out.stderr).unwrap();
     // A piped standard error is not the journal, so the line carries the monotonic stamp first.
     let first = stderr.lines().next().unwrap_or("");
-    assert_ne!(
-        first,
-        lemnos_linux_sys::stderr::unstamped(first),
-        "not stamped: {stderr}"
-    );
-    assert_eq!(
-        lemnos_linux_sys::stderr::unstamped(first),
-        expected(),
-        "{stderr}"
-    );
+    assert_ne!(first, unstamped(first), "not stamped: {stderr}");
+    assert_eq!(unstamped(first), expected_logged(), "{stderr}");
+    assert_eq!(body(first), expected(), "{stderr}");
 }
 
 /// Runs a `--check` start with standard error on `stderr_file` and `JOURNAL_STREAM` set to
@@ -84,7 +89,8 @@ fn dev_ino(path: &std::path::Path) -> String {
 }
 
 /// When standard error is the journal (`JOURNAL_STREAM` names its device and inode), the lines are
-/// not stamped: the journal times each line itself.
+/// not stamped: the journal times each line itself. Each starts with its priority (`<6>`, `<3>`),
+/// which the journal reads (`SyslogLevelPrefix=`).
 #[test]
 fn lines_to_the_journal_are_not_stamped() {
     let dir = lemnos_scratch::Scratch::new("lemnosd-stamp-journal");
@@ -93,13 +99,14 @@ fn lines_to_the_journal_are_not_stamped() {
     let named = dev_ino(&log);
     let text = check_start_into(&log, &named);
     assert_eq!(dev_ino(&log), named, "the file was replaced, not rewritten");
-    assert_eq!(text.lines().next(), Some(expected().as_str()), "{text}");
+    assert_eq!(
+        text.lines().next(),
+        Some(expected_logged().as_str()),
+        "{text}"
+    );
     for line in text.lines() {
-        assert_eq!(
-            lemnos_linux_sys::stderr::unstamped(line),
-            line,
-            "stamped: {text}"
-        );
+        assert_eq!(unstamped(line), line, "stamped: {text}");
+        assert_ne!(strip_level(line), line, "no priority: {text}");
     }
 }
 
@@ -115,16 +122,18 @@ fn lines_elsewhere_carry_the_monotonic_stamp() {
     let mut last = 0.0f64;
     let mut count = 0;
     for line in text.lines() {
-        let body = lemnos_linux_sys::stderr::unstamped(line);
+        let body = unstamped(line);
         assert_ne!(body, line, "a line without its stamp: {text}");
+        assert_ne!(
+            strip_level(body),
+            body,
+            "no priority after the stamp: {text}"
+        );
         let stamp: f64 = line[1..line.len() - body.len() - 2].trim().parse().unwrap();
         assert!(stamp >= last, "the stamps went back: {text}");
         last = stamp;
         count += 1;
     }
     assert!(count >= 2, "{text}");
-    assert_eq!(
-        lemnos_linux_sys::stderr::unstamped(text.lines().next().unwrap()),
-        expected()
-    );
+    assert_eq!(body(text.lines().next().unwrap()), expected());
 }

@@ -535,7 +535,9 @@ watchdog resets the board.
   (`docs/slots.md`, "The watchdog chain", and `packaging/README.md`, "The hardware watchdog").
 - **Healthy** means both of these hold. The main loop finished a pass within 10 s. The control
   socket answered a handshake within 5 s; a probe asks it every second, and an answer comes from
-  the serving thread, so a wedged socket counts. A driver that panics or hangs does not make the
+  the serving thread, so a wedged socket counts. The probe runs only on a board with a keep-alive
+  device: each probe is a connection, which allocates, and a daemon without one allocates nothing
+  while steady. A driver that panics or hangs does not make the
   daemon unhealthy: the host ticks the watchdog on its own lane, so the feed goes on.
 - **A deliberate restart.** A restart is inside the bound only if the new daemon's socket answers
   before the timeout runs out. The board check measures it (see
@@ -769,7 +771,8 @@ lemnos-ctl packages
 ### health
 
 Daemon liveness (`alive: yes` or `no`) and device counts (`total`, `running`, `degraded`, `failed`,
-`retrying`, `off`), answered by `lemnosd` from its own `DaemonLiveness` and device table.
+`retrying`, `off`), answered by `lemnosd` from its own `DaemonLiveness` and device table. The request
+itself shows the socket answers, so `alive` says whether the main loop finished a pass within 10 s.
 
 ```sh
 lemnos-ctl health

@@ -9,7 +9,9 @@
 //!   driver that is stuck, which is what the bound leaves room for. The gate itself is asked from
 //!   the loop's pass, so a loop that is wedged asks nothing and feeds nothing.
 //! - the control socket answers: a probe connects to it and gets the handshake back from the
-//!   serving thread within [`ANSWER_BOUND`]. The probe runs every [`PROBE_EVERY`].
+//!   serving thread within [`ANSWER_BOUND`]. The probe runs every [`PROBE_EVERY`], and only when a
+//!   keep-alive device needs it: each probe is a connection, which allocates. A health request
+//!   stamps the answer itself, since it came through the serving thread.
 //!
 //! A driver that panics or hangs is not part of this: it is contained on its own lane, and the
 //! keep-alive device is fed through that.
