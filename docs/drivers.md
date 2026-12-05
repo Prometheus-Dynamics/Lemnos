@@ -80,6 +80,7 @@ python3 scripts/generate-builtins.py --check
 | `linux-netdev` | `system.netdev/1` | `interface`: a network or SocketCAN interface name; optional `sys_net` (default `/sys/class/net`) | Zero-allocation Linux `/sys/class/net/<interface>` reader serving `operstate`, `carrier`, `speed_mbps`, `mtu`, `statistics/*`, and SocketCAN state/error counters when `type == 280` (`ARPHRD_CAN`); works on host-owned boards |
 | `linux-usb` | `system.usb/1` | nothing; optional `sys_usb` (default `/sys/bus/usb/devices`) | Zero-allocation Linux `/sys/bus/usb/devices` scanner (`getdents64` + `openat`) serving attached device/root-hub/speed/configured counts and total declared `bMaxPower` mA; works on host-owned boards |
 | `linux-iio-imu` | `accelerometer/1`, `gyroscope/1` | nothing; optional `path`, `name`, or `sys_iio` (default `/sys/bus/iio/devices`) in `config` | Zero-allocation Linux IIO sysfs 6-axis IMU reader (`in_accel_*` in m/s², `in_anglvel_*` in rad/s). Refuses `Absent` when no matching IIO IMU exists rather than reporting fake data; works on host-owned boards |
+| `nt4-imu` | `accelerometer/1`, `gyroscope/1` | `topic`, `accel_unit` (`g` or `m/s2`) and `gyro_unit` (`deg/s` or `rad/s`) in `config`; optional `server` (default `127.0.0.1:5810`), `accel_field`, `gyro_field`, `period_ms`, `stale_ms` | Subscribes to an IMU that a host daemon publishes as an NT4 struct topic, takes the field layout from the struct's schema, and serves the newest sample in m/s² and rad/s. Publishes nothing and opens no device node; works on host-owned boards. Reconnects capped at 8 s. A systemd board installs the drop-in `lemnosd.service.d/nt4.conf` for its TCP connection |
 | `named-files` | `lemnos.files/1` | `data`, `boot`, `sys_block`, `usb_devices`, `module`, and the image's `tree_overlay`, `tree_boot`, `tree_modprobe` paths (all optional, with the defaults `docs/daemon.md` gives) | Serves the `lemnos/` names (`docs/daemon.md`, "Named files"): each is a snapshot taken when a reader opens it, read in pieces, and closed. Lists what it serves in `lemnos/index`; works on host-owned boards |
 
 ## USB
@@ -328,8 +329,8 @@ One crate each under `contracts/`. The numbers are the method numbers on the wir
 
 | Tag | Methods | Served by |
 |---|---|---|
-| `accelerometer/1` | 1 read, 2 read_batch, 3 read_batch_stamped (added) | `bmi088`, `generic-accelerometer`, `modbus-accelerometer`, `linux-iio-imu` |
-| `gyroscope/1` | 1 read, 2 read_batch, 3 read_batch_stamped (added) | `bmi088`, `generic-gyroscope`, `modbus-gyroscope`, `linux-iio-imu` |
+| `accelerometer/1` | 1 read, 2 read_batch, 3 read_batch_stamped (added) | `bmi088`, `generic-accelerometer`, `modbus-accelerometer`, `linux-iio-imu`, `nt4-imu` |
+| `gyroscope/1` | 1 read, 2 read_batch, 3 read_batch_stamped (added) | `bmi088`, `generic-gyroscope`, `modbus-gyroscope`, `linux-iio-imu`, `nt4-imu` |
 | `magnetometer/1` | 1 read | `bmm150`, `generic-magnetometer`, `modbus-magnetometer` |
 | `orientation/1` | 1 read | `orientation` |
 | `temperature/1` | 1 read | `thermal-zone`, `generic-temperature`, `modbus-temperature`, `hwmon-temperature` |

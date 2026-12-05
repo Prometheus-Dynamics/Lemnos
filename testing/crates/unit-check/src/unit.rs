@@ -17,6 +17,8 @@ pub const SECURITY: &str =
 /// `packaging/systemd/lemnosd.service.d/health-tcp.conf`, the drop-in of a board with a `tcp:` source.
 pub const HEALTH_TCP: &str =
     include_str!("../../../../packaging/systemd/lemnosd.service.d/health-tcp.conf");
+/// `packaging/systemd/lemnosd.service.d/nt4.conf`, the drop-in of a board with an nt4-imu device.
+pub const NT4: &str = include_str!("../../../../packaging/systemd/lemnosd.service.d/nt4.conf");
 
 /// A path the unit makes writable (`ReadWritePaths=`): `optional` when it is written with a leading
 /// `-`, which makes a missing path fine instead of a failed start.

@@ -102,6 +102,14 @@ of a trial, and without the families the socket is refused, the source is never 
 back at its deadline. The daemon listens on nothing. A BusyBox image has no such limit and installs nothing.
 The drop-in under systemd has not run on a board (`testing/board-runs/HEALTH-TCP.md`).
 
+An nt4-imu device has its own optional drop-in, `packaging/systemd/lemnosd.service.d/nt4.conf`. Install it
+as `/etc/systemd/system/lemnosd.service.d/nt4.conf` on a board whose board file has a device with
+`driver = "nt4-imu"`, and only then (its `when` in `files.txt` is `nt4`). Its one setting,
+`RestrictAddressFamilies=AF_INET AF_INET6`, is added to the base unit's two families: the driver is a TCP
+connection from the daemon to an NT4 server on the board, and without the families the socket is refused and
+the device is never bound. The daemon listens on nothing. A BusyBox image has no such limit and installs
+nothing. The drop-in under systemd has not run on a board (`testing/board-runs/NT4-IMU.md`).
+
 A board with slots has its own optional drop-in, `packaging/systemd/lemnosd.service.d/slots.conf`. Install
 it as `/etc/systemd/system/lemnosd.service.d/slots.conf` on a board whose board file has a `system-slots`
 device, and only then (its `when` in `files.txt` is `slots`). Its one setting,
@@ -177,6 +185,7 @@ may add exactly its items in the script's `additions` list, each at the score it
 | `gadget.conf` | `CapabilityBoundingSet=~CAP_SYS_ADMIN` | 0.3 | the root phase's FunctionFS mount needs it; dropped after the root phase |
 | `gadget.conf` | `SystemCallFilter=~@mount` | 0.2 | the mount and its unmount; without the capability they fail with `EPERM` |
 | `health-tcp.conf` | `RestrictAddressFamilies=~AF_(INET\|INET6)` | 0.3 | a `tcp:` health source's connect to a port on the board |
+| `nt4.conf` | `RestrictAddressFamilies=~AF_(INET\|INET6)` | 0.3 | an nt4-imu device's connection to an NT4 server on the board |
 
 The check fails if a fragment's combined score is above 2.5 plus its listed scores, if a listed addition is
 not in its unit (remove it from the list), if a listed score is not what the unit gives, or if a unit

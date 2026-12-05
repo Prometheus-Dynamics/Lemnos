@@ -20,6 +20,7 @@ max_tenths=25
 fragments=(
   "packaging/systemd/lemnosd.service.d/gadget.conf|lemnosd-gadget.service"
   "packaging/systemd/lemnosd.service.d/health-tcp.conf|lemnosd-health-tcp.service"
+  "packaging/systemd/lemnosd.service.d/nt4.conf|lemnosd-nt4.service"
   "packaging/systemd/lemnosd.service.d/slots.conf|lemnosd-slots.service"
   "packaging/systemd/lemnosd.service.d/security.conf|lemnosd-security.service"
   "packaging/systemd/lemnos-orion.service.d/files.conf|lemnos-orion-files.service"
@@ -31,6 +32,7 @@ additions=(
   "lemnosd-gadget.service;SystemCallFilter=~@mount;2;the root phase's FunctionFS mount and its unmount. Without CAP_SYS_ADMIN they fail with EPERM"
   "lemnosd-gadget.service;RestrictAddressFamilies=~AF_(INET|INET6);3;the gadget's stall watch probe: one IPv6 datagram to ff02::1 port 9 out of the gadget's network interface every 5 s while configured. It listens on nothing"
   "lemnosd-health-tcp.service;RestrictAddressFamilies=~AF_(INET|INET6);3;a tcp: health source is a TCP connect the daemon makes to a port on the board. It listens on nothing"
+  "lemnosd-nt4.service;RestrictAddressFamilies=~AF_(INET|INET6);3;an nt4-imu device is a TCP connection the daemon makes to an NT4 server on the board. It listens on nothing"
 )
 
 need() { command -v "$1" >/dev/null || { echo "check-packaging: $1 is not installed: the $2 check cannot run" >&2; exit 1; }; }

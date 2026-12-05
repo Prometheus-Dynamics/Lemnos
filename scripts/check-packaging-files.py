@@ -13,7 +13,7 @@ import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LIST = os.path.join(ROOT, "packaging", "files.txt")
-VOCAB = {"always", "soc", "systemd", "busybox", "udev", "orion", "gadget", "health-tcp", "slots", "security", "kmod", "uboot", "ubi", "never"}
+VOCAB = {"always", "soc", "systemd", "busybox", "udev", "orion", "gadget", "health-tcp", "nt4", "slots", "security", "kmod", "uboot", "ubi", "never"}
 MODES = {"0644", "0755", "append"}
 ALTERNATIVES = {frozenset({"uboot", "ubi"})}  # install paths two lines may share, by their `when`
 SOCS = "/usr/share/lemnos/socs"  # where lemnosd reads the SoC maps (service/lemnosd/src/main.rs)

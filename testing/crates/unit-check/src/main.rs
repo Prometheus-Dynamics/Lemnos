@@ -18,7 +18,7 @@
 //!
 //! Roles, by the first argument:
 //! - none: the check.
-//! - `exec [--with gadget|slots|security|health-tcp]… [--runtime-dir DIR] -- PROGRAM ARGS…`: become
+//! - `exec [--with gadget|slots|security|health-tcp|nt4]… [--runtime-dir DIR] -- PROGRAM ARGS…`: become
 //!   what the unit makes of root, then exec. DIR stands for the unit's `/run/<RuntimeDirectory>`.
 //! - `caps`: print this process's effective and bounding sets (the check reads them).
 //! - `connect UID GID SOCKET`: drop to those ids and connect; exit 0 connected, 3 refused.
@@ -100,6 +100,7 @@ fn files(with: &[&str]) -> Result<Vec<&'static str>, String> {
             "slots" => files.push(unit::SLOTS),
             "security" => files.push(unit::SECURITY),
             "health-tcp" => files.push(unit::HEALTH_TCP),
+            "nt4" => files.push(unit::NT4),
             other => return Err(format!("no drop-in called {other}")),
         }
     }

@@ -18,6 +18,7 @@
 #                 orion    an image that ships lemnos-orion
 #                 gadget   a board whose board file has a usb-gadget device (`driver = "usb-gadget"`)
 #                 health-tcp  a board whose board file names a `tcp:` health source (system-slots `health`)
+#                 nt4      a board whose board file has an nt4-imu device (`driver = "nt4-imu"`)
 #                 slots    a board whose board file has a system-slots device (`driver = "system-slots"`)
 #                 security a board whose board file has a [security] table
 #                 kmod     an image that ships lemnos.ko
@@ -47,6 +48,7 @@ packaging/systemd/lemnos-orion.env.example       /etc/lemnos/lemnos-orion.env   
 packaging/systemd/lemnos-module.conf             /usr/lib/modules-load.d/lemnos.conf            0644  systemd,kmod
 packaging/systemd/lemnosd.service.d/gadget.conf  /etc/systemd/system/lemnosd.service.d/gadget.conf 0644 systemd,gadget
 packaging/systemd/lemnosd.service.d/health-tcp.conf  /etc/systemd/system/lemnosd.service.d/health-tcp.conf 0644 systemd,health-tcp
+packaging/systemd/lemnosd.service.d/nt4.conf    /etc/systemd/system/lemnosd.service.d/nt4.conf 0644 systemd,nt4
 packaging/systemd/lemnosd.service.d/slots.conf   /etc/systemd/system/lemnosd.service.d/slots.conf 0644 systemd,slots
 packaging/systemd/lemnosd.service.d/security.conf  /etc/systemd/system/lemnosd.service.d/security.conf 0644 systemd,security
 packaging/systemd/lemnos-orion.service.d/files.conf  /etc/systemd/system/lemnos-orion.service.d/files.conf 0644 systemd,orion,slots

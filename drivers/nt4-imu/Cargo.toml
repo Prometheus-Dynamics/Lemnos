@@ -1,0 +1,21 @@
+[package]
+name = "lemnos-driver-nt4-imu"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Reads an IMU that the host's own daemon publishes as an NT4 struct topic; serves accelerometer/1 and gyroscope/1"
+
+[lints]
+workspace = true
+
+[dependencies]
+lemnos-contract-accelerometer = { path = "../../contracts/accelerometer" }
+lemnos-contract-gyroscope = { path = "../../contracts/gyroscope" }
+lemnos-core = { path = "../../engine/core" }
+
+[dev-dependencies]
+lemnos-measure = { path = "../../engine/measure", features = ["alloc-count"] }
+
+[package.metadata.lemnos]
+driver = "Nt4Imu"

@@ -168,6 +168,7 @@ listed in [Drivers and contracts](drivers.md#library-crates) and in [`TODO.md`](
 | [`B21.md`](../testing/board-runs/B21.md) | `vcm`: move, clamp, settle time |
 | [`E24.md`](../testing/board-runs/E24.md) | `hw-watchdog`: arming, feed cadence, the reset when feeding stops |
 | [`E29.md`](../testing/board-runs/E29.md) | A guest board on the operating system's own drivers: reads work, writes are refused, nothing changes on stop |
+| [`NT4-IMU.md`](../testing/board-runs/NT4-IMU.md) | `nt4-imu`: an IMU a host daemon publishes as an NT4 struct topic, bound under the daemon with the `nt4.conf` drop-in; readings at rest and turning, a restart of the publisher, the bind refused without the drop-in. Bound from another machine on the board's network only |
 
 ## The kernel module
 

@@ -46,6 +46,7 @@ pub fn drivers() -> Vec<DriverEntry> {
         entry::<lemnos_driver_m2m_decode::M2mCodec>(),
         entry::<lemnos_driver_named_files::NamedFilesDriver>(),
         entry::<lemnos_driver_nonai2d::Nonai2dDriver>(),
+        entry::<lemnos_driver_nt4_imu::Nt4Imu>(),
         entry::<lemnos_driver_orientation::Orientation>(),
         entry::<lemnos_driver_ov4688::Ov4688>(),
         entry::<lemnos_driver_ov9282::Ov9282>(),
