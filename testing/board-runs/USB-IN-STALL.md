@@ -32,9 +32,9 @@ line saying the watch can send no probe.
    wedge's cause.
 
 Steps 1 to 4 need no root on the board beyond what lemnosd already holds. Step 5 needs root on the
-board and on the PC.
+board, and nothing but a normal user's reads on the PC.
 
-## 5. The wedge's capture: dwc2 debugfs and usbmon (Raze #2)
+## 5. The wedge's capture: dwc2 debugfs and the PC's view (Raze #2)
 
 Approved by the coordinator on 2026-12-05 as a board item, once the round 9 image (lemnosd at
 `ca72f3a4` or later) is on Raze #2. Atlas runs it in its Raze #2 slot, under the bench's locks for
@@ -48,59 +48,64 @@ upstream fix, `644139f8` "usb: dwc2: Fix IN FIFO allocation", is already in that
 cause is still open, and this run captures the controller's own view and the bus's view of one stall.
 
 Two halves run at once:
-- On the board, `scripts/dwc2-capture.sh` snapshots the controller's debugfs once a second, keeping
-  the last 180.
-- On the PC, usbmon records the bus the board's gadget is on.
+- On the board, as root, `scripts/dwc2-capture.sh` snapshots the controller's debugfs once a second,
+  keeping the last 180.
+- On the PC, as a normal user, `scripts/pc-usb-watch.sh` reads the gadget's sysfs files and its
+  NCM interface's counters once a second, and `journalctl -k` gives the PC kernel's view of the
+  device going and coming back. Nothing on the PC needs root.
 
 The stall watch takes the gadget down within seconds of the stall and brings it back, so a single
 read after the fact would miss it. The ring keeps the minutes before and after.
 
 ### Before
 
-1. On the board, as root, check that the controller's debugfs is there:
+1. On the board, as root, mount debugfs if it is not mounted, and check that the controller's
+   directory is there. The round 9 image's kernel has `CONFIG_DEBUG_FS=y` (set by HeliOS for this
+   run) and does not mount debugfs at boot.
 
    ```sh needs:board
+   grep -q ' /sys/kernel/debug debugfs ' /proc/mounts || mount -t debugfs debugfs /sys/kernel/debug
    ls /sys/kernel/debug/usb/
    ls /sys/kernel/debug/usb/1000480000.usb/
    ```
 
-   The second listing has `state`, `fifo`, `regdump`, `params`, `hw_params`, `dr_mode`, `testmode`
+   The last listing has `state`, `fifo`, `regdump`, `params`, `hw_params`, `dr_mode`, `testmode`
    and one file per endpoint (`ep0`, `ep1in`, `ep2out` and so on). Never write to `testmode`: it
-   puts the port in a USB test mode. If the directory is not there, save the two listings and
-   `grep debugfs /proc/mounts`, and run the PC half only. The image then lacks `CONFIG_DEBUG_FS`.
-   Neither our kernel fragments nor the `bcm2712` defconfig set it, and it has no default, so it is
-   on only if something selects it. That is a finding for the coordinator.
+   puts the port in a USB test mode. If the mount fails or the directory is not there, save the
+   output and `grep debugfs /proc/mounts`, and stop: the image is not the one this step needs. The
+   mount is left in place after the run; the next boot does not have it.
 2. Copy `testing/board-runs/scripts/dwc2-capture.sh` to the board as `/run/dwc2-capture.sh` over the
    board's one SSH connection, and check its sha256 against the repository's copy. It uses only the
    board's applets. Its PC rehearsal (`scripts/rehearse/dwc2-capture-rehearse.sh` with the
    `board-x86` busybox from `build-d12-busybox.sh`) passed at the commit that added it.
 3. Note the two clocks, so the board's and the PC's times can be lined up: `date -u` on the board and
    on the PC, one after the other, and `cat /proc/uptime` on the board.
-4. Find the bus the board's gadget is on, by its serial, on the PC:
+4. On the PC, find the gadget by its serial, and note where it is and the NCM interface it has:
 
    ```sh needs:board
    for d in /sys/bus/usb/devices/*; do
-     grep -qsx a317bcbee5226d57 "$d/serial" && echo "$d bus $(cat "$d/busnum") device $(cat "$d/devnum")"
+     grep -qsx a317bcbee5226d57 "$d/serial" && echo "$d device $(cat "$d/devnum") speed $(cat "$d/speed")" && ls "$d"/*/net
    done
    ```
 
-   Record the bus and the device number. The device number changes when the gadget enumerates
-   again after the stall, so the whole bus is captured.
+   The device number changes when the gadget enumerates again after the stall, so the watch finds
+   it by its serial every second.
 
 ### Arm the capture
 
-5. On the PC, as root. This is the user's step, since nobody else has root on the PC. It is a module
-   load on the PC: report it.
+5. On the PC, as a normal user, into a capture directory on the PC's solid-state disk (never
+   `/tmp`):
 
-   ```sh needs:root
-   modprobe usbmon
-   tcpdump -i usbmon<BUS> -s 256 -C 200 -W 10 -w <capture dir>/usbmon.pcap
+   ```sh needs:board
+   testing/board-runs/scripts/pc-usb-watch.sh a317bcbee5226d57 <capture dir>/pc-usb.log &
+   journalctl -k -f -o short-iso > <capture dir>/pc-kernel.log &
    ```
 
-   `-s 256` keeps each URB's header and the first 192 bytes of its data, which is enough for the NCM
-   block headers. `-C 200 -W 10` keeps a ring of ten 200 MB files. Put the capture directory on the
-   PC's solid-state disk, never `/tmp`. In a second root shell, `journalctl -k -f -o short-iso >
-   <capture dir>/pc-kernel.log` records the PC's view of the device going and coming back.
+   Each line of `pc-usb.log` has the time to the millisecond, then the gadget's sysfs path,
+   `devnum`, `speed` and `urbnum` (every URB the PC has submitted to it), and its NCM interface's
+   receive and send counters. A second with no device says `absent`. The rehearsal
+   (`scripts/rehearse/pc-usb-watch-rehearse.sh`) checks it against a stand-in sysfs. Check that a line
+   comes each second before going on.
 6. On the board, as root:
 
    ```sh needs:board
@@ -139,14 +144,13 @@ read after the fact would miss it. The ring keeps the minutes before and after.
    `regdump` and remove its PID file. `/run` is RAM: copy `/run/dwc2-capture/` and
    `/run/lemnosd-capture.log` to the PC (`scp -r` over the board's one SSH connection) before
    anything reboots the board.
-10. On the PC: stop `tcpdump` and the kernel-log follower, then `modprobe -r usbmon` as root, and
-    report the unload.
+10. On the PC: stop `pc-usb-watch.sh` and the `journalctl` follower by their PIDs.
 11. Save these as one set:
     - the board's capture directory: the snapshots, `params.txt`, `hw_params.txt`, `dr_mode.txt`,
       `regdump-start.txt`, `regdump-end.txt`, `started`, `stopped`, `dmesg-start.txt` and
       `dmesg-end.txt`;
     - lemnosd's log;
-    - the PC's pcap ring and kernel log;
+    - the PC's `pc-usb.log` and `pc-kernel.log`;
     - the clock readings from step 3;
     - the path and rate from step 7;
     - a short timeline: the load started; the `IN path stall` record (its monotonic time); the PC
@@ -164,7 +168,9 @@ read after the fact would miss it. The ring keeps the minutes before and after.
   of size 0 or one it shares.
 - **`state`:** the global interrupt status and mask, and the non-periodic transmit status.
 - **`interrupts`:** whether the controller kept interrupting or went quiet, which is the same
-  question step 4 asks.
-- **usbmon:** whether the PC kept submitting IN requests to the gadget's bulk IN endpoint and got no
-  completions (the device stopped answering), or stopped asking. Also any error completions
-  (`-71`, `-32`) or resets before the device went.
+  question the stall record's interrupt count asks (step 4 of "What to check").
+- **`pc-usb.log`:** whether `urbnum` kept rising while the NCM interface's `rx_bytes` stood still. If
+  so, the PC kept asking and the device stopped answering. If both stood still, the PC stopped
+  asking. Also the second the device went `absent`, and its new device number when it came back.
+- **`pc-kernel.log`:** the PC kernel's lines about the device before it went: resets, `cdc_ncm`
+  errors, the disconnect, and the enumeration that followed.
