@@ -33,6 +33,14 @@ rest:
 
 Nothing was written to the board. The connection was one NT4 subscriber, closed at the end.
 
+The same day, a probe from the PC (Python, read-only) sent NT4 time sync messages (`[-1, 0, 2,
+client time]`) every 0.5 s while subscribed to `/imu/data` with `"all": true`. The server answered
+each with type 2 and its own time. Its time less the PC's, as sent, stayed within about 40 µs
+across six answers (round trips 266 to 370 µs over the network). 1507 samples came in 3 s, about
+500 a second. Mapped onto the PC's clock with the smallest answer, every sample's own time was
+2.1 to 21 ms before it came: the samples carry the times they were taken, and the driver's
+batches use them.
+
 ## What to run on the board
 
 Take the board lock for the whole run. Report every package install and restart.
@@ -52,9 +60,12 @@ Take the board lock for the whole run. Report every package install and restart.
 3. `lemnos-ctl list`: expect `imu` Ready with `accelerometer/1` and `gyroscope/1`.
 4. Read both at rest: accel near (0, 0, 9.8) m/s² in some order of axes, gyro near 0 rad/s. Turn
    the board by hand about one axis: that gyro axis must move, with the sign of the turn.
-5. Restart `iodaemon` (or the system NT4 server) while reading. Expect `health` to say it is
+5. Read `read_batch_stamped` on the gyroscope every 100 ms for 10 s. Expect about 50 records a
+   batch, mode 0 (the sample's own time) from the first batch on, stamps about 2 ms apart (the
+   publisher's own times: 1.2 to 2.8 ms from the PC), each stamp before the time the batch was read and within a few ms of it.
+6. Restart `iodaemon` (or the system NT4 server) while reading. Expect `health` to say it is
    reconnecting, reads to answer `TIMED_OUT` after `stale_ms`, and the readings back once the
    topic is announced again, without a `lemnosd` restart.
-6. Without the drop-in, expect the bind refused with `Address family not supported by protocol`
+7. Without the drop-in, expect the bind refused with `Address family not supported by protocol`
    in `list`, and the daemon to keep answering.
-7. Over Orion, `lemnos.imu.values` must carry the readings for the hardware snapshot.
+8. Over Orion, `lemnos.imu.values` must carry the readings for the hardware snapshot.

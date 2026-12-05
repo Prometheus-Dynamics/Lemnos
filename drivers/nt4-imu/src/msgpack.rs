@@ -120,6 +120,14 @@ impl<'a> Reader<'a> {
     }
 }
 
+/// An NT4 time sync message, `[-1, 0, 2, client_us]`: the server answers with the same array,
+/// its own time in place of the 0.
+pub fn sync(client_us: u64) -> [u8; 13] {
+    let mut m = [0x94, 0xFF, 0x00, 0x02, 0xCF, 0, 0, 0, 0, 0, 0, 0, 0];
+    m[5..].copy_from_slice(&client_us.to_be_bytes());
+    m
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -143,6 +151,18 @@ mod tests {
         assert_eq!(r.value(), Ok(Value::Int(300)));
         assert_eq!(r.value(), Ok(Value::Int(2)));
         assert_eq!(r.value(), Ok(Value::Other));
+        assert!(r.done());
+    }
+
+    #[test]
+    fn a_time_sync_message_reads_back() {
+        let m = sync(1_234_567_890_123);
+        let mut r = Reader::new(&m);
+        assert_eq!(r.array(), Ok(4));
+        assert_eq!(r.value(), Ok(Value::Int(-1)));
+        assert_eq!(r.value(), Ok(Value::Int(0)));
+        assert_eq!(r.value(), Ok(Value::Int(2)));
+        assert_eq!(r.value(), Ok(Value::Int(1_234_567_890_123)));
         assert!(r.done());
     }
 

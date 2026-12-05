@@ -5,6 +5,7 @@
 
 #![allow(dead_code)]
 
+use std::cell::Cell;
 use std::collections::VecDeque;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -12,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use lemnos_core::{Config, ConfigValue, Lifecycle, Result};
+use lemnos_core::{Config, ConfigValue, HostClock, HostClockHandle, Lifecycle, Result};
 use lemnos_driver_nt4_imu::{Nt4Imu, Nt4ImuNeeds};
 
 pub const TOPIC: &str = "/imu/data";
@@ -47,6 +48,14 @@ pub struct Shared {
     pub upgraded: usize,
     /// A client frame that was not masked.
     pub unmasked: bool,
+    /// Answer each time sync with the client's time plus this, in µs, as a server whose clock is
+    /// that far ahead and answers at once (`None`: no answer).
+    pub sync_offset_us: Option<u64>,
+    /// Time sync messages the client sent.
+    pub syncs: usize,
+    /// For each time sync answered, in turn, how long its message took to reach the server, in
+    /// µs: added to the server's time in the answer (none left: 0).
+    pub sync_trips_us: VecDeque<u64>,
 }
 
 pub struct Fake {
@@ -82,6 +91,16 @@ impl Fake {
     /// Queues one sample of the topic.
     pub fn sample(&self, accel: [f64; 3], gyro: [f64; 3]) {
         let frame = binary(&value_message(TOPIC_ID, &imu_value(accel, gyro)));
+        self.set(|s| s.out.push_back(frame));
+    }
+
+    /// Queues one sample of the topic with its own NT4 time.
+    pub fn sample_at(&self, time_us: u64, accel: [f64; 3], gyro: [f64; 3]) {
+        let frame = binary(&value_message_at(
+            TOPIC_ID,
+            time_us,
+            &imu_value(accel, gyro),
+        ));
         self.set(|s| s.out.push_back(frame));
     }
 
@@ -128,9 +147,16 @@ pub fn imu_value(accel: [f64; 3], gyro: [f64; 3]) -> Vec<u8> {
     out
 }
 
-/// `[id, time, raw type 5, bin(value)]` as MessagePack.
+/// `[id, time 1 s, raw type 5, bin(value)]` as MessagePack.
 pub fn value_message(id: u8, value: &[u8]) -> Vec<u8> {
-    let mut m = vec![0x94, id, 0xCE, 0, 0x0F, 0x42, 0x40, 5];
+    value_message_at(id, 1_000_000, value)
+}
+
+/// `[id, time_us, raw type 5, bin(value)]` as MessagePack.
+pub fn value_message_at(id: u8, time_us: u64, value: &[u8]) -> Vec<u8> {
+    let mut m = vec![0x94, id, 0xCF];
+    m.extend(time_us.to_be_bytes());
+    m.push(5);
     let len = value.len();
     if len < 256 {
         m.extend([0xC4, len as u8]);
@@ -240,6 +266,20 @@ fn connection(mut stream: TcpStream, shared: &Mutex<Shared>) {
                     }
                     s.texts.push(msg);
                 }
+                0x2 => {
+                    // Only the time sync is ever sent: [-1, 0, 2, client_us], the time a uint64.
+                    assert_eq!(payload[..5], [0x94, 0xFF, 0x00, 0x02, 0xCF], "a time sync");
+                    s.syncs += 1;
+                    if let Some(offset) = s.sync_offset_us {
+                        let sent = u64::from_be_bytes(payload[5..13].try_into().unwrap());
+                        let trip = s.sync_trips_us.pop_front().unwrap_or(0);
+                        let mut m = vec![0x94, 0xFF, 0xCF];
+                        m.extend((sent + offset + trip).to_be_bytes());
+                        m.extend([0x02, 0xCF]);
+                        m.extend(sent.to_be_bytes());
+                        s.out.push_back(binary(&m));
+                    }
+                }
                 0x9 => {
                     s.pings += 1;
                     s.out.push_front(frame(0xA, true, &payload));
@@ -321,8 +361,27 @@ pub fn config<'a>(
     entries
 }
 
+thread_local! {
+    /// The host clock as this test thread's driver sees it: the time of its latest tick.
+    static NOW_NS: Cell<u64> = const { Cell::new(0) };
+}
+
+/// The host clock for the driver: the time [`tick`] last set on this thread.
+struct TestClock;
+
+impl HostClock for TestClock {
+    fn now_ns(&self) -> u64 {
+        NOW_NS.with(Cell::get)
+    }
+}
+
+static CLOCK: TestClock = TestClock;
+
 pub fn start(entries: &[(&str, ConfigValue<'_>)]) -> Result<Nt4Imu> {
-    <Nt4Imu as Lifecycle>::start(Nt4ImuNeeds {}, &Config::new(entries).for_host_owned())
+    let needs = Nt4ImuNeeds {
+        clock: HostClockHandle::shared(&CLOCK),
+    };
+    <Nt4Imu as Lifecycle>::start(needs, &Config::new(entries).for_host_owned())
 }
 
 pub const fn ms(ms: u64) -> u64 {
@@ -331,6 +390,7 @@ pub const fn ms(ms: u64) -> u64 {
 
 /// Ticks at `now_ms`; returns the next tick asked, in ms.
 pub fn tick(imu: &mut Nt4Imu, now_ms: u64) -> Option<u64> {
+    NOW_NS.with(|now| now.set(ms(now_ms)));
     <Nt4Imu as Lifecycle>::tick(imu, ms(now_ms)).map(|ns| ns / 1_000_000)
 }
 

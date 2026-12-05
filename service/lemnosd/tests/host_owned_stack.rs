@@ -1,7 +1,8 @@
 //! End-to-end verification of a pure-userspace `owner = "host"` board running built-in drivers
 //! (`system-identity` with `family`, `system-stats`, `thermal-zone`, `linux-storage`,
 //! `linux-netdev`, `linux-usb`, `linux-iio-imu`, and `orientation`) against synthetic sysfs/proc
-//! files, including graceful `Refusal::Absent` when no IIO IMU exists.
+//! files, including graceful `Refusal::Absent` when no IIO IMU exists and when no NT4 server
+//! answers for `nt4-imu`.
 
 mod common;
 
@@ -44,7 +45,7 @@ impl Drop for TempSys {
 }
 
 #[test]
-fn pure_userspace_host_owned_stack_binds_and_absent_iio_refuses_cleanly() {
+fn pure_userspace_host_owned_stack_binds_and_absent_imus_refuse_cleanly() {
     let sys = TempSys::new();
     sys.write("cpuinfo", "Serial\t\t: 00000000abcdef12\n");
     sys.write("thermal_zone0/temp", "43250\n");
@@ -75,6 +76,11 @@ fn pure_userspace_host_owned_stack_binds_and_absent_iio_refuses_cleanly() {
     sys.write("iio/iio:device0/in_anglvel_y_input", "0.0\n");
     sys.write("iio/iio:device0/in_anglvel_z_input", "0.0\n");
     fs::create_dir_all(sys.0.join("iio_empty")).unwrap();
+    // A port nothing listens on: bind a listener and drop it.
+    let no_nt4 = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
 
     let board = format!(
         r#"[[devices]]
@@ -130,6 +136,12 @@ id = "missing-imu"
 driver = "linux-iio-imu"
 owner = "host"
 config = {{ sys_iio = "{iio_empty}" }}
+
+[[devices]]
+id = "missing-nt4-imu"
+driver = "nt4-imu"
+owner = "host"
+config = {{ server = "{no_nt4}", topic = "/imu/data", accel_unit = "g", gyro_unit = "deg/s" }}
 "#,
         cpuinfo = sys.path("cpuinfo"),
         data = sys.path("no-data"),
@@ -162,10 +174,12 @@ config = {{ sys_iio = "{iio_empty}" }}
             list.iter()
                 .any(|d| d.name == *name && d.state == DeviceState::Running)
         });
-        let absent = list.iter().any(|d| {
-            d.name == "missing-imu"
-                && d.state == DeviceState::BackingOff
-                && d.refusal == Refusal::ABSENT
+        let absent = ["missing-imu", "missing-nt4-imu"].iter().all(|name| {
+            list.iter().any(|d| {
+                d.name == *name
+                    && d.state == DeviceState::BackingOff
+                    && d.refusal == Refusal::ABSENT
+            })
         });
         if ready && absent {
             for name in [

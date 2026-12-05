@@ -12,6 +12,22 @@
 //! The values are the IMU's own, as its daemon read them. Nothing is computed in their place: no
 //! sample, no reading. A sample older than `stale_ms` is not served (`TIMED_OUT`).
 //!
+//! # Batches and stamps
+//!
+//! `read` serves the newest sample. The driver subscribes to every sample (`"all": true`), and
+//! `read_batch` and `read_batch_stamped` on each contract serve the samples since that contract's
+//! last batch, oldest first. The newest 1024 are kept (two seconds at 500 a second); older ones a
+//! batch did not take are left out, and the gap shows in the stamps.
+//!
+//! Each sample is stamped with its own time: the NT4 time its publisher gave it, put on the host's
+//! clock (the `HostClock` need) with NT4's time sync. The driver sends `[-1, 0, 2, host time]` as
+//! it subscribes and then once a second; the server answers with its own time. Each answer is the
+//! clocks' difference plus the message's trip to the server, so the smallest of the latest eight
+//! is used. Those stamps are mode 0 (`Stamp::Model`) in a stamped batch. Until the first answer, a
+//! sample is stamped when it came, mode 1 (`Stamp::TickTime`). A stamp is never later than the
+//! sample came and never before the last stamp. A reconnect forgets the answers, since a server
+//! that comes back may count its time from elsewhere.
+//!
 //! # Settings
 //!
 //! From the device's `config` in the board file:
@@ -47,8 +63,9 @@
 //! # Allocation
 //!
 //! The buffers (64 KiB for frames, 64 KiB for a message in pieces, 1 KiB for a sample that came
-//! before the schema) are allocated when the driver starts or connects. Ticks and reads allocate
-//! nothing (`tests/alloc.rs`). An announce allocates the schema topic's name.
+//! before the schema, the 1024 samples kept for batches) are allocated when the driver starts or
+//! connects. Ticks, reads, batches and time syncs allocate nothing (`tests/alloc.rs`). An announce
+//! allocates the schema topic's name.
 //!
 //! # Packaging
 //!
@@ -72,11 +89,14 @@ use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use lemnos_contract_accelerometer::Accelerometer;
-use lemnos_contract_gyroscope::Gyroscope;
+use lemnos_contract_accelerometer::{
+    Accelerometer, RECORD_LEN, STAMPED_RECORD_LEN, Sample as AccelSample,
+};
+use lemnos_contract_gyroscope::{Gyroscope, Sample as GyroSample};
 use lemnos_core::{
-    Config, ConfigError, Description, Health, HostOwned, Item, Key, Kind, Lifecycle, MethodId,
-    Reading, RefusalKind, Result, Status, Unit, Vector3, driver,
+    Config, ConfigError, Description, Encode, Health, HostClock, HostClockHandle, HostOwned, Item,
+    Key, Kind, Lifecycle, MethodId, Reading, RefusalKind, Result, Status, Unit, Vector3, Writer,
+    driver,
 };
 
 use schema::Triad;
@@ -102,6 +122,12 @@ const ROOM: usize = 64 * 1024;
 const TICK_READS: usize = 16;
 /// The most of a sample kept while the schema has not come.
 const PENDING_ROOM: usize = 1024;
+/// The samples kept for batches: two seconds at 500 a second.
+const RING: usize = 1024;
+/// The time sync answers kept; the closest of them is used.
+const SYNCS: usize = 8;
+/// The NT4 time sync message's topic id.
+const SYNC_ID: i64 = -1;
 /// How long `start` waits to connect, for the server's answer, and for the topic's announce.
 const START_WAIT: Duration = Duration::from_millis(500);
 /// How long a reconnect from the tick waits to connect and for the server's answer.
@@ -224,7 +250,18 @@ struct Link {
     schema_id: Option<i64>,
     /// The schema's topic was announced and its subscription is still to be sent.
     want_schema: bool,
+    /// When the last ping and time sync went out, on the host's clock.
     pinged_at: u64,
+}
+
+/// One sample kept for batches.
+#[derive(Clone, Copy, Default)]
+struct Entry {
+    at_ns: u64,
+    /// The stamp is the sample's own time (true), or the time it came (false).
+    own_time: bool,
+    accel: Vector3,
+    gyro: Vector3,
 }
 
 /// What the samples say.
@@ -233,11 +270,26 @@ struct Readings {
     layout_error: Option<&'static str>,
     pending: Box<[u8]>,
     pending_len: usize,
+    /// The NT4 time of the sample held in `pending`.
+    pending_time: i64,
     accel: Vector3,
     gyro: Vector3,
-    /// The tick time the newest sample came at.
+    /// The host time the newest sample came at.
     sample_at: Option<u64>,
     bad_sample: bool,
+    /// The server's clock less the host's, in µs, from each recent time sync answer: the server's
+    /// time when it took the message, less the host time the message left. Each is the true
+    /// difference plus the trip to the server, so the smallest is the closest.
+    offsets: [i64; SYNCS],
+    offsets_len: usize,
+    offsets_next: usize,
+    /// The samples kept for batches, written in turn; `written` counts every one written.
+    ring: Box<[Entry]>,
+    written: u64,
+    /// How far each batch (accelerometer, gyroscope) has taken.
+    taken: [u64; 2],
+    /// The latest stamp given, so stamps never go back.
+    last_stamp: u64,
 }
 
 impl Readings {
@@ -247,11 +299,93 @@ impl Readings {
             layout_error: None,
             pending: vec![0; PENDING_ROOM].into_boxed_slice(),
             pending_len: 0,
+            pending_time: 0,
             accel: Vector3::default(),
             gyro: Vector3::default(),
             sample_at: None,
             bad_sample: false,
+            offsets: [0; SYNCS],
+            offsets_len: 0,
+            offsets_next: 0,
+            ring: vec![Entry::default(); RING].into_boxed_slice(),
+            written: 0,
+            taken: [0; 2],
+            last_stamp: 0,
         }
+    }
+
+    /// Takes a time sync answer: the server's time `server_us` for the message that left at the
+    /// host's `sent_us`.
+    fn synced(&mut self, server_us: i64, sent_us: i64) {
+        let Some(offset) = server_us.checked_sub(sent_us) else {
+            return;
+        };
+        self.offsets[self.offsets_next] = offset;
+        self.offsets_next = (self.offsets_next + 1) % SYNCS;
+        self.offsets_len = (self.offsets_len + 1).min(SYNCS);
+    }
+
+    /// Forgets every time sync answer.
+    fn forget_sync(&mut self) {
+        self.offsets_len = 0;
+        self.offsets_next = 0;
+    }
+
+    /// The server's clock less the host's, in µs, once a time sync has been answered.
+    fn offset(&self) -> Option<i64> {
+        self.offsets[..self.offsets_len].iter().copied().min()
+    }
+
+    /// A sample's stamp on the host's clock: its own NT4 time `time_us` once the clocks are
+    /// synced, else the time it came. Never later than it came, never before the last stamp.
+    fn stamp(&mut self, time_us: i64, came_ns: u64) -> (u64, bool) {
+        let own = self.offset().and_then(|offset| {
+            let host_us = time_us.checked_sub(offset)?;
+            u64::try_from(host_us).ok()?.checked_mul(1_000)
+        });
+        let at = own.unwrap_or(came_ns).min(came_ns).max(self.last_stamp);
+        self.last_stamp = at;
+        (at, own.is_some())
+    }
+
+    /// Writes the samples batch `which` (0 accelerometer, 1 gyroscope) has not taken, oldest
+    /// first, as records into `into`, each led by its stamp's mode when `stamped`. Samples
+    /// overwritten before a batch took them are not in it. Returns the bytes written.
+    fn deliver(&mut self, which: usize, into: &mut [u8], stamped: bool) -> usize {
+        let len = if stamped {
+            STAMPED_RECORD_LEN
+        } else {
+            RECORD_LEN
+        };
+        let oldest = self.written.saturating_sub(RING as u64);
+        let taken = &mut self.taken[which];
+        if *taken < oldest {
+            *taken = oldest;
+        }
+        let mut out = Writer::new(into);
+        while *taken < self.written && out.remaining() >= len {
+            let entry = self.ring[(*taken % RING as u64) as usize];
+            // The room was checked, so neither write can fail. Mode 0 is the sample's own time
+            // (`Stamp::Model`), 1 the time it came (`Stamp::TickTime`).
+            if stamped {
+                let _ = out.write(&[u8::from(!entry.own_time)]);
+            }
+            let _ = if which == 0 {
+                AccelSample {
+                    at_ns: entry.at_ns,
+                    value: entry.accel,
+                }
+                .encode(&mut out)
+            } else {
+                GyroSample {
+                    at_ns: entry.at_ns,
+                    value: entry.gyro,
+                }
+                .encode(&mut out)
+            };
+            *taken += 1;
+        }
+        out.len()
     }
 
     fn schema(&mut self, text: &[u8], settings: &Settings, now_ns: u64) {
@@ -270,7 +404,7 @@ impl Readings {
                 if self.pending_len > 0 {
                     let pending = core::mem::take(&mut self.pending_len);
                     let value = core::mem::take(&mut self.pending);
-                    self.sample(&value[..pending], settings, now_ns);
+                    self.sample(&value[..pending], self.pending_time, settings, now_ns);
                     self.pending = value;
                 }
             }
@@ -281,11 +415,13 @@ impl Readings {
         }
     }
 
-    fn sample(&mut self, value: &[u8], settings: &Settings, now_ns: u64) {
+    /// Takes a sample whose NT4 time is `time_us`, which came at the host's `now_ns`.
+    fn sample(&mut self, value: &[u8], time_us: i64, settings: &Settings, now_ns: u64) {
         let Some((accel, gyro)) = self.layout else {
             let n = value.len().min(self.pending.len());
             self.pending[..n].copy_from_slice(&value[..n]);
             self.pending_len = n;
+            self.pending_time = time_us;
             return;
         };
         let (Some(a), Some(g)) = (accel.read(value), gyro.read(value)) else {
@@ -309,6 +445,14 @@ impl Readings {
                 self.gyro = g;
                 self.sample_at = Some(now_ns);
                 self.bad_sample = false;
+                let (at_ns, own_time) = self.stamp(time_us, now_ns);
+                self.ring[(self.written % RING as u64) as usize] = Entry {
+                    at_ns,
+                    own_time,
+                    accel: a,
+                    gyro: g,
+                };
+                self.written += 1;
             }
             _ => self.bad_sample = true,
         }
@@ -348,6 +492,7 @@ fn open(
     period_ns: u64,
     wait: Duration,
     masks: &mut Masks,
+    clock: &dyn HostClock,
 ) -> core::result::Result<Link, Lost> {
     let mut stream = TcpStream::connect_timeout(&server, wait).map_err(|e| io_lost(&e))?;
     stream.set_nodelay(true).map_err(|_| Lost::Closed)?;
@@ -403,10 +548,18 @@ fn open(
     };
     let periodic = period_ns as f64 / 1e9;
     let subscribe = format!(
-        r#"[{{"method":"subscribe","params":{{"topics":["{topic}"],"subuid":1,"options":{{"periodic":{periodic}}}}}}}]"#
+        r#"[{{"method":"subscribe","params":{{"topics":["{topic}"],"subuid":1,"options":{{"periodic":{periodic},"all":true}}}}}}]"#
     );
     send(&mut link.stream, ws::TEXT, subscribe.as_bytes(), masks)?;
+    let now = clock.now_ns();
+    link.pinged_at = now;
+    sync(&mut link.stream, now, masks)?;
     Ok(link)
+}
+
+/// Sends an NT4 time sync message: the host's time `now_ns`, which the server answers with its own.
+fn sync(stream: &mut TcpStream, now_ns: u64, masks: &mut Masks) -> core::result::Result<(), Lost> {
+    send(stream, ws::BINARY, &msgpack::sync(now_ns / 1_000), masks)
 }
 
 /// Sends one frame. A frame of any size goes through a buffer of its own; the steady-state frames
@@ -432,6 +585,9 @@ fn send(
 /// An IMU published as an NT4 struct topic, served as `accelerometer/1` and `gyroscope/1`.
 #[driver("nt4-imu", provides = [Accelerometer, Gyroscope])]
 pub struct Nt4Imu {
+    /// The host's clock: when a time sync leaves and when a sample comes.
+    #[needs]
+    clock: HostClockHandle,
     settings: Settings,
     link: Option<Link>,
     readings: Readings,
@@ -461,7 +617,7 @@ impl Nt4Imu {
                         &mut self.readings,
                         &self.settings,
                         &mut self.masks,
-                        self.now_ns,
+                        self.clock.now_ns(),
                     )?;
                 }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
@@ -494,6 +650,8 @@ impl Nt4Imu {
 
     fn drop_link(&mut self, why: Lost) {
         self.link = None;
+        // A server that comes back may count its time from somewhere else.
+        self.readings.forget_sync();
         self.lost = Some(why);
         self.backoff = if self.backoff == 0 {
             BACKOFF_FIRST_NS
@@ -501,6 +659,14 @@ impl Nt4Imu {
             (self.backoff * 2).min(BACKOFF_MAX_NS)
         };
         self.retry_at = self.now_ns.saturating_add(self.backoff);
+    }
+
+    /// A batch for `which` (0 accelerometer, 1 gyroscope); see [`Readings::deliver`].
+    fn batch(&mut self, which: usize, into: &mut [u8], stamped: bool) -> Result<usize> {
+        if self.readings.layout_error.is_some() {
+            return Err(Status::NOT_SUPPORTED);
+        }
+        Ok(self.readings.deliver(which, into, stamped))
     }
 
     fn fresh(&self) -> Result<()> {
@@ -641,14 +807,22 @@ fn message(
         let msgpack::Value::Int(id) = r.value().map_err(bad)? else {
             return Err(Lost::Garbled);
         };
-        let _time = r.value().map_err(bad)?;
+        let msgpack::Value::Int(time) = r.value().map_err(bad)? else {
+            return Err(Lost::Garbled);
+        };
         let _ty = r.value().map_err(bad)?;
         let value = r.value().map_err(bad)?;
+        if id == SYNC_ID {
+            if let msgpack::Value::Int(sent) = value {
+                readings.synced(time, sent);
+            }
+            continue;
+        }
         let msgpack::Value::Bytes(bytes) = value else {
             continue;
         };
         if Some(id) == *topic_id {
-            readings.sample(bytes, settings, now_ns);
+            readings.sample(bytes, time, settings, now_ns);
         } else if Some(id) == *schema_id {
             readings.schema(bytes, settings, now_ns);
         }
@@ -705,7 +879,7 @@ impl Lifecycle for Nt4Imu {
         Ok(())
     }
 
-    fn start(_needs: Nt4ImuNeeds, cfg: &Config<'_>) -> Result<Self> {
+    fn start(needs: Nt4ImuNeeds, cfg: &Config<'_>) -> Result<Self> {
         // Checked by check_config.
         let settings = Settings::from(cfg).ok_or(Status::INVALID_ARGUMENT)?;
         let mut masks = Masks::new();
@@ -715,6 +889,7 @@ impl Lifecycle for Nt4Imu {
             settings.period_ns,
             START_WAIT,
             &mut masks,
+            &*needs.clock,
         ) {
             Ok(link) => link,
             Err(Lost::NoServer) => {
@@ -734,6 +909,7 @@ impl Lifecycle for Nt4Imu {
         };
         let location = format!("nt4://{}{}", settings.server, settings.topic);
         let mut imu = Self {
+            clock: needs.clock,
             settings,
             link: Some(link),
             readings: Readings::new(),
@@ -833,6 +1009,7 @@ impl Lifecycle for Nt4Imu {
                 self.settings.period_ns,
                 TICK_WAIT,
                 &mut self.masks,
+                &*self.clock,
             ) {
                 Ok(link) => match link.stream.set_nonblocking(true) {
                     Ok(()) => {
@@ -855,13 +1032,16 @@ impl Lifecycle for Nt4Imu {
             self.drop_link(why);
             return Some(self.retry_at);
         }
-        if let Some(link) = self.link.as_mut()
-            && now_ns.saturating_sub(link.pinged_at) >= PING_NS
-        {
-            link.pinged_at = now_ns;
-            if let Err(why) = send(&mut link.stream, ws::PING, &[], &mut self.masks) {
-                self.drop_link(why);
-                return Some(self.retry_at);
+        if let Some(link) = self.link.as_mut() {
+            let now = self.clock.now_ns();
+            if now.saturating_sub(link.pinged_at) >= PING_NS {
+                link.pinged_at = now;
+                let sent = send(&mut link.stream, ws::PING, &[], &mut self.masks)
+                    .and_then(|()| sync(&mut link.stream, now, &mut self.masks));
+                if let Err(why) = sent {
+                    self.drop_link(why);
+                    return Some(self.retry_at);
+                }
             }
         }
         Some(now_ns.saturating_add(self.settings.period_ns))
@@ -873,12 +1053,12 @@ impl Accelerometer for Nt4Imu {
         self.fresh().map(|()| self.readings.accel)
     }
 
-    fn read_batch(&mut self, _into: &mut [u8]) -> Result<usize> {
-        Err(Status::NOT_SUPPORTED)
+    fn read_batch(&mut self, into: &mut [u8]) -> Result<usize> {
+        self.batch(0, into, false)
     }
 
-    fn read_batch_stamped(&mut self, _into: &mut [u8]) -> Result<usize> {
-        Err(Status::NOT_SUPPORTED)
+    fn read_batch_stamped(&mut self, into: &mut [u8]) -> Result<usize> {
+        self.batch(0, into, true)
     }
 }
 
@@ -887,11 +1067,11 @@ impl Gyroscope for Nt4Imu {
         self.fresh().map(|()| self.readings.gyro)
     }
 
-    fn read_batch(&mut self, _into: &mut [u8]) -> Result<usize> {
-        Err(Status::NOT_SUPPORTED)
+    fn read_batch(&mut self, into: &mut [u8]) -> Result<usize> {
+        self.batch(1, into, false)
     }
 
-    fn read_batch_stamped(&mut self, _into: &mut [u8]) -> Result<usize> {
-        Err(Status::NOT_SUPPORTED)
+    fn read_batch_stamped(&mut self, into: &mut [u8]) -> Result<usize> {
+        self.batch(1, into, true)
     }
 }

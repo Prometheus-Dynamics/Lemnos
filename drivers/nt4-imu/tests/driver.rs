@@ -33,6 +33,10 @@ fn a_sample_is_served_in_si_units_from_the_fields_the_schema_places() {
     let first = &fake.set(|s| s.texts[0].clone());
     assert!(first.contains(r#""topics":["/imu/data"]"#), "{first}");
     assert!(first.contains(r#""periodic":0.01"#), "{first}");
+    assert!(
+        first.contains(r#""all":true"#),
+        "every sample, for batches: {first}"
+    );
 
     assert_eq!(
         Accelerometer::read(&mut imu),
@@ -248,7 +252,7 @@ fn no_server_or_no_topic_refuses_the_bind_as_absent() {
     );
 }
 
-/// A schema without the field: health says why and the reads answer NOT_SUPPORTED.
+/// A schema without the field: health says why and the reads and batches answer NOT_SUPPORTED.
 #[test]
 fn a_schema_without_the_field_is_reported() {
     let fake = Fake::with(|s| {
@@ -263,6 +267,15 @@ fn a_schema_without_the_field_is_reported() {
         Gyroscope::read(imu) == Err(Status::NOT_SUPPORTED)
     });
     assert_eq!(Accelerometer::read(&mut imu), Err(Status::NOT_SUPPORTED));
+    let mut into = [0u8; 256];
+    assert_eq!(
+        Accelerometer::read_batch(&mut imu, &mut into),
+        Err(Status::NOT_SUPPORTED)
+    );
+    assert_eq!(
+        Gyroscope::read_batch_stamped(&mut imu, &mut into),
+        Err(Status::NOT_SUPPORTED)
+    );
     assert!(matches!(imu.health(), Health::Failed(_)));
 }
 
