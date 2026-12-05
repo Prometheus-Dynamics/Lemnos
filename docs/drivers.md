@@ -253,7 +253,9 @@ Two more crates under `contracts/` are for firmware, not for the wire:
 - `mcu-registry`: a fixed-size table of the firmware's devices, their health, their readings and
   their writable controls. It is the firmware's counterpart of the daemon's device table.
 - `net-link`: the `NetLink` trait (link state, IPv4 address, traffic counters), the
-  `EthernetFrames` trait that moves a link's frames, and the network pieces a small node needs, each a state machine over raw frames with no allocation: Ethernet,
+  `EthernetFrames` trait that moves a link's frames, the `RadioLink` trait a radio adds (join or
+  start a network, leave it, signal, why it went away, and `Rejoin`, the failure rule's schedule
+  for joining again), and the network pieces a small node needs, each a state machine over raw frames with no allocation: Ethernet,
   IPv4 and UDP framing, ARP, address conflict detection, link-local and DHCPv4 addresses, DNS and
   mDNS/DNS-SD, ICMP echo, IGMP, LLDP, SNTP and PTP clients, syslog, UDP telemetry, beacons and
   diagnostics, Wake-on-LAN, an access filter, and a USB CDC-NCM link manager. `lan_stack` puts

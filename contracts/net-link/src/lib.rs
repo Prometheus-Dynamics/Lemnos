@@ -5,7 +5,9 @@
 //! [`McuDeviceRegistry`] metric synchronization without heap allocation, floating-point
 //! arithmetic, or 64-bit division. [`EthernetFrames`] (and [`AsyncEthernetFrames`]) moves the
 //! frames, so the pieces below run over any link that carries Ethernet: a MAC, a USB network
-//! function, a radio.
+//! function, a radio. A radio adds [`RadioLink`] (in [`radio`]): joining or starting a network,
+//! leaving it, its signal, why it went away, and [`Rejoin`], the failure rule's schedule for
+//! joining again.
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -31,6 +33,7 @@ pub mod mdns;
 pub mod mdns_peers;
 pub mod mdns_query;
 pub mod ptp;
+pub mod radio;
 pub mod responder;
 pub mod sntp;
 pub mod sntp_client;
@@ -162,6 +165,12 @@ pub use ptp::{
     PtpMessageType, PtpPortIdentity, PtpRxEvent, PtpStats, PtpTimestamp, PtpTransport, PtpV2Client,
     build_ptp_l2_frame, build_ptp_udp_frame, encode_ptp_message, parse_ptp_ethernet_frame,
     parse_ptp_message,
+};
+#[cfg(feature = "async")]
+pub use radio::AsyncRadioLink;
+pub use radio::{
+    JoinRequest, LeaveReason, MAX_PASSPHRASE, MAX_SSID, REJOIN_CAP_MS, REJOIN_FIRST_MS, RadioLink,
+    RadioRole, RadioState, RadioStatus, Rejoin, Security, Ssid,
 };
 pub use responder::{ResponderAction, ResponderStats, StaticLinkResponder};
 pub use sntp::{
