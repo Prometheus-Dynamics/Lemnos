@@ -312,10 +312,8 @@ fn health_passes_up_and_off_and_on_are_immediate() {
     let mut buses = Buses::new().with_i2c(&i2c);
     TABLE.start(&mut buses);
     first_value(&TABLE, &CLOCK, &mut buses, FUSED, 0);
-    assert_eq!(
-        TABLE.health(FUSED),
-        Health::Degraded("six-axis: yaw is relative")
-    );
+    // The fused device's own health: a 6-axis run, the board's choice, is no fault.
+    assert_eq!(TABLE.health(FUSED), Health::Ok);
 
     TABLE.off(SENSOR).unwrap();
     assert_eq!(TABLE.state(SENSOR), Some(State::Off));

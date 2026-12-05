@@ -191,9 +191,12 @@ pub struct Class {
 }
 
 /// Expiry time for a device's `values` topic (5 s). Values are only read from `lemnosd` while a
-/// subscriber is watching; while watched, steady readings are refreshed before half this interval.
+/// subscriber is watching; while watched, each item (`live` included) not written within half this
+/// interval is sent again, so a subscriber that joins late is given every item.
 pub const VALUES_EXPIRY_MS: u32 = 5_000;
-/// Refresh interval for live watched `values` topics so a steady sensor never expires while watched.
+/// How long an item of a live watched `values` topic may go unwritten: an item not written within
+/// it is sent again, whatever else changed, so each item (`live` and a constant included) always has
+/// a sample younger than [`VALUES_EXPIRY_MS`] for a subscriber that joins late.
 const VALUES_REFRESH: Duration = Duration::from_millis((VALUES_EXPIRY_MS / 2) as u64);
 
 /// A device's readings: the last reading is the value, published while a subscriber watches its
@@ -757,8 +760,11 @@ struct Published {
     layout: Vec<Layout>,
     /// Last reading published for each item, re-emitted before `VALUES_EXPIRY_MS` while watched.
     last_readings: Vec<Option<Reading>>,
-    /// When a live reading was last written to `values` (for expiry refresh while watched).
-    last_values_at: Option<Instant>,
+    /// When each item was last written to `values`, by the item's index: each is refreshed on its
+    /// own, so a changing item does not keep a steady one from being sent again.
+    written_at: Vec<Option<Instant>>,
+    /// When `live` was last written true to `values`.
+    live_at: Option<Instant>,
     /// The `live` flag of the values topic, and whether it last said true: it is true only once a
     /// real reading has been published, and false again whenever the device is said gone.
     live_field: usize,
@@ -1359,14 +1365,18 @@ impl Session {
                 continue;
             };
             let time = SampleTime::from_nanos(*stamp);
+            let written = Instant::now();
             if !device.live {
                 sample(values, device.live_field, time, &[1])?;
                 device.live = true;
+                device.live_at = Some(written);
             }
             if let Some(slot_reading) = device.last_readings.get_mut(*item) {
                 *slot_reading = Some(reading.clone());
             }
-            device.last_values_at = Some(Instant::now());
+            if let Some(at) = device.written_at.get_mut(*item) {
+                *at = Some(written);
+            }
             publish_reading(values, layout, reading, time)?;
         }
         Ok(())
@@ -1384,20 +1394,26 @@ impl Session {
                 .is_some_and(|publisher| publisher.subscribers() > 0);
             if has_watchers {
                 watched.push(device.device_index);
-            } else if device.live || device.last_values_at.is_some() {
+            } else if device.live || device.live_at.is_some() {
                 device.live = false;
-                device.last_values_at = None;
+                device.live_at = None;
+                device.written_at.fill(None);
                 device.last_readings.fill(None);
             }
         }
         shared.set_watched(watched);
     }
 
-    /// Refreshes live watched `values` topics before half of [`VALUES_EXPIRY_MS`] elapses so a
-    /// steady sensor never expires while actively watched.
+    /// Sends again each item of a live watched `values` topic, `live` included, that was not
+    /// written within [`VALUES_REFRESH`], whatever else changed: every item then has a sample
+    /// younger than [`VALUES_EXPIRY_MS`], so a subscriber that joins late is given all of them.
+    /// Allocates nothing.
     fn refresh_watched(&mut self) -> Result<(), Error> {
         let now_instant = Instant::now();
         let time = now();
+        let due = |at: Option<Instant>| {
+            at.is_some_and(|at| now_instant.saturating_duration_since(at) >= VALUES_REFRESH)
+        };
         for device in self.devices.values_mut() {
             if !device.live {
                 continue;
@@ -1408,19 +1424,24 @@ impl Session {
             if values.subscribers() == 0 {
                 continue;
             }
-            let due = device
-                .last_values_at
-                .is_some_and(|at| now_instant.saturating_duration_since(at) >= VALUES_REFRESH);
-            if !due {
-                continue;
+            if due(device.live_at) {
+                sample(values, device.live_field, time, &[1])?;
+                device.live_at = Some(now_instant);
             }
-            sample(values, device.live_field, time, &[1])?;
-            for (layout, reading) in device.layout.iter().copied().zip(&device.last_readings) {
-                if let Some(reading) = reading.as_ref() {
+            for ((layout, reading), at) in device
+                .layout
+                .iter()
+                .copied()
+                .zip(&device.last_readings)
+                .zip(device.written_at.iter_mut())
+            {
+                if let Some(reading) = reading.as_ref()
+                    && due(*at)
+                {
                     publish_reading(values, layout, reading, time)?;
+                    *at = Some(now_instant);
                 }
             }
-            device.last_values_at = Some(now_instant);
         }
         Ok(())
     }
@@ -1524,12 +1545,20 @@ impl Session {
         }
         let now_instant = Instant::now();
         for device in self.devices.values() {
-            if device.live
-                && device.values.as_ref().is_some_and(|v| v.subscribers() > 0)
-                && let Some(at) = device.last_values_at
-            {
-                let until = (at + VALUES_REFRESH).saturating_duration_since(now_instant);
-                wait = wait.min(until);
+            if device.live && device.values.as_ref().is_some_and(|v| v.subscribers() > 0) {
+                // The oldest write among `live` and the items that have a reading is the next due.
+                let oldest = device
+                    .written_at
+                    .iter()
+                    .zip(&device.last_readings)
+                    .filter(|(_, reading)| reading.is_some())
+                    .filter_map(|(at, _)| *at)
+                    .chain(device.live_at)
+                    .min();
+                if let Some(at) = oldest {
+                    let until = (at + VALUES_REFRESH).saturating_duration_since(now_instant);
+                    wait = wait.min(until);
+                }
             }
         }
         let timeout = timespec(wait);
@@ -1753,13 +1782,15 @@ fn describe(
         .publish(state)
         .map_err(|e| client_refused(e.error))?;
     let last_readings = vec![None; layout.len()];
+    let written_at = vec![None; layout.len()];
     let mut published = Published {
         device_index: spec.index,
         resource,
         values,
         layout,
         last_readings,
-        last_values_at: None,
+        written_at,
+        live_at: None,
         live_field,
         live: false,
         status,

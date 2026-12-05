@@ -193,7 +193,41 @@ fn a_level_board_at_rest_reads_zero_angles() {
     }
     assert_eq!(b.reads(ACCEL), 10);
     assert_eq!(b.reads(GYRO), 10);
-    assert_eq!(o.health(), Health::Degraded("six-axis: yaw is relative"));
+    // 6-axis by the board's choice (no magnetometer named): a relative yaw is no fault.
+    assert_eq!(o.health(), Health::Ok);
+}
+
+#[test]
+fn a_six_axis_mode_the_board_chose_is_healthy_though_a_magnetometer_is_wired() {
+    let b = level_bench();
+    b.set(MAG, Some(vec3(20e-6, 0.0, -40e-6)));
+    let mut o = driver(b, true, &[("mode", ConfigValue::Str("6axis"))]);
+    o.read().expect("a level board reads");
+    assert_eq!(o.health(), Health::Ok);
+    assert_eq!(b.reads(MAG), 0, "6-axis does not read the magnetometer");
+}
+
+#[test]
+fn nine_axis_with_a_failing_magnetometer_is_degraded_until_it_reads_again() {
+    let b = level_bench();
+    b.set(MAG, Some(vec3(20e-6, 0.0, -40e-6)));
+    let mut o = driver(b, true, &[("mode", ConfigValue::Str("9axis"))]);
+    o.read().expect("a level board reads");
+    assert_eq!(o.health(), Health::Ok);
+    b.set(MAG, None);
+    b.move_to(10 * MS);
+    assert!(
+        o.read().is_err(),
+        "a failed magnetometer read is the read's"
+    );
+    assert_eq!(
+        o.health(),
+        Health::Degraded("nine-axis: the magnetometer read failed")
+    );
+    b.set(MAG, Some(vec3(20e-6, 0.0, -40e-6)));
+    b.move_to(20 * MS);
+    o.read().expect("the magnetometer is back");
+    assert_eq!(o.health(), Health::Ok);
 }
 
 #[test]

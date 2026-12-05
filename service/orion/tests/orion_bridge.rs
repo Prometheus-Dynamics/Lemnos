@@ -171,10 +171,21 @@ fn start_bridge_opt(
     node: Option<&str>,
     lease: Option<Duration>,
 ) -> Bridge {
+    start_bridge_paced(lemnosd, orion, node, lease, lemnos_orion::config::PERIOD)
+}
+
+/// A bridge that reads values every `period` (`LEMNOS_ORION_PERIOD_MS`).
+fn start_bridge_paced(
+    lemnosd: &Path,
+    orion: &Path,
+    node: Option<&str>,
+    lease: Option<Duration>,
+    period: Duration,
+) -> Bridge {
     let shared = Arc::new(Shared::new().expect("shared"));
     let config = Config {
         lemnosd_socket: lemnosd.to_path_buf(),
-        period: lemnos_orion::config::PERIOD,
+        period,
         orion: Address::Local(orion.to_path_buf()),
         node_id: node.map(str::to_owned),
         run_as: None,
@@ -188,7 +199,7 @@ fn start_bridge_opt(
     let threads = vec![
         {
             let (socket, shared) = (lemnosd.to_path_buf(), Arc::clone(&shared));
-            std::thread::spawn(move || source::run(&socket, &shared, lemnos_orion::config::PERIOD))
+            std::thread::spawn(move || source::run(&socket, &shared, period))
         },
         {
             let (socket, shared) = (lemnosd.to_path_buf(), Arc::clone(&shared));
@@ -1262,6 +1273,10 @@ fn image(dir: &Path, id: &str) {
 #[path = "support/tracked.rs"]
 mod tracked;
 use tracked::TrackedDevice;
+
+#[path = "support/steady.rs"]
+mod steady;
+use steady::SteadyDevice;
 
 /// lemnosd over a board text, with the given drivers.
 fn start_lemnosd_with(
@@ -3017,4 +3032,86 @@ fn lemnos_health_topic_reports_liveness_and_updates_on_device_changes() {
         let _ = health.wait(Duration::from_millis(50));
         (health_sample(&mut health) == Some((false, 0, 0, 0, 0, 0, 0))).then_some(())
     });
+}
+
+#[test]
+fn a_late_subscriber_gets_every_item_and_live_while_one_item_keeps_changing() {
+    // `level` changes at every read, every 100 ms; `total` never changes; `live` is said once. The
+    // first subscriber keeps the topic watched. One that joins 10 s later, twice the values
+    // expiry, must still be given all three: each item is sent again when it was not written
+    // within the refresh, whatever else changed.
+    //
+    // A subscriber on another node (a dashboard in a browser, the hardware page) is given, on
+    // joining, only the newest sample of each field that is younger than the topic's expiry: the
+    // comm core drops the rest. A local subscriber reads the ring itself and would see an expired
+    // sample, so the late subscriber here asks what a remote one is given: each field's newest
+    // sample, and whether it is younger than the expiry.
+    let dir = dir("late-subscriber");
+    let lemnosd = lemnos_socket_dir::socket(&dir, "lemnosd.sock").unwrap();
+    let board = Board::start_for_node(&dir);
+    let _logic = Logic::start(&dir);
+    let board_text = format!("{BOARD}[[devices]]\nid = \"steady\"\ndriver = \"steady\"\n");
+    let _service = start_lemnosd_with(
+        &lemnosd,
+        &board_text,
+        vec![
+            entry::<FakeAccelerometer>(),
+            entry::<FakeCounter>(),
+            entry::<SteadyDevice>(),
+        ],
+    );
+    let _bridge = start_bridge_paced(
+        &lemnosd,
+        board.socket(),
+        None,
+        None,
+        Duration::from_millis(100),
+    );
+    let dashboard = dashboard(board.socket());
+    wait_for("the steady device's resource", || {
+        resource(&dashboard, "lemnos.steady")
+    });
+    let (level, total, live) = (0, 1, 2);
+    let mut first = dashboard
+        .subscribe("lemnos.steady.values")
+        .expect("subscribe");
+    wait_for("the first subscriber's total", || {
+        latest(&mut first, total)
+            .and_then(|b| float(&b))
+            .filter(|value| *value == f64::from(steady::TOTAL))
+    });
+    let joined_at = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < joined_at {
+        let _ = first.wait(Duration::from_millis(100));
+    }
+    let start = latest(&mut first, level).and_then(|b| float(&b)).unwrap();
+
+    // A second client of its own, as a dashboard opened later is.
+    let late = self::dashboard(board.socket());
+    let mut second = late.subscribe("lemnos.steady.values").expect("subscribe");
+    let _ = second.wait(Duration::from_millis(50));
+    let expiry_ns = u64::from(publish::VALUES_EXPIRY_MS) * 1_000_000;
+    let mut given = |field: u16| {
+        let now = SampleTime::now();
+        let sample = second.latest(FieldId(field))?;
+        let age_ns = now.saturating_since(sample.time);
+        (age_ns <= expiry_ns).then(|| sample.payload.to_vec())
+    };
+    let got_level = given(level).and_then(|b| float(&b));
+    let got_total = given(total).and_then(|b| float(&b));
+    let got_live = given(live).and_then(|b| b.first().copied());
+    assert!(
+        got_level.is_some_and(|value| value >= start),
+        "level: {got_level:?}, before the join {start}"
+    );
+    assert_eq!(
+        got_total,
+        Some(f64::from(steady::TOTAL)),
+        "the constant had expired when the late subscriber joined"
+    );
+    assert_eq!(
+        got_live,
+        Some(1),
+        "live had expired when the late subscriber joined"
+    );
 }

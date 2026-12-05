@@ -929,7 +929,7 @@ state is a latest-value topic (history 2). The table is in code as `publish::CLA
 
 | topic | kind | expiry | history | what it says, and why it is current until changed |
 |---|---|---|---|---|
-| `lemnos.<device>.values` | state | 5000 ms | 2 | a device's readings: read from lemnosd only while the topic has a subscriber (`READ-WHEN-WATCHED`), refreshed every 2500 ms while watched so steady sensors do not expire; withdrawn with the device |
+| `lemnos.<device>.values` | state | 5000 ms | 2 | a device's readings: read from lemnosd only while the topic has a subscriber (`READ-WHEN-WATCHED`), while watched, each item and `live` not written within 2500 ms is sent again, so a late subscriber is given every item; withdrawn with the device |
 | `lemnos.<device>.status` | state | zero | 2 | `state`, `health`, `reason`, `refusal`: published as each changes; `gone` when lemnosd stops listing the device. `pushes` is the bridge's own, added after `refusal`: whether it takes files pushed to the device (empty for a device that takes none, `accepted`, or `refused: <why>`; see "A device that takes files and has no place"). `refusal` is why a device waits, in decimal: `0` none, `1` absent, `2` failed, and any other number as lemnosd sent it: the bridge passes a number it does not name on unchanged, so a reader can show it as an unknown reason with its code |
 | `lemnos.<device>.description` | state, a generation | zero | 2 | the device's description generation (an `int`): it moves when what `describe` says of the device changes (its state or reason, which the description carries). A client that sees it move asks `describe` again |
 | `lemnos.devices` | state, a generation | zero | 2 | the device set's generation (an `int`): it moves when a device comes or goes |
@@ -943,8 +943,10 @@ does not name them; a client reads them from the node, as Orion gives them.
 **Expiry and read-when-watched.** `lemnos.<device>.values` topics are declared with `expiry_ms = 5000`
 (`publish::VALUES_EXPIRY_MS`). The bridge only subscribes to a device's value methods on lemnosd while
 its `values` topic has at least one Orion subscriber (`Publisher::subscribers() > 0`), and unsubscribes
-when the last subscriber leaves. While watched, live steady readings are refreshed every 2500 ms so they
-never expire; once unwatched, no hardware reads occur and the last sample expires after 5 s. Status,
+when the last subscriber leaves. While watched, each item is refreshed on its own: an item, `live`
+or a constant included, not written within 2500 ms is sent again, whatever else changed. Every item
+then has a sample younger than the expiry, so a subscriber that joins late, from another node, is
+given all of them, `live` with them; once unwatched, no hardware reads occur and the last sample expires after 5 s. Status,
 description, device-set generation, and `hello.*` facts keep `expiry_ms = 0` ("valid until changed").
 
 **Late subscribers.** The mode is chosen per kind of topic by one rule, `on_subscribe_for` in

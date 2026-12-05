@@ -68,7 +68,7 @@
 //! | Key | Default | Meaning |
 //! |---|---|---|
 //! | `sample_rate_hz` | not used | Checked (10 to 1000) and then ignored: the clock sets the time, not the rate. Kept so existing board files still bind. |
-//! | `mode` | by `uses` | `"9axis"` when a magnetometer is wired in, else `"6axis"`. `"9axis"` refuses to bind without one, and `"6axis"` ignores one. |
+//! | `mode` | by `uses` | `"9axis"` when a magnetometer is wired in, else `"6axis"`. `"9axis"` refuses to bind without one, and `"6axis"` ignores one. A 6-axis run's yaw is relative: it starts at 0 and drifts with the gyroscope's bias. That is the mode the board chose, so the health is `Ok`. The health is `Degraded` only when the chosen mode cannot run: in 9-axis, while the magnetometer's read fails or its field is ignored. |
 //! | `algorithm` | `"mahony"` | or `"madgwick"`. |
 //! | `kp`, `ki` | 1.0, 0.05 | Mahony gains. |
 //! | `beta` | 0.1 | Madgwick gain. |
@@ -137,6 +137,9 @@ pub struct Orientation {
     sampled: bool,
     /// Whether the magnetometer is read and used.
     nine_axis: bool,
+    /// Whether the last read in 9-axis failed at the magnetometer: the mode the board chose
+    /// cannot run until a magnetometer read succeeds again.
+    mag_failed: bool,
 }
 
 /// The settings a board file gives the filter.
@@ -208,6 +211,7 @@ impl Lifecycle for Orientation {
             filter,
             sampled: false,
             nine_axis,
+            mag_failed: false,
         })
     }
 
@@ -240,8 +244,10 @@ impl Lifecycle for Orientation {
                 "re-seeded after a gap: tilt from gravity, yaw kept"
             });
         }
-        if !self.nine_axis {
-            return Health::Degraded("six-axis: yaw is relative");
+        // A 6-axis run is the board's choice, or a board that wires no magnetometer: its yaw is
+        // relative by design (see the crate's documentation), and that is no fault.
+        if self.nine_axis && self.mag_failed {
+            return Health::Degraded("nine-axis: the magnetometer read failed");
         }
         let out = self.filter.output();
         // A device nobody has read yet isn't degraded.
@@ -266,7 +272,11 @@ impl OrientationContract for Orientation {
         let accel = self.accel.read()?;
         let gyro = self.gyro.read()?;
         let field = match (self.nine_axis, self.mag.as_mut()) {
-            (true, Some(mag)) => Some(mag.read()?),
+            (true, Some(mag)) => {
+                let field = mag.read();
+                self.mag_failed = field.is_err();
+                Some(field?)
+            }
             _ => None,
         };
 
