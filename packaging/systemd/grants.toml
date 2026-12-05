@@ -125,6 +125,7 @@ grant = [
   {path = "/sys/dev/block", kind = "path", access = "ro", how = "none", drivers = ["drivers/system-flash"], reason = "a partition's major and minor, read"},
   {path = "/sys/dev/char", kind = "path", access = "ro", how = "none", drivers = ["backends/v4l2"], reason = "a character device's uevent, read"},
   {path = "/sys/bus/usb/devices", kind = "path", access = "ro", how = "none", drivers = ["backends/usb", "drivers/linux-usb", "drivers/named-files"], reason = "the USB device tree, read"},
+  {path = "/sys/bus/iio/devices", kind = "path", access = "ro", how = "none", drivers = ["drivers/linux-iio"], reason = "IIO devices' accelerometer and gyroscope channels (`in_accel_*`, `in_anglvel_*`), read"},
   {path = "/sys/bus/platform/devices", kind = "path", access = "ro", how = "none", drivers = ["service/lemnosd"], reason = "the platform devices, read to match the board file"},
   {path = "/sys/kernel/debug/gpio", kind = "path", access = "ro", how = "none", drivers = ["service/lemnosd"], reason = "the GPIO debugfs listing, read for the live tree"},
   {path = "/dev/disk", kind = "path", access = "ro", how = "none", drivers = ["drivers/system-slots"], reason = "the partition links by part-uuid, read (udev makes them)"},
