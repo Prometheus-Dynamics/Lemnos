@@ -33,3 +33,18 @@ config = { done_ms = 0,
    tick. A client that set `done` and is killed: green stays.
 4. `write_failed` at 500: the red arc ends half way round.
 5. Note the frame rate the strip takes (a breath redraws every 20 ms) and any tearing.
+
+## The brightness ceiling
+
+Untested on board. The cap, the lowest-wins rule, a holder's going and the board's `ceiling` are
+proved by `drivers/indicator/tests/ceiling.rs` and `alloc.rs`. What only a board can show is the
+draw.
+
+6. The flasher's board file (`testing/boards/bcm2712-flasher.toml`, `ceiling = 32`) on a bench
+   supply that trips with the ring at full: a whole-disk flash runs through every state without a
+   trip, and each state can still be told from the others.
+7. With a meter on the ring's supply, every LED white (`locate`, or an application frame of
+   `#ffffff`): the draw at no ceiling, at 32 and at 0. The board file's figure of about 120 mA at
+   32 is from the parts' usual rating, not a measurement; write the measured one here.
+8. A client holds `hold_ceiling(8)` through the bridge and goes silent: the ring returns to the
+   board's 32 when the bridge's lease drops it.

@@ -5,7 +5,12 @@
 # - `flash` is the first-flash target: the one whole disk under the eMMC's controller, named by its device-tree
 #   path, not by a /dev name the kernel may number otherwise; the eMMC's hardware boot areas are never the target.
 #   `allow_first_flash` is set only here.
-# - The ring shows the write's states through `indicator`.
+# - The ring shows the write's states through `indicator`, under a brightness ceiling of 32 from the first frame,
+#   so a bench supply too weak for the ring at full does not trip during a whole-disk flash. The level comes from
+#   the ring's draw: these LEDs take about 20 mA per colour channel at full (the parts' usual rating, not measured
+#   here), so 16 LEDs at full white take about 960 mA. The ceiling holds each channel to 32/255 of full, so the
+#   worst case (every LED white) is 16 x 3 x 20 mA x 32/255, about 120 mA, plus the parts' own draw at rest. A
+#   caller may hold a lower ceiling (`indicator/1` `hold_ceiling`), down to 0 for dark; none can lift this one.
 # - The gadget carries the bridge's link; the identity gives it the board serial.
 # - The watchdog is the daemon's keep-alive, as on the board's own image.
 # - `reboot` restarts the board into its new slot once the image is written and verified.
@@ -61,7 +66,7 @@ config = { count = 16, wire = "rgb", brightness = 255 }
 id = "indicator"
 driver = "indicator"
 uses = { pixels = "ring" }
-config = { brightness = 128 }
+config = { brightness = 128, ceiling = 32 }
 
 [[devices]]
 id = "flash"

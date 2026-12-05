@@ -28,6 +28,25 @@
 //! under it shows at once, the application's latest frame included. Nothing here makes a look:
 //! an application computes its own frames, and each state's pattern is the board's.
 //!
+//! # The brightness ceiling
+//!
+//! Over every layer, whichever is on top, sits a ceiling on the light sent to each LED, for a
+//! board whose supply cannot carry the strip at full. An LED's light is its brightest colour
+//! channel plus its white one (on an RGB strip the white is added to each colour, so the sum is
+//! the most any channel is driven). An LED above the ceiling is scaled down to it, each channel
+//! rounded down, so its colour stays and its light never passes the ceiling; an LED at or under it
+//! is sent as it is. Only the output is capped: every layer keeps what its owner set, and the
+//! `brightness` and `pattern` readbacks are the layer's own. `frame` reads what is sent.
+//!
+//! A caller holds a ceiling with `indicator/1` `hold_ceiling(level)`, at most one each (a second
+//! call replaces its first), and up to `MAX_CEILINGS` callers at once; one more is refused `BUSY`.
+//! The board may set one in `ceiling`, which holds from the first frame and never goes. The
+//! lowest held is in force, and 0 is dark. A caller's ceiling goes on `release_ceiling` or when
+//! the caller goes (`caller_gone`: its session ends, or a bridge drops it at the end of its
+//! lease), and the next lowest is in force at the next tick. A new ceiling sends a frame that is
+//! not changing again at once. `ceiling` reads the level in force, `ceiling_holder` who holds it
+//! (`none`, `board`, `caller <n>` or `device <n>`; on a tie the board, then the earliest caller).
+//!
 //! # Wiring
 //!
 //! - `pixels` (required): a `pixels/1` device the LEDs are on: the LED strip driver, or a GPIO LED
@@ -47,6 +66,7 @@
 //! |---|---|---|
 //! | `state.<name>` | the built-in pattern | The pattern for that state: see [`pattern`]. |
 //! | `brightness` | 255 | Scales every pattern that sets no brightness of its own. |
+//! | `ceiling` | none | The board's brightness ceiling, 0 (dark) to 255: no LED is sent more light than this, from the first frame (see above). A caller may hold a lower one, never lift it. |
 //! | `locate` | `blink #ffffff period=250` | The pattern locate shows. |
 //! | `done_ms` | 5000 | How long `done` shows before it drops to `idle`: 1 to 60000, or 0 to keep it until another state is set. |
 //!
@@ -78,8 +98,9 @@
 //!
 //! # Allocation
 //!
-//! The frame and the application's two buffers (4 bytes per LED each) are allocated when the
-//! driver starts; steady state allocates nothing. An application's frame costs two copies of
+//! The frame and the application's two buffers (4 bytes per LED each), and room for
+//! `MAX_CEILINGS` ceilings, are allocated when the driver starts; steady state allocates nothing,
+//! and neither does holding or giving up a ceiling. An application's frame costs two copies of
 //! 4 bytes per LED here (into its buffer at `set`, and to the shown frame at `show`), then the
 //! same `set` and `show` to the strip that driving the strip itself would have made.
 

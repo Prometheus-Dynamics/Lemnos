@@ -4,15 +4,18 @@ mod tests;
 
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::fmt::Write as _;
 
 use crate::pattern::{self, Pattern, advance, draw, next_change};
 use lemnos_contract_indicator::{
-    FULL_PROGRESS, Indicator as IndicatorContract, MAX_LOCATE_SECONDS, NO_PROGRESS, STATES,
+    FULL_PROGRESS, Indicator as IndicatorContract, MAX_CEILINGS, MAX_LOCATE_SECONDS, NO_PROGRESS,
+    STATES,
 };
 use lemnos_contract_pixels::{MAX_LOCAL_LEDS, Pixels};
 use lemnos_contract_self_test::{
     Bench, Flow, Measure, Record, Runner, Scratch, SelfTest, Spec, reason,
 };
+use lemnos_core::describe::SliceSink;
 use lemnos_core::{
     CallerId, Config, ConfigError, ConfigValue, Description, Dev, Health, Item, JobId, JobState,
     Key, Kind, Lifecycle, MethodId, Reply, Result, Status, driver,
@@ -62,6 +65,15 @@ const PROGRESS: MethodId = MethodId {
 const FRAME: MethodId = MethodId {
     contract: 0,
     method: 11,
+};
+/// `indicator/1`'s `ceiling` and `ceiling_holder` (`#[added]`): the ceiling in force and who holds it.
+const CEILING: MethodId = MethodId {
+    contract: 0,
+    method: 14,
+};
+const CEILING_HOLDER: MethodId = MethodId {
+    contract: 0,
+    method: 15,
 };
 /// `pixels/1`'s `pixel_count`, the third contract the driver serves.
 const PIXEL_COUNT: MethodId = MethodId {
@@ -161,6 +173,13 @@ pub struct Indicator {
     backoff: u64,
     /// The last write failed.
     failed: bool,
+    /// The board's ceiling, from its config: it always holds.
+    board_ceiling: Option<u8>,
+    /// The callers' ceilings, in the order they were first held. Room for [`MAX_CEILINGS`] is
+    /// taken at start, so holding one allocates nothing.
+    ceilings: Vec<(CallerId, u8)>,
+    /// A ceiling was held, changed or given up since the last tick: the frame goes out again.
+    recap: bool,
     /// The self-test checks: their runs and the last result of each.
     runner: Runner,
     /// Who the method being run is for (see [`Lifecycle::caller`]).
@@ -168,11 +187,16 @@ pub struct Indicator {
 }
 
 impl Indicator {
-    /// Sends the frame to the device, in chunks of at most [`MAX_LOCAL_LEDS`], then shows it.
+    /// Sends the frame to the device, in chunks of at most [`MAX_LOCAL_LEDS`], with the ceiling in
+    /// force applied, then shows it.
     fn write(&mut self) -> Result<()> {
         let mut bytes = [0u8; 4 * MAX_LOCAL_LEDS];
+        let ceiling = self.ceiling_in_force().map(|(level, _)| level);
         for (chunk, leds) in self.frame.chunks(4 * MAX_LOCAL_LEDS).enumerate() {
             bytes[..leds.len()].copy_from_slice(leds);
+            if let Some(level) = ceiling {
+                cap(&mut bytes[..leds.len()], level);
+            }
             // Each chunk starts at an LED index below the strip's count, which fits in u16.
             let offset = (chunk * MAX_LOCAL_LEDS) as u16;
             self.pixels.set(offset, &bytes[..leds.len()])?;
@@ -191,6 +215,7 @@ fn key(state: &str) -> String {
 /// The settings this driver reads from its board file config.
 const KEYS: &[Key] = &[
     Key::optional("brightness", Kind::Int),
+    Key::optional("ceiling", Kind::Int),
     Key::optional("locate", Kind::Str),
     Key::optional("done_ms", Kind::Int),
     Key::optional("state.idle", Kind::Str),
@@ -225,6 +250,11 @@ impl Lifecycle for Indicator {
             && u8::try_from(level).is_err()
         {
             return Err(ConfigError::new("brightness", "must be 0 to 255"));
+        }
+        if let Some(level) = cfg.int("ceiling")
+            && u8::try_from(level).is_err()
+        {
+            return Err(ConfigError::new("ceiling", "must be 0 (dark) to 255"));
         }
         if let Some(ms) = cfg.int("done_ms")
             && !(0..=DONE_MS_MAX).contains(&ms)
@@ -273,6 +303,11 @@ impl Lifecycle for Indicator {
         // The range is checked by check_config.
         let done_ms = u64::try_from(cfg.int("done_ms").unwrap_or(DONE_MS_DEFAULT))
             .map_err(|_| Status::INVALID_ARGUMENT)?;
+        // The range is checked by check_config.
+        let board_ceiling = cfg
+            .int("ceiling")
+            .map(|level| u8::try_from(level).map_err(|_| Status::INVALID_ARGUMENT))
+            .transpose()?;
         Ok(Self {
             pixels: needs.pixels,
             count,
@@ -306,6 +341,9 @@ impl Lifecycle for Indicator {
             retry_at: 0,
             backoff: 0,
             failed: false,
+            board_ceiling,
+            ceilings: Vec::with_capacity(MAX_CEILINGS),
+            recap: false,
             runner: Runner::new(SPECS),
             calling: CallerId::LOCAL,
         })
@@ -329,6 +367,12 @@ impl Lifecycle for Indicator {
         );
         out.add(Item::value("pixel_count", PIXEL_COUNT).dimensionless());
         out.add(Item::value("frame", FRAME).dimensionless());
+        out.add(
+            Item::value("ceiling", CEILING)
+                .dimensionless()
+                .range(0, 255),
+        );
+        out.add(Item::value("ceiling_holder", CEILING_HOLDER).dimensionless());
     }
 
     fn health(&self) -> Health {
@@ -363,6 +407,8 @@ impl Lifecycle for Indicator {
 
     fn caller_gone(&mut self, caller: CallerId) {
         self.runner.caller_gone(caller);
+        // So does its ceiling: the next lowest is in force.
+        self.drop_ceiling(caller);
         // The application's layer goes with its owner, and what is under it shows.
         if self.app_owner == Some(caller) {
             self.drop_app();
@@ -566,6 +612,12 @@ impl Indicator {
             self.unsent = true;
             self.retry_at = now_ns;
         }
+        // A new ceiling sends the frame again. A frame already waiting goes out with it when its
+        // retry comes; a failing write is not tried sooner for it.
+        if core::mem::take(&mut self.recap) && !self.unsent {
+            self.unsent = true;
+            self.retry_at = now_ns;
+        }
         if self.unsent && now_ns >= self.retry_at {
             match self.write() {
                 Ok(()) => {
@@ -603,6 +655,27 @@ impl Indicator {
         self.app_live = false;
         self.app.fill(0);
         self.app_shown.fill(0);
+    }
+
+    /// The ceiling in force and who holds it: the lowest held, the board's first on a tie, then the
+    /// earliest caller's. `None` when no one holds one.
+    fn ceiling_in_force(&self) -> Option<(u8, Holder)> {
+        let board = self.board_ceiling.map(|level| (level, Holder::Board));
+        self.ceilings
+            .iter()
+            .map(|&(caller, level)| (level, Holder::Caller(caller)))
+            .fold(board, |low, held| match low {
+                Some(low) if low.0 <= held.0 => Some(low),
+                _ => Some(held),
+            })
+    }
+
+    /// `caller`'s ceiling goes, if it holds one.
+    fn drop_ceiling(&mut self, caller: CallerId) {
+        if let Some(at) = self.ceilings.iter().position(|&(c, _)| c == caller) {
+            self.ceilings.remove(at);
+            self.recap = true;
+        }
     }
 
     /// Whether the method being run may drive the application's layer: its owner, or the first
@@ -752,7 +825,70 @@ impl IndicatorContract for Indicator {
         } else {
             &self.frame
         };
-        copy_bytes(src, into)
+        let n = copy_bytes(src, into)?;
+        if let Some((level, _)) = self.ceiling_in_force() {
+            cap(&mut into[..n], level);
+        }
+        Ok(n)
+    }
+
+    fn hold_ceiling(&mut self, level: u8) -> Result<()> {
+        let calling = self.calling;
+        let full = self.ceilings.len() >= MAX_CEILINGS;
+        match self.ceilings.iter_mut().find(|(c, _)| *c == calling) {
+            Some(held) => held.1 = level,
+            None if full => return Err(Status::BUSY),
+            None => self.ceilings.push((calling, level)),
+        }
+        self.recap = true;
+        Ok(())
+    }
+
+    fn release_ceiling(&mut self) -> Result<()> {
+        self.drop_ceiling(self.calling);
+        Ok(())
+    }
+
+    fn ceiling(&mut self) -> Result<Option<u8>> {
+        Ok(self.ceiling_in_force().map(|(level, _)| level))
+    }
+
+    fn ceiling_holder(&mut self, into: &mut [u8]) -> Result<usize> {
+        let mut out = SliceSink::new(into);
+        let written = match self.ceiling_in_force() {
+            None => out.write_str("none"),
+            Some((_, Holder::Board)) => out.write_str("board"),
+            Some((_, Holder::Caller(caller))) if caller.is_device() => {
+                write!(out, "device {}", caller.0 & u64::from(u32::MAX))
+            }
+            Some((_, Holder::Caller(caller))) => write!(out, "caller {}", caller.0),
+        };
+        written.map_err(|_| Status::BUFFER_TOO_SMALL)?;
+        Ok(out.bytes().len())
+    }
+}
+
+/// Who holds a ceiling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Holder {
+    Board,
+    Caller(CallerId),
+}
+
+/// Scales each LED of `frame` (4 bytes each, `[r, g, b, w]`) whose light is above `level` down to
+/// it, keeping its colour. An LED's light is its brightest colour channel plus its white one: on an
+/// RGB strip the white is added to each colour, so that sum is the most any channel is driven.
+/// Each channel is rounded down, so the sum never passes `level`.
+fn cap(frame: &mut [u8], level: u8) {
+    let (leds, _) = frame.as_chunks_mut::<4>();
+    for led in leds {
+        let light = u16::from(led[0].max(led[1]).max(led[2])) + u16::from(led[3]);
+        if light > u16::from(level) {
+            for channel in led.iter_mut() {
+                // channel <= light, so the quotient is at most level and fits in u8.
+                *channel = (u16::from(*channel) * u16::from(level) / light) as u8;
+            }
+        }
     }
 }
 

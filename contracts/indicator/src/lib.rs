@@ -27,6 +27,15 @@
 //! `verify_mismatch`, `image_refused`) are end states, and stay when their caller goes.
 //!
 //! A device older than a state refuses its name `INVALID_ARGUMENT`; a caller asks `states` first.
+//!
+//! The brightness ceiling. A caller that needs the LEDs dim, such as a bench whose supply cannot
+//! carry the strip at full, holds a ceiling with `hold_ceiling`: no LED is sent more light than
+//! the ceiling, whatever layer is on top. It caps what goes to the LEDs, not the layers: each
+//! layer keeps what its owner set, and shows at its own brightness again once no ceiling is lower.
+//! Each caller holds at most one ceiling, and the lowest held wins; 0 is dark. A caller's ceiling
+//! goes with the caller (its session ends, or a bridge's lease drops it) or on `release_ceiling`.
+//! The board may set one too, which always holds. `ceiling` and `ceiling_holder` read what is in
+//! force and who holds it.
 
 #![no_std]
 
@@ -56,6 +65,9 @@ pub const NO_PROGRESS: u16 = 0xFFFF;
 
 /// The largest progress a state takes: 1000 per mille, the whole of its job.
 pub const FULL_PROGRESS: u16 = 1000;
+
+/// The most callers that hold a ceiling at once. One more is refused `BUSY`.
+pub const MAX_CEILINGS: usize = 8;
 
 /// The longest a `locate` may be asked for, in seconds: ten minutes.
 pub const MAX_LOCATE_SECONDS: u16 = 600;
@@ -103,7 +115,7 @@ pub trait Indicator {
     #[method(8, reading = text)]
     fn pattern(&mut self, #[out(text)] into: &mut [u8]) -> Result<usize>;
     /// The active brightness (`0..=255`): the active pattern's brightness, or `255` while an
-    /// unscaled application frame is on top.
+    /// unscaled application frame is on top. The layer's own, before any ceiling.
     #[added]
     #[method(9, reading = range)]
     fn brightness(&mut self) -> Result<u8>;
@@ -112,8 +124,33 @@ pub trait Indicator {
     #[method(10, reading = range)]
     fn progress(&mut self) -> Result<Option<u16>>;
     /// The per-LED RGBW frame currently rendered for the hardware strip (`4 * pixel_count` bytes:
-    /// `[r, g, b, w]` per LED, 0..=255). Returns its byte length, or `BUFFER_TOO_SMALL`.
+    /// `[r, g, b, w]` per LED, 0..=255), as it is sent: with the ceiling in force applied. Returns
+    /// its byte length, or `BUFFER_TOO_SMALL`.
     #[added]
     #[method(11, reading = colour_array)]
     fn frame(&mut self, #[out(bytes)] into: &mut [u8]) -> Result<usize>;
+    /// Holds a brightness ceiling of `level` (0 dark, 255 no cap) for this caller, replacing the
+    /// one it held. An LED's light is its brightest colour channel plus its white channel; an LED
+    /// brighter than the ceiling is scaled down to it, keeping its colour. The lowest ceiling held
+    /// by anyone is the one in force. It lasts until the caller goes or calls `release_ceiling`;
+    /// `BUSY` when [`MAX_CEILINGS`] other callers hold one.
+    #[added]
+    #[method(12)]
+    fn hold_ceiling(&mut self, level: u8) -> Result<()>;
+    /// Gives up this caller's ceiling. The next lowest held is in force, or none. Holding none is
+    /// not an error.
+    #[added]
+    #[method(13)]
+    fn release_ceiling(&mut self) -> Result<()>;
+    /// The ceiling in force (`0..=255`), or `None` when no one holds one.
+    #[added]
+    #[method(14, reading = range)]
+    fn ceiling(&mut self) -> Result<Option<u8>>;
+    /// Who holds the ceiling in force: `"none"`, `"board"` (the board file's), `"caller <n>"` (a
+    /// client, by the number the daemon gives its connection) or `"device <n>"` (another device on
+    /// the board). When several hold the same level, the board, then the earliest caller to hold
+    /// it.
+    #[added]
+    #[method(15, reading = text)]
+    fn ceiling_holder(&mut self, #[out(text)] into: &mut [u8]) -> Result<usize>;
 }
