@@ -25,9 +25,10 @@ What it is not:
 - **What runs on a block is the caller's business.** Lemnos carries a compiled model, an ISP
   configuration or an encoder's settings as bytes. It does not make them, tune them or read them.
 
-None of this code has run on hardware in its present form. It is tested against simulations and
-models of the kernel. [`docs/hardware-status.md`](docs/hardware-status.md) says exactly what a
-board still has to show.
+Most of this code is tested against simulations and models of the kernel. The camera path, the
+kernel module, the slots and the reference board's chips have also run on boards.
+[`docs/hardware-status.md`](docs/hardware-status.md) says what each run showed and what a board
+still has to show.
 
 ## Layout
 
@@ -91,8 +92,10 @@ wait
 
 ## The gate
 
-One script decides whether a change may land: formatting, lints, every test, the `no_std` builds,
-the layering rules and the commands in these documents.
+One script runs everything: formatting, lints, every test, the `no_std` builds, the layering
+rules and the commands in these documents. A change needs the parts of it that the change
+touches to pass on the machine it was made on; the whole gate and GitHub CI are for a release
+([`AGENTS.md`](AGENTS.md)).
 
 ```sh needs:the-gate-itself
 scripts/gate.sh
@@ -113,7 +116,7 @@ scripts/gate.sh
 | [The microcontroller host](docs/mcu.md) | The same drivers with no allocator and no threads |
 | [Drivers and contracts](docs/drivers.md) | Each one, and the state it is in |
 | [Testing](docs/testing.md) | The gate, the QEMU harness, board runs |
-| [Hardware status](docs/hardware-status.md) | What is not proven on hardware |
+| [Hardware status](docs/hardware-status.md) | What has run on a board and what has not |
 | [The design](docs/design.md) | Why it is built this way |
 | [The socket protocol](docs/wire.md) | The specification, with test vectors |
 

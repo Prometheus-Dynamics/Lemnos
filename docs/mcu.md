@@ -81,6 +81,26 @@ These crates are checked without `std` on every gate run: `lemnos-abi`, `lemnos-
 `lemnos-core`, `lemnos-host-static`, `lemnos-mcu`, the accelerometer, gyroscope, magnetometer and
 orientation contracts, and the `orientation` and `usb-gadget` drivers.
 
+## The chip library
+
+Firmware that does not want the table can use a chip on its own. About a hundred crates under
+`drivers/` are chip libraries for that: sensors, displays, touch controllers, an audio codec,
+Ethernet chips and camera sensors ([the list](drivers.md#chip-libraries-for-microcontrollers)).
+Each takes any embedded-hal 1.0 bus, allocates nothing, uses no floating point, and has an async
+twin of every call behind its `async` feature:
+
+```rust
+let mut sensor = Tmp117::new(i2c, 0x48)?;        // any embedded-hal I2C bus
+let hundredths = sensor.read_temp_c_x100()?;     // the `TempSensor` trait: 2525 is 25.25 °C
+```
+
+The traits are crates under `contracts/` (`temp-sensor`, `imu`, `touch`, `camera-sensor` and the
+rest), so firmware can hold "a temperature sensor" without naming the chip. `mcu-registry` is a
+fixed-size table of the firmware's devices with their health, readings and controls. `net-link`
+has the network pieces for a node on Ethernet or USB-NCM.
+
+The firmware itself is not in this repository. Lemnos is the library it builds on.
+
 ## Tests
 
 The tests bind two real drivers in a static table against mock peripherals, count allocations from

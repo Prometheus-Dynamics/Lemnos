@@ -1,10 +1,12 @@
 # Hardware status
 
-**Most of this repository has not been run on hardware in its present form.** The drivers, the
+**Part of this repository has run on hardware, and most of it has not.** The drivers, the
 backends and the kernel module were written and tested against simulations, mocks and models of
-the kernel's behaviour, and each has a written check waiting under `testing/board-runs/`.
-Of those files, the ones listed under [The first board run](#the-first-board-run) record what
-two runs on the reference board showed; everything else is still *untested on board*.
+the kernel's behaviour, and each has a written check under `testing/board-runs/`. The camera
+path, the kernel module, the slots, the watchdog and the chips on the reference board have run
+there: [The first board run](#the-first-board-run) and the sections after it say what each run
+showed, up to the runs of 2026-12-03 on two reference boards (Raze #1 and Raze #2). A row that
+does not say it ran is still *untested on board*.
 
 This page lists what a board still has to show. [Testing](testing.md#board-runs) says how to do a
 run and where its result goes.
@@ -38,7 +40,7 @@ with the board's own software stopped only for each test and put back afterwards
 | [`D8.md`](../testing/board-runs/D8.md), [`D10.md`](../testing/board-runs/D10.md) | The sensor's modes 0 and 1 with both clock-lane settings: line time within 0.02 %, no receiver errors at the shortest frame; the exposure limit; no OTP access on the bus. Exposure linearity and when a post lands need the scene lit: not judged |
 | [`J4b2.md`](../testing/board-runs/J4b2.md) | Not run yet: the receiver's frame-start count against the sensor's frame rate, its sequence numbers, and whether every frame start shows (a channel with no buffer address raises none, as measured earlier) |
 | [`B13.md`](../testing/board-runs/B13.md) | `thermal-zone` on the board's zone, a missing zone and a file of its own: values, `NOT_FOUND`, `IO`, recovery with no restart, the zone followed under load |
-| [`GROW.md`](../testing/board-runs/GROW.md) | Not run yet: the data partition's first-boot grow on a card, MBR or GPT: `info` states, `e2fsck` after a clean power-off, a second boot that does nothing, the watchdog through the resize |
+| [`GROW.md`](../testing/board-runs/GROW.md) | Partly run (2026-12-03, Raze #2, eMMC, MBR): the first-boot grow ended `grown` with the data partition at the end of the disk, and the watchdog stayed armed and fed through the resize with no reset. Not run yet: `e2fsck` after a clean power-off, a second boot that does nothing (both wait for a supply at 4.7 V or more), a GPT card, a power cut during the resize |
 | [`WDT-ORDER.md`](../testing/board-runs/WDT-ORDER.md) | Not run yet: lemnosd's unit ordering on a board's cold boot, the unfed gap at its real systemd start, the watchdog descriptor store across a kill and a deliberate restart |
 
 Each file says which of its checks ran and which did not, and why. The fixes the run made are in
@@ -51,19 +53,19 @@ F2b) also gave the PIO I2C bus a module route.
 | Check | Result |
 |---|---|
 | [`F2e.md`](../testing/board-runs/F2e.md) | The 9000-frame raw run at 114.802 fps with no gaps or drops, as root and as the `lemnos` user with the three device nodes it needs; the sensor's six modes select; the LED ring's pixel order not decided; a client that stops with an error leaves the sensor started (found, not fixed) |
-| [`F2f1.md`](../testing/board-runs/F2f1.md) | Not run on the board. The receiver and the front end claim their parts, observers read counters while another file drives; the chain run that needs it is the next board session |
+| [`F2f1.md`](../testing/board-runs/F2f1.md) | Partly run (2026-12-03, Raze #2): while the front end or the receiver streamed, the observers' `counters` and `applied` calls answered with no `EBUSY`. Not run yet: the receiver's unbind and rebind |
 | [`Q2i.md`](../testing/board-runs/Q2i.md) | Untested on board. The daemon's device permissions from the generated udev fragment (`lemnos-ctl tree --udev`): the module's nodes and the board's dma-heaps given to group `lemnos`, the start check that names a node it cannot open, and the steps to run on the board |
 | [`F2g1.md`](../testing/board-runs/F2g1.md) | The chain proof's checks (not checked is a failure; timestamps; rate; the latch beside the chain) and the isp proof's 640x400 luma readout: not run, untested on board |
 | [`CZ-MOD-CSI2.md`](../testing/board-runs/CZ-MOD-CSI2.md) | Not run on the board. The `rp1-csi2` receiver of the kernel module in Rust: the bind line and lane count, the raw run's counts and sequences, the frame-end stop, fifty stops and starts with no wedge, a consumer holding every buffer, an unbind while streaming |
-| [`M34.md`](../testing/board-runs/M34.md) | Not run on the board. A front end's output0 lent to the back end's job with no copy: the chain proof end to end, the pool page's layout word and the lend's release on the board |
+| [`M34.md`](../testing/board-runs/M34.md) | Not run on the board. A front end's output0 lent to the back end's job with no copy: the chain proof end to end, the pool page's layout word and the lend's release on the board. On Raze #2 (2026-12-03) the front end streamed at 60.281 fps and stopped acked in 5.2 ms, but that image's board file has no `lend = "output0"` on the ISP, so the lent chain itself did not run |
 | [`BOOT-FAT-LABEL.md`](../testing/board-runs/BOOT-FAT-LABEL.md) | Not run on the board. The boot FAT's volume label (`[slots] boot_label`, default `LEMNOS-BOOT`) in the boot sector and the root's label entry: the Pi 5 firmware and U-Boot boot from a labelled image, and the OS finds it by label. On the host, `blkid`, `fsck.fat` and the firmware-layout check read it |
 | [`GADGET-REBIND-VISIBLE.md`](../testing/board-runs/GADGET-REBIND-VISIBLE.md) | Not run on the board. A daemon restart with the USB pair held and traffic going: the link still carries traffic two minutes later, and every bind after a let-go kept `UDC` clear for 500 ms. Found by a link that went silent 29 s after such a restart; the cause is not known |
 | [`SLOTS-REBIND-LOOP.md`](../testing/board-runs/SLOTS-REBIND-LOOP.md) | Not run on the board. Boot good runs once a boot, off the tick: `slots info` says it ran, by which daemon, and a restarted daemon does no second verify or count clear. Found by a slots device that rebound every 36 s on slow storage |
 | [`READ-FLOOR.md`](../testing/board-runs/READ-FLOOR.md) | Run on the board, passed. The daemon's idle cost with the read floor: 50.2 % of a core and 117,057 wakes a second with nothing connected became 1.05 % and 592; the I2C transmit thread went from 1,245 wakes a second to 48 |
-| [`CZ-MOD-FE-ACK.md`](../testing/board-runs/CZ-MOD-FE-ACK.md) | Partly run on the board (passes 2 and 3, the earlier module): a sensor stopped first wedges the receiver; a receiver stopped first ends clean; no frame end for an idle FORCE. Not yet run: the stop confirmed by the frame end or by idle, the `dma` attribute, release on a late frame end |
+| [`CZ-MOD-FE-ACK.md`](../testing/board-runs/CZ-MOD-FE-ACK.md) | Run on the board. Passes 2 and 3 (the earlier module): a sensor stopped first wedges the receiver; a receiver stopped first ends clean; no frame end for an idle FORCE. 2026-12-03, Raze #1: a stop during readout is acked in 6 µs at most (20 of 20). 2026-12-03, Raze #2, with the 20 ms idle window: 15 of 15 stops end `idle` with nothing pinned in 21.0 to 26.8 ms, the `dma` attribute reads as the document says, and the front end's stop is acked in 5.2 ms. Not run on a board: release on a late frame end (QEMU only) |
 | [`CZ-MOD-PISP.md`](../testing/board-runs/CZ-MOD-PISP.md) | Not run on the board. The PiSP front end and back end of the kernel module in Rust: the chain runs, the front end's register write log against the C module's, fifty stops and starts with no wedge, a consumer keeping frames, the back end's queued and paced jobs, fifty closes with a job on the block, an unbind of each while streaming |
 | [`F2e1.md`](../testing/board-runs/F2e1.md) | Not run yet: a receiver unbound mid-stream stops the OV9782 (host tests only: the watch and the check in `select_mode`, two tests fail with the check off); five unbind and rebind cycles on the board are the check |
-| [`F2f2.md`](../testing/board-runs/F2f2.md) | Not run on the board. A client that goes away while its sensor streams stops the sensor (host check only) |
+| [`F2f2.md`](../testing/board-runs/F2f2.md) | Passed on Raze #2 (2026-12-03): a streaming client killed five times; each time the receiver went idle with nothing pinned, and the next client streamed at once |
 | [`L1-chain.md`](../testing/board-runs/L1-chain.md) | Not run. The steps of the camera chain run (sensor, receiver, front end, back end, 600+ frames, recovery), for the next board session |
 | [`F2h.md`](../testing/board-runs/F2h.md) | The sensor's frame period: the mean interval is 0.04 % to 0.11 % above the nominal frame (lines × line time); a fixed per-frame line of 1456 sysclk fits all six runs; decided by the board run in `F2h3.md` |
 | [`F2h3.md`](../testing/board-runs/F2h3.md) | The sensor's frame period `(N - 1) x HTS + G` (G = 0x382C/D, 1456), measured on the reference board at seven gated and five continuous frame lengths: every mean 7.5 to 8.1 ppm over it (the crystal); a write of G by 80 clocks moved the period by 832 ns (833.3 predicted); bit 2 of 0x382E reads 0 and the term is used anyway. 10-bit modes and the 720/400 windows: untested on board |
@@ -91,8 +93,6 @@ the host and the frame path under them are new.
 
 These are stated in the code and can only be settled on a board:
 
-- **When a posted exposure takes effect** on the `ov9782`. The driver assumes a frame; the check is
-  in `D10.md`.
 - **Whether the vendor capture drivers accept dma-bufs** from outside (`E39.md`). If not, frames
   on those boards are copied once.
 - **Whether the vendor `rkcif` takes its memory-mode request before each format**, so that
@@ -106,8 +106,9 @@ These are stated in the code and can only be settled on a board:
 - **What happens after a block is wedged.** The module keeps its memory pinned until it sees the
   DMA stop, and refuses `START` meanwhile ([Stopping a receiver](kernel-module.md#stopping-a-receiver)).
   On the board a sensor stopped before its receiver wedges the receiver, and the block raises no
-  frame end for an idle FORCE (`CZ-MOD-FE-ACK.md`, passes 2 and 3). Release on a late frame end,
-  and the idle-FORCE confirmation, are confirmed in QEMU and untested on board.
+  frame end for an idle FORCE (`CZ-MOD-FE-ACK.md`, passes 2 and 3). The idle-FORCE confirmation
+  ran on the board on 2026-12-03. Release on a late frame end is confirmed in QEMU and untested
+  on board.
 - **USB reset and kernel-driver detach** on usbfs (`A22.md`), and the gadget's asynchronous
   transfers and their cancel path (`E36.md`), have run only against test files and mocks.
 
@@ -137,7 +138,7 @@ listed in [Drivers and contracts](drivers.md#library-crates) and in [`TODO.md`](
 | Check | What a board has to show |
 |---|---|
 | [`BENCHREF.md`](../testing/board-runs/BENCHREF.md) | `bench.sh --real` reference set on the reference board against dev's figures: IMU 200 Hz stamps and gaps, CPU at 50 and 200 Hz, USB cycle |
-| [`B8.md`](../testing/board-runs/B8.md) | `bmi088`: bring-up, 200 Hz batches, stamp gaps, read times, an outage |
+| [`B8.md`](../testing/board-runs/B8.md) | `bmi088`: bring-up, 200 Hz batches, stamp gaps, read times, an outage. Read times sampled on Raze #1 (2026-12-03): 100 of 100 `lemnos-ctl read imu` calls, 6.2 ms each end to end; the rest not run |
 | [`B9.md`](../testing/board-runs/B9.md) | `bmm150`: field magnitude, rotation, an outage |
 | [`B10.md`](../testing/board-runs/B10.md) | `orientation`: angles against a reference, rate dependence |
 | [`MAG-GATE.md`](../testing/board-runs/MAG-GATE.md) | `orientation`: a magnetometer field outside 15 to 80 µT is ignored and health says so, and it clears when the source moves: untested on board |
@@ -273,8 +274,8 @@ board: no production path on the board is known to take the controller's device 
 | [`OV4688.md`](../testing/board-runs/OV4688.md) | `ov4688`: **untested on hardware** — bring-up, chip ID `0x4688`, 4-lane BGGR10 modes (2688x1520 at 30/90 fps), mapped analogue gain, digital gain, inverted HFLIP, and no-OTP-program bus trace |
 | [`OV9282.md`](../testing/board-runs/OV9282.md) | `ov9282`: **untested on hardware** — bring-up, chip ID `0x9281`, monochrome modes (1280x800, 1280x720, 640x400 RAW10/RAW8), exposure/gain/VTS group-hold latch, flips, and no-OTP-access bus trace |
 | [`D8.md`](../testing/board-runs/D8.md) | `ov9782`: bring-up, mode timing, exposure limits, flips, recovery |
-| [`F2g2.md`](../testing/board-runs/F2g2.md) | `ov9782`: the first chip-ID read waits 10 ms after the start (the datasheet's power-up time); the first start succeeds on the board or the board says why not |
-| [`D10.md`](../testing/board-runs/D10.md) | `ov9782`: which frame a posted exposure lands on |
+| [`F2g2.md`](../testing/board-runs/F2g2.md) | `ov9782`: the first chip-ID read waits 10 ms after the start (the datasheet's power-up time); the first start succeeds on the board or the board says why not. One fresh boot seen on Raze #2 (2026-12-03): the camera chain ran at once, no retry, never `degraded`. The ten-start loop and the unplugged case are not run |
+| [`D10.md`](../testing/board-runs/D10.md) | `ov9782`: which frame a posted exposure lands on. Passed on Raze #1 with a lit scene (2026-12-03): 90 of 90 posts took effect two frames after the frame the write completed in, as the mode's `exposure_delay = 2` says |
 | [`J4b.md`](../testing/board-runs/J4b.md) | `ov9782`: which frame a posted exposure lands on, through the receiver's frame-start count (`post_values_at`); every real receiver answers `NOT_SUPPORTED` in this PR |
 | [`V1b2.md`](../testing/board-runs/V1b2.md) | `ov9782`: the exposure, analogue gain and frame length items (ranges, steps, unit `line` for the first and last); a set through an item lands on the frame `post_values_at` gives, on the reference board |
 | [`J4b3.md`](../testing/board-runs/J4b3.md) | Not run yet: the embedded data channel of the rp1-csi2 receiver (data type 0x12, a line a frame) on a sensor that sends it; no sensor in the tree does |
@@ -408,8 +409,8 @@ which is seen clean.
 | [`R1h.md`](../testing/board-runs/R1h.md) | The link's Microsoft OS 1.0 descriptors (WinUSB and the GUID for the link, WINNCM, the vendor request and string 0xEE): Windows-style descriptor check run locally in QEMU (positive, OS descriptors off, one GUID byte in the driver, one in the contract); Windows 10, Windows 11 and macOS untested on board |
 | [`M32.md`](../testing/board-runs/M32.md) | A stated camera link (the board names the receiver) reads `ok` when the receiver cannot say what is wired to its input, as rp1-csi2 does on c1: the sensor was `degraded` with a healthy chain. Checked on the simulated chain through the service and `lemnos-ctl` list, chain and describe. Untested on board: the read on the reference board is the check in the record |
 | [`M36.md`](../testing/board-runs/M36.md) | The watchdog's gap at the boot's hand-over: slot-init arms the watchdog at 15 s, and lemnosd takes over feeding. QEMU showed the arming, a 45 s feed and the stall reset; the board's gap and lemnosd's feeding are **untested on board** |
-| [`WDT-CHAIN.md`](../testing/board-runs/WDT-CHAIN.md) | The watchdog's chain from the kernel's probe to steady feeding: slot-init's open, the period the device applies, the hand-over gap from slot-init's exec to lemnosd's root-phase feed, and any refusal. Host side tested (`dog.rs`, `hw-watchdog`, the QEMU hand-over gap and the real lemnosd's start trace in the `daemon*` modes); **untested on board** |
-| [`SLOT-MACHINE-ID.md`](../testing/board-runs/SLOT-MACHINE-ID.md) | The slot's machine id: read from `/etc/machine-id` after a boot, read-only mounted, the same after a reboot, and the journal directory under `/var/log/journal/<id>` unchanged. Host side tested (the derivation, the refusals, the driver's serial check); the QEMU guest cannot reach a slot hand-over; **untested on board** |
+| [`WDT-CHAIN.md`](../testing/board-runs/WDT-CHAIN.md) | The watchdog's chain from the kernel's probe to steady feeding: slot-init's open, the period the device applies, the hand-over gap from slot-init's exec to lemnosd's root-phase feed, and any refusal. Host side tested (`dog.rs`, `hw-watchdog`, the QEMU hand-over gap and the real lemnosd's start trace in the `daemon*` modes). Passed on Raze #1 (2026-12-03): armed 17 ms after the probe at 15 s, hand-over gap 1.315 s against the 5 s allowed, no refusal, fed every 7.5 s over a minute with no reset |
+| [`SLOT-MACHINE-ID.md`](../testing/board-runs/SLOT-MACHINE-ID.md) | The slot's machine id: read from `/etc/machine-id` after a boot, read-only mounted, the same after a reboot, and the journal directory under `/var/log/journal/<id>` unchanged. Host side tested (the derivation, the refusals, the driver's serial check); the QEMU guest cannot reach a slot hand-over. Run on Raze #1 and Raze #2 (2026-12-03): the id, the read-only mount, the boot line, `system.identity/1`, the journal directory and health all passed on both. The same id after a reboot is not shown yet: Raze #1 did not come back from the reboot and needs a bench look, and Raze #2's reboot was skipped at a 4.5 V supply |
 | [`M37.md`](../testing/board-runs/M37.md) | A refused bind says why: on the reference board the I2C chips' identity reads at bind, the sensor's power-up order (the supply binds before the sensor's identity read) and present devices reading `running ok`. The board's services are stopped with systemctl behind a failsafe timer for the window and started again. Run 2 (rev e0f4f74b): identity and cpu-thermal `running ok`; imu, mag and power did not reach `running ok` (their bring-up waited for a client's read). Fixed in M41; the M37 record is in `M37.md` |
 | [`M41.md`](../testing/board-runs/M41.md) | The IMU, magnetometer and power monitor reach `running ok` from bind with no client: the daemon ticks their bring-up, and logs each device's time from bind. The second board check (same procedure as M37) must show all four devices `running ok` at +15 s with `list` only, the GPIO levels of the image daemon's lines, and the USB power switches' decision. Host side tested on simulated chips with their waits; **untested on board** |
 | [`K230-USB.md`](../testing/board-runs/K230-USB.md) | The K230 USB-boot stage: the watchdog armed first, every run ending in the SoC reset back to the boot ROM. Run on the board: the return paths, the SD host reading and writing the slot's card, a bounded write test, and a whole image written through one boot-ROM load per piece and verified by a SHA-256 computed on the board. The stage's own session over the dwc2 device path (the FL1 flash wire) is simulated only: **untested on board**; its first run (B2: enumeration, endpoint 0, bulk echo and CRC over a RAM window, no card code) is planned and rehearsed over a register model of the core |

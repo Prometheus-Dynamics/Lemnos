@@ -1,6 +1,6 @@
 # What is still open
 
-This is what is not done on `next`, code-verified as of 2026-12-03. It is read from the tree, the
+This is what is not done on `next`, code-verified as of 2026-12-04. It is read from the tree, the
 lander logs and the board-run records. An entry leaves this file when its work is merged and shown.
 Items dropped on purpose are not listed here, except those under **Dropped** below, which say why. Items parked for later are in
 [`PARKED.md`](PARKED.md). The IDs in backticks are the planning IDs.
@@ -169,6 +169,19 @@ one thing it needs is named), **parked** (in `PARKED.md`).
 - [x] `GAIA-XZ-FIXTURE` (`a4726983`): added real unsigned and signed four-block xz fixtures from
       `gaia-flash-image` (`rev 74509393`) under `drivers/system-flash/tests/data/` with bounded-memory
       decode and `require_signed` driver tests (121/121 `lemnos-driver-system-flash` tests pass).
+- [x] `OV928X-ONE`: the OV9281 and the OV9282 have one driver. `drivers/ov9281` is removed; its
+      strobe output and `FSIN` external trigger are in `ov9282`'s chip core, blocking and async,
+      with a test that fails without the code and a counted zero-allocation proof.
+- [x] `HANDOFF-R1` (2026-12-04): the `linux-iio` grants row, the stage check that reads past the
+      log level prefix (`ok lemnos_gadget_check_stage` in the QEMU `gadget` stanza), the licence
+      (GPL-2.0-or-later), and the names rule narrowed to `engine/` and `service/`.
+- [ ] `SENSOR-RUNS` (blocked: an OV9281 or OV9282 module and an OV4688 module on a board):
+      `testing/board-runs/OV9282.md` (now with the strobe and trigger step) and
+      `testing/board-runs/OV4688.md`.
+- [ ] `HOST-READERS-RECORD` (blocked: a board slot): the read-only sysfs drivers (`hwmon-power`,
+      `hwmon-temperature`, `hwmon-voltage`, `linux-storage`, `linux-netdev`, `linux-usb`,
+      `linux-iio-imu`) were seen live on a host-owned board on 2026-12-03, but no file under
+      `testing/board-runs/` records it. The run writes that file.
 - [ ] `RKJPEGE` (blocked: a board probe for the ECS buffer bound and the hardware reach, on the reference board or a
       ROCK 5C; the PC bound landed in `baeac12a`).
 - [ ] `SILENCE` (blocked: the F2i board run, which needs the F2 camera board session; the sim half is in `69615d96`).

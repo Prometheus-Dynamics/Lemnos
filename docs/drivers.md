@@ -8,9 +8,9 @@ Every driver and every contract in the repository, with the state each is in. Th
 - **Library only**: code that other crates build on, or a driver that is not built into the daemon.
   A board file cannot name it.
 
-A state says what the code does. It does not say the driver has run on hardware. **No driver here
-has been run on hardware in this form.** [Hardware status](hardware-status.md) lists what that
-leaves open, driver by driver.
+A state says what the code does. It does not say the driver has run on hardware. The drivers of
+the reference board's camera path and chips have run there; most others have not.
+[Hardware status](hardware-status.md) says which, driver by driver.
 
 Each driver's own settings are documented at the top of its crate, `drivers/<crate>/src/lib.rs`.
 The name in the first column is what a board file writes after `driver =`. The commands below show
@@ -43,14 +43,14 @@ python3 scripts/generate-builtins.py --check
 | `gpio-power-switch` | `power-switch/1` | `line`: GPIO; optional `fault`: GPIO | Serves its contract. On and off only |
 | `raw-bus` | `raw-bus/1` | any of `i2c`, `spi`, `line`, `pwm`, `uart` | Serves its contract. Closed by default: each bus is allowed only by `config`, and writes only with `writes = true`; reads, including a register read (a pointer, then a read), need no `writes`. A UART's frame is set at bind; reading it needs no `writes`. The transfer lists (`i2c_transactions`, `spi_transfers`) take up to 8 ops or transfers each; a list that writes needs `writes` as a single write does, and an SPI list needs its SPI bus named as `raw_spi` as well as `spi` (the same bus, opened for each transfer's own settings). A client may `claim` the device: while it holds the claim every other caller's driving call is `BUSY` (reading the line and its edges stays open), it alone configures the line (`line_configure`: direction, bias, drive, edges, debounce), and the claim ends with `release` or when the client goes, with the line put in `line_safe` (`input`, `low`, `high` or `keep`; default the bind-time line settings, else an input with no bias) and the PWM channel in `pwm_safe` (`off`, the default, or `keep`). `read_edges` is the line's last 32 edges with sequence numbers, not consumed by a read, and can be subscribed to (reading `events`). Edges come from the kernel's line events (GPIO character device); untested on board |
 | `ov4688` | `camera.sensor/1` | `bus`: I2C; optional `values` stream | Serves its contract (4 MP rolling-shutter `BayerOrder::Bggr` RAW10, shared silicon ID `0x4688` with OV4689, 4-lane MIPI CSI-2 at 1008 Mbps/lane, 2 modes: 2688x1520 at 30 fps and 90 fps, piecewise-linear analogue gain mapping, hardware digital gain, inverted HFLIP). Provenance: Linux v7.3.5 `drivers/media/i2c/ov4689.c` and OmniVision OV4688/OV4689 register map. Restarts on bus error and silence past `max(4 frame periods, 250 ms)`; zero-alloc steady state; **untested on hardware** (`OV4688.md`) |
-| `ov9282` | `camera.sensor/1` | `bus`: I2C; optional `values` stream | Serves its contract (1 MP monochrome global-shutter, `BayerOrder::Mono`, 6 modes: 1280x800, 1280x720, and 2x2-binned 640x400 at RAW10 and RAW8). Provenance: Linux v7.3.5 `drivers/media/i2c/ov9282.c` and OmniVision OV9282 register map. Restarts on bus error and silence past `max(4 frame periods, 250 ms)`; zero-alloc steady state; **untested on hardware** (`OV9282.md`) |
+| `ov9282` | `camera.sensor/1` | `bus`: I2C; optional `values` stream | Serves its contract (1 MP monochrome global-shutter, `BayerOrder::Mono`, 6 modes: 1280x800, 1280x720, and 2x2-binned 640x400 at RAW10 and RAW8). Provenance: Linux v7.3.5 `drivers/media/i2c/ov9282.c` and OmniVision OV9282 register map. Restarts on bus error and silence past `max(4 frame periods, 250 ms)`; zero-alloc steady state. Its `no_std` chip core (`chip::Ov9282I2c`) is the one driver for the OV9281 and the OV9282, and also sets the strobe output and the `FSIN` external trigger; **untested on hardware** (`OV9282.md`) |
 | `ov9782` | `camera.sensor/1` | `bus`: I2C; optional `values` stream | Serves its contract. Modes 0 and 1 measured on the reference board with both clock-lane settings, the exposure limit and the clamp of a value outside the limits, and a bus trace with no OTP access (`D8.md`). Exposure latch verified on a lit scene on the reference board (`D10.md`, 90/90 posts across `post_values`, `set_controls`, and phase sweep landing on `completed_in + 2`, confirming `exposure_delay = 2`). Restarts itself after a bus error and when its linked receiver's frame-start count stands still past `max(4 frame periods, 250 ms)` (`docs/streams.md`, "The sensor that stops sending"); health is `failed` meanwhile |
 
 ## Devices with no bus of their own
 
 | Driver | Provides | Needs | State |
 |---|---|---|---|
-| `orientation` | `orientation/1` | `accel`, `gyro`, optional `mag`: devices | Serves its contract. No calibration: that is the caller's |
+| `orientation` | `orientation/1` | `accel`, `gyro`, optional `mag`: devices; optional `mode` (`"6axis"` or `"9axis"`), `algorithm`, `kp`, `ki`, `beta`, `mount_*_deg`, `mag_mount_roll_deg`/`_pitch_deg`/`_yaw_deg`, `mag_bias_x_ut`/`_y_ut`/`_z_ut`, `gyro_bias_x`/`_y`/`_z`, `auto_gyro_bias`, `declination_deg`, `dip_deg` | Serves its contract. It finds no calibration itself: the board file gives the magnetometer's hard-iron offset in µT and its rotation to the IMU, and the gyroscope's zero-rate bias in rad/s; `auto_gyro_bias = true` tracks that bias while the board is still, which holds a 6-axis yaw steady at rest |
 | `fan-control` | `fan-control/1` | `fan`, `t0` and optional `t1` to `t3`: devices | Serves its contract. A failed fan write asks the fan for full duty (`release`) and is retried with a backoff capped at 8 s. While its writes are refused the duty item is the fan's read-back, and health says whether the safe state is applied. When the host binds the fan out, or its reads fail too, the duty item is absent, and health says the duty is unknown. Stopped or disabled, it hands the fan back to the duty and mode it had before the take-over (`hand_back`) |
 | `status-light` | `light/1` | `pixels`: a device | Serves its contract. Each caller that shows is an owner of a layer (a slot it picks, 0 to 3) at a priority. A layer holds one look (`show`, which covers every LED) or one frame (`show_frame`, which sets the LEDs it names). Each LED shows the value of the highest-priority owner that set it, the higher layer on a tie; the highest look is the base, and the default `status.ok` shows where no owner set an LED. Nothing is blended. When a caller goes (its connection closes, or it dies), its layers end and the rest stand. `clear(layer)` and `clear_all` empty only the layers the caller owns. `current` reads the composed ring with no ownership: a generation that goes up with each change, and per LED its colour, owner and priority. Subscribing to `current` is the change feed; the daemon grants at most one value per 20 ms |
 | `indicator` | `indicator/1`, `self-test/1`, `pixels/1` | `pixels`: a device (the LED strip, or a GPIO LED driver that provides `pixels/1`); `brightness`, `state.<name>` patterns, the `locate` pattern and `done_ms` in `config` | The only writer of its LEDs, in layers, the top one shown: the idle pattern; an application's frames, sent to the indicator itself over `pixels/1` (one owner; gone when its owner goes or calls `release`); a named state (the contract's 14: `receiving`, `writing`, `verifying`, `failed`, the flash phases, and `done`, for `done_ms` or until another state when 0; `link_lost` when the caller of a working state goes), each drawn with the pattern the board gives it (`solid`, `blink`, `chase`, `bar`, `breathe`, `fade`, `bloom`, `comet`, `halves`, `off`), a same-state progress update carrying its pattern on; the lamp self-test; and `locate`, for the seconds asked, over everything. A covered layer keeps what it is given and shows again when the one over it ends. An unknown state is refused. Allocates nothing once started |
@@ -198,6 +198,54 @@ A board file cannot name these.
 | `v4l2-capture` | A capture node that fills a stream's own buffers | Used by `rkcif` and `sunxi-vin` |
 | `soc` | Chip description tables | Data |
 
+## Chip libraries for microcontrollers
+
+About a hundred crates under `drivers/` are chip libraries, not daemon drivers. A board file cannot
+name one. Firmware builds one directly on a bus of its own HAL
+([The microcontroller host](mcu.md#the-chip-library)).
+
+Each is `#![no_std]`, has no `unsafe`, allocates nothing and uses no floating point. It owns its
+bus through the embedded-hal 1.0 traits that `lemnos-hal` re-exports (`lemnos_hal::i2c`, `spi`,
+`digital`, `delay`), and with the `async` feature every call has an async twin over
+`embedded-hal-async`. Each implements a trait contract: a crate under `contracts/` that holds a
+trait and its async twin, with no methods on the wire. Each crate's own text says whether it has
+run on its chip.
+
+| Kind | Trait contract (`contracts/`) | Crates |
+|---|---|---|
+| Accelerometers | `accel` | `adxl345`, `lis2dh12` |
+| IMUs | `imu`, `temp-sensor` | `icm42688`, `lsm6dso`, `qmi8658` |
+| Magnetometers | `mag`, `temp-sensor` | `lis3mdl`, `mmc5603` |
+| Temperature, humidity, pressure | `temp-sensor`, `humidity`, `barometer` | `lm75`, `tmp117`, `sht3x`, `sht4x`, `bme280`, `bmp390`, `lps22hb`, `ms5611` |
+| Light, distance, rotation | `ambient-light`, `rangefinder`, `encoder` | `tcs3472`, `veml7700`, `vl53l1x`, `as5600` |
+| Power and battery | `power`, `battery` | `ina3221`, `max17048` |
+| Converters | `adc`, `dac` | `ads1115`, `mcp4725` |
+| Clocks and memory | `rtc`, `eeprom` | `ds3231`, `pcf85063`, `at24c` |
+| I/O expanders, PWM, bus switch | `io-expander`, `backlight` | `aw9523`, `mcp23017`, `pcf8574`, `tca9554`, `ch32v003-exio`, `pca9685`, `tca9548a` |
+| Fan control | `pwm-fan`, `temp-sensor` | `emc2101` |
+| Displays and panels | `display`, `backlight` | `ek79007`, `ili9881c`, `jd9365`, `st7701`, `st7789`, `ssd1306`, `dsi-panel-mcu` |
+| Touch | `touch` | `cst816`, `ft5x06`, `gt911` |
+| Audio | `audio-codec` | `es8311` |
+| Lens focus | `focus` | `dw9807` |
+| Ethernet PHYs on MDIO | `net-phy`, `net-link` | `dp83848`, `ip101`, `ksz8081`, `lan8720`, `rtl8201`, `mdio-phy` |
+| Ethernet MAC and PHY on SPI | `net-link` | `dm9051`, `enc28j60`, `ksz8851`, `w5500` |
+| Camera sensors | `camera-sensor` (`CameraControl`) | `ar0144`, `ar0234`, `gc0308`, `gc032a`, `gc2053`, `gc2145`, `hm01b0`, `imx219`, `imx258`, `imx290`, `imx296`, `imx327`, `imx335`, `imx415`, `imx462`, `imx477`, `imx519`, `imx585`, `imx662`, `imx678`, `imx708`, `mt9v034`, `nt99141`, `ov13850`, `ov2311`, `ov2640`, `ov2710`, `ov2735`, `ov3660`, `ov5640`, `ov5647`, `ov5693`, `ov7251`, `ov7670`, `ov7725`, `ov8856`, `sc035hgs`, `sc202cs`, `sc2210`, `sc2310`, `sc2336`, `sc3336`, `sc4336` |
+
+The daemon's own sensor drivers `ov9782`, `ov9282` and `ov4688` each keep their chip in a `chip`
+module written the same way, so firmware can use it too. `ov9282`'s is the driver for the OV9281
+as well, with the strobe output and the `FSIN` external trigger.
+
+Two more crates under `contracts/` are for firmware, not for the wire:
+
+- `mcu-registry`: a fixed-size table of the firmware's devices, their health, their readings and
+  their writable controls. It is the firmware's counterpart of the daemon's device table.
+- `net-link`: the `NetLink` trait (link state, IPv4 address, traffic counters) and the network
+  pieces a small node needs, each a state machine over raw frames with no allocation: Ethernet,
+  IPv4 and UDP framing, ARP, address conflict detection, link-local and DHCPv4 addresses, DNS and
+  mDNS/DNS-SD, ICMP echo, IGMP, LLDP, SNTP and PTP clients, syslog, UDP telemetry, beacons and
+  diagnostics, Wake-on-LAN, an access filter, and a USB CDC-NCM link manager. `lan_stack` puts
+  them together for a node on Ethernet or USB-NCM.
+
 ## Which drivers take a block's own resources
 
 A driver that programs a block itself (writes its registers, takes its interrupt, turns its
@@ -265,11 +313,11 @@ One crate each under `contracts/`. The numbers are the method numbers on the wir
 
 | Tag | Methods | Served by |
 |---|---|---|
-| `accelerometer/1` | 1 read, 2 read_batch, 3 read_batch_stamped (added) | `bmi088`, `generic-accelerometer`, `modbus-accelerometer` |
-| `gyroscope/1` | 1 read, 2 read_batch, 3 read_batch_stamped (added) | `bmi088`, `generic-gyroscope`, `modbus-gyroscope` |
+| `accelerometer/1` | 1 read, 2 read_batch, 3 read_batch_stamped (added) | `bmi088`, `generic-accelerometer`, `modbus-accelerometer`, `linux-iio-imu` |
+| `gyroscope/1` | 1 read, 2 read_batch, 3 read_batch_stamped (added) | `bmi088`, `generic-gyroscope`, `modbus-gyroscope`, `linux-iio-imu` |
 | `magnetometer/1` | 1 read | `bmm150`, `generic-magnetometer`, `modbus-magnetometer` |
 | `orientation/1` | 1 read | `orientation` |
-| `temperature/1` | 1 read | `thermal-zone`, `generic-temperature`, `modbus-temperature` |
+| `temperature/1` | 1 read | `thermal-zone`, `generic-temperature`, `modbus-temperature`, `hwmon-temperature` |
 | `power-monitor/1` | 1 read | `ina2xx`, `generic-power-monitor`, `modbus-power-monitor` |
 | `power-switch/1` | 1 set, 2 is_on, 3 fault | `gpio-power-switch` |
 | `fan/1` | 1 set_duty, 2 duty, 3 rpm, 4 release, 5 hand_back (added), 6 override_for (added) | `hwmon-fan`, `pwm-channel-fan` |
