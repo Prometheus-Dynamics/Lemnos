@@ -9,10 +9,14 @@ set -euo pipefail
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 self="${BASH_SOURCE[0]}"
 
-# Board-run records name the board a check was written for or run on. Nothing else names one.
+# Product and board names are allowed in the repository. The layers that must stay general, engine/
+# and service/, name none: a thing solved there is solved for every board. A home directory, a mount
+# path or a person's name goes nowhere, board-run records left out (they quote what a run printed).
 records='^testing/board-runs/'
 exempt='^(scripts/check-boundaries\.sh|testing/boundary/)'
-product='photon(vision)?|helios|wpilib|\bfrc\b|\braze\b|\bcm5\b|\batlas\b|\bstyx\b|\beidos\b|networktables|/run/media|/home/[a-z]|sozo|pepservices'
+general='^(engine|service)/'
+product='photon(vision)?|helios|wpilib|\bfrc\b|\braze\b|\bcm5\b|\batlas\b|\bstyx\b|\beidos\b|networktables'
+private='/run/media|/home/[a-z]|sozo|pepservices'
 hardware='camera|imu|sensor|gyro|gyroscope|accel|accelerometer|fan|light|led|isp'
 
 list_files() {
@@ -175,17 +179,27 @@ check_tree() (
     fi
   fi
 
-  # No product names, in paths or contents.
+  # No product names in the general layers (engine/, service/), in paths or contents; no home
+  # directory, mount path or person's name anywhere.
   local file files
   files=$(list_files)
-  [[ -n "$files" ]] || { fail "no files listed in $1: the product-name rule would check nothing"; exit 1; }
+  [[ -n "$files" ]] || { fail "no files listed in $1: the name rules would check nothing"; exit 1; }
   while read -r file; do
     [[ "$file" =~ $exempt || "$file" =~ $records ]] && continue
-    if grep -Eqi "$product" <<<"$file"; then fail "product name in path: $file"; fi
     local rc=0
-    grep -IEqi "$product" "$file" || rc=$?
+    if [[ "$file" =~ $general ]]; then
+      if grep -Eqi "$product" <<<"$file"; then fail "product name in path: $file"; fi
+      grep -IEqi "$product" "$file" || rc=$?
+      if [[ $rc -eq 0 ]]; then
+        fail "product name in $file: $(grep -IEin "$product" "$file" | head -1 | cut -c1-120)"
+      elif [[ $rc -ne 1 ]]; then
+        fail "could not read $file (grep status $rc)"
+      fi
+    fi
+    rc=0
+    grep -IEqi "$private" "$file" || rc=$?
     if [[ $rc -eq 0 ]]; then
-      fail "product name in $file: $(grep -IEin "$product" "$file" | head -1 | cut -c1-120)"
+      fail "private path or name in $file: $(grep -IEin "$private" "$file" | head -1 | cut -c1-120)"
     elif [[ $rc -ne 1 ]]; then
       fail "could not read $file (grep status $rc)"
     fi
@@ -214,8 +228,9 @@ declare -A expect=(
   [hardware-module-name]="boundary: named after hardware: service/x/src/lib.rs:1: fan_loop"
   [hardware-type-name]="boundary: named after hardware: engine/x/src/lib.rs:1: CameraState"
   [lints-dropped]="boundary: drivers/x must inherit the workspace lints"
-  [product-in-path]="boundary: product name in path: docs/"
-  [product-name]="boundary: product name in docs/note.md: 1:"
+  [private-path]="boundary: private path or name in docs/note.md: 1:"
+  [product-in-path]="boundary: product name in path: service/x/src/helios.rs"
+  [product-name]="boundary: product name in engine/x/src/lib.rs: 1:"
   [shm-depends-out]="boundary: shm/x depends on a path outside shm/: ../../engine/core"
   [unsafe-outside]="boundary: unsafe outside the allowed crates: drivers/x/src/lib.rs"
 )

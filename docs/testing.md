@@ -296,7 +296,8 @@ shows each use. The Orion precheck is left out (no Orion in a consumer's test).
   `drivers/*-sys` and the shared-memory crates in `shm/` that hold it (`sample-time`, `ring`,
   `ring-buffers`, `ring-holds`, `ring-doorbell`, `fdpass`, `measure`), or a crate drops the workspace
   lints that forbid it;
-- a product name, a home directory or a mount path appears anywhere outside `testing/board-runs/`.
+- a product name appears in `engine/` or `service/`, or a home directory or a mount path appears
+  anywhere outside `testing/board-runs/`.
 
 ### The document check
 

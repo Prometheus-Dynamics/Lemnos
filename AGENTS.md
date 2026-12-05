@@ -29,7 +29,9 @@ kill %1
 wait
 ```
 
-Before a change lands, the whole gate must pass. It is what the lander and CI run.
+Before a change lands, run what it touches: the crate's tests and lints, and the checks under
+`scripts/` that read the files you changed. The whole gate is one script, and it is what CI runs. Run
+all of it before a release, or when a change reaches across the workspace.
 
 ```sh needs:the-gate-itself
 scripts/gate.sh
@@ -40,14 +42,16 @@ and board runs.
 
 ## Landing a change
 
-- Work on a branch `pr/<id>` based on `next`. `dev` is the earlier version, kept as a reference:
-  read it with `git show origin/dev:<path>`, and never change it.
-- A change lands through the lander ([`scripts/land/README.md`](scripts/land/README.md)). It runs
-  the full gate and both QEMU harnesses on one machine, and on green it pushes the branch to `next`
-  as a fast-forward. Nothing lands on red, and GitHub CI does not gate a merge. Check the gate's
-  exit status before committing. Put the output that proves the change in the commit message or
-  the pull request.
-- Never push tags. Never force-push `next` or `dev`.
+- Work from `next` and push to `next` as a fast-forward: no pull requests, no force. `dev` is the
+  earlier version, kept as a reference: read it with `git show origin/dev:<path>`, and never change it.
+- A local pass is enough to land. Run only what the change touches; a change to documents or the
+  licence costs no run. Nothing lands on a local red. GitHub CI is not waited on: it matters for a
+  release only, and a red that exists only on its runners is left alone until then. Put the output
+  that proves the change in the commit message.
+- The lander ([`scripts/land/README.md`](scripts/land/README.md)) runs the full gate and both QEMU
+  harnesses on one machine and pushes on green. It is the tool for a release, or for a change that
+  wants every lane.
+- Never push tags or bump versions: releases are the user's. Never force-push `next` or `dev`.
 - Workspace members are globs: add a crate by creating its directory under the right folder.
   Inherit shared dependencies with `workspace = true`. `Cargo.lock` is tracked: a change to a manifest
   updates it in the same change, and the gate fails until it does (docs/building.md).
@@ -97,8 +101,11 @@ and board runs.
   the check written to a file under `testing/board-runs/`. A change is not held back for a board
   run.
 - **Tests never open real device nodes** on the machine they run on.
-- **No product or board names** outside `testing/board-runs/`. Say "the reference board". No home
-  directories or mount paths either. `scripts/check-boundaries.sh` enforces this.
+- **Solve it generally.** Product and board names are allowed in code, where they are what makes
+  the thing work. What is not wanted is building something for one named product when the general
+  thing could be built. `engine/` and `service/` name no product at all, and no home directory or
+  mount path goes anywhere outside `testing/board-runs/`. `scripts/check-boundaries.sh` enforces
+  those two.
 - **The OV9782 datasheet never goes in the repository**, nor any other document we may not
   redistribute. Facts taken from one are written in our own words, with the source named.
 - **Don't say how long anything will take.** Describe size by scope and risk.
