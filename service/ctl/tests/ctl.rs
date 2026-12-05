@@ -241,7 +241,7 @@ fn read_and_watch_of_a_device_that_is_not_running_say_its_state_and_reason() {
 #[test]
 fn call_of_a_device_that_is_not_running_says_its_state_and_reason() {
     // `mag` is absent at bind and retrying. Its driver's `read` is listed, so the call reaches the
-    // host, which refuses it. The refusal says the same as `read` does, not the bare "the call failed".
+    // host, which refuses it. The refusal says the same as `read` does, not only the method and the status.
     let running = start();
     let err = ctl(&running, &["call", "mag", "read"]).unwrap_err();
     assert!(err.starts_with("mag is retrying: "), "{err}");

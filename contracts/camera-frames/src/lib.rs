@@ -41,15 +41,18 @@ pub struct Counters {
 pub trait CameraFrames {
     /// How many formats [`format`](Self::format) can return.
     #[method(1)]
+    #[reads]
     fn format_count(&mut self) -> Result<u16>;
     /// `NOT_FOUND` past the last format.
     #[method(2)]
+    #[reads]
     fn format(&mut self, index: u16) -> Result<FrameFormat>;
     /// `NOT_FOUND` past the last format. `BUSY` while streaming.
     #[method(3)]
     fn select_format(&mut self, index: u16) -> Result<()>;
     /// The selected format, or `None` before one is selected.
     #[method(4)]
+    #[reads]
     fn selected(&mut self) -> Result<Option<u16>>;
     /// The name to open the frame stream by, as UTF-8 into `into`, returning its length. `into`
     /// holds at least [`MAX_STREAM_NAME`] bytes.
@@ -61,5 +64,6 @@ pub trait CameraFrames {
     #[method(7)]
     fn stop(&mut self) -> Result<()>;
     #[method(8)]
+    #[reads]
     fn counters(&mut self) -> Result<Counters>;
 }

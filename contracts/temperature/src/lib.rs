@@ -8,5 +8,6 @@ use lemnos_core::{Result, contract};
 pub trait Temperature {
     /// Degrees Celsius.
     #[method(1, reading = number)]
+    #[reads]
     fn read(&mut self) -> Result<f32>;
 }

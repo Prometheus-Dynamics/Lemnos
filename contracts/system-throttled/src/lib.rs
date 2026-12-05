@@ -71,6 +71,7 @@ impl ThrottledState {
 pub trait SystemThrottled {
     /// Reads the firmware's current and sticky throttled state. Never clears sticky bits.
     #[method(1, reading = number)]
+    #[reads]
     fn read(&mut self) -> Result<ThrottledState>;
 }
 

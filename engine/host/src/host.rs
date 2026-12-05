@@ -1244,6 +1244,14 @@ impl Slot {
             .map(|m| m.job)
     }
 
+    /// Whether the contract marks `method` as only reading (`#[reads]`).
+    fn marks_reads(&self, method: MethodId) -> bool {
+        self.entry
+            .and_then(|entry| entry.manifest.provides.get(usize::from(method.contract)))
+            .and_then(|contract| contract.methods.iter().find(|m| m.id == method.method))
+            .is_some_and(|m| m.reads)
+    }
+
     /// The stall bound a job method declares, in seconds; `None` for a method the driver's
     /// contracts don't have. Zero for a method that is not a job.
     fn job_stall_secs(&self, method: MethodId) -> Option<u32> {
@@ -1615,9 +1623,6 @@ impl TickWork {
 /// What a call that would change a host-owned device gets.
 const NOT_OURS: Status = Status::NOT_PERMITTED;
 
-/// Whether `method` only reads, by the device's own description: an item names it as a value and
-/// none as a control or an action. A method the description doesn't name, or a description that
-/// overflowed, isn't known to only read. Allocates nothing.
 /// Whether the device is off. Decided by its state, which `off` sets first.
 fn is_off(slot: &Slot) -> bool {
     matches!(*lock(&slot.state), DeviceState::Off(_))
@@ -1709,7 +1714,13 @@ fn shape_is_float(shape: &Shape, field: Option<&str>) -> bool {
     }
 }
 
-fn only_reads(instance: &dyn Instance, method: MethodId) -> bool {
+/// Whether `method` only reads: its contract marks it `#[reads]`, or the device's own description
+/// names it as a value and names it as no control or action. A method neither says, or a
+/// description that overflowed, isn't known to only read.
+fn only_reads(slot: &Slot, instance: &dyn Instance, method: MethodId) -> bool {
+    if slot.marks_reads(method) {
+        return true;
+    }
     let mut description = Description::new();
     instance.describe(&mut description);
     if description.dropped() > 0 {
@@ -2846,7 +2857,17 @@ impl Inner {
         let tracks_callers = slot.tracks_callers();
         let guest = reads_only || slot.spec.owner == Owner::Host;
         let outcome = catch_unwind(AssertUnwindSafe(|| {
-            if guest && !only_reads(instance.as_ref(), method) {
+            if guest && !only_reads(slot, instance.as_ref(), method) {
+                slot.keep_refusal(
+                    caller,
+                    format!(
+                        "{} takes only reads here (a host-owned device, or a call from one), and \
+                         {} is not one: its contract does not mark it `#[reads]`, and no item \
+                         names it as a value",
+                        slot.spec.id,
+                        slot.method_text(method)
+                    ),
+                );
                 return (NOT_OURS, None);
             }
             if tracks_callers {

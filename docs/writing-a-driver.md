@@ -438,8 +438,10 @@ was open as interrupted, and a client starts it again if it wants it. `service/l
 has a whole driver that runs jobs.
 
 A board file gives a device to the host with `owner = "host"` when the operating system's own
-driver owns the hardware: Lemnos may read it and must not change it. The host refuses every method
-such a device's description doesn't name as a value, and it stands between the driver and its
+driver owns the hardware: Lemnos may read it and must not change it. The host runs a method on such
+a device only when its contract marks it `#[reads]` (a method that changes nothing on the device,
+such as a batch read, which no item names) or the device's description names it as a value. It
+refuses any other with `NOT_PERMITTED`, and the refusal names the device and the method. It stands between the driver and its
 needs too: each need is handed over read-only (a write on a bus, a line set, a register write, a
 job from a stream, a change asked of another device are all refused before they reach anything),
 so what the driver does from `start` and `tick` changes nothing either. That only holds for
@@ -793,6 +795,12 @@ line's edges, kept by the device and not consumed by a read). A contract declare
 (`sensor`, `actuator`, `camera`, `power`, `system`, `light`, `bus`, `compute` or `other`). A control's
 `method` is the one that sets it; a value's is the one that reads it. Neither the kind nor the
 reading is part of a contract's layout hash: both are for description only.
+
+A contract marks a method that changes nothing on the device with `#[reads]` after its
+`#[method(N)]`: a getter, a batch read, a snapshot of a file. A host-owned device runs it, and so
+does a device with `callers = "users"` for any caller, even when no item names it. Like the
+reading, it is not part of any hash, so marking a method changes no contract's compatibility. A
+packaged driver carries it as `LEMNOS_METHOD_READS` in the method's flags.
 
 A driver fills in a range only when it knows one: a sensor's full scale from its configured range,
 a fan's duty from its per-mille limits. Where it does not know, it leaves the item without one. An

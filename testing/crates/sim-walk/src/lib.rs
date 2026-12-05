@@ -198,6 +198,10 @@ pub const NOT_WALKED: &[(&str, &str)] = &[
         "reads /sys/bus/iio/devices channels directly (covered by its own fake-sysfs, alloc, and host-owned stack tests)",
     ),
     (
+        "nt4-imu",
+        "it reads an NT4 server over TCP, and the walk has none: covered by its own fake NT4 server tests and the host-owned stack test",
+    ),
+    (
         "coral-loader",
         "the USB accelerator's firmware protocol is not faked yet",
     ),

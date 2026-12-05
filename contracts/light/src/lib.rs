@@ -33,6 +33,7 @@ pub const FRAME_ENTRY: usize = 6;
 #[contract("light", version = 1, kind = "light")]
 pub trait Light {
     #[method(1)]
+    #[reads]
     fn layout(&mut self) -> Result<Layout>;
     /// Shows `look` on `layer` at `priority`, replacing what the layer had. The layer is then the
     /// caller's, and the look covers every LED.
@@ -60,15 +61,18 @@ pub trait Light {
     /// owner. A subscription to it is the change feed: its values come at most once per 20 ms
     /// (the daemon's cap for a colour array). Marked `#[added]`.
     #[method(7, reading = colour_array)]
+    #[reads]
     #[added]
     fn current(&mut self, #[out(bytes)] into: &mut [u8]) -> Result<usize>;
     /// The current runtime brightness (`0..=255`), scaling everything shown on the ring.
     #[method(8, reading = range)]
+    #[reads]
     #[added]
     fn brightness(&mut self) -> Result<u8>;
     /// Text description of the active base look (for example `"status.ok"`, `"fill #00ff00 brightness=255 solid"`,
     /// or `"comet #0080ff period=1200 tail=4000 heads=1 base=100 brightness=255 solid"`).
     #[method(9, reading = text)]
+    #[reads]
     #[added]
     fn look(&mut self, #[out(text)] into: &mut [u8]) -> Result<usize>;
 }

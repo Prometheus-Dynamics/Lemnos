@@ -25,16 +25,16 @@ use lemnos_abi::package::{
     EXTRA_HAS_WARN_HIGH, EXTRA_HAS_WARN_LOW, EXTRA_ITEM, EXTRA_METHOD, EXTRA_UNIT_DIMENSIONLESS,
     EXTRA_UNIT_UNKNOWN, Fd, HEALTH_DEGRADED, HEALTH_FAILED, HEALTH_GONE, HEALTH_OK, HostTable,
     ITEM_HAS_FIELD, ITEM_HAS_MAX, ITEM_HAS_MIN, MAX_ISO_PACKETS, MAX_TRANSFER_STEPS, METHOD_JOB,
-    METHOD_STALL_SHIFT, NEED_DEVICE, NO_BUFFER, NO_JOB, NO_TIMEOUT, Out, PackageContract,
-    PackageControlSetup, PackageDmaBuffer, PackageDriver, PackageEdge, PackageExtra, PackageField,
-    PackageFrame, PackageHealth, PackageInstance, PackageInterruptEvent, PackageIsoPacket,
-    PackageItem, PackageJobState, PackageLineConfig, PackageManifest, PackageMethod, PackageNeed,
-    PackagePwmConfig, PackageSetting, PackageShape, PackageSpiSegment, PackageTransfer,
-    PackageUsbEvent, SETTING_BOOL, SETTING_FLOAT, SETTING_INT, SETTING_TEXT, Slice, SliceMut, Str,
-    TAKE_CLOCKS, TAKE_DMA, TAKE_I2C, TAKE_INTERRUPT, TAKE_LINE, TAKE_PWM, TAKE_RAW_SPI,
-    TAKE_REGISTERS, TAKE_RESET, TAKE_SPI, TAKE_STREAM, TAKE_UART, TAKE_USB_DEVICE,
-    TAKE_USB_FUNCTION, USB_EVENT_CONFIGURED, USB_EVENT_DECONFIGURED, USB_EVENT_NONE,
-    USB_EVENT_RESUMED, USB_EVENT_SETUP, USB_EVENT_SUSPENDED, driver_table,
+    METHOD_READS, METHOD_STALL_SHIFT, NEED_DEVICE, NO_BUFFER, NO_JOB, NO_TIMEOUT, Out,
+    PackageContract, PackageControlSetup, PackageDmaBuffer, PackageDriver, PackageEdge,
+    PackageExtra, PackageField, PackageFrame, PackageHealth, PackageInstance,
+    PackageInterruptEvent, PackageIsoPacket, PackageItem, PackageJobState, PackageLineConfig,
+    PackageManifest, PackageMethod, PackageNeed, PackagePwmConfig, PackageSetting, PackageShape,
+    PackageSpiSegment, PackageTransfer, PackageUsbEvent, SETTING_BOOL, SETTING_FLOAT, SETTING_INT,
+    SETTING_TEXT, Slice, SliceMut, Str, TAKE_CLOCKS, TAKE_DMA, TAKE_I2C, TAKE_INTERRUPT, TAKE_LINE,
+    TAKE_PWM, TAKE_RAW_SPI, TAKE_REGISTERS, TAKE_RESET, TAKE_SPI, TAKE_STREAM, TAKE_UART,
+    TAKE_USB_DEVICE, TAKE_USB_FUNCTION, USB_EVENT_CONFIGURED, USB_EVENT_DECONFIGURED,
+    USB_EVENT_NONE, USB_EVENT_RESUMED, USB_EVENT_SETUP, USB_EVENT_SUSPENDED, driver_table,
 };
 use lemnos_abi::{Handle, guard};
 use lemnos_hal::blocks::{
@@ -478,7 +478,7 @@ fn method_out(method: &MethodInfo) -> PackageMethod {
             METHOD_JOB | (method.stall_secs << METHOD_STALL_SHIFT)
         } else {
             0
-        },
+        } | if method.reads { METHOD_READS } else { 0 },
         name: Str::new(method.name),
         params: kept(params.collect()),
         returns: shape_out(&method.returns),
@@ -677,7 +677,7 @@ fn stall_in(id: u16, flags: u32) -> core::result::Result<u32, String> {
     if !job && stall != 0 {
         return Err("a method that is not a job has a stall bound".into());
     }
-    if flags & !(METHOD_JOB | (u32::MAX << METHOD_STALL_SHIFT)) != 0 {
+    if flags & !(METHOD_JOB | METHOD_READS | (u32::MAX << METHOD_STALL_SHIFT)) != 0 {
         return Err("a method has flags this host does not know".into());
     }
     Ok(stall)
@@ -761,6 +761,7 @@ pub fn manifest_in(
                 has_out_buffer: method.has_out_buffer != 0,
                 job: method.flags & METHOD_JOB != 0,
                 stall_secs: stall_in(method.id, method.flags)?,
+                reads: method.flags & METHOD_READS != 0,
                 reading: extras
                     .iter()
                     .find(|e| {
@@ -2111,8 +2112,14 @@ mod tests {
             Err("a method that is not a job has a stall bound".into())
         );
         assert_eq!(stall_in(7, METHOD_JOB | (60 << METHOD_STALL_SHIFT)), Ok(60));
+        // `reads` is known, with or without a job.
+        assert_eq!(stall_in(7, METHOD_READS), Ok(0));
         assert_eq!(
-            stall_in(7, METHOD_JOB | (60 << METHOD_STALL_SHIFT) | 2),
+            stall_in(7, METHOD_JOB | METHOD_READS | (60 << METHOD_STALL_SHIFT)),
+            Ok(60)
+        );
+        assert_eq!(
+            stall_in(7, METHOD_JOB | (60 << METHOD_STALL_SHIFT) | 4),
             Err("a method has flags this host does not know".into())
         );
     }

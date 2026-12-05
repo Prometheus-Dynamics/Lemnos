@@ -18,6 +18,7 @@ pub const MAX_LOCAL_LEDS: usize = (LOCAL_ARGS - 2 - 4) / 4;
 pub trait Pixels {
     /// How many LEDs the strip has.
     #[method(1, reading = number)]
+    #[reads]
     fn pixel_count(&mut self) -> Result<u16>;
     /// Stores LEDs starting at LED `offset` (an LED index, not a byte offset), 4 bytes each (r, g,
     /// b, w), first LED first. LEDs past the end of the strip are ignored, and a partial LED at the

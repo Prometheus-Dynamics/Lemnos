@@ -514,15 +514,18 @@ pub struct FrameValues {
 #[contract("camera.sensor", version = 1, kind = "camera")]
 pub trait CameraSensor {
     #[method(1)]
+    #[reads]
     fn info(&mut self) -> Result<SensorInfo>;
     /// `NOT_FOUND` past the last mode.
     #[method(2)]
+    #[reads]
     fn mode(&mut self, index: u16) -> Result<Mode>;
     /// `NOT_FOUND` past the last mode. `BUSY` while streaming.
     #[method(3)]
     fn select_mode(&mut self, index: u16) -> Result<()>;
     /// The selected mode, or `None` before one is selected.
     #[method(4)]
+    #[reads]
     fn selected(&mut self) -> Result<Option<u16>>;
     /// Starts the frames. `FAILED_PRECONDITION` before a mode is selected: selecting one is the step
     /// the caller takes first.
@@ -545,6 +548,7 @@ pub trait CameraSensor {
     /// The values last accepted and written by `post_values`, or `None` before any. Not what a
     /// frame shows: see the module's read-back rule.
     #[method(9)]
+    #[reads]
     fn applied(&mut self) -> Result<Option<FrameValues>>;
     /// Flips the readout and answers the colour order that results.
     #[method(10)]
@@ -558,6 +562,7 @@ pub trait CameraSensor {
     /// names this sensor, which is unknown and never matches.
     #[added]
     #[method(12)]
+    #[reads]
     fn identity(&mut self, #[out(text)] into: &mut [u8]) -> Result<usize>;
     /// Posts values as [`CameraSensor::post_values`] does, and answers where they land: the frame
     /// each posted control first shows on, by the landing rule in the module docs. Refused before
@@ -573,11 +578,13 @@ pub trait CameraSensor {
     /// was no link to a receiver that counts frame starts, so no landing was ever read for it.
     #[added]
     #[method(14)]
+    #[reads]
     fn applied_landing(&mut self) -> Result<Option<AppliedLanding>>;
     /// The control values in force, as [`InForce`] says. A zero-argument read, so a caller can
     /// show them without a post.
     #[added]
     #[method(15)]
+    #[reads]
     fn in_force(&mut self) -> Result<InForce>;
     /// Sets the exposure to `lines` whole lines, posted as [`CameraSensor::post_values_at`] posts
     /// it: the answer is the frame it lands on, by the landing rule in the module docs. Refused

@@ -32,6 +32,10 @@ pub struct MethodInfo {
     /// How the value this method reads or sets shows, when the contract says. Not part of the
     /// method's layout: see [`Description`](crate::Description) for how a device's items use it.
     pub reading: Option<Reading>,
+    /// The method only reads: it changes nothing on the device, so a host-owned device runs it.
+    /// Set by `#[reads]`, for a method no item names as a value (a batch read, say). Not part of
+    /// the method's hash: it is host policy, as `stall_secs` is.
+    pub reads: bool,
     /// An addition after the base shape: appended after every base method. Set by `#[added]`
     /// (unless `#[breaking]`). Left out of the contract's base hash.
     pub added: bool,

@@ -329,6 +329,7 @@ fn serve_connection(mut stream: UnixStream, control: Arc<Control>, session: u32)
                             has_out_buffer: false,
                             job: false,
                             stall_secs: 0,
+                            reads: false,
                             reading: None,
                             added: false,
                         }],

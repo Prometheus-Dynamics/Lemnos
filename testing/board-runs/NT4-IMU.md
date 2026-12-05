@@ -13,6 +13,14 @@ own SystemCore drop-in for `AF_INET`. Over Orion:
 - `lemnos.imu` Ready, 17 devices in all;
 - accel (0.148, 0.189, 9.902) m/s², gyro within ±0.009 rad/s on each axis, the board at rest;
 - the readings carried on `lemnos.imu.values` for the hardware snapshot.
+- RED: `read_batch` and `read_batch_stamped` on both contracts were refused `refused (-1): the
+  call failed`, by the default size and by 2048, through `lemnos.imu.call`. The host runs a method
+  on a host-owned device only when it only reads, and it knew that only from the description's
+  items, which name `read` and no batch. Since then a contract marks such a method `#[reads]`
+  (both batches are marked), and a refusal names the method and why. The bridge test
+  `a_batch_read_on_a_host_owned_device_is_served_through_the_bridge`
+  (`service/orion/tests/orion_bridge.rs`) failed with the board's words before the fix. Step 5
+  waits for the next SystemCore package.
 
 ## Why the driver exists
 

@@ -43,6 +43,7 @@ pub struct Stats {
 pub trait SystemStats {
     /// Reads host CPU, memory, load average, and uptime counters.
     #[method(1, reading = number)]
+    #[reads]
     fn read(&mut self) -> Result<Stats>;
 }
 

@@ -280,6 +280,7 @@ mod tests {
                     has_out_buffer: false,
                     job: false,
                     stall_secs: 0,
+                    reads: false,
                     reading: None,
                     added: false,
                 }],
@@ -295,6 +296,7 @@ mod tests {
         has_out_buffer: false,
         job: false,
         stall_secs: 0,
+        reads: false,
         reading: None,
         added: false,
     };
@@ -308,6 +310,7 @@ mod tests {
         has_out_buffer: false,
         job: false,
         stall_secs: 0,
+        reads: false,
         reading: None,
         added: true,
     };

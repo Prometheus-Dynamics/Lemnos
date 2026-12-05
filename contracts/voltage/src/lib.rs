@@ -9,5 +9,6 @@ use lemnos_core::{Result, contract};
 pub trait Voltage {
     /// Rail voltage in volts.
     #[method(1, reading = number)]
+    #[reads]
     fn read(&mut self) -> Result<f32>;
 }

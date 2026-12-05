@@ -158,7 +158,7 @@ fn a_call_still_running_past_the_host_deadline_is_pending_then_applied() {
         error,
         Error::Refused {
             status: Status::TIMED_OUT,
-            text: "the call failed".to_string(),
+            text: "method 1 `mark` of slow/1 failed: timed out (-110)".to_string(),
         }
     );
 

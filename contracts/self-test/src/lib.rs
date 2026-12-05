@@ -522,6 +522,7 @@ pub fn write_last(entries: &[(&str, Record)], out: &mut [u8]) -> Result<usize> {
 pub trait SelfTest {
     /// Writes the device's tests, [`write_tests`] form. `BUFFER_TOO_SMALL` when it doesn't fit.
     #[method(1)]
+    #[reads]
     fn tests(&mut self, #[out(bytes)] into: &mut [u8]) -> Result<usize>;
     /// Starts test `name` as a long job. Progress is milliseconds of the test's `expect_ms`; its
     /// result is a [`Record`], written with [`Record::write`]. `INVALID_ARGUMENT` for a name the
@@ -531,6 +532,7 @@ pub trait SelfTest {
     fn run(&mut self, name: &str, confirmed: bool) -> Result<JobId>;
     /// Writes the last result of each test that has one, [`write_last`] form.
     #[method(3)]
+    #[reads]
     fn last(&mut self, #[out(bytes)] into: &mut [u8]) -> Result<usize>;
 }
 

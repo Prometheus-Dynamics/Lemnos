@@ -114,6 +114,7 @@ macro_rules! contract_returning {
                 has_out_buffer: false,
                 job: false,
                 stall_secs: 0,
+                reads: false,
                 reading: None,
                 added: false,
             }],

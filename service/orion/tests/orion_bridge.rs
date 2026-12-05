@@ -18,7 +18,7 @@ use lemnos_core::{Reader, RefusalKind};
 use lemnos_driver_board_self_test::BoardSelfTest;
 use lemnos_driver_system_identity::Identity;
 use lemnos_driver_system_slots::SystemSlots;
-use lemnos_fake_devices::{FakeAccelerometer, FakeCounter, FakeProbe};
+use lemnos_fake_devices::{FakeAccelerometer, FakeCounter, FakeFifoGyroscope, FakeProbe};
 use lemnos_host::board::parse;
 use lemnos_host::entry;
 use lemnos_orion::config::Config;
@@ -865,6 +865,7 @@ fn start_lemnosd_board(socket: &Path, board: &str) -> Service {
         drivers: vec![
             entry::<FakeAccelerometer>(),
             entry::<FakeCounter>(),
+            entry::<FakeFifoGyroscope>(),
             entry::<Identity>(),
             entry::<SystemSlots>(),
         ],
@@ -1116,6 +1117,35 @@ fn the_call_action_carries_an_out_buffer_reply_whole_or_names_why_not() {
     assert!(big.output.is_empty(), "no partial reply: {big:?}");
     assert!(big.detail.contains("no paged form"), "{big:?}");
     assert!(big.detail.contains("61440"), "{big:?}");
+}
+
+/// A batch read on a host-owned device, through the bridge as a dashboard asks it: a batch only
+/// reads, as its contract says, so the host runs it although no item names it.
+#[test]
+fn a_batch_read_on_a_host_owned_device_is_served_through_the_bridge() {
+    let dir = dir("hostbatch");
+    let lemnosd = lemnos_socket_dir::socket(&dir, "lemnosd.sock").unwrap();
+    let board = Board::start_for_node(&dir);
+    let _logic = Logic::start(&dir);
+    let _service = start_lemnosd_board(
+        &lemnosd,
+        "format = \"lemnos.board\"\nschema_version = 1\n[board]\nid = \"reference\"\n\
+         [[devices]]\nid = \"imu\"\ndriver = \"fake-fifo-gyroscope\"\nowner = \"host\"\n",
+    );
+    let _bridge = start_bridge(&lemnosd, board.socket(), None);
+    let dashboard = dashboard(board.socket());
+    wait_for("the imu resource", || resource(&dashboard, "lemnos.imu"));
+
+    let read = run_once_said(&dashboard, "lemnos.imu.call", "lemnos.imu", "read");
+    assert_eq!(read.outcome, Outcome::Succeeded, "{read:?}");
+    for method in [
+        "read_batch",
+        "read_batch_stamped",
+        "read_batch_stamped 2048",
+    ] {
+        let batch = run_once_said(&dashboard, "lemnos.imu.call", "lemnos.imu", method);
+        assert_eq!(batch.outcome, Outcome::Succeeded, "{method}: {batch:?}");
+    }
 }
 
 /// The slot ids in a `list_page` reply, in order.

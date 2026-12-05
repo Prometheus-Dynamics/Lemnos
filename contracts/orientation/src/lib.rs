@@ -8,5 +8,6 @@ use lemnos_core::{Result, Vector3, contract};
 pub trait Orientation {
     /// Roll, pitch and yaw in radians.
     #[method(1, reading = three_axes)]
+    #[reads]
     fn read(&mut self) -> Result<Vector3>;
 }

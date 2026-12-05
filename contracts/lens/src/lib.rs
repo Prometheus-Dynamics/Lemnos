@@ -51,20 +51,24 @@ impl Decode<'_> for FocusDirection {
 #[contract("lens", version = 1, kind = "actuator")]
 pub trait Lens {
     #[method(1)]
+    #[reads]
     fn range(&mut self) -> Result<Range>;
     /// Starts a move and returns at once.
     #[method(2, reading = range)]
     fn set_position(&mut self, position: u16) -> Result<()>;
     /// The last position asked for.
     #[method(3, reading = number)]
+    #[reads]
     fn position(&mut self) -> Result<u16>;
     /// Which way focus moves as the position goes up. `Unknown` until the board or the driver says.
     #[added]
     #[method(4)]
+    #[reads]
     fn direction(&mut self) -> Result<FocusDirection>;
     /// Microseconds after a move of `distance` codes before the lens is still. `None` when the
     /// driver and the board have no figure for it.
     #[added]
     #[method(5)]
+    #[reads]
     fn settle_us(&mut self, distance: u16) -> Result<Option<u32>>;
 }

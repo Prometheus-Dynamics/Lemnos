@@ -1217,7 +1217,8 @@ impl Tool<'_> {
     }
 
     /// A refused call's text. On a device that is not running, the sentence read and watch print
-    /// (its state and reason) replaces the host's refusal, which says only that the call failed.
+    /// (its state and reason) replaces the host's refusal, which names only the method and the
+    /// status.
     /// Only the refusal path looks the device up again: a call that runs costs nothing extra.
     /// The outcome of a call whose answer never came, as the service last heard of it. `Ok` is the
     /// line for a call that applied, which exits 0 because the call took effect. Anything else is an

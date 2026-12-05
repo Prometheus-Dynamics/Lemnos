@@ -673,7 +673,8 @@ its result in hex when it ends. A job the host ends as `INTERRUPTED` because its
 result but the reason, in UTF-8 (`lemnos-ctl` prints it on the failure line, `job 0x... failed: status -4
 (interrupted): the driver panicked`), and the daemon's log says it too (`device NAME: job 0x... ended interrupted: ...`). Interrupting the tool ends the connection, which cancels the job.
 A device that is not running (off, or retrying its bind or start-up) refuses a call, and the refusal
-says its state and reason, as `read` does, rather than only that the call failed.
+says its state and reason, as `read` does. Any other refusal the driver gives no words for names the
+method and the status: `method 2 \`read_batch\` of gyroscope/1 failed: not permitted (-1)`.
 
 ```sh
 lemnos-ctl call counter peek

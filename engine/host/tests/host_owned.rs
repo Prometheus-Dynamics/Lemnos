@@ -8,7 +8,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use lemnos_core::{Decode, Encode, MethodId, Reader, Status, Writer};
+use lemnos_core::{CallerId, Decode, Encode, MethodId, Reader, Status, Writer};
 use lemnos_driver_host_clock::HostClock as ClockFacts;
 use lemnos_driver_hwmon_fan::HwmonFan;
 use lemnos_driver_thermal_zone::ThermalZone;
@@ -166,6 +166,14 @@ fn a_host_owned_device_answers_reads_and_refuses_every_change() {
     assert_eq!(
         call(&host, theirs, SET_DUTY, &duty_args(500)),
         Err(Status::NOT_PERMITTED)
+    );
+    // The refusal says why, for the caller to read.
+    let why = host
+        .take_refusal(theirs, CallerId::LOCAL)
+        .expect("the refusal's words");
+    assert!(
+        why.contains("theirs takes only reads here") && why.contains("fan.set_duty"),
+        "{why}"
     );
     assert_eq!(
         call(&host, theirs, RELEASE, &[]),

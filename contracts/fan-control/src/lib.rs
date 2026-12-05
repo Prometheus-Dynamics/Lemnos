@@ -74,14 +74,17 @@ pub struct State {
 #[contract("fan-control", version = 1, kind = "actuator")]
 pub trait FanControl {
     #[method(1)]
+    #[reads]
     fn state(&mut self) -> Result<State>;
     #[method(2)]
+    #[reads]
     fn settings(&mut self) -> Result<Settings>;
     /// Replaces the tuning until the driver restarts, when the board config applies again.
     #[method(3)]
     fn set_settings(&mut self, settings: Settings) -> Result<()>;
     /// Writes one input's curve into `into`, in the form [`Point::read_all`] reads.
     #[method(4)]
+    #[reads]
     fn curve(&mut self, input: u8, #[out(bytes)] into: &mut [u8]) -> Result<usize>;
     /// Replaces one input's curve until the driver restarts. `points` comes from
     /// [`Point::write_all`].

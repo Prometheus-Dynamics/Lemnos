@@ -30,6 +30,7 @@ pub struct UsbSummary {
 pub trait SystemUsb {
     /// Scans the USB sysfs bus and returns attached device counts and declared power.
     #[method(1, reading = number)]
+    #[reads]
     fn read(&mut self) -> Result<UsbSummary>;
 }
 

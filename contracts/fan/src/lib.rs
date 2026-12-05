@@ -11,9 +11,11 @@ pub trait Fan {
     fn set_duty(&mut self, per_mille: u16) -> Result<()>;
     /// The duty last set, or read back from the hardware.
     #[method(2, reading = number)]
+    #[reads]
     fn duty(&mut self) -> Result<u16>;
     /// Revolutions per minute, for a fan with a tachometer.
     #[method(3, reading = number)]
+    #[reads]
     fn rpm(&mut self) -> Result<Option<u32>>;
     /// Puts the fan in its safe state, full duty, for a failure: a write that will not go, or a
     /// controller that cannot run. Nothing hands the fan to another controller.

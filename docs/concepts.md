@@ -146,9 +146,10 @@ lemnos-ctl list
 ## Who owns the hardware
 
 By default Lemnos owns a device's hardware. A board file can say `owner = "host"` for hardware the
-operating system's own driver already runs. Lemnos then only reads it. A method that would change
-the hardware is refused with `NOT_PERMITTED`, the driver's own writes are refused before they reach
-the bus, and a driver that has not said it can work this way is not bound at all.
+operating system's own driver already runs. Lemnos then only reads it. A method runs only when its
+contract marks it as reading (`#[reads]`) or the device names it as a value; any other is refused
+with `NOT_PERMITTED`, and the refusal says why. The driver's own writes are refused before they
+reach the bus, and a driver that has not said it can work this way is not bound at all.
 
 ## Callers
 

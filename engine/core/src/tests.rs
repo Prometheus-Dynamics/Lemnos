@@ -24,6 +24,7 @@ const INFO: ContractInfo = ContractInfo {
         has_out_buffer: false,
         job: false,
         stall_secs: 0,
+        reads: false,
         reading: None,
         added: false,
     }],
@@ -274,6 +275,7 @@ mod package {
                     has_out_buffer: true,
                     job: false,
                     stall_secs: 0,
+                    reads: false,
                     reading: None,
                     added: false,
                 }],
@@ -293,7 +295,8 @@ mod package {
         );
     }
 
-    /// A job method and a plain one: the job's stall bound is what the package must carry.
+    /// A job method and a plain one that only reads: the job's stall bound and the read's mark are
+    /// what the package must carry.
     const STALLS: Manifest = Manifest {
         name: "stalls",
         needs: &[],
@@ -309,6 +312,7 @@ mod package {
                     has_out_buffer: false,
                     job: true,
                     stall_secs: 90,
+                    reads: false,
                     reading: None,
                     added: false,
                 },
@@ -320,6 +324,7 @@ mod package {
                     has_out_buffer: false,
                     job: false,
                     stall_secs: 0,
+                    reads: true,
                     reading: None,
                     added: false,
                 },
@@ -328,7 +333,7 @@ mod package {
     };
 
     #[test]
-    fn a_job_methods_stall_bound_crosses_the_package_boundary() {
+    fn a_job_methods_stall_bound_and_a_reads_mark_cross_the_package_boundary() {
         let crossed = manifest_out(&STALLS);
         let methods = crossed.provides.as_slice()[0].methods.as_slice();
         assert_eq!(
@@ -339,7 +344,7 @@ mod package {
             methods[0].flags >> lemnos_abi::package::METHOD_STALL_SHIFT,
             90
         );
-        assert_eq!(methods[1].flags, 0);
+        assert_eq!(methods[1].flags, lemnos_abi::package::METHOD_READS);
         assert_eq!(manifest_in(&crossed, &[]), Ok(STALLS));
     }
 

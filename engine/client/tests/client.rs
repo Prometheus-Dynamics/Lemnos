@@ -335,6 +335,7 @@ fn a_typed_contract_whose_encoding_differs_on_the_device_is_refused() {
             has_out_buffer: false,
             job: false,
             stall_secs: 0,
+            reads: false,
             reading: None,
             added: false,
         }],

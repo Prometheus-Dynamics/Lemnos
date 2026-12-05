@@ -41,6 +41,7 @@ pub struct StorageStats {
 pub trait SystemStorage {
     /// Reads mounted filesystem capacity, inodes, block I/O, and optional media wear.
     #[method(1, reading = number)]
+    #[reads]
     fn read(&mut self) -> Result<StorageStats>;
 }
 

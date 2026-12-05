@@ -20,5 +20,6 @@ pub struct PowerReading {
 #[contract("power-monitor", version = 1, kind = "power")]
 pub trait PowerMonitor {
     #[method(1, reading = number)]
+    #[reads]
     fn read(&mut self) -> Result<PowerReading>;
 }

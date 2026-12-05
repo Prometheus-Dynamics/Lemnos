@@ -77,16 +77,19 @@ impl Decode<'_> for Stamped {
 pub trait Gyroscope {
     /// Angular rate in rad/s..
     #[method(1, reading = three_axes)]
+    #[reads]
     fn read(&mut self) -> Result<Vector3>;
     /// The samples since the last batch, oldest first, as records into `into` (see the module
     /// docs). Returns the bytes written: 0 when there is no new sample. Samples that do not fit
     /// wait for the next batch. Without the FIFO there are no batches: `NOT_SUPPORTED`.
     #[method(2)]
+    #[reads]
     fn read_batch(&mut self, #[out(bytes)] into: &mut [u8]) -> Result<usize>;
     /// The same samples as `read_batch`, as [`STAMPED_RECORD_LEN`]-byte records of [`Stamped`],
     /// oldest first: each record's mode, then its batch record. It takes from the same queue as
     /// `read_batch`, so a batch is read with one of the two. Returns the bytes written.
     #[method(3)]
+    #[reads]
     #[added]
     fn read_batch_stamped(&mut self, #[out(bytes)] into: &mut [u8]) -> Result<usize>;
 }

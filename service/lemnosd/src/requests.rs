@@ -1009,28 +1009,92 @@ impl Client {
     }
 }
 
-/// The text a refused call carries. A method the device's contract does not have, or one its
-/// driver does not support, is named by number and, where the contract names it, by name.
+/// The text a refused call carries when the driver gave no words of its own. A method the
+/// device's contract does not have, or one its driver does not support, is named by number and,
+/// where the contract names it, by name. Any other status names the method and the status.
 fn call_refusal(
     manifest: Option<&lemnos_core::Manifest>,
     contract: u8,
     method: u16,
     status: Status,
 ) -> String {
-    let named = manifest.and_then(|manifest| {
-        let info = manifest.provides.get(usize::from(contract))?;
-        Some(match info.methods.iter().find(|m| m.id == method) {
-            Some(found) => format!(
-                "the device's driver does not support method {} `{}` of {}",
-                found.id,
-                found.name,
-                info.tag.as_str()
-            ),
-            None => format!("contract {} has no method {method}", info.tag.as_str()),
-        })
-    });
-    match (status, named) {
-        (Status::NOT_SUPPORTED, Some(text)) => text,
-        _ => "the call failed".to_string(),
+    let info = manifest.and_then(|manifest| manifest.provides.get(usize::from(contract)));
+    let found = info.and_then(|info| info.methods.iter().find(|m| m.id == method));
+    let words = lemnos_core::status_words(status);
+    match (info, found) {
+        (Some(info), Some(found)) if status == Status::NOT_SUPPORTED => format!(
+            "the device's driver does not support method {} `{}` of {}",
+            found.id,
+            found.name,
+            info.tag.as_str()
+        ),
+        (Some(info), None) if status == Status::NOT_SUPPORTED => {
+            format!("contract {} has no method {method}", info.tag.as_str())
+        }
+        (Some(info), Some(found)) => format!(
+            "method {} `{}` of {} failed: {words} ({})",
+            found.id,
+            found.name,
+            info.tag.as_str(),
+            status.0
+        ),
+        _ => format!(
+            "method {method} of contract {contract} failed: {words} ({})",
+            status.0
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use lemnos_core::{ContractInfo, Manifest, MethodInfo, Shape, Status, Tag};
+
+    use super::call_refusal;
+
+    const METHODS: &[MethodInfo] = &[MethodInfo {
+        id: 2,
+        name: "read_batch",
+        params: &[],
+        returns: Shape::Bytes,
+        has_out_buffer: true,
+        job: false,
+        stall_secs: 0,
+        reads: true,
+        reading: None,
+        added: false,
+    }];
+
+    const MANIFEST: Manifest = Manifest {
+        name: "imu",
+        needs: &[],
+        provides: &[ContractInfo {
+            tag: Tag::new("gyroscope/1"),
+            kind: "sensor",
+            methods: METHODS,
+        }],
+    };
+
+    /// A refusal with no words from the driver names the method and the status, never only
+    /// that the call failed.
+    #[test]
+    fn a_refused_call_names_its_method_and_its_status() {
+        let said =
+            |contract, method, status| call_refusal(Some(&MANIFEST), contract, method, status);
+        assert_eq!(
+            said(0, 2, Status::NOT_PERMITTED),
+            "method 2 `read_batch` of gyroscope/1 failed: not permitted (-1)"
+        );
+        assert_eq!(
+            said(0, 2, Status::NOT_SUPPORTED),
+            "the device's driver does not support method 2 `read_batch` of gyroscope/1"
+        );
+        assert_eq!(
+            said(0, 9, Status::NOT_SUPPORTED),
+            "contract gyroscope/1 has no method 9"
+        );
+        assert_eq!(
+            call_refusal(None, 1, 3, Status::TIMED_OUT),
+            "method 3 of contract 1 failed: timed out (-110)"
+        );
     }
 }

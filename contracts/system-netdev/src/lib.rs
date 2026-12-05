@@ -77,6 +77,7 @@ pub struct NetdevStats {
 pub trait SystemNetdev {
     /// Reads operational state, carrier, speed, and traffic counters for the interface.
     #[method(1, reading = number)]
+    #[reads]
     fn read(&mut self) -> Result<NetdevStats>;
 }
 

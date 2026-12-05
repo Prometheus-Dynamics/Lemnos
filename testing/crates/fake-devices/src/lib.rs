@@ -14,8 +14,8 @@ use lemnos_contract_magnetometer::Magnetometer;
 
 pub mod probe;
 use lemnos_core::{
-    Config, ConfigError, Description, Item, Key, Kind, Lifecycle, MethodId, RefusalKind, Result,
-    Status, Unit, Vector3, contract, driver,
+    Config, ConfigError, Description, HostOwned, Item, Key, Kind, Lifecycle, MethodId, RefusalKind,
+    Result, Status, Unit, Vector3, contract, driver,
 };
 pub use probe::FakeProbe;
 
@@ -613,6 +613,8 @@ pub struct FakeFifoAccelerometer {
 impl Lifecycle for FakeFifoAccelerometer {
     type Needs = FakeFifoAccelerometerNeeds;
     const TICKS: bool = true;
+    // It has no needs and touches nothing: it may serve a host-owned device.
+    const HOST_OWNED: HostOwned = HostOwned::ThroughNeeds;
 
     fn check_config<'a>(cfg: &Config<'a>) -> core::result::Result<(), ConfigError<'a>> {
         check_fifo(cfg)
@@ -664,6 +666,8 @@ pub struct FakeFifoGyroscope {
 impl Lifecycle for FakeFifoGyroscope {
     type Needs = FakeFifoGyroscopeNeeds;
     const TICKS: bool = true;
+    // It has no needs and touches nothing: it may serve a host-owned device.
+    const HOST_OWNED: HostOwned = HostOwned::ThroughNeeds;
 
     fn check_config<'a>(cfg: &Config<'a>) -> core::result::Result<(), ConfigError<'a>> {
         check_fifo(cfg)
