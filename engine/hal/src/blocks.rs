@@ -965,6 +965,23 @@ pub trait UsbFunction {
     fn controller_interrupts(&mut self) -> Result<Option<u64>, Self::Error> {
         Ok(None)
     }
+    /// Takes a look at the controller's registers, now, into the backend's record of the last few
+    /// looks, for the record of a stall: what the controller showed in the checks before it. Read
+    /// only, and only the registers the system's description lists for the controller; a controller
+    /// whose clock or power is off at that moment is not read, and the record keeps the refusal.
+    /// `Ok(true)` when a look was taken (read or refused), `Ok(false)` when the backend takes none.
+    /// Never waits. The default takes none.
+    fn controller_look(&mut self) -> Result<bool, Self::Error> {
+        Ok(false)
+    }
+    /// Writes the record of the last looks ([`controller_look`](Self::controller_look)) to the
+    /// system's log, with the registers the description marks to be read twice read twice now, a
+    /// little apart, so a counter that runs (a frame number) shows whether it still runs. For a
+    /// stall, once, never in the steady state: it may wait a millisecond. `Ok(true)` when a record
+    /// was written, `Ok(false)` when the backend has none. The default writes none.
+    fn controller_record(&mut self) -> Result<bool, Self::Error> {
+        Ok(false)
+    }
     /// What the last [`enable`](Self::enable) met, in words: why it failed, when its error kind
     /// does not say it, or what the function it enabled lacks (a part of it the system refused,
     /// the rest up): a state of the system the function runs on that no retry clears (the

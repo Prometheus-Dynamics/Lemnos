@@ -99,9 +99,14 @@
 //! ([`UsbFunction::net_probe`](lemnos_hal::UsbFunction::net_probe)). A check that finds the
 //! transmit count where it was, with a probe sent (or, when none can be sent, with packets
 //! received), is a strike. [`STALL_STRIKES`] in a row, with the host heard since the strikes
-//! began, log the record ([`STALL_TX`] and the notes after it: the counts, the probes, and the
-//! controller's interrupts between the last two checks) and take the gadget down with
-//! [`STALLED`], to be enabled again by the same backoff. The take-down is a restart
+//! began, log the record ([`STALL_TX`] and the notes after it: the counts, the probes, when a check
+//! last saw the transmit count move ([`STALL_LAST_MOVED`]), and the controller's interrupts between
+//! the last two checks) and take the gadget down with [`STALLED`], to be enabled again by the same
+//! backoff. Each check also takes a look at the controller's registers
+//! ([`UsbFunction::controller_look`](lemnos_hal::UsbFunction::controller_look)), which the
+//! backend keeps in a ring, and at the stall the backend writes the ring to the log, with the
+//! frame number read twice, before the take-down
+//! ([`UsbFunction::controller_record`](lemnos_hal::UsbFunction::controller_record)). The take-down is a restart
 //! ([`UsbFunction::restart`](lemnos_hal::UsbFunction::restart)): the controller is unbound and
 //! bound again on the same descriptors, off the bus for the rebind gap, and a holder's endpoints
 //! stay valid through it. Writing the descriptors afresh would need every holder to close its
@@ -280,6 +285,8 @@ pub const STALL_IRQS: &str = "IN path stall: controller interrupts between the l
 pub const STALL_PROBE: &str = "IN path stall: probes sent (0: no probe could be sent; received \
                                packets with none sent were the sign)";
 pub const STALL_COUNT: &str = "IN path stalls since the driver started";
+pub const STALL_LAST_MOVED: &str = "IN path stall: when a check last saw the sent count move, \
+                                    seconds on the monotonic clock (0: not since the driver started)";
 /// Logged once when the interface takes no probe: the watch then counts a check whose received
 /// count moved and whose sent count did not.
 pub const NO_PROBE: &str = "the stall watch can send no probe on the network interface (no \
@@ -422,6 +429,9 @@ struct Watch {
     told_no_probe: bool,
     /// Stalls since the driver started.
     stalls: u32,
+    /// When a check last saw the sent count move; 0 when none has. Kept through everything, as it
+    /// is a time, not a judgement.
+    last_moved_ns: u64,
 }
 
 impl Watch {
@@ -583,7 +593,8 @@ impl UsbGadget {
     /// whether the transmit count moved. With carrier and a probe sent, a count that stood still
     /// is a strike. An interface that takes no probe is judged on its own traffic: packets came in
     /// and none went out. [`STALL_STRIKES`] in a row, with the host heard (its packets received)
-    /// since the strikes began, log the record (counts, the controller's interrupts between the
+    /// since the strikes began, log the record (counts, when the sent count last moved, the
+    /// controller's registers over the last checks, the controller's interrupts between the
     /// last two checks) and take the gadget down, to be enabled again after the backoff. Never
     /// gives up. A host that has its interface down (its driver bound, so carrier, but nothing
     /// read and nothing sent) looks the same from here as a stopped IN path while it stays quiet,
@@ -607,6 +618,8 @@ impl UsbGadget {
             self.function.controller_interrupts().ok().flatten(),
             self.watch.irqs[0],
         ];
+        // A look at the controller's registers into the backend's ring, read at a stall.
+        let _ = self.function.controller_look();
         let Ok(Some(now)) = self.function.net_counters() else {
             self.watch.restart_keep_next();
             return None;
@@ -622,6 +635,9 @@ impl UsbGadget {
         let (stood, heard) = match self.watch.last {
             Some(last) if last.carrier => {
                 let sent = now.tx_packets != last.tx_packets;
+                if sent {
+                    self.watch.last_moved_ns = now_ns;
+                }
                 let heard = now.rx_packets != last.rx_packets;
                 (!sent && (self.watch.probed || heard), heard)
             }
@@ -645,6 +661,10 @@ impl UsbGadget {
                 Note::with_value(STALL_TX_DROPPED, count(now.tx_dropped)),
                 Note::with_value(STALL_PROBE, self.watch.probes),
                 Note::with_value(STALL_COUNT, self.watch.stalls),
+                Note::with_value(
+                    STALL_LAST_MOVED,
+                    count(self.watch.last_moved_ns / 1_000_000_000),
+                ),
             ] {
                 self.notes.push(note);
             }
@@ -654,6 +674,9 @@ impl UsbGadget {
                     count(now_irqs.saturating_sub(before)),
                 ));
             }
+            // The controller's registers over the last checks, and the frame number read twice, to
+            // the log before the gadget is restarted.
+            let _ = self.function.controller_record();
             return Some(self.take_down(STALLED, now_ns, true));
         }
         self.watch.last = Some(now);

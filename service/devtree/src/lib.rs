@@ -22,4 +22,4 @@ pub mod udev;
 
 pub use check::check;
 pub use generate::{Output, generate};
-pub use map::{Controller, Form, Kind, SocMap};
+pub use map::{Controller, Form, Kind, LOOK_MAX, Look, SocMap};

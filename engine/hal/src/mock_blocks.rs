@@ -1296,6 +1296,11 @@ struct UsbFunctionState {
     heal: bool,
     /// What [`UsbFunction::controller_interrupts`] reports.
     interrupts: Option<u64>,
+    /// Whether [`UsbFunction::controller_look`] takes looks, and how many it took.
+    looks_taken: bool,
+    looks: u32,
+    /// For each record [`UsbFunction::controller_record`] wrote, the looks taken by then.
+    records: Vec<u32>,
     enables: u32,
     events: VecDeque<(UsbFunctionEvent, Vec<u8>)>,
     /// The request being answered, its `wLength`, and the data stage the host sends with it.
@@ -1494,6 +1499,21 @@ impl MockUsbFunction {
         with(&self.state, |s| s.interrupts = interrupts);
     }
 
+    /// Whether `controller_look` takes looks (it takes none until this says so).
+    pub fn set_controller_looks(&self, taken: bool) {
+        with(&self.state, |s| s.looks_taken = taken);
+    }
+
+    /// The looks `controller_look` has taken so far.
+    pub fn controller_looks(&self) -> u32 {
+        with(&self.state, |s| s.looks)
+    }
+
+    /// The records `controller_record` wrote: for each, how many looks had been taken by then.
+    pub fn controller_records(&self) -> Vec<u32> {
+        with(&self.state, |s| s.records.clone())
+    }
+
     /// Whether the function reports a USB serial string once it is enabled (`None`: it cannot
     /// say). Read at each `serial_string_set`, so a test changes it between enables.
     pub fn set_serial_string(&self, set: Option<bool>) {
@@ -1688,6 +1708,24 @@ impl UsbFunction for MockUsbFunction {
     fn controller_interrupts(&mut self) -> Result<Option<u64>, ErrorKind> {
         with(&self.state, |s| {
             Ok(s.interrupts.filter(|_| s.descriptors.is_some()))
+        })
+    }
+
+    fn controller_look(&mut self) -> Result<bool, ErrorKind> {
+        with(&self.state, |s| {
+            if s.looks_taken {
+                s.looks += 1;
+            }
+            Ok(s.looks_taken)
+        })
+    }
+
+    fn controller_record(&mut self) -> Result<bool, ErrorKind> {
+        with(&self.state, |s| {
+            if s.looks_taken {
+                s.records.push(s.looks);
+            }
+            Ok(s.looks_taken)
         })
     }
 

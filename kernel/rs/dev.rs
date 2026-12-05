@@ -67,6 +67,7 @@ const IOC_IMPORT: u32 = _IOWR::<lb::lemnos_import>(L, 0xd3);
 const IOC_RELEASE: u32 = _IOW::<lb::lemnos_release>(L, 0xd4);
 const IOC_IRQ_ENABLE: u32 = _IOW::<lb::lemnos_irq>(L, 0xd5);
 const IOC_POWER: u32 = _IOWR::<lb::lemnos_power>(L, 0xd6);
+const IOC_LOOK: u32 = _IOW::<lb::lemnos_look>(L, 0xd7);
 const IOC_TEST_IRQ: u32 = _IOW::<lb::lemnos_irq>(L, 0xdf);
 const IOC_STREAM_CREATE: u32 = _IOWR::<lb::lemnos_stream_create>(L, 0x80);
 const IOC_PIO_OPEN: u32 = _IOW::<lb::lemnos_pio_open>(L, 0x90);
@@ -122,6 +123,7 @@ union Args {
     power: lb::lemnos_power,
     thermal: lb::lemnos_thermal,
     thermal_watch: lb::lemnos_thermal_watch,
+    look: lb::lemnos_look,
     pio_open: lb::lemnos_pio_open,
     pio_call: lb::lemnos_pio_call,
     pio_config: lb::lemnos_pio_config_xfer,
@@ -139,6 +141,7 @@ use crate::events::lem_event_post;
 use crate::events::lem_event_take;
 use crate::events::lem_events_reset;
 use crate::events::lem_thermal_read;
+use crate::look::lem_look;
 use crate::events::lem_thermal_watch;
 use crate::gpio::lem_gpio_config;
 use crate::gpio::lem_gpio_get;
@@ -703,6 +706,8 @@ fn unit_request(cmd: u32, u: &mut Args) -> c_long {
         IOC_PIO_XFER => unsafe { lem_pio_xfer(args.cast()) },
         // SAFETY: as IOC_CLAIM.
         IOC_THERMAL_READ => unsafe { lem_thermal_read(args.cast()) },
+        // SAFETY: as IOC_CLAIM.
+        IOC_LOOK => unsafe { lem_look(args.cast()) },
         // SAFETY: as IOC_CLAIM.
         IOC_THERMAL_WATCH => unsafe { lem_thermal_watch(args.cast()) },
         _ => -(bindings::ENOIOCTLCMD as c_long),

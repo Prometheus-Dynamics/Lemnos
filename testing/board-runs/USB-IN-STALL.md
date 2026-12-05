@@ -2,7 +2,7 @@
 
 Status: untested on board. Step 5, the wedge's capture, ran on Raze #2 on 2026-12-05: no stall in
 the 60-minute hold; one stall came 4 minutes before the arm and the board recovered it by itself.
-Step 6, the sibling port's trigger, is approved and waits for a slot with both Razes. The watch's logic is proved by the driver's unit tests
+Step 6, the sibling port's trigger, is approved and waits for a slot with both Razes. Step 7, the always-armed register record, rides the next image. The watch's logic is proved by the driver's unit tests
 (`drivers/usb-gadget/src/tests.rs`, the `watch` group) and by the QEMU stand-in
 (`testing/crates/gadget-check/src/stall.rs`, stanza `in-stall`): a host side that takes the NCM
 pair, selects alternate setting 1, sends, and never reads IN. What only the board can show is
@@ -261,3 +261,33 @@ capture is read for" above).
   asking) or both stood still (the PC stopped asking).
 - `pc-kernel.log`: any line about 1-4.2 while 1-4.1 came and went (resets, errors), and the hub's own
   lines.
+
+## 7. The always-armed record (any reference board with the module loaded)
+
+Untested on board. From this rev each check of the stall watch reads the dwc2 controller's global,
+device and endpoint registers through the kernel module's look request (the list is
+`[controllers.usb.look]` in `socs/bcm2712-rp1.toml`: never GRXSTSP, never the host-mode window), into
+a ring of the last four. At a stall the record has, after the notes of step 3, an `IN path stall:
+when a check last saw the sent count move` note (seconds on the monotonic clock) and, before the
+gadget's reason, `controller record:` lines:
+
+- `look N of 4, at T s:` then every register as `NAME=0x…`, oldest look first. The look at the
+  stall's last check is the last of the four.
+- A look refused is `not read:` with why: runtime-suspended or the clock gated (PCGCTL bit 0 or 1
+  set), no `CAP_SYS_RAWIO`, or a module without the request.
+- `read twice, 1 ms apart, at the stall: DSTS=0x… then 0x…`: the frame number (bits 21:8) moving
+  means start-of-frame packets still arrive, so the host is still on the bus; standing still means
+  they stopped.
+
+What to check, with the board's next image and nothing else changed:
+
+1. At start, no line says the look is refused; `lemnosd` holds `CAP_SYS_RAWIO` for it (the unit at
+   this rev keeps it).
+2. A forced record: none can be made without a stall, so the first stall the board sees is the check.
+   Its record has four `look` lines, each with 99 registers, and the `read twice` line.
+3. Read it with step 5's questions: DIEPCTL/DIEPINT/DIEPTSIZ of the NCM IN endpoint over the four
+   looks (an IN token seen with nothing sent, a transfer size that stays, a NAK set by software),
+   GINTSTS and GINTMSK, DTXFSTS of the endpoint (FIFO space that stays full), and DSTS.
+
+The record needs no debugfs and nothing armed by hand, so step 5's capture is no longer needed to
+see the controller at a stall.

@@ -167,8 +167,100 @@ pub struct Controller {
     /// against each `usb-gadget` composition targeting this controller at validate time.
     #[serde(default)]
     pub endpoints_out: Option<u8>,
+    /// The registers the daemon reads of the controller for the record of a stall, when the map
+    /// lists them: see [`Look`].
+    #[serde(default)]
+    pub look: Option<Look>,
     /// Why the generated overlay enables this node. Written beside it.
     pub reason: String,
+}
+
+/// The most registers one look reads: the kernel module's `LEMNOS_LOOK_MAX`.
+pub const LOOK_MAX: usize = 128;
+
+/// The registers of a controller a stock driver drives that the daemon reads, read only, for the
+/// record of a stall: a USB device controller's gadget looks at them at each check of its stall
+/// watch and logs the last few looks when the IN path stops. Read through the kernel module's look
+/// request, which maps the controller's memory for the call and refuses a controller that is
+/// runtime-suspended. A register whose read changes the controller's state (one that pops a FIFO, or
+/// clears on read) must never be listed; nor one the controller faults on in its present mode.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Look {
+    /// The platform device's memory resource, counted from 0. Default 0.
+    #[serde(default)]
+    pub resource: u32,
+    /// Each register as `["NAME", offset]`, offset in bytes into the resource, a multiple of 4.
+    /// The record lists them in this order. At most [`LOOK_MAX`].
+    pub registers: Vec<(String, u32)>,
+    /// Registers read twice at the stall, a millisecond apart, by name: a counter that runs while
+    /// the controller works (a frame number).
+    #[serde(default)]
+    pub twice: Vec<String>,
+    /// A register, by name, read first at each look; a bit of `guard_mask` set in it refuses the
+    /// look. For a controller whose own driver gates its clock, so its registers mean nothing then.
+    #[serde(default)]
+    pub guard: Option<String>,
+    #[serde(default)]
+    pub guard_mask: Option<u32>,
+    /// Where the list comes from, and what it leaves out and why.
+    pub reason: String,
+}
+
+impl Look {
+    /// The offset of the register named `name`.
+    pub fn offset(&self, name: &str) -> Option<u32> {
+        self.registers
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|&(_, offset)| offset)
+    }
+
+    /// What the map's check asks of a look: see [`Look`].
+    fn check(&self) -> Result<(), String> {
+        if self.registers.is_empty() || self.registers.len() > LOOK_MAX {
+            return Err(format!(
+                "`look` lists {} registers; it takes 1 to {LOOK_MAX}",
+                self.registers.len()
+            ));
+        }
+        for (at, (name, offset)) in self.registers.iter().enumerate() {
+            if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                return Err(format!(
+                    "`look` register {name:?} is not a name of letters, digits and _"
+                ));
+            }
+            if offset % 4 != 0 {
+                return Err(format!(
+                    "`look` register {name}: offset {offset:#x} is not a multiple of 4"
+                ));
+            }
+            if self.registers[..at].iter().any(|(n, _)| n == name) {
+                return Err(format!("`look` lists register {name} twice"));
+            }
+        }
+        for name in &self.twice {
+            if self.offset(name).is_none() {
+                return Err(format!(
+                    "`look` reads {name} twice, and its registers have no {name}"
+                ));
+            }
+        }
+        match (&self.guard, self.guard_mask) {
+            (None, None) => {}
+            (Some(guard), Some(mask)) if mask != 0 => {
+                if self.offset(guard).is_none() {
+                    return Err(format!("`look` guard {guard} is not one of its registers"));
+                }
+            }
+            _ => {
+                return Err(
+                    "`look` takes `guard` and a nonzero `guard_mask` together, or neither".into(),
+                );
+            }
+        }
+        Ok(())
+    }
 }
 
 /// A node a controller needs enabled, and the board option that asks for it, when it needs one. A
@@ -308,6 +400,15 @@ impl SocMap {
                         ));
                     }
                 }
+            }
+            if let Some(look) = &controller.look {
+                if controller.sysfs.is_none() {
+                    return Err(format!(
+                        "controller {name:?}: `look` needs `sysfs`, the platform device it reads"
+                    ));
+                }
+                look.check()
+                    .map_err(|error| format!("controller {name:?}: {error}"))?;
             }
             for need in &controller.needs {
                 if !need.path.starts_with('/') {

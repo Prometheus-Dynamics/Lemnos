@@ -496,6 +496,15 @@ impl UsbFunction for ReadOnly<UsbFunctionHandle> {
         self.0.controller_interrupts()
     }
 
+    /// The owner's stall watch keeps the record of looks; a guest adds none to it.
+    fn controller_look(&mut self) -> Refusable<bool> {
+        Err(REFUSED)
+    }
+
+    fn controller_record(&mut self) -> Refusable<bool> {
+        Err(REFUSED)
+    }
+
     fn next_event(&mut self) -> Refusable<Option<UsbFunctionEvent>> {
         self.0.next_event()
     }

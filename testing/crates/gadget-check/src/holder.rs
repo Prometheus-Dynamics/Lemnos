@@ -171,6 +171,24 @@ pub fn run(
     }
 }
 
+/// After a case that ends the hold (a disconnect, a bus reset, configuration 0, an unbind: the
+/// driver ends it with the configuration or the controller's let-go), the holder takes the pair
+/// again once the host has the device configured, as lemnos-orion does, and the new END stays open.
+/// The old copies stayed valid endpoints throughout; the cases go on with the new ones.
+fn taken_again(
+    daemon: &Lemnosd,
+    hold: &mut Hold,
+    check: &mut dyn FnMut(bool, &str) -> bool,
+    case: &str,
+) -> io::Result<()> {
+    *hold = Hold::take(daemon)?;
+    check(
+        hold.end_open(STILL),
+        &format!("{case} the pair is taken again once configured, and its END stays open"),
+    );
+    Ok(())
+}
+
 /// One round of the holder's echo: a chunk from OUT written back on IN. Whether it went through.
 pub fn echo_round(hold: &Hold) -> bool {
     spawn_echo(&hold.out, &hold.input).is_ok_and(|echo| echoed(&echo))
@@ -193,8 +211,8 @@ fn cases(
         &format!("1 (a) the read in flight at a disconnect fails ESHUTDOWN (got {inflight:?})"),
     );
     check(
-        hold.end_open(STILL),
-        "1 END stays open while the host is away",
+        hold.end_hung_up(LONG),
+        "1 END hangs up when the host goes away: the hold ends with the configuration",
     );
     let fresh = errno(read_once(&hold.out)?.recv_timeout(SHORT).ok());
     check(
@@ -236,10 +254,7 @@ fn cases(
         echoed(&echo),
         "1 (b) after the host connects again the same descriptors carry the bytes",
     );
-    check(
-        hold.end_open(STILL),
-        "1 END stays open after the host connects again",
-    );
+    taken_again(daemon, &mut hold, check, "1")?;
 
     // 2a. The host suspends and resumes; the read waiting through it takes the bytes, and a new read
     // after the resume does too.
@@ -320,9 +335,10 @@ fn cases(
         "2b after the reset and the host's configuration, the same descriptors carry the bytes",
     );
     check(
-        hold.end_open(STILL),
-        "2b END stays open through a bus reset",
+        hold.end_hung_up(STILL),
+        "2b END hung up at the bus reset: the hold ended with the configuration",
     );
+    taken_again(daemon, &mut hold, check, "2b")?;
 
     // 3. The host sets configuration 0 (the function is disabled), then 1 (enabled again).
     let echo = spawn_echo(&hold.out, &hold.input)?;
@@ -359,10 +375,8 @@ fn cases(
         echoed(&echo),
         "3 after configuration 1 the same descriptors carry the bytes",
     );
-    check(
-        hold.end_open(STILL),
-        "3 END stays open through configuration 0",
-    );
+    check(hold.end_hung_up(STILL), "3 END hung up at configuration 0");
+    taken_again(daemon, &mut hold, check, "3")?;
 
     // 4. The gadget is unbound from its controller (the UDC attribute, written here) and the daemon
     // binds it again: the daemon's gadget driver sees the controller let go, takes the function down
@@ -377,8 +391,8 @@ fn cases(
         &format!("4 (a) the read in flight at the unbind fails ESHUTDOWN (got {unbound:?})"),
     );
     check(
-        hold.end_open(STILL),
-        "4 END stays open while the gadget is unbound",
+        hold.end_hung_up(LONG),
+        "4 END hangs up at the unbind: the controller let go",
     );
     let fresh = errno(read_once(&hold.out)?.recv_timeout(SHORT).ok());
     check(
@@ -404,6 +418,7 @@ fn cases(
         echoed(&echo),
         "4 after the daemon's rebind and the host's configuration, the same descriptors carry the bytes",
     );
+    taken_again(daemon, &mut hold, check, "4")?;
     let queued = aio_once(&hold.out)?;
     check(
         still_aio(&queued),
@@ -430,7 +445,11 @@ fn cases(
         echoed(&echo),
         "4 (b) after the rebind the same descriptors carry the bytes",
     );
-    check(hold.end_open(STILL), "4 END stays open through the unbind");
+    check(
+        hold.end_hung_up(STILL),
+        "4 (b) END hung up at the second unbind",
+    );
+    taken_again(daemon, &mut hold, check, "4 (b)")?;
 
     // Halt: the host halts the bulk OUT endpoint. A read waiting on it keeps waiting (no code),
     // and it takes the bytes once the host clears the halt.

@@ -1120,6 +1120,28 @@ fn unit(c: &mut Checks) {
     c.check(run(&["/lemnos-unit-check"]) == 0, "lemnos_unit_check");
 }
 
+/// The module's register look, on the test block's two look devices, which the module does not own.
+/// The look needs no parameter, so a module an earlier stanza left loaded is used as it is, and left.
+fn look(c: &mut Checks) {
+    let loaded_here = !std::path::Path::new("/sys/module/lemnos").exists();
+    if loaded_here {
+        c.check(
+            load("/lemnos.ko", "") == 0,
+            "module loaded for the register look",
+        );
+    }
+    c.check(
+        run(&["/lemnos-module-check", "look", "/dev/lemnos"]) == 0,
+        "lemnos-module-check look",
+    );
+    if loaded_here {
+        c.check(
+            unload("lemnos") == 0,
+            "module unloaded after the register look",
+        );
+    }
+}
+
 /// Route A: the slots driver on another system's slots state and boot partition, in real time
 /// past its uptime and its first slow check, and every call that would write: nothing is written.
 /// With the firmware mailbox's stand-in (`/dev/vcio`, root's 0600) loaded for the restart into the way back.
@@ -1252,6 +1274,9 @@ fn ncm_after_controller(c: &mut Checks) {
 const BLOCK_WITH_RECEIVER: &str = "csi2_phys=0x20000000";
 /// Its parameters from the graphics DMA stanza on: none.
 const BLOCK_PLAIN: &str = "";
+/// Its parameters for the register look: the two look devices, over the reserved memory after the
+/// receiver's window.
+const BLOCK_LOOK: &str = "look_phys=0x20008000";
 
 /// The kernel command line word that names the stanzas to run, and the one that names those to
 /// leave out. Each takes names separated by commas.
@@ -1431,6 +1456,12 @@ const STANZAS: &[Stanza] = &[
         block: Some(BLOCK_PLAIN),
         needs: &[],
         run: wedge,
+    },
+    Stanza {
+        name: "look",
+        block: Some(BLOCK_LOOK),
+        needs: &[],
+        run: look,
     },
     Stanza {
         name: "unit",

@@ -36,6 +36,7 @@ lem_bindgen_items := \
 	--allowlist-var 'SPI_DELAY_UNIT_USECS' \
 	--allowlist-function 'thermal_zone_get_zone_by_name|thermal_zone_get_temp' \
 	--allowlist-type 'lemnos_(event|thermal|thermal_watch)' \
+	--allowlist-type 'lemnos_look' --allowlist-var 'LEMNOS_LOOK_MAX' \
 	--allowlist-type 'lemnos_(gsdma_(job|plane|create|status)|stream_(create|range))' \
 	--allowlist-var 'LEMNOS_GSDMA_(MAX_PLANES|ROTATE_.*|REFLECT_.*)' \
 	--allowlist-type 'lemnos_vip_(job|create|load|unload|status)' \

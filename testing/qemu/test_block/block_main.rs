@@ -24,6 +24,9 @@ mod gsdma;
 #[path = "block_vip.rs"]
 mod vip;
 
+#[path = "block_look.rs"]
+mod look;
+
 use core::{
     ptr,
     sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering},
@@ -84,6 +87,20 @@ param_typed!(
 parm_desc!(
     csi2_phys,
     "Physical address of 16K set aside for the fake receiver's registers"
+);
+
+/// Physical address of 8K set aside for the two devices of the module's look; 0: none.
+static LOOK_PHYS: AtomicUsize = AtomicUsize::new(0);
+param_typed!(
+    look_phys,
+    0o444,
+    param_ops_ulong,
+    LOOK_PHYS.as_ptr().cast(),
+    "ulong"
+);
+parm_desc!(
+    look_phys,
+    "Physical address of 8K set aside for the devices the module's look reads"
 );
 
 /// Each interrupt of the simulated controller, mapped at init; 0: not mapped.
@@ -724,6 +741,11 @@ fn tb_setup() -> Result {
         from_err_ptr(unsafe { bindings::platform_device_register_full(&raw const other_info) })?;
     TB_OTHER.store(other, Ordering::Relaxed);
 
+    let look_phys = LOOK_PHYS.load(Ordering::Relaxed);
+    if look_phys != 0 {
+        look::setup(look_phys as u64)?;
+    }
+
     let csi2_phys = CSI2_PHYS.load(Ordering::Relaxed);
     if csi2_phys != 0 {
         csi2::setup(
@@ -786,6 +808,7 @@ fn tb_teardown() {
     }
 
     csi2::teardown();
+    look::teardown();
 
     let other = TB_OTHER.swap(ptr::null_mut(), Ordering::Relaxed);
     if !other.is_null() {

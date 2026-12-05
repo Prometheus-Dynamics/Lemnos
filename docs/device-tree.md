@@ -470,6 +470,32 @@ map's top-level `uboot` names how U-Boot writes the chips' lines (`rockchip-bank
 The parser refuses a map whose paths are not absolute, whose alias is not `i2cN` or `spiN` for an
 I2C or SPI controller, or whose pin sets share a GPIO.
 
+### A controller's look
+
+A controller a stock driver drives can list registers the daemon reads, read only, for the record
+of a stall: `[controllers.KEY.look]`. Today the USB gadget's stall watch uses it: it reads the list at
+each check through the kernel module's look request, keeps the last four looks, and logs them when
+the IN path stops (see [the daemon](daemon.md)). Without the table, or without the module, no look is
+taken and the rest of the stall record is the same.
+
+```toml
+[controllers.usb.look]
+registers = [["GOTGCTL", 0x000], ["GINTSTS", 0x014], ["DSTS", 0x808], ["PCGCTL", 0xe00]]
+twice = ["DSTS"]                               # read twice at the stall, 1 ms apart
+guard = "PCGCTL"                               # read first; a bit of guard_mask set refuses the look
+guard_mask = 0x3
+reason = "the device controller's registers, for the record of an IN path stall"
+```
+
+`registers` are names and byte offsets into the platform device's memory resource (`resource`,
+default 0), at most 128, each a multiple of 4, no name twice. The controller needs `sysfs`: the look
+finds the device by it. `twice` names registers that run while the controller works, such as a frame
+number. `guard` and `guard_mask` go together: a controller whose own driver gates its clock says so
+in a register, and a look then reads nothing. A register whose read changes the controller (one that
+pops a FIFO or clears on read), or that the controller faults on in its present mode, must never be
+listed: the parser cannot know, so the table's comment says what was left out and why. The module
+refuses a controller that is runtime-suspended whatever the table says.
+
 ## SoC families
 
 | Map | Source | Form | Not in the map |

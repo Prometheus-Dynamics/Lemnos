@@ -13,6 +13,7 @@
 pub mod claim;
 mod clock;
 mod gadget;
+mod gadget_look;
 mod gadget_watch;
 mod gpio;
 pub mod hotplug;
@@ -46,8 +47,10 @@ pub use gadget::{
     prepare as prepare_gadget, prepare_for_helper, teardown as teardown_gadget,
     unbind as unbind_gadget,
 };
+pub use gadget_look::{LOOKS, LookSpec};
 pub use gpio::{GpioLine, LineLook};
 pub use i2c::I2cBus;
+pub use lemnos_linux_sys::module::LookGuard;
 pub use module::{ModuleClocks, ModuleDma, ModuleInterrupt, ModuleRegisters, ModuleReset};
 pub use pwm::SysfsPwm;
 pub use spi::{SpiMode, Spidev};
@@ -67,6 +70,9 @@ pub struct LinuxBoard {
     gadget_helper: Option<(SharedHelper, Vec<(String, u32)>)>,
     /// Where a gadget about to go parks its session for the next one on its controller.
     parking: gadget::Parking,
+    /// The registers a gadget's stall watch reads of its controller, by the controller's platform
+    /// device name. Set by [`Self::look_at_controllers`].
+    controller_looks: Vec<(String, LookSpec)>,
 }
 
 type Claims = Arc<Mutex<BTreeSet<String>>>;
@@ -105,6 +111,7 @@ impl LinuxBoard {
             module: None,
             gadget_helper: None,
             parking: gadget::Parking::default(),
+            controller_looks: Vec::new(),
         }
     }
 
@@ -141,6 +148,14 @@ impl LinuxBoard {
 
     /// Opens the kernel module, so the buses it serves go through it and the rest stay stock. The
     /// module has one opener, so only the host of a machine's hardware calls this.
+    /// The registers each USB device controller's gadget looks at for the record of a stall
+    /// ([`lemnos_hal::UsbFunction::controller_look`]), by the controller's platform device name,
+    /// from the SoC map. Read through the kernel module, so a gadget opened without it takes no
+    /// looks.
+    pub fn look_at_controllers(&mut self, looks: Vec<(String, LookSpec)>) {
+        self.controller_looks = looks;
+    }
+
     pub fn open_module(&mut self) -> io::Result<()> {
         self.module = Some(module::Node::open(self.dev.join("lemnos"))?);
         Ok(())
@@ -634,7 +649,27 @@ impl LinuxBoard {
             },
             None => gadget,
         };
-        Ok(gadget.parking(self.parking.clone()).holding(claim))
+        let looks = self
+            .module
+            .clone()
+            .zip(
+                self.controller_looks
+                    .iter()
+                    .find(|(device, _)| device == name),
+            )
+            .and_then(|(node, (device, spec))| {
+                let looker = gadget_look::ModuleLooker {
+                    node,
+                    device: device.clone(),
+                    resource: spec.resource,
+                    guard: spec.guard,
+                };
+                gadget_look::Looks::new(Box::new(looker), spec.clone())
+            });
+        Ok(gadget
+            .parking(self.parking.clone())
+            .looking(looks)
+            .holding(claim))
     }
 }
 

@@ -308,6 +308,32 @@ struct PowerRaw {
     value2: u64,
 }
 
+/// `LEMNOS_LOOK_MAX`: the most registers one look reads.
+pub const LOOK_MAX: usize = 128;
+/// The room `struct lemnos_look` gives a device name, its NUL included.
+const LOOK_NAME: usize = NAME_MAX - 16;
+
+/// `struct lemnos_look`. It carries a pointer the kernel follows, so it isn't a `pod`.
+#[repr(C)]
+struct LookRaw {
+    device: [u8; LOOK_NAME],
+    index: u32,
+    count: u32,
+    guard: u32,
+    guard_mask: u32,
+    regs: u64,
+}
+
+/// The register a look reads first: while `register & mask` is not 0, the look is refused and
+/// nothing else is read. It is how a caller says "this device's own driver has gated its clock".
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LookGuard {
+    /// The register's offset in the resource.
+    pub offset: u32,
+    /// Bits that, any of them set, refuse the look. Never 0.
+    pub mask: u32,
+}
+
 /// `struct lemnos_event`: what reading the control node gives.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -466,6 +492,7 @@ const TEST_IRQ: Ioctl<IrqRaw> = Ioctl::new(iow::<IrqRaw>(TYPE, 0xdf), "LEMNOS_IO
 
 // These carry pointers the kernel follows, so they aren't `Ioctl`s.
 const I2C_TRANSFER: u32 = iow::<I2cTransfer>(TYPE, 0xa8);
+const LOOK: u32 = iow::<LookRaw>(TYPE, 0xd7);
 const SPI_TRANSFER: u32 = iow::<SpiTransfer>(TYPE, 0xaa);
 
 const SMBUS_BYTE: u16 = 1;
@@ -890,6 +917,43 @@ pub fn power(
     Ok(arg.value)
 }
 
+/// Reads 32-bit registers of the platform device `device`, a device the module need not own, in
+/// its memory resource `index` (`LEMNOS_IOC_LOOK`). `regs` holds the offsets, from 1 to
+/// [`LOOK_MAX`] of them, each a multiple of 4 inside the resource; the values read are written over
+/// them, in order. Nothing is written to the device. The caller needs `CAP_SYS_RAWIO`.
+///
+/// `WouldBlock` (EAGAIN), with `regs` left as it was, while the device is runtime-suspended or
+/// `guard` reads a bit of its mask. `NotFound` (ENODEV) for no such device; ENXIO for no such
+/// resource; `InvalidInput` for a name, count or offset out of bounds. Allocates nothing.
+pub fn look(
+    node: BorrowedFd<'_>,
+    device: &str,
+    index: u32,
+    guard: Option<LookGuard>,
+    regs: &mut [u32],
+) -> io::Result<()> {
+    let bytes = device.as_bytes();
+    if bytes.is_empty() || bytes.len() >= LOOK_NAME || bytes.contains(&0) {
+        return Err(invalid());
+    }
+    if regs.is_empty() || regs.len() > LOOK_MAX || guard.is_some_and(|g| g.mask == 0) {
+        return Err(invalid());
+    }
+    let mut arg = LookRaw {
+        device: [0; LOOK_NAME],
+        index,
+        count: regs.len() as u32,
+        guard: guard.map_or(0, |g| g.offset),
+        guard_mask: guard.map_or(0, |g| g.mask),
+        regs: regs.as_mut_ptr() as u64,
+    };
+    arg.device[..bytes.len()].copy_from_slice(bytes);
+    // SAFETY: `arg` points at `regs`, `count` words the kernel reads and then writes, which the
+    // exclusive borrow keeps alive and unaliased for the call.
+    unsafe { ioctl_ptr(node, LOOK, &raw mut arg) }?;
+    Ok(())
+}
+
 /// Reads what events are waiting on the control node into `out`, at most `out.len()`, and returns
 /// how many. On a node opened non-blocking, `WouldBlock` when there are none. Allocates nothing.
 pub fn read_events(node: BorrowedFd<'_>, out: &mut [Event]) -> io::Result<usize> {
@@ -957,6 +1021,10 @@ mod tests {
         assert_eq!(size_of::<RegionRaw>(), 32);
         assert_eq!(size_of::<IrqRaw>(), 8);
         assert_eq!(size_of::<PowerRaw>(), 64);
+        assert_eq!(size_of::<LookRaw>(), 72);
+        assert_eq!(std::mem::offset_of!(LookRaw, index), 48);
+        assert_eq!(std::mem::offset_of!(LookRaw, guard_mask), 60);
+        assert_eq!(std::mem::offset_of!(LookRaw, regs), 64);
         assert_eq!(size_of::<Event>(), 32);
     }
 
@@ -1082,6 +1150,22 @@ mod tests {
             ]
         );
         assert_eq!(fields("lemnos_release"), ["__u32 block", "__u32 handle"]);
+        assert_eq!(
+            fields("lemnos_look"),
+            [
+                "char device[LEMNOS_NAME_MAX - 16]",
+                "__u32 index",
+                "__u32 count",
+                "__u32 guard",
+                "__u32 guard_mask",
+                "__u64 regs"
+            ]
+        );
+        assert!(defined("LEMNOS_LOOK_MAX", "128"));
+        assert!(defined(
+            "LEMNOS_IOC_LOOK",
+            "_IOW('L', 0xd7, struct lemnos_look)"
+        ));
         assert!(defined("LEMNOS_INFO_MMIO_MAPPABLE", "(1u << 0)"));
         assert!(defined("LEMNOS_INFO_MMIO_UNCONFINED", "(1u << 1)"));
         assert!(defined("LEMNOS_POWER_NAME", "32"));
@@ -1170,10 +1254,43 @@ mod tests {
         }
     }
 
+    /// A look the kernel would refuse is refused here, before any request: on /dev/null a request
+    /// would fail with ENOTTY instead.
+    #[test]
+    fn a_look_out_of_bounds_is_refused_before_the_request() {
+        let file = std::fs::File::open("/dev/null").unwrap();
+        let fd = std::os::fd::AsFd::as_fd(&file);
+        let guard = |mask| Some(LookGuard { offset: 0, mask });
+        let long = "x".repeat(LOOK_NAME);
+        let cases: [(&str, Option<LookGuard>, usize); 6] = [
+            ("", None, 1),
+            ("a\0b", None, 1),
+            (&long, None, 1),
+            ("dev", None, 0),
+            ("dev", None, LOOK_MAX + 1),
+            ("dev", guard(0), 1),
+        ];
+        for (name, guard, count) in cases {
+            let mut regs = vec![0u32; count];
+            let error = look(fd, name, 0, guard, &mut regs).unwrap_err();
+            assert_eq!(
+                error.kind(),
+                io::ErrorKind::InvalidInput,
+                "{name:?} {guard:?} {count}"
+            );
+        }
+        // Inside the bounds, the request is made, and /dev/null refuses it.
+        let mut regs = [0u32; LOOK_MAX];
+        let name = "x".repeat(LOOK_NAME - 1);
+        let error = look(fd, &name, 0, guard(1), &mut regs).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::ENOTTY), "{error}");
+    }
+
     #[test]
     fn requests_are_the_kernels() {
         assert_eq!(CLAIM.nr(), 0xc048_4cce);
         assert_eq!(I2C_TRANSFER, 0x4018_4ca8);
+        assert_eq!(LOOK, 0x4048_4cd7);
         assert_eq!(SPI_TRANSFER, 0x4020_4caa);
         assert_eq!(PWM_GET.nr(), 0xc020_4cba);
         assert_eq!(NEXT.nr(), 0xc048_4ccf);

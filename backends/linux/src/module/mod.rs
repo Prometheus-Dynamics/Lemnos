@@ -77,6 +77,18 @@ impl Node {
         self.0.fd.as_fd()
     }
 
+    /// Reads registers of a platform device the module need not own, read only: see
+    /// `lemnos_linux_sys::module::look`.
+    pub(crate) fn look(
+        &self,
+        device: &str,
+        resource: u32,
+        guard: Option<sys::LookGuard>,
+        regs: &mut [u32],
+    ) -> io::Result<()> {
+        sys::look(self.fd(), device, resource, guard, regs)
+    }
+
     /// The open node itself, for a client that keeps it (the PIO block's).
     pub(crate) fn shared(&self) -> &Arc<OwnedFd> {
         &self.0.fd

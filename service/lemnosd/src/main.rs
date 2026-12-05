@@ -56,6 +56,35 @@ fn soc_map(board: &lemnos_host::board::BoardFile) -> Option<lemnos_devtree::SocM
     }
 }
 
+/// The registers each controller with a `look` table in the SoC map is read at, for the record of a
+/// stall, by its platform device name: what [`LinuxBoard::look_at_controllers`] takes.
+fn controller_looks(map: Option<&lemnos_devtree::SocMap>) -> Vec<(String, lemnos_linux::LookSpec)> {
+    let Some(map) = map else {
+        return Vec::new();
+    };
+    map.controllers
+        .values()
+        .filter_map(|controller| {
+            let look = controller.look.as_ref()?;
+            let device = controller.sysfs.clone()?;
+            let index = |name: &str| look.registers.iter().position(|(n, _)| n == name);
+            let guard = look
+                .guard
+                .as_deref()
+                .and_then(|name| look.offset(name))
+                .zip(look.guard_mask)
+                .map(|(offset, mask)| lemnos_linux::LookGuard { offset, mask });
+            let spec = lemnos_linux::LookSpec {
+                resource: look.resource,
+                registers: look.registers.clone(),
+                twice: look.twice.iter().filter_map(|name| index(name)).collect(),
+                guard,
+            };
+            Some((device, spec))
+        })
+        .collect()
+}
+
 /// Prints each way the live device tree differs from the board file, from its SoC map. Run in the root
 /// phase after its claim and before the drop, so a node the root phase gave to the module is checked
 /// as it now is. GPIO lines are read through the GPIO character device, never debugfs. Runs once, at
@@ -419,6 +448,7 @@ fn main() -> ExitCode {
             Box::new(SimBoard::new())
         } else {
             let mut board = linux_board(gadget_helper.as_ref());
+            board.look_at_controllers(controller_looks(map.as_ref()));
             if let Some(store) = store {
                 for line in board.keep_gadgets(store, gadgets_given) {
                     log_info(&line);
@@ -479,4 +509,31 @@ fn main() -> ExitCode {
     service.stop();
     std::mem::drop(gadget_helper);
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    /// The shipped map's device controller look reaches the board as the gadget reads it: by its
+    /// platform device, with DSTS read twice and PCGCTL as the guard.
+    #[test]
+    fn the_maps_looks_reach_the_board_by_platform_device() {
+        let map =
+            lemnos_devtree::SocMap::parse(include_str!("../../../socs/bcm2712-rp1.toml")).unwrap();
+        let looks = super::controller_looks(Some(&map));
+        assert_eq!(looks.len(), 1);
+        let (device, spec) = &looks[0];
+        assert_eq!(device, "1000480000.usb");
+        assert_eq!(spec.resource, 0);
+        assert_eq!(spec.registers.len(), 99);
+        assert_eq!(spec.twice.len(), 1);
+        assert_eq!(spec.registers[spec.twice[0]], ("DSTS".to_string(), 0x808));
+        assert_eq!(
+            spec.guard,
+            Some(lemnos_linux::LookGuard {
+                offset: 0xe00,
+                mask: 0x3
+            })
+        );
+        assert!(super::controller_looks(None).is_empty());
+    }
 }

@@ -14,6 +14,9 @@
 //! `lemnos-module-check gsdma <device> <heap>` drives the graphics DMA driver's Linux device
 //! through the module's node and the harness's fake engine ([`gsdma`]).
 //!
+//! `lemnos-module-check look <node>` reads registers of the fixture's look devices, which the module
+//! does not own, through the module's look request ([`look`]).
+//!
 //! `lemnos-module-check vip <device> <heap>` drives the VIP9000 driver's claim through the
 //! module's node and the harness's fake block ([`vip`]).
 //!
@@ -23,6 +26,7 @@
 
 mod board;
 mod gsdma;
+mod look;
 mod vip;
 
 use std::io::Write;
@@ -1085,6 +1089,15 @@ fn main() -> ExitCode {
         && mode == "gsdma"
     {
         return if gsdma::run(device, heap) == 0 {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        };
+    }
+    if let [mode, node] = args.as_slice()
+        && mode == "look"
+    {
+        return if look::run(node) == 0 {
             ExitCode::SUCCESS
         } else {
             ExitCode::FAILURE

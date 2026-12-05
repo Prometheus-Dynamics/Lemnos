@@ -119,6 +119,48 @@ endpoints_in = 7
 endpoints_out = 7
 reason = "the SoC's USB controller in peripheral mode, for a USB gadget"
 
+# What the gadget's stall watch reads of the controller at each check, read only, through the kernel
+# module, for the record of a stall (docs/device-tree.md, "A controller's look"). Offsets are from
+# the Linux dwc2 driver's register map (drivers/usb/dwc2/hw.h, rpi-7.2.y): the global registers, the
+# device-mode registers, and each of the 8 IN and 8 OUT endpoints' control, interrupt, size and DMA
+# address, with each IN endpoint's FIFO space. Left out on purpose: GRXSTSP (0x020), whose read pops
+# the receive FIFO, and the host-mode window (0x400 to 0x7ff), whose read in device mode raises a
+# mode-mismatch interrupt. dwc2 gates its own clock while the bus is suspended (PCGCTL bits 0 and 1),
+# and its registers mean nothing then, so PCGCTL is the guard. DSTS is read twice: its frame number
+# (bits 21:8) runs while the host sends start-of-frame packets.
+[controllers.usb.look]
+registers = [
+  ["GOTGCTL", 0x000], ["GOTGINT", 0x004], ["GAHBCFG", 0x008], ["GUSBCFG", 0x00c],
+  ["GRSTCTL", 0x010], ["GINTSTS", 0x014], ["GINTMSK", 0x018], ["GRXSTSR", 0x01c],
+  ["GRXFSIZ", 0x024], ["GNPTXFSIZ", 0x028], ["GNPTXSTS", 0x02c], ["DIEPTXF1", 0x104],
+  ["DIEPTXF2", 0x108], ["DIEPTXF3", 0x10c], ["DIEPTXF4", 0x110], ["DIEPTXF5", 0x114],
+  ["DIEPTXF6", 0x118], ["DIEPTXF7", 0x11c], ["DCFG", 0x800], ["DCTL", 0x804],
+  ["DSTS", 0x808], ["DIEPMSK", 0x810], ["DOEPMSK", 0x814], ["DAINT", 0x818],
+  ["DAINTMSK", 0x81c], ["DIEPEMPMSK", 0x834], ["DIEPCTL0", 0x900], ["DIEPINT0", 0x908],
+  ["DIEPTSIZ0", 0x910], ["DIEPDMA0", 0x914], ["DTXFSTS0", 0x918], ["DIEPCTL1", 0x920],
+  ["DIEPINT1", 0x928], ["DIEPTSIZ1", 0x930], ["DIEPDMA1", 0x934], ["DTXFSTS1", 0x938],
+  ["DIEPCTL2", 0x940], ["DIEPINT2", 0x948], ["DIEPTSIZ2", 0x950], ["DIEPDMA2", 0x954],
+  ["DTXFSTS2", 0x958], ["DIEPCTL3", 0x960], ["DIEPINT3", 0x968], ["DIEPTSIZ3", 0x970],
+  ["DIEPDMA3", 0x974], ["DTXFSTS3", 0x978], ["DIEPCTL4", 0x980], ["DIEPINT4", 0x988],
+  ["DIEPTSIZ4", 0x990], ["DIEPDMA4", 0x994], ["DTXFSTS4", 0x998], ["DIEPCTL5", 0x9a0],
+  ["DIEPINT5", 0x9a8], ["DIEPTSIZ5", 0x9b0], ["DIEPDMA5", 0x9b4], ["DTXFSTS5", 0x9b8],
+  ["DIEPCTL6", 0x9c0], ["DIEPINT6", 0x9c8], ["DIEPTSIZ6", 0x9d0], ["DIEPDMA6", 0x9d4],
+  ["DTXFSTS6", 0x9d8], ["DIEPCTL7", 0x9e0], ["DIEPINT7", 0x9e8], ["DIEPTSIZ7", 0x9f0],
+  ["DIEPDMA7", 0x9f4], ["DTXFSTS7", 0x9f8], ["DOEPCTL0", 0xb00], ["DOEPINT0", 0xb08],
+  ["DOEPTSIZ0", 0xb10], ["DOEPDMA0", 0xb14], ["DOEPCTL1", 0xb20], ["DOEPINT1", 0xb28],
+  ["DOEPTSIZ1", 0xb30], ["DOEPDMA1", 0xb34], ["DOEPCTL2", 0xb40], ["DOEPINT2", 0xb48],
+  ["DOEPTSIZ2", 0xb50], ["DOEPDMA2", 0xb54], ["DOEPCTL3", 0xb60], ["DOEPINT3", 0xb68],
+  ["DOEPTSIZ3", 0xb70], ["DOEPDMA3", 0xb74], ["DOEPCTL4", 0xb80], ["DOEPINT4", 0xb88],
+  ["DOEPTSIZ4", 0xb90], ["DOEPDMA4", 0xb94], ["DOEPCTL5", 0xba0], ["DOEPINT5", 0xba8],
+  ["DOEPTSIZ5", 0xbb0], ["DOEPDMA5", 0xbb4], ["DOEPCTL6", 0xbc0], ["DOEPINT6", 0xbc8],
+  ["DOEPTSIZ6", 0xbd0], ["DOEPDMA6", 0xbd4], ["DOEPCTL7", 0xbe0], ["DOEPINT7", 0xbe8],
+  ["DOEPTSIZ7", 0xbf0], ["DOEPDMA7", 0xbf4], ["PCGCTL", 0xe00],
+]
+twice = ["DSTS"]
+guard = "PCGCTL"
+guard_mask = 0x3
+reason = "the dwc2 device controller's global, device and endpoint registers, for the record of an IN path stall"
+
 # The PiSP back end, the ISP's processing block. Its node is enabled, and the kernel module drives
 # it: the module owns it as the `pisp_be` role (`raspberrypi,pispbe`, pisp_be.c, `pispbe`), and
 # the stock driver is kept off it. The node is `pisp_be@880000` under the bus, at 0x10 0x00880000

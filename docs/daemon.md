@@ -228,7 +228,13 @@ hand-over. The gadget check runs the daemon under `lemnos-unit-check exec`, and 
 daemon's namespace (`ns PID`) for the mounts it makes and removes.
 
 **A gadget comes back by itself.** A gadget whose IN path stops (the usb-gadget driver's stall watch)
-or whose host lets it go is never left for a power cycle. The order is fixed:
+or whose host lets it go is never left for a power cycle. Before a stalled gadget is taken down, the
+daemon logs what its controller showed: when the SoC map lists the controller's registers
+([Device trees](device-tree.md#a-controllers-look)) and the kernel module is loaded, each check of
+the watch reads them, read only, into a ring of the last four, and at the stall the ring goes to the
+log as `controller record:` lines, oldest first, with the frame number read twice 1 ms apart. A look
+the module refused (the controller runtime-suspended or its clock gated) is logged as refused. The
+order is fixed:
 
 1. The hold on the endpoints ends. The driver tells the host its endpoints ended, and the host
    closes the holder's `END`. The holder (`lemnos-orion`, through Orion's `orion_link_usb`) closes

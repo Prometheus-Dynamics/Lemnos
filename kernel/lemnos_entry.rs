@@ -26,6 +26,8 @@ mod bindings;
 mod bus;
 #[path = "rs/events.rs"]
 mod events;
+#[path = "rs/look.rs"]
+mod look;
 #[path = "rs/param.rs"]
 mod param;
 #[path = "rs/lists.rs"]

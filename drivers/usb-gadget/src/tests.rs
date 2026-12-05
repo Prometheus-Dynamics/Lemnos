@@ -1879,9 +1879,11 @@ fn a_link_whose_probes_are_sent_is_never_taken_down() {
 fn an_in_path_that_stops_under_a_host_that_sends_is_taken_down_after_3_checks_with_its_record_and_enabled_again()
  {
     let mut rig = watched(true);
+    rig.host.set_controller_looks(true);
     run_for(&mut rig, 12 * SECOND, |_| {});
     assert_eq!(rig.host.enables(), 1);
     rig.host.wedge_in(true, true);
+    let wedged_s = rig.now / SECOND;
     let probes = rig.host.probes();
     // The first check after the wedge sends a probe that never goes; the next three see the count
     // stand still. It takes at most four checks and never fewer than three.
@@ -1925,6 +1927,27 @@ fn an_in_path_that_stops_under_a_host_that_sends_is_taken_down_after_3_checks_wi
         );
     }
     assert!(said.contains(&(STALL_COUNT, Some(1))), "{said:?}");
+    // The last check that saw the count move: the one before the wedge, or the first after it,
+    // which counts the probe sent just before.
+    let moved = said
+        .iter()
+        .find(|(t, _)| *t == STALL_LAST_MOVED)
+        .and_then(|(_, v)| *v);
+    assert!(
+        moved.is_some_and(|s| s != 0
+            && u64::from(s) <= wedged_s + 5
+            && u64::from(s) + 5 >= wedged_s),
+        "last moved {moved:?}, wedged at {wedged_s} s"
+    );
+    assert_eq!(
+        Driver::notes(&mut rig.driver).map(|notes| notes.take_dropped()),
+        Some(0),
+        "the record fits the note ring"
+    );
+    // A look at every check, and one record, written at the stall, after them.
+    let looks = rig.host.controller_looks();
+    assert!(looks >= 5, "looks: {looks}");
+    assert_eq!(rig.host.controller_records(), [looks]);
     // Enabled again after the backoff's first wait; the rebind healed the path.
     rig.step();
     assert_eq!(rig.host.enables(), 2);

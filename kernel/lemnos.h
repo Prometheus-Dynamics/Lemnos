@@ -28,6 +28,11 @@
  * - LEMNOS_IOC_POWER: a block's clocks, supplies and resets, by the names its
  *   firmware description gives them.
  *
+ * LEMNOS_IOC_LOOK is not about a block: it reads registers of a platform device
+ * the module need not own, such as a controller a stock driver drives, so the
+ * daemon can record what that controller showed when something went wrong. See
+ * struct lemnos_look.
+ *
  * The event stream is read() and poll() on this file: struct lemnos_event,
  * for interrupts, blocks bound and unbound, supply faults and temperature
  * limits crossed. It starts empty at open.
@@ -626,6 +631,37 @@ struct lemnos_pio_xfer {
 #define LEMNOS_IOC_PIO_CALL   _IOWR('L', 0x91, struct lemnos_pio_call)
 #define LEMNOS_IOC_PIO_CONFIG_XFER _IOW('L', 0x92, struct lemnos_pio_config_xfer)
 #define LEMNOS_IOC_PIO_XFER   _IOW('L', 0x93, struct lemnos_pio_xfer)
+
+/*
+ * LEMNOS_IOC_LOOK: reads 32-bit registers of the platform device `device`, in
+ * its memory resource `index`, for the daemon's records. It only reads: nothing
+ * is written and nothing is mapped for the caller. The caller needs
+ * CAP_SYS_RAWIO, as a register mapping does.
+ *
+ * `regs` points at `count` offsets, from 1 to LEMNOS_LOOK_MAX. Each is a
+ * multiple of 4 and lies inside the resource; the values read are written over
+ * them, in order. Which offsets are safe to read is the caller's to know: a
+ * register whose read has an effect must not be listed.
+ *
+ * Refused with EAGAIN, and nothing read, while the device is runtime-suspended
+ * (a device whose driver does not use runtime PM is read), or while the
+ * register at offset `guard` has any bit of `guard_mask` set: a clock the
+ * device's own driver gates. A guard_mask of 0 reads no guard. ENODEV: no
+ * platform device of that name. ENXIO: it has no such memory resource. EINVAL:
+ * a count, an offset or a name out of bounds.
+ */
+#define LEMNOS_LOOK_MAX 128
+
+struct lemnos_look {
+	char device[LEMNOS_NAME_MAX - 16];	/* in: NUL-terminated, not empty */
+	__u32 index;		/* in: the memory resource */
+	__u32 count;		/* in */
+	__u32 guard;		/* in: the guard register's offset */
+	__u32 guard_mask;	/* in */
+	__u64 regs;		/* in: user pointer to __u32[count]: offsets in, values out */
+};
+
+#define LEMNOS_IOC_LOOK       _IOW('L', 0xd7, struct lemnos_look)
 
 #define LEMNOS_IOC_THERMAL_READ _IOWR('L', 0xa0, struct lemnos_thermal)
 #define LEMNOS_IOC_THERMAL_WATCH _IOWR('L', 0xa1, struct lemnos_thermal_watch)

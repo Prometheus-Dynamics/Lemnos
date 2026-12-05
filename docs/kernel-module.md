@@ -38,6 +38,12 @@ Through one node, `/dev/lemnos`, with one opener at a time:
   run, with the registers both write merged bit by bit under the module's lock. The A733 video
   engine's encoder and the K230 ISP run this way.
 - **PIO state machines** on the RP1, through a table of allowed operations.
+- **A look at a device it does not own** (`LEMNOS_IOC_LOOK`): a read of up to 128 listed registers
+  of a platform device a stock driver drives, for the daemon's records. It needs `CAP_SYS_RAWIO`.
+  The device's memory is mapped for the call alone and only read. Every offset is checked against
+  the memory resource first. A device that is runtime-suspended is refused (`EAGAIN`), and so is
+  one whose guard register, named by the caller, has a bit of the caller's mask set: that is how the
+  caller says the device's own driver has gated its clock.
 
 ## What the daemon uses today
 
@@ -61,6 +67,10 @@ The receiver and ISP drivers (`rp1-csi2`, `pisp-be`, `pisp-fe`), the graphics DM
 nodes themselves. The K230 ISP's drivers (`k230isp`, `k230-capture`, `k230isp-frames`) reach
 the ISP through its register jobs, when the board file gives them the block (see
 [Drivers and contracts](drivers.md#which-drivers-take-a-blocks-own-resources)).
+
+The USB gadget's stall watch takes a look at its controller at each check, when the SoC map lists
+the controller's registers (`look` in [Device trees](device-tree.md#a-controllers-look)), and logs
+the last four looks when the IN path stops (see [the daemon](daemon.md)).
 
 Interrupts reach the backend on the module's one event stream, which it reads for every interrupt
 a process holds and files each event under its own. Supplies, thermal watches and PIO are complete
@@ -138,7 +148,9 @@ slots sit `frame_slots` words earlier than in the old form. [`docs/streams.md`](
 - It never clamps a bad request into a good one. A request that fails a check is refused, and a
   stream that is given one ends with an error. Only that stream ends.
 - It never interprets a claim's name.
-- It never touches a sensor, the GPU, USB, the network or storage.
+- It never drives a sensor, the GPU, USB, the network or storage. A look reads registers of a
+  device it does not own, and nothing else: no write, no register whose read changes the device
+  (the SoC map's list leaves those out), and nothing while the device is runtime-suspended.
 - It never frees memory a block may still be writing. If a block's DMA cannot be shown to have
   stopped, the module keeps every pin until reboot and refuses to start that block again.
 
@@ -322,7 +334,8 @@ loaded until reboot, and the kernel log says so.
 ## Testing
 
 The module is tested in a virtual machine, on blocks with nothing behind them, with the kernel's
-lock and memory checking on. See [Testing](testing.md#the-qemu-harness). It has not been loaded on
+lock and memory checking on. The look is tested there on two devices of the test block module that
+the module does not own, one of them with runtime PM, which the check suspends and wakes. See [Testing](testing.md#the-qemu-harness). It has not been loaded on
 a board in this form: see [Hardware status](hardware-status.md).
 
 The module is GPL-2.0-only. The rest of the repository is GPL-2.0-or-later.

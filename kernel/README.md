@@ -422,6 +422,22 @@ machines and programs. A transfer waits killably: a holder killed mid-transfer e
 state machines and programs are free again (on the reference board the waits were uninterruptible
 and a killed holder lived for a minute).
 
+## A look at a device the module does not own
+
+`LEMNOS_IOC_LOOK` reads up to `LEMNOS_LOOK_MAX` (128) registers of a platform device, found by name
+on the platform bus, whatever driver it has: the daemon's record of what a controller a stock driver
+drives showed when a stall watch fired. The caller needs `CAP_SYS_RAWIO`. It names the memory
+resource, a list of offsets (the values replace them), and optionally a guard register and mask.
+Every offset and the guard are checked to be whole 32-bit registers inside the resource, with
+arithmetic that cannot overflow, before anything is mapped (`EINVAL`). The span from the lowest
+offset to the highest is mapped with plain `ioremap` (the resource is the stock driver's, so it is
+not requested), read with `readl`, and unmapped. A device that is runtime-suspended is refused
+(`EAGAIN`); the reference taken on an active one for the reads is given back after them, and a device
+whose driver does not use runtime PM is read. A guard whose value has a bit of the mask set refuses
+the look (`EAGAIN`) and nothing else is read. A device that is not there is `ENODEV`, a resource it
+lacks `ENXIO`. The look only reads, so a register whose read changes the device must never be
+listed: the SoC map's list is where that is kept out.
+
 ## Unbinding
 
 Requests for a block fail with `ENODEV` from the moment its unbind starts, its register mappings

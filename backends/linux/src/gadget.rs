@@ -1647,6 +1647,9 @@ pub struct FunctionFsGadget {
     /// The stall watch's files and socket, opened at the first look after a bind and kept while
     /// the gadget is bound ([`crate::gadget_watch`]).
     watch: Option<crate::gadget_watch::NetWatch>,
+    /// The ring of looks at the controller's registers ([`crate::gadget_look`]), when the SoC map
+    /// lists them and the kernel module is open.
+    looks: Option<crate::gadget_look::Looks>,
 }
 
 /// What a gadget's work reaches, on the caller's thread or the gadget's own: its paths, its helper
@@ -2727,7 +2730,15 @@ impl FunctionFsGadget {
             took_up: None,
             wake: eventfd::create_blocking().ok(),
             watch: None,
+            looks: None,
         })
+    }
+
+    /// Looks at the controller's registers through `looks` for the record of a stall.
+    #[must_use]
+    pub(crate) fn looking(mut self, looks: Option<crate::gadget_look::Looks>) -> Self {
+        self.looks = looks;
+        self
     }
 
     /// Parks sessions in `parking`, shared with the other gadgets of the daemon.
@@ -3014,6 +3025,26 @@ impl UsbFunction for FunctionFsGadget {
 
     fn controller_interrupts(&mut self) -> Result<Option<u64>, ErrorKind> {
         Ok(self.net_watch().and_then(|watch| watch.interrupts()))
+    }
+
+    /// A look into the ring: see [`crate::gadget_look`].
+    fn controller_look(&mut self) -> Result<bool, ErrorKind> {
+        let Some(looks) = self.looks.as_mut() else {
+            return Ok(false);
+        };
+        looks.look();
+        Ok(true)
+    }
+
+    /// The ring's record to the daemon's log, and the registers read twice: see
+    /// [`crate::gadget_look`].
+    fn controller_record(&mut self) -> Result<bool, ErrorKind> {
+        let Some(looks) = self.looks.as_mut() else {
+            return Ok(false);
+        };
+        let name = &self.wired.paths.name;
+        looks.record(&mut |line| say(name, line));
+        Ok(true)
     }
 
     /// Begins the bring-up on the gadget's own thread and says `Busy` with
