@@ -19,7 +19,9 @@ use lemnos_hal::blocks::{
 };
 use lemnos_hal::raw::{EdgeDetect, LineConfig, Polarity, PwmConfig, RawLine, RawPwm};
 
-use crate::usb::{Endpoint, Function, FunctionPort, Host, HostPort, PortEvent, TransferKind};
+use crate::usb::{
+    Endpoint, Function, FunctionPort, HighSpeed, Host, HostPort, PortEvent, TransferKind,
+};
 use crate::{Buses, DynI2c, DynLine, I2cBus, InputLine, OutputLine, PwmChannel, Stall, Stalled};
 
 /// The firmware's lock, played by a mutex.
@@ -289,6 +291,8 @@ static CLOCK: Ticking = Ticking(AtomicU64::new(0));
 /// A USB device peripheral with a test playing the host.
 #[derive(Debug, Default)]
 struct DevicePort {
+    /// The speed the port says the last reset settled on.
+    speed: Option<UsbSpeed>,
     endpoints: Vec<Endpoint>,
     connected: bool,
     events: VecDeque<PortEvent>,
@@ -345,6 +349,10 @@ impl FunctionPort for DevicePort {
         self.connected = false;
         self.endpoints.clear();
         Ok(())
+    }
+
+    fn speed(&self) -> UsbSpeed {
+        self.speed.unwrap_or(UsbSpeed::Full)
     }
 
     fn poll(&mut self) -> Result<Option<PortEvent>, ErrorKind> {
@@ -471,13 +479,15 @@ fn a_function_configures_the_endpoints_its_descriptors_name_and_connects() {
                 address: 0x81,
                 kind: TransferKind::Bulk,
                 max_packet: 64,
-                interval: 0
+                interval: 0,
+                high_speed: None,
             },
             Endpoint {
                 address: 0x02,
                 kind: TransferKind::Bulk,
                 max_packet: 64,
-                interval: 0
+                interval: 0,
+                high_speed: None,
             },
         ]
     );
@@ -560,6 +570,21 @@ fn a_function_serves_the_full_speed_configuration_of_a_set_with_two() {
     function.enable(&bytes).unwrap();
     assert_eq!(function.port().endpoints.len(), 2);
     assert_eq!(function.port().endpoints[0].max_packet, 64);
+    assert_eq!(
+        function.port().endpoints[0].high_speed,
+        Some(HighSpeed {
+            max_packet: 512,
+            interval: 0
+        })
+    );
+    assert_eq!(
+        function.port().endpoints[0].max_packet_at(UsbSpeed::High),
+        512
+    );
+    assert_eq!(
+        function.port().endpoints[0].max_packet_at(UsbSpeed::Full),
+        64
+    );
     function
         .port()
         .events
@@ -569,6 +594,42 @@ fn a_function_serves_the_full_speed_configuration_of_a_set_with_two() {
         function.port().answered,
         [bytes[18..50].to_vec(), bytes[86..92].to_vec()]
     );
+}
+
+#[test]
+fn a_function_at_high_speed_serves_the_high_speed_configuration_and_a_qualifier() {
+    let mut function = function();
+    let bytes = two_speeds();
+    function.enable(&bytes).unwrap();
+    function.port().speed = Some(UsbSpeed::High);
+    function.port().events.extend([
+        get_descriptor(2, 0),
+        get_descriptor(6, 0),
+        get_descriptor(7, 0),
+    ]);
+    assert_eq!(function.next_event(), Ok(None));
+    assert_eq!(
+        function.port().answered,
+        [
+            bytes[50..82].to_vec(),
+            vec![10, 6, 0x00, 0x02, 0, 0, 0, 64, 1, 0],
+        ]
+    );
+    assert_eq!(function.port().stalls, 1, "no other-speed configuration");
+}
+
+#[test]
+fn a_set_with_one_speed_has_no_qualifier() {
+    let mut function = function();
+    function.enable(&descriptors()).unwrap();
+    function.port().speed = Some(UsbSpeed::High);
+    function
+        .port()
+        .events
+        .extend([get_descriptor(6, 0), get_descriptor(2, 0)]);
+    assert_eq!(function.next_event(), Ok(None));
+    assert_eq!(function.port().stalls, 1);
+    assert_eq!(function.port().answered, [descriptors()[18..50].to_vec()]);
 }
 
 #[test]

@@ -14,9 +14,13 @@
 //! # Descriptors
 //!
 //! [`UsbFunction::enable`] takes a descriptor set in the layout of
-//! [`lemnos_hal::usb_descriptors`], checked there. The device descriptor, the full-speed
-//! configuration and the strings are served to the host as they stand. The port runs at full
-//! speed, so a high-speed configuration in the set is kept and not used.
+//! [`lemnos_hal::usb_descriptors`], checked there. The device descriptor, the configuration at
+//! the speed the port settled on ([`FunctionPort::speed`]) and the strings are served to the
+//! host as they stand. A port that settles at high speed is served the set's high-speed
+//! configuration when it has one, and the device qualifier is made from the device descriptor
+//! for a set that has both speeds. A port that runs at full speed only uses the full-speed
+//! configuration and keeps the other unused. The other-speed configuration is refused with a
+//! stall; a host does not need it to use the device.
 //!
 //! An endpoint named in several alternate settings is configured once, as the first names it.
 //! `SET_INTERFACE` and `GET_INTERFACE` come to the function as requests like any other, for
@@ -29,7 +33,7 @@ use core::time::Duration;
 use lemnos_core::HostClock;
 use lemnos_hal::blocks::{
     BufferHandle, ControlSetup, IsoPacket, UsbDevice, UsbDeviceId, UsbDeviceInfo, UsbFunction,
-    UsbFunctionEvent, UsbHost, iso_interval_bytes, iso_shape_ok,
+    UsbFunctionEvent, UsbHost, UsbSpeed, iso_interval_bytes, iso_shape_ok,
 };
 use lemnos_hal::usb_descriptors::{self, UsbDescriptors, UsbEndpoint};
 use lemnos_hal::{ErrorKind, HalError};
@@ -60,8 +64,29 @@ pub struct Endpoint {
     /// Number, with bit 7 set for IN.
     pub address: u8,
     pub kind: TransferKind,
+    /// `wMaxPacketSize` and `bInterval` at full speed.
     pub max_packet: u16,
     pub interval: u8,
+    /// The same endpoint in the high-speed configuration, when the set has one. A port that
+    /// settles at high speed uses these.
+    pub high_speed: Option<HighSpeed>,
+}
+
+/// An endpoint's `wMaxPacketSize` and `bInterval` in the high-speed configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HighSpeed {
+    pub max_packet: u16,
+    pub interval: u8,
+}
+
+impl Endpoint {
+    /// `wMaxPacketSize` at `speed`: the high-speed one at high speed when there is one.
+    pub const fn max_packet_at(&self, speed: UsbSpeed) -> u16 {
+        match (speed, self.high_speed) {
+            (UsbSpeed::High, Some(high)) => high.max_packet,
+            _ => self.max_packet,
+        }
+    }
 }
 
 impl From<UsbEndpoint> for Endpoint {
@@ -71,6 +96,7 @@ impl From<UsbEndpoint> for Endpoint {
             kind: TransferKind::from_attributes(endpoint.attributes),
             max_packet: endpoint.max_packet,
             interval: endpoint.interval,
+            high_speed: None,
         }
     }
 }
@@ -104,6 +130,11 @@ pub trait FunctionPort {
     fn connect(&mut self) -> Result<(), Self::Error>;
     /// Lets go of the data line and forgets the endpoints that were configured.
     fn disconnect(&mut self) -> Result<(), Self::Error>;
+    /// The speed the last bus reset settled on. A port that runs at full speed only keeps the
+    /// default.
+    fn speed(&self) -> UsbSpeed {
+        UsbSpeed::Full
+    }
     fn poll(&mut self) -> Result<Option<PortEvent>, Self::Error>;
     /// Sends `data` as the data stage of the waiting control request, which is one whose data
     /// goes to the host, and takes the host's status stage. The port splits `data` in packets
@@ -130,6 +161,9 @@ pub trait FunctionPort {
 }
 
 const GET_DESCRIPTOR: u8 = 6;
+/// `bDescriptorType` of a device qualifier, and its length.
+const DEVICE_QUALIFIER: u8 = 6;
+const DEVICE_QUALIFIER_LEN: usize = 10;
 const SET_INTERFACE: u8 = 11;
 /// Device to host, standard, to the device.
 const STANDARD_IN: u8 = 0x80;
@@ -138,6 +172,23 @@ const STANDARD_OUT_INTERFACE: u8 = 0x01;
 
 fn port_error<E: HalError>(error: E) -> ErrorKind {
     error.kind()
+}
+
+/// The device qualifier of a device that runs at both speeds: what its device descriptor says
+/// that does not change with the speed (USB 2.0, 9.6.2).
+fn device_qualifier(device: &[u8]) -> [u8; DEVICE_QUALIFIER_LEN] {
+    [
+        DEVICE_QUALIFIER_LEN as u8,
+        DEVICE_QUALIFIER,
+        device[2], // bcdUSB
+        device[3],
+        device[4],  // bDeviceClass
+        device[5],  // bDeviceSubClass
+        device[6],  // bDeviceProtocol
+        device[7],  // bMaxPacketSize0
+        device[17], // bNumConfigurations
+        0,
+    ]
 }
 
 /// Whether `deadline_ns` has passed on `clock`.
@@ -200,12 +251,18 @@ impl<P: FunctionPort, const N: usize> Function<P, N> {
     /// Answers a `GET_DESCRIPTOR`, or stalls it for a descriptor that isn't there.
     fn answer(&mut self, setup: ControlSetup, length: u16) -> Result<(), ErrorKind> {
         let [index, kind] = setup.value.to_le_bytes();
+        let speed = self.port.speed();
+        let mut qualifier = [0u8; DEVICE_QUALIFIER_LEN];
         let found = self
             .enabled
             .and_then(|enabled| UsbDescriptors::parse(&self.descriptors[..enabled.len]).ok())
             .and_then(|set| match (kind, index) {
                 (usb_descriptors::DEVICE, 0) => Some(set.device()),
-                (usb_descriptors::CONFIGURATION, 0) => Some(set.full_speed()),
+                (usb_descriptors::CONFIGURATION, 0) => Some(set.at_speed(speed)),
+                (DEVICE_QUALIFIER, 0) if set.high_speed().is_some() => {
+                    qualifier = device_qualifier(set.device());
+                    Some(&qualifier[..])
+                }
                 (usb_descriptors::STRING, _) => set.string(index),
                 _ => None,
             });
@@ -226,8 +283,17 @@ impl<P: FunctionPort, const N: usize> Function<P, N> {
             named: 0,
             isochronous: 0,
         };
+        // The high-speed configuration names the same endpoints in the same order (the
+        // layout's rule, checked by `parse`), so the two walk together.
+        let mut high = set.high_speed().map(usb_descriptors::endpoints);
         for endpoint in usb_descriptors::endpoints(set.full_speed()) {
-            let endpoint = Endpoint::from(endpoint);
+            let mut endpoint = Endpoint::from(endpoint);
+            if let Some(same) = high.as_mut().and_then(Iterator::next) {
+                endpoint.high_speed = Some(HighSpeed {
+                    max_packet: same.max_packet,
+                    interval: same.interval,
+                });
+            }
             // An address that comes again in another alternate setting is the same endpoint.
             if enabled.named & endpoint_bit(endpoint.address) == 0 {
                 self.port.configure(endpoint).map_err(port_error)?;
@@ -276,7 +342,7 @@ impl<P: FunctionPort, const N: usize> Function<P, N> {
             return None;
         }
         let set = UsbDescriptors::parse(&self.descriptors[..enabled.len]).ok()?;
-        usb_descriptors::endpoints(set.full_speed())
+        usb_descriptors::endpoints(set.at_speed(self.port.speed()))
             .filter(|e| e.address == endpoint)
             .map(|e| iso_interval_bytes(e.max_packet) as usize)
             .max()

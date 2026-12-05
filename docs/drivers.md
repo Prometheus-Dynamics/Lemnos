@@ -229,7 +229,15 @@ run on its chip.
 | Lens focus | `focus` | `dw9807` |
 | Ethernet PHYs on MDIO | `net-phy`, `net-link` | `dp83848`, `ip101`, `ksz8081`, `lan8720`, `rtl8201`, `mdio-phy` |
 | Ethernet MAC and PHY on SPI | `net-link` | `dm9051`, `enc28j60`, `ksz8851`, `w5500` |
+| USB device controller | the backend's USB port (`lemnos-mcu`) | `dwc2-device` |
+| USB serial port and network link | `net-link` (`EthernetFrames`, `NetLink`) | `usb-cdc` |
 | Camera sensors | `camera-sensor` (`CameraControl`) | `ar0144`, `ar0234`, `gc0308`, `gc032a`, `gc2053`, `gc2145`, `hm01b0`, `imx219`, `imx258`, `imx290`, `imx296`, `imx327`, `imx335`, `imx415`, `imx462`, `imx477`, `imx519`, `imx585`, `imx662`, `imx678`, `imx708`, `mt9v034`, `nt99141`, `ov13850`, `ov2311`, `ov2640`, `ov2710`, `ov2735`, `ov3660`, `ov5640`, `ov5647`, `ov5693`, `ov7251`, `ov7670`, `ov7725`, `ov8856`, `sc035hgs`, `sc202cs`, `sc2210`, `sc2310`, `sc2336`, `sc3336`, `sc4336` |
+
+`dwc2-device` drives the Synopsys DWC2 USB core in device mode, at full or high speed, as the
+microcontroller backend's USB port: with `lemnos_mcu::usb::Function` over it, any USB function
+runs on the chip. `usb-cdc` is one such function: a serial port (CDC-ACM) and an Ethernet link
+(CDC-NCM) at once, which `net-link`'s USB-NCM link manager turns into a link that gives the host an
+address with no setup on the host.
 
 The daemon's own sensor drivers `ov9782`, `ov9282` and `ov4688` each keep their chip in a `chip`
 module written the same way, so firmware can use it too. `ov9282`'s is the driver for the OV9281
@@ -239,8 +247,8 @@ Two more crates under `contracts/` are for firmware, not for the wire:
 
 - `mcu-registry`: a fixed-size table of the firmware's devices, their health, their readings and
   their writable controls. It is the firmware's counterpart of the daemon's device table.
-- `net-link`: the `NetLink` trait (link state, IPv4 address, traffic counters) and the network
-  pieces a small node needs, each a state machine over raw frames with no allocation: Ethernet,
+- `net-link`: the `NetLink` trait (link state, IPv4 address, traffic counters), the
+  `EthernetFrames` trait that moves a link's frames, and the network pieces a small node needs, each a state machine over raw frames with no allocation: Ethernet,
   IPv4 and UDP framing, ARP, address conflict detection, link-local and DHCPv4 addresses, DNS and
   mDNS/DNS-SD, ICMP echo, IGMP, LLDP, SNTP and PTP clients, syslog, UDP telemetry, beacons and
   diagnostics, Wake-on-LAN, an access filter, and a USB CDC-NCM link manager. `lan_stack` puts

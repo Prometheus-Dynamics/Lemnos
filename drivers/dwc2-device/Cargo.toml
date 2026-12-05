@@ -1,0 +1,20 @@
+[package]
+name = "lemnos-driver-dwc2-device"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Synopsys DesignWare USB 2.0 OTG core (DWC2) in device mode, full and high speed, as the microcontroller backend's USB port"
+
+[lints]
+workspace = true
+
+[dependencies]
+lemnos-hal = { path = "../../engine/hal", default-features = false }
+lemnos-mcu = { path = "../../backends/mcu" }
+
+[dev-dependencies]
+lemnos-core = { path = "../../engine/core" }
+lemnos-hal = { path = "../../engine/hal", features = ["mock"] }
+lemnos-measure = { path = "../../engine/measure", features = ["alloc-count"] }

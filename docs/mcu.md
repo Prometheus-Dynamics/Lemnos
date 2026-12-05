@@ -57,7 +57,7 @@ The table also answers what the daemon answers: `find` a device by tag, `describ
 | `I2cBus`, `SpiBus` | Any embedded-hal 1.0 bus |
 | `OutputLine`, `InputLine` | An embedded-hal pin |
 | `PwmChannel` | An embedded-hal duty-cycle channel |
-| `usb` | USB in both roles, over a small port trait the firmware implements on its USB peripheral |
+| `usb` | USB in both roles, over a small port trait the firmware implements on its USB peripheral, or that a controller driver implements (`dwc2-device` for the Synopsys DWC2 core); a port that settles at high speed is served the high-speed configuration |
 | `Stall` | The place a bus lives while no driver holds it, and where it returns when its driver is dropped |
 | `Buses` | The firmware's stalls by name: the provider a table binds from |
 

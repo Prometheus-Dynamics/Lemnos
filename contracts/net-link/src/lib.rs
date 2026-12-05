@@ -3,7 +3,9 @@
 //! [`NetLink`] (and its opt-in `feature = "async"` [`AsyncNetLink`] twin) provides
 //! board-agnostic link status snapshots, IPv4 address configuration, traffic counters, and
 //! [`McuDeviceRegistry`] metric synchronization without heap allocation, floating-point
-//! arithmetic, or 64-bit division.
+//! arithmetic, or 64-bit division. [`EthernetFrames`] (and [`AsyncEthernetFrames`]) moves the
+//! frames, so the pieces below run over any link that carries Ethernet: a MAC, a USB network
+//! function, a radio.
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -1249,6 +1251,70 @@ impl<L: AsyncNetLink + ?Sized> AsyncNetLink for &mut L {
 
     async fn set_ipv4_config_async(&mut self, config: Ipv4Config) -> Result<()> {
         (**self).set_ipv4_config_async(config).await
+    }
+}
+
+/// The longest Ethernet II frame a link carries by default: a 1500-byte payload behind the
+/// 14-byte header, without the frame check sequence.
+pub const MAX_ETHERNET_FRAME: usize = 1514;
+
+/// The shortest Ethernet II frame: the header alone.
+pub const MIN_ETHERNET_FRAME: usize = 14;
+
+/// A link that moves whole Ethernet II frames: destination MAC first, no frame check sequence.
+/// An Ethernet MAC, a USB network function and a radio are all one of these, so a stack written
+/// over it runs on any of them.
+pub trait EthernetFrames {
+    /// Hands one frame to the link to send. `Err(Status::BUSY)` when the link has no room now:
+    /// nothing was taken, and the call can be made again. `Err(Status::NO_DEVICE)` while the
+    /// link is down. `Err(Status::INVALID_ARGUMENT)` for a frame shorter than
+    /// [`MIN_ETHERNET_FRAME`] or longer than [`max_frame`](Self::max_frame). Never waits.
+    fn send_frame(&mut self, frame: &[u8]) -> Result<()>;
+
+    /// The next frame the link received, written into `out`: its length, or `None` when none is
+    /// waiting. A frame longer than `out` is dropped and counted as a receive error. Never waits.
+    fn receive_frame(&mut self, out: &mut [u8]) -> Result<Option<usize>>;
+
+    /// The longest frame the link carries.
+    fn max_frame(&self) -> usize {
+        MAX_ETHERNET_FRAME
+    }
+}
+
+impl<L: EthernetFrames + ?Sized> EthernetFrames for &mut L {
+    fn send_frame(&mut self, frame: &[u8]) -> Result<()> {
+        (**self).send_frame(frame)
+    }
+
+    fn receive_frame(&mut self, out: &mut [u8]) -> Result<Option<usize>> {
+        (**self).receive_frame(out)
+    }
+
+    fn max_frame(&self) -> usize {
+        (**self).max_frame()
+    }
+}
+
+/// Async twin of [`EthernetFrames`], for links that wait on an interrupt.
+#[cfg(feature = "async")]
+#[allow(async_fn_in_trait)]
+pub trait AsyncEthernetFrames {
+    /// Async counterpart to [`EthernetFrames::send_frame`]: waits for room instead of answering
+    /// `BUSY`.
+    async fn send_frame_async(&mut self, frame: &[u8]) -> Result<()>;
+
+    /// Async counterpart to [`EthernetFrames::receive_frame`]: waits for a frame.
+    async fn receive_frame_async(&mut self, out: &mut [u8]) -> Result<usize>;
+}
+
+#[cfg(feature = "async")]
+impl<L: AsyncEthernetFrames + ?Sized> AsyncEthernetFrames for &mut L {
+    async fn send_frame_async(&mut self, frame: &[u8]) -> Result<()> {
+        (**self).send_frame_async(frame).await
+    }
+
+    async fn receive_frame_async(&mut self, out: &mut [u8]) -> Result<usize> {
+        (**self).receive_frame_async(out).await
     }
 }
 
