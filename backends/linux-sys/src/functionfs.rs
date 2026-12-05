@@ -496,6 +496,25 @@ impl Endpoint {
         Ok(Self { file: open(path)? })
     }
 
+    /// The endpoint opened again, through `/proc/self/fd`, as a file of its own without
+    /// `O_NONBLOCK`: an open file description apart from this one, so a holder that changes its
+    /// flags (Orion makes the endpoints it is offered blocking) changes nothing here. On a blocking
+    /// file a transfer waits for the host to enable the endpoint (`ffs_epfile_wait_ep`), which a
+    /// holder wants and this file's transfers must not do.
+    ///
+    /// # Errors
+    ///
+    /// If `/proc` is not there, or the open fails (`ENODEV` once the instance is no longer active).
+    pub fn reopen_blocking(&self) -> io::Result<Self> {
+        use std::os::fd::AsRawFd;
+        Ok(Self {
+            file: OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(format!("/proc/self/fd/{}", self.file.as_raw_fd()))?,
+        })
+    }
+
     /// Halts the endpoint. `endpoint_is_in` is whether it sends to the host: the halt is
     /// asked for by a transfer the other way. Isochronous endpoints answer `EINVAL`.
     pub fn halt(&self, endpoint_is_in: bool) -> io::Result<()> {

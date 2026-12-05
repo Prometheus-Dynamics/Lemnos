@@ -5,15 +5,16 @@
 //! and keeps the hold while the gadget is up. The pair goes as `[read, write]`: the OUT endpoint's
 //! file first (the host's writes, which the comm core reads), then the IN endpoint's.
 //!
-//! END is the hold's own word. It reads EOF or hangs up when the hold is over for good: the device was
-//! switched off, reloaded or shut down, or the driver ended its endpoints. Only then does this thread give
-//! all three back and offer again, because only then are the endpoint files new. A controller that lets go
-//! of the gadget and takes it back (`UDC` cleared and set) leaves the pair the same, so the hold and the
-//! comm core's stream on it are kept: the comm core's reader retries an endpoint that is down (its
-//! `ESHUTDOWN` and `EAGAIN`), and a new host's HELLO begins a new session on the same stream (C57). The
-//! gadget's state is still watched and logged. A restart of lemnosd does not end the hold either: the
-//! daemon keeps END's write end in the service manager's store with the gadget's files, so END stays
-//! open, the watch is made again on the next daemon, and the host's session goes on after a stall.
+//! END is the hold's own word. It reads EOF or hangs up when the hold is over: the device was switched
+//! off, reloaded or shut down, the gadget came down (a stall, a let-go, a failure), or the host let its
+//! configuration go. The gadget's state is watched too, and a gadget that is down or unconfigured ends the
+//! hold here at once. Either way this thread gives all three back, and the comm core, told by END, lets go
+//! of its copies at once instead of waiting to hit an error. Once the gadget is up and configured again,
+//! the pair is taken afresh and offered with a new `LinkOffer` under the same link name: that is what the
+//! comm core waits for to start the link again. No file of the function is held while the gadget is down,
+//! so nothing stands in the way of its recovery. A restart of lemnosd does not end the hold: the daemon
+//! keeps END's write end in the service manager's store with the gadget's files, so END stays open, the
+//! watch is made again on the next daemon, and the host's session goes on.
 //!
 //! The comm session is open for the whole hold, and the comm core takes a session it has not heard from for
 //! its idle time as quiet. So every wait of the hold pumps it: the session's pings go out at half a heartbeat
@@ -204,11 +205,11 @@ enum Held {
     WatchFailed(String),
 }
 
-/// Holds the endpoints while END says the hold is not over, and logs each change of the gadget's state
-/// (`up` and the host has chosen its configuration) without acting on it. `Held::Over` when END says the
-/// hold is over for good: the endpoints are new, and the caller offers them again. A controller's let-go
-/// does not end the hold (see the module's header). Each wait for the gadget's state is bounded by the
-/// pump period, so the comm session is pumped at least that often.
+/// Holds the endpoints while END says the hold is not over and the gadget is up and configured.
+/// `Held::Over` when END says the hold is over, or the gadget is down or unconfigured: the caller gives
+/// the pair back and offers it afresh once the gadget is configured again (see the module's header).
+/// Each wait for the gadget's state is bounded by the pump period, so the comm session is pumped at
+/// least that often.
 fn wait_while_held(
     comm: &mut Comm,
     watch: &mut Session,
@@ -229,17 +230,16 @@ fn wait_while_held(
                 let body = state.get(4..info.len).unwrap_or(&[]);
                 if let [up, configured, ..] = body {
                     let now = *up != 0 && *configured != 0;
+                    if !now {
+                        log(&format!(
+                            "link {}: the gadget is down or unconfigured: the hold ends, and the endpoints are offered again once it is configured",
+                            link.link
+                        ));
+                        return Ok(Held::Over);
+                    }
                     if ready != Some(now) {
                         ready = Some(now);
-                        log(&format!(
-                            "link {}: the gadget is {}; the hold is kept",
-                            link.link,
-                            if now {
-                                "configured"
-                            } else {
-                                "down or unconfigured"
-                            }
-                        ));
+                        log(&format!("link {}: the gadget is configured", link.link));
                     }
                 }
             }

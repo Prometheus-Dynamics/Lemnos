@@ -3307,3 +3307,196 @@ fn same_namespace_enable_refusal_on_esrch_or_ebadfd_says_still_held() {
     );
     assert!(STILL_HELD.contains("still held"), "{STILL_HELD}");
 }
+
+/// The IN path stopped with the endpoints lent: the gadget is reset with its session kept. A
+/// holder's copies of the endpoints stay open through it, so FunctionFS would refuse fresh
+/// descriptors (`ESRCH`, the board's "still held" that repeated until a power cycle). Nothing is
+/// written to `ep0` again: the bind comes back on the descriptors the kernel has, after the gap,
+/// and the holder's copies are still the endpoints.
+#[test]
+fn a_restart_with_the_endpoints_held_keeps_the_session_and_binds_again_without_descriptors() {
+    use std::os::fd::{AsFd, AsRawFd};
+    let gap = std::time::Duration::from_millis(50);
+    let tree = Tree::new();
+    setup(&tree);
+    let mut gadget = tree.gadget().with_rebind_gap(gap);
+    up(&mut gadget, &set()).unwrap();
+    assert_eq!(tree.attribute("UDC").trim(), UDC);
+    // The holder's copies, as a lend gives them.
+    let held: Vec<std::os::fd::OwnedFd> = gadget
+        .endpoint_handles()
+        .unwrap()
+        .iter()
+        .map(|h| h.as_fd().try_clone_to_owned().unwrap())
+        .collect();
+    // What the kernel took at the enable: a rewrite would replace it.
+    fs::write(tree.mount().join("ep0"), b"kept").unwrap();
+    let counter = Arc::clone(&gadget.wired.gap_waits);
+    let waits = || counter.load(std::sync::atomic::Ordering::Relaxed);
+    let waited_before = waits();
+
+    assert_eq!(gadget.restart(), Ok(()));
+    settled(&gadget);
+    assert_eq!(tree.attribute("UDC").trim(), "", "off its controller");
+    let session = gadget.session.as_ref().expect("the session is kept");
+    assert!(session.released && session.unbind_ahead);
+    assert!(
+        gadget.endpoint_handles().is_err(),
+        "nothing is lent while down"
+    );
+
+    up(&mut gadget, &set()).unwrap();
+    assert_eq!(tree.attribute("UDC").trim(), UDC, "bound again");
+    assert_eq!(
+        fs::read(tree.mount().join("ep0")).unwrap(),
+        b"kept",
+        "no descriptors written again"
+    );
+    assert_eq!(waits(), waited_before + 1, "off the bus for the gap, once");
+    assert!(!gadget.session.as_ref().unwrap().released);
+    // The same files: the holder's copies are what the function lends again.
+    let lent = gadget.endpoint_handles().unwrap();
+    for (mine, theirs) in lent.iter().zip(&held) {
+        let a = fs::metadata(format!("/proc/self/fd/{}", mine.as_fd().as_raw_fd())).unwrap();
+        let b = fs::metadata(format!("/proc/self/fd/{}", theirs.as_raw_fd())).unwrap();
+        assert_eq!((a.dev(), a.ino()), (b.dev(), b.ino()));
+    }
+}
+
+#[test]
+fn the_functions_own_unbind_is_not_a_let_go_and_a_bind_clears_the_wait_for_it() {
+    // Restarted: the unbind's event comes after the bind again, and is the function's own.
+    let mut session = configured();
+    session.unbind_ahead = true;
+    session
+        .wire
+        .events
+        .extend([Event::Unbind, Event::Bind, Event::Enable]);
+    assert_eq!(session.next_event(), Ok(Some(UsbFunctionEvent::Configured)));
+    assert!(!session.released);
+    // An unbind that never came: the bind clears the wait, and a later unbind is a let-go.
+    let mut session = configured();
+    session.unbind_ahead = true;
+    session.wire.events.extend([Event::Bind, Event::Unbind]);
+    assert_eq!(session.next_event(), Err(ErrorKind::Unavailable));
+    assert!(session.released);
+}
+
+/// A session closed while another process kept copies of its endpoint files: FunctionFS keeps
+/// the instance active, and a fresh `ep0` refuses descriptors (`ESRCH`). That is never retried
+/// for ever. Once held past the limit, the instance is adopted as it is: the descriptors this
+/// gadget wrote are still the kernel's, so nothing is written to `ep0` and the gadget binds again.
+#[test]
+fn an_instance_still_held_past_the_limit_is_adopted_with_the_descriptors_it_has() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let tree = Tree::new();
+    setup(&tree);
+    let mut gadget = tree.gadget();
+    up(&mut gadget, &set()).unwrap();
+    assert_eq!(gadget.disable(), Ok(()));
+    settled(&gadget);
+    fs::write(tree.mount().join("ep0"), b"kept").unwrap();
+    gadget.wired.refuse_describe.store(true, Relaxed);
+
+    assert_eq!(up(&mut gadget, &set()), Err(ErrorKind::Busy));
+    assert_eq!(gadget.enable_note(), Some(STILL_HELD));
+    assert_eq!(tree.attribute("UDC").trim(), "", "not bound while held");
+
+    std::thread::sleep(gadget.wired.held_limit);
+    up(&mut gadget, &set()).unwrap();
+    assert_eq!(tree.attribute("UDC").trim(), UDC, "bound again");
+    assert_eq!(
+        fs::read(tree.mount().join("ep0")).unwrap(),
+        b"kept",
+        "nothing written to ep0"
+    );
+    assert!(gadget.wired.held_since.lock().unwrap().is_none());
+    assert!(gadget.endpoint_handles().is_ok(), "a session again");
+}
+
+/// An instance still held with descriptors this gadget did not write can't be adopted: the
+/// endpoints would not be the ones asked for. It says so, and is not bound.
+#[test]
+fn an_instance_still_held_with_other_descriptors_is_not_adopted() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let other = [
+        &DEVICE[..],
+        &configuration(&function(32)),
+        &configuration(&function(512)),
+        &table(),
+    ]
+    .concat();
+    let tree = Tree::new();
+    setup(&tree);
+    let mut gadget = tree.gadget();
+    up(&mut gadget, &other).unwrap();
+    assert_eq!(gadget.disable(), Ok(()));
+    settled(&gadget);
+    gadget.wired.refuse_describe.store(true, Relaxed);
+
+    assert_eq!(up(&mut gadget, &set()), Err(ErrorKind::Busy));
+    std::thread::sleep(gadget.wired.held_limit);
+    assert_eq!(up(&mut gadget, &set()), Err(ErrorKind::Busy));
+    assert_eq!(gadget.enable_note(), Some(HELD_OTHER));
+    assert_eq!(tree.attribute("UDC").trim(), "", "not bound");
+}
+
+/// The holders of an instance's files are named from `/proc`: each process with an `fd` link into
+/// the mount, with its name. Others, and entries that are not processes, are not.
+#[test]
+fn the_holders_of_an_instance_are_the_processes_with_files_under_its_mount() {
+    let root = std::env::temp_dir().join(format!("lemnos-holders-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let proc = root.join("proc");
+    let mount = root.join("ffs/udc0");
+    for (pid, comm, to) in [
+        ("12", "orion-comm", mount.join("ep1")),
+        ("40", "other", root.join("elsewhere")),
+    ] {
+        let fd = proc.join(pid).join("fd");
+        fs::create_dir_all(&fd).unwrap();
+        fs::write(proc.join(pid).join("comm"), format!("{comm}\n")).unwrap();
+        std::os::unix::fs::symlink(&to, fd.join("3")).unwrap();
+    }
+    fs::create_dir_all(proc.join("self-ish/fd")).unwrap();
+    assert_eq!(holders(&proc, &mount), ["12 (orion-comm)"]);
+    fs::remove_dir_all(&root).unwrap();
+}
+
+/// The flags of the open file description behind `fd`, as `/proc/self/fdinfo` gives them.
+fn fd_flags(fd: std::os::fd::BorrowedFd<'_>) -> i32 {
+    use std::os::fd::AsRawFd;
+    let info = fs::read_to_string(format!("/proc/self/fdinfo/{}", fd.as_raw_fd())).unwrap();
+    let line = info.lines().find(|l| l.starts_with("flags:")).unwrap();
+    i32::from_str_radix(line["flags:".len()..].trim(), 8).unwrap()
+}
+
+/// A holder's copies share the open file description of what it was lent, so a flag it sets is
+/// set there (Orion makes the endpoints it is offered blocking). What is lent is a blocking open
+/// of its own: the session's files stay non-blocking, so their transfers never wait for a host
+/// that has not enabled the endpoint, and the holder already has the blocking file it wants.
+#[test]
+fn the_pair_is_lent_as_blocking_files_of_its_own_and_the_sessions_stay_non_blocking() {
+    use std::os::fd::AsFd;
+    let tree = Tree::new();
+    setup(&tree);
+    let mut gadget = tree.gadget();
+    up(&mut gadget, &set()).unwrap();
+    let lent = gadget.endpoint_handles().unwrap();
+    let session = gadget.session.as_ref().unwrap();
+    let [out, input] = session.lend.unwrap();
+    for (lent, own) in lent.iter().zip([out, input]) {
+        let own = session.wire.endpoints[own].as_fd();
+        assert_eq!(
+            fd_flags(lent.as_fd()) & libc::O_NONBLOCK,
+            0,
+            "lent blocking"
+        );
+        assert_ne!(
+            fd_flags(own) & libc::O_NONBLOCK,
+            0,
+            "the session's stay non-blocking"
+        );
+        assert_eq!(fd_flags(lent.as_fd()) & libc::O_ACCMODE, libc::O_RDWR);
+    }
+}

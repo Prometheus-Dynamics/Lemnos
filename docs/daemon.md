@@ -227,6 +227,30 @@ and the held copies fail from then on. With the 8 s cap on retries, the link is 
 hand-over. The gadget check runs the daemon under `lemnos-unit-check exec`, and its hub moves into the
 daemon's namespace (`ns PID`) for the mounts it makes and removes.
 
+**A gadget comes back by itself.** A gadget whose IN path stops (the usb-gadget driver's stall watch)
+or whose host lets it go is never left for a power cycle. The order is fixed:
+
+1. The hold on the endpoints ends. The driver tells the host its endpoints ended, and the host
+   closes the holder's `END`. The holder (`lemnos-orion`, through Orion's `orion_link_usb`) closes
+   every FunctionFS file it has at once, without waiting to hit an error on an endpoint.
+2. The gadget is taken off its controller with its session kept (`UsbFunction::restart`): `ep0`
+   and the endpoint files stay open, and the kernel keeps the descriptors. A copy a holder has not
+   closed yet is still a valid endpoint, so nothing waits on it.
+3. The next enable binds again on the same descriptors, after the 500 ms gap. Nothing is written to
+   `ep0`, so FunctionFS has nothing to refuse.
+4. Once the host configures it again, the holder takes the pair again and Orion is told with a
+   fresh `LinkOffer` for the same link name. That is Orion's signal to open the link again.
+
+A session closed while another process still has copies of its endpoints leaves the instance active:
+a fresh `ep0` is refused its descriptors (`ESRCH`, `still held`), and the refusal names the holders
+this process can see (`pid (name)`, from `/proc/<pid>/fd`). It is not retried for ever. Once
+`ep0` has refused for `lemnos_linux::HELD_LIMIT` (10 s), the instance is adopted as it is: when the
+descriptors the kernel holds are the ones this gadget last wrote, a fresh `ep0` is the instance's
+`ep0`, so the gadget opens it and the endpoint files without writing to it, binds, and logs the
+holders. An instance held with other descriptors can't be adopted, since its endpoints are not the
+ones asked for; the gadget says so (`HELD_OTHER`) and waits for the holders to close. The daemon
+never signals or stops another process.
+
 **The gadget is not polled.** The Linux backend gives each USB function one blocking eventfd, its
 `UsbFunction::wait_handle`, and the usb-gadget driver makes it its `wait_fd`, so the host ticks the
 driver when it is rung. Three things ring it. Every transfer on an endpoint is submitted with it as its

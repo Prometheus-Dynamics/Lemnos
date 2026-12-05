@@ -13,8 +13,9 @@
 //!   2. the bridge with the setting: the gadget is enabled, the bridge logs that it offered the
 //!      endpoints, the description says the pair is lent, a host session comes up and exchanges
 //!      ping and pong round trips with the node;
-//!   3. the controller lets go of the gadget (the `UDC` attribute is cleared): the bridge gives the hold
-//!      up and offers again once the gadget is up, and a second host session does the same;
+//!   3. the controller lets go of the gadget (the `UDC` attribute is cleared): the bridge ends the hold
+//!      (no file of the function is held while it is down) and offers the pair again with a new offer
+//!      once the gadget is up and configured, and a second host session does the same;
 //!   4. the hello sweep: more bounces, with the host's first HELLO at set delays;
 //!   5. a stuck driver call: the daemon's lane threads stand still while a host session moves
 //!      bytes, the gadget's call runs past its deadline, and the device rebinds with its session
@@ -119,7 +120,7 @@ pub const EP_OUT: u8 = 0x02;
 const ROUNDS: u64 = 20;
 const LONG: Duration = Duration::from_secs(60);
 const OFFERED: &str = "link orion-link: offered the endpoints";
-const WENT_DOWN: &str = "link orion-link: the gadget is down or unconfigured; the hold is kept";
+const WENT_DOWN: &str = "link orion-link: the gadget is down or unconfigured: the hold ends, and the endpoints are offered again once it is configured";
 const NO_LINK: &str = "no USB link is configured (LEMNOS_ORION_LINKS is unset): none is offered";
 /// The `pair_lent` method of `usb.function/1`.
 const PAIR_LENT: u16 = 12;
@@ -331,28 +332,27 @@ fn check_link(check: &mut dyn FnMut(bool, &str) -> bool) -> Result<(), String> {
         wait_until(LONG, enabled),
         "the daemon enables the gadget again",
     );
-    // The controller let go and took the gadget back on the same endpoints: the bridge keeps its offer
-    // (no second offer). A new host's HELLO begins a session on the kept stream (C57). The offer count
-    // is read once that session is up, not after a fixed wait: a bridge that offered again would
-    // have done so before a session could begin.
+    // The hold ended with the let-go; the bridge takes the pair afresh once the host has configured
+    // the gadget again, and offers it with a new offer, which is what the comm core waits for.
     check(
         wait_until(Duration::from_secs(10), || lent() == Some(true)),
         "the gadget's description says the pair is lent again",
     );
     check(
+        bridge.wait_for(OFFERED, 2, LONG),
+        "the bridge offers the pair again, with a new offer, once the gadget is configured",
+    );
+    check(
         host_session(&me, 2, 0),
         "host session 2: up again over the emulated bus, and the round trips with the node",
     );
-    check(
-        bridge.count(OFFERED) == 1,
-        "the bridge keeps its offer across the controller's let-go: the endpoints did not change",
-    );
 
     // 4. The hello sweep: each bounce, with the host's first HELLO sent a set time after it claims the
-    // link. The endpoints are the same after each bounce, so the bridge keeps its offer, and each new
-    // host's HELLO begins a session on the kept stream (C57). See `HELLO_SWEEP_MS`.
+    // link. Each bounce ends the hold, and the bridge offers again once the gadget is configured. See
+    // `HELLO_SWEEP_MS`.
     for (cycle, &hello_after_ms) in HELLO_SWEEP_MS.iter().enumerate() {
         let went_down = bridge.count(WENT_DOWN) + 1;
+        let offers = bridge.count(OFFERED);
         check(
             fs::write(format!("{GADGET_DIR}/UDC"), "\n").is_ok(),
             &format!("bounce {}: the controller lets go of the gadget", cycle + 3),
@@ -360,7 +360,7 @@ fn check_link(check: &mut dyn FnMut(bool, &str) -> bool) -> Result<(), String> {
         check(
             bridge.wait_for(WENT_DOWN, went_down, LONG),
             &format!(
-                "bounce {}: the bridge keeps the hold while the gadget is down",
+                "bounce {}: the bridge ends the hold while the gadget is down",
                 cycle + 3
             ),
         );
@@ -368,12 +368,11 @@ fn check_link(check: &mut dyn FnMut(bool, &str) -> bool) -> Result<(), String> {
             wait_until(LONG, enabled),
             &format!("bounce {}: the daemon enables the gadget again", cycle + 3),
         );
-        let offers = bridge.count(OFFERED);
         let up = host_session(&me, 3 + cycle as u32, hello_after_ms);
         check(
-            bridge.count(OFFERED) == offers,
+            bridge.count(OFFERED) == offers + 1,
             &format!(
-                "bounce {}: no second offer: the endpoints did not change",
+                "bounce {}: one new offer once the gadget is configured",
                 cycle + 3
             ),
         );

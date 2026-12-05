@@ -101,7 +101,20 @@
 //! received), is a strike. [`STALL_STRIKES`] in a row, with the host heard since the strikes
 //! began, log the record ([`STALL_TX`] and the notes after it: the counts, the probes, and the
 //! controller's interrupts between the last two checks) and take the gadget down with
-//! [`STALLED`], to be enabled again by the same backoff. There is no cap on how often: a path that
+//! [`STALLED`], to be enabled again by the same backoff. The take-down is a restart
+//! ([`UsbFunction::restart`](lemnos_hal::UsbFunction::restart)): the controller is unbound and
+//! bound again on the same descriptors, off the bus for the rebind gap, and a holder's endpoints
+//! stay valid through it. Writing the descriptors afresh would need every holder to close its
+//! endpoint files first, which a holder in another process may never do.
+//!
+//! A caller holding the bulk pair (see `endpoints`) has its hold ended whenever the gadget comes
+//! down, by the stall watch, a let-go or a failure, and whenever the host lets the configuration
+//! go: the host closes the holder's END after that tick, so the holder lets go of its copies at once
+//! and takes the pair again, with a new offer of its own, once the host has the device configured
+//! again. While a hold may still have copies open, a take-down is a restart too, so the gadget
+//! comes back whether or not the holder has let go yet.
+//!
+//! There is no cap on how often: a path that
 //! stays stopped is enabled again and again. A host whose interface is down (its driver bound, so
 //! carrier, but nothing read and nothing sent) is never judged while it stays quiet: taking the
 //! gadget down would cost its console and link for nothing. The watch reads only what the
@@ -371,6 +384,9 @@ pub struct UsbGadget {
     notes: Notes,
     /// The caller holding the bulk endpoints, if one does: see [`Lifecycle::endpoints`].
     holder: Option<CallerId>,
+    /// A hold ended by the gadget coming down or the host letting the configuration go, not yet
+    /// told to the host ([`Lifecycle::endpoints_ended`]), which then closes the holder's END.
+    hold_ended: bool,
     serve: Serve,
     /// When the next step is due. A tick can come early.
     next_ns: u64,
@@ -509,20 +525,26 @@ impl UsbGadget {
     /// The controller let go, or the function failed: the gadget comes down, and what waited
     /// on it ends.
     fn let_go(&mut self, now_ns: u64) -> u64 {
-        self.take_down(LET_GO, now_ns)
+        self.take_down(LET_GO, now_ns, false)
     }
 
-    /// The gadget comes down for `fault`, and is enabled again after the backoff.
-    fn take_down(&mut self, fault: &'static str, now_ns: u64) -> u64 {
+    /// The gadget comes down for `fault`, and is enabled again after the backoff. With `restart`
+    /// the function keeps what it was enabled with ([`UsbFunction::restart`]): the controller is
+    /// reset by an unbind and a bind again on the same descriptors, and a holder's endpoints stay
+    /// valid through it, so nothing waits on the holder letting go.
+    fn take_down(&mut self, fault: &'static str, now_ns: u64, restart: bool) -> u64 {
         self.up = false;
         self.watch.restart();
         self.ifname = None;
         self.suspended = false;
         self.serve.request_deadline_ns = None;
         self.stage = None;
-        // The holder keeps the endpoints through a let-go: the function keeps ep0 open for them
-        // (`UsbFunction::disable`), and the same descriptors work again once it is bound. Only the
-        // holder's release, its going, or the device's switching off ends the hold.
+        // The hold ends: its END closes after this tick, so the holder lets go of its copies at
+        // once instead of waiting to hit an error, and takes the endpoints again, with a new
+        // offer of its own, once the host has the device configured again. The function is
+        // restarted rather than disabled while copies may still be open: it keeps its session,
+        // and the bind again needs nothing from the holder.
+        let held = self.end_hold();
         if core::mem::take(&mut self.configured) {
             self.serve.note(serve::plain(EventKind::Deconfigured));
         }
@@ -534,8 +556,23 @@ impl UsbGadget {
                     job.kind != lemnos_contract_usb_function::JobKind::Event
                 });
         }
-        let _ = self.function.disable();
+        let _ = if restart || held {
+            self.function.restart()
+        } else {
+            self.function.disable()
+        };
         self.backoff(fault, now_ns)
+    }
+
+    /// Ends the hold on the bulk pair, if a caller has one: the host closes its END after the
+    /// tick ([`Lifecycle::endpoints_ended`]). Whether there was one.
+    fn end_hold(&mut self) -> bool {
+        if self.holder.take().is_some() {
+            self.hold_ended = true;
+            true
+        } else {
+            false
+        }
     }
 
     /// The IN path's stall watch, while the host has the device configured and the bus is not
@@ -617,7 +654,7 @@ impl UsbGadget {
                     count(now_irqs.saturating_sub(before)),
                 ));
             }
-            return Some(self.take_down(STALLED, now_ns));
+            return Some(self.take_down(STALLED, now_ns, true));
         }
         self.watch.last = Some(now);
         self.watch.probed = matches!(self.function.net_probe(), Ok(true));
@@ -758,6 +795,9 @@ impl UsbGadget {
                 Ok(Some(UsbFunctionEvent::Deconfigured)) => {
                     self.configured = false;
                     self.suspended = false;
+                    // The host let the configuration go: the endpoints are down until it
+                    // configures again, and the holder is told now (see `take_down`).
+                    self.end_hold();
                     self.serve.note(serve::plain(EventKind::Deconfigured));
                     if let Some(stream) = self.data.as_deref_mut() {
                         let _ = self
@@ -1075,6 +1115,12 @@ impl Lifecycle for UsbGadget {
         }
     }
 
+    /// A hold the gadget ended (it came down, or the host let its configuration go): the host
+    /// closes the holder's END, which tells it to let go of its copies and offer again later.
+    fn endpoints_ended(&mut self) -> bool {
+        core::mem::take(&mut self.hold_ended)
+    }
+
     fn check_config<'a>(cfg: &Config<'a>) -> core::result::Result<(), ConfigError<'a>> {
         check(cfg)
     }
@@ -1138,6 +1184,7 @@ impl Lifecycle for UsbGadget {
             notes: Notes::default(),
             serve,
             holder: None,
+            hold_ended: false,
             next_ns: 0,
             up_since_ns: 0,
             attempts: 0,

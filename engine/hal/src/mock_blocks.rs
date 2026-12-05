@@ -1277,6 +1277,8 @@ struct UsbFunctionState {
     enable_pending: bool,
     /// How many times `disable` has been called.
     disables: u32,
+    /// How many times `restart` has been called.
+    restarts: u32,
     /// What [`UsbFunction::enable_note`] says.
     enable_note: Option<&'static str>,
     /// The NCM interface's name the function reports once enabled.
@@ -1532,6 +1534,11 @@ impl MockUsbFunction {
         with(&self.state, |s| s.disables)
     }
 
+    /// How many times `restart` has been called.
+    pub fn restarts(&self) -> u32 {
+        with(&self.state, |s| s.restarts)
+    }
+
     /// Makes `enable` fail with `kind` until this is called with `None`.
     pub fn refuse_enable(&self, kind: Option<ErrorKind>) {
         with(&self.state, |s| s.refuse_enable = kind);
@@ -1735,6 +1742,18 @@ impl UsbFunction for MockUsbFunction {
                 s.take_down();
             }
             if s.descriptors.is_some() {
+                // Restarted, or let go by the controller: bound again on what it was enabled with.
+                if s.released && s.descriptors.as_deref() == Some(descriptors) {
+                    if let Some(kind) = s.refuse_enable {
+                        return Err(kind);
+                    }
+                    s.released = false;
+                    if s.heal {
+                        s.wedged = false;
+                    }
+                    s.enables += 1;
+                    return Ok(());
+                }
                 return Err(ErrorKind::Busy);
             }
             UsbDescriptors::parse(descriptors)?;
@@ -1794,6 +1813,27 @@ impl UsbFunction for MockUsbFunction {
                 }
             }
             None => s.take_down(),
+        });
+        Ok(())
+    }
+
+    /// Off the controller with the descriptors kept, as a let-go: the host's state goes, and the
+    /// next `enable` with the same descriptors binds again.
+    fn restart(&mut self) -> Result<(), ErrorKind> {
+        if self.parked_here.is_some() {
+            return self.disable();
+        }
+        with(&self.state, |s| {
+            s.restarts += 1;
+            if s.descriptors.is_some() {
+                s.released = true;
+                s.configured = false;
+                s.suspended = false;
+                s.pending = None;
+                s.stage = None;
+                s.halted.clear();
+                s.events.clear();
+            }
         });
         Ok(())
     }

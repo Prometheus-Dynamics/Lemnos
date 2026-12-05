@@ -238,19 +238,21 @@ impl Host {
 
     /// The kind and payload of the next frame the device sends.
     fn next(&mut self) -> (u8, Vec<u8>) {
+        self.next_within().expect("the device answers")
+    }
+
+    /// The next frame the device sends, or the read's error (a timeout among them).
+    fn next_within(&mut self) -> std::io::Result<(u8, Vec<u8>)> {
         let mut chunk = [0u8; 256];
         loop {
-            let len = self
-                .from_device
-                .read(&mut chunk)
-                .expect("the device answers");
+            let len = self.from_device.read(&mut chunk)?;
             assert!(len > 0, "the device closed its IN endpoint");
             let mut at = 0;
             while at < len {
                 let (used, pushed) = self.decoder.push_slice(&chunk[at..len]);
                 at += used;
                 if let Ok(Some(frame)) = pushed {
-                    return (frame.kind(), frame.payload().to_vec());
+                    return Ok((frame.kind(), frame.payload().to_vec()));
                 }
             }
         }
@@ -258,7 +260,7 @@ impl Host {
 }
 
 #[test]
-fn a_link_offered_from_the_gadget_carries_frames_both_ways_until_the_hold_is_over() {
+fn a_link_offered_from_the_gadget_carries_frames_both_ways_until_the_controller_lets_go() {
     let dir = dir("both-ways");
     let (out_device, out_host) = UnixStream::pair().expect("pair");
     let (in_device, in_host) = UnixStream::pair().expect("pair");
@@ -289,11 +291,13 @@ fn a_link_offered_from_the_gadget_carries_frames_both_ways_until_the_hold_is_ove
         assert_eq!(Pong::decode(&payload).expect("pong").now_ms, round);
     }
 
-    // The controller lets go: the endpoints did not change, so the hold stands (no second offer).
+    // The controller lets go: the driver ends its endpoints, so the hold is over at once and the
+    // holder closes its files rather than waiting to meet an error on them.
     function.release();
-    assert!(
-        hold.recv_timeout(Duration::from_millis(1500)).is_err(),
-        "the hold ended on a controller's let-go: the endpoints did not change"
+    assert_eq!(
+        hold.recv_timeout(WAIT),
+        Ok(Ok(())),
+        "the hold ends on a controller's let-go"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -362,27 +366,47 @@ fn a_link_comes_back_after_the_controller_lets_go_on_the_same_endpoints() {
     });
     assert_eq!(host.next().0, kind::WELCOME);
 
-    // The host goes away with the controller's let-go: the hold stands, the endpoints being the same.
+    // The host goes away with the controller's let-go: the hold ends, and the holder lets go at once.
     function.release();
-    assert!(
-        hold.recv_timeout(Duration::from_millis(1500)).is_err(),
-        "the hold ended on a controller's let-go"
+    assert_eq!(
+        hold.recv_timeout(WAIT),
+        Ok(Ok(())),
+        "the hold ends on a controller's let-go"
     );
 
-    // The host is back on the same endpoints, and says hello again: a new session on the kept stream
-    // (C57), welcomed, and frames flow.
-    host.send(&Hello {
-        name: "sensor",
-        roles: Roles::DEVICE,
-        max_frame: 512,
-        revision: 1,
-        level: 0,
-    });
+    // What `links::run` does next: once the gadget is up and configured again, the pair is taken
+    // again and offered with a fresh LinkOffer for the same link name, Orion's signal to open it.
+    let _again = spawn_hold(bridge_config(&lemnosd, &orion), "usb0");
+
+    // The host is back on the same endpoints, and says hello until it is welcomed, as a host does:
+    // a hello sent before the link is offered again may be read by the copies the comm core is
+    // still closing. A new session on the link offered again, and frames flow.
+    host.from_device
+        .set_read_timeout(Some(Duration::from_millis(500)))
+        .expect("timeout");
+    let deadline = Instant::now() + WAIT;
+    let welcomed = loop {
+        host.send(&Hello {
+            name: "sensor",
+            roles: Roles::DEVICE,
+            max_frame: 512,
+            revision: 1,
+            level: 0,
+        });
+        match host.next_within() {
+            Ok((kind_seen, _)) => break kind_seen,
+            Err(_) if Instant::now() < deadline => {}
+            Err(error) => panic!("no welcome after the link was offered again: {error}"),
+        }
+    };
     assert_eq!(
-        host.next().0,
+        welcomed,
         kind::WELCOME,
-        "a new hello is welcomed on the kept stream"
+        "a new hello is welcomed on the link offered again"
     );
+    host.from_device
+        .set_read_timeout(Some(WAIT))
+        .expect("timeout");
     for round in 0..5u64 {
         host.send(&Ping { now_ms: round });
         let (kind_seen, payload) = host.next();

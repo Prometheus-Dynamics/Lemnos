@@ -43,7 +43,8 @@ one thing it needs is named), **parked** (in `PARKED.md`).
       close. Open for real USB, the October hub and supply stall on board #2.
 - [x] `FFS-HELD-ERRNO`: case 6 prints the gadget health reason/errno; `docs/wire.md` and `R1f.md`
       note `ESRCH` (seen on active FunctionFS descriptor writes) and `EBADFD`; same-namespace enable
-      refusal logs the errno and reports `STILL_HELD` ("still held").
+      refusal logs the errno and the holders and reports `STILL_HELD` ("still held"); past
+      `HELD_LIMIT` an instance with the gadget's own descriptors is adopted as it is.
 - [x] `HEALTH-UP`: daemon-level liveness and device health summary over `DAEMON_HEALTH` wire
       frames (`Health`/`HealthIs`, feature bit `1 << 11`, no core hash change), `Client::health()`,
       `lemnos-ctl health`, and `lemnos.health` Orion state topic (`alive`, `devices`, `running`,

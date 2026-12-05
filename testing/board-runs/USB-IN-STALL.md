@@ -22,7 +22,10 @@ line saying the watch can send no probe.
    the record (`IN path stall: packets sent N`, `packets received`, `send errors`, `packets dropped
    before sending`, `probes sent`, `controller interrupts between the last two checks`,
    `stalls since the driver started`) followed by the gadget's reason naming the stopped IN path,
-   then the PC sees the device go and come back, and the link carries traffic again.
+   then the PC sees the device go and come back, and the link carries traffic again. No
+   `still held` line follows: the gadget is reset with its session kept, so nothing is described
+   again. `lemnos-orion` logs that the hold ended and, once configured, offers the link again, and
+   Orion's session over the link comes back with no power cycle.
 4. Record the interrupt count note from each stall seen: it tells a controller that keeps
    interrupting while nothing moves from one that went silent, which is the next question for the
    wedge's cause.

@@ -1236,23 +1236,41 @@ fn only_the_holder_can_give_the_endpoints_up() {
 
 #[cfg(unix)]
 #[test]
-fn the_hold_survives_a_let_go_until_its_holder_gives_it_up() {
+fn a_let_go_ends_the_hold_and_the_host_is_told_once_so_the_holder_offers_again() {
     let mut rig = lending_rig();
     rig.step();
     assert_eq!(lent(&mut rig, 1), Ok(()));
+    assert!(!Lifecycle::endpoints_ended(&mut rig.driver), "held");
     rig.host.release();
     rig.step();
     assert_eq!(rig.health(), Health::Failed(LET_GO));
-    // Down for now: nobody is lent the endpoints, the holder keeps its hold, and a stranger is
-    // refused as before.
-    assert_eq!(lent(&mut rig, 2), Err(Status::BUSY));
-    // Enabled again: the holder gives the hold up, and then a new hold is possible for anyone.
-    rig.step();
+    // The hold is over: the host closes its END once, and the holder has nothing to give up.
+    assert!(Lifecycle::endpoints_ended(&mut rig.driver), "told");
+    assert!(!Lifecycle::endpoints_ended(&mut rig.driver), "told once");
     assert_eq!(
         Driver::release_endpoints(&mut rig.driver, CallerId(1)),
-        Ok(())
+        Err(Status::NOT_FOUND)
     );
+    // Taken down with the session kept: a holder's copies may still be open.
+    assert_eq!(rig.host.restarts(), 1);
+    // Up again: the holder, or anyone, takes the pair afresh.
+    rig.step();
     assert_eq!(lent(&mut rig, 2), Ok(()));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_host_that_lets_the_configuration_go_ends_the_hold() {
+    let mut rig = lending_rig();
+    rig.step();
+    rig.host.event(UsbFunctionEvent::Configured);
+    rig.step();
+    assert_eq!(lent(&mut rig, 1), Ok(()));
+    rig.host.event(UsbFunctionEvent::Deconfigured);
+    rig.step();
+    assert!(Lifecycle::endpoints_ended(&mut rig.driver));
+    assert_eq!(rig.health(), Health::Ok, "the gadget stays up for the host");
+    assert_eq!(lent(&mut rig, 1), Ok(()), "taken again");
 }
 
 #[cfg(unix)]
@@ -1269,15 +1287,17 @@ fn the_description_says_whether_the_pair_is_lent() {
     // Up, not lent.
     rig.step();
     assert_eq!(Contract::pair_lent(&mut rig.driver), Ok(false));
-    // Lent: true through a let-go, until the holder releases it.
+    // Lent until the holder releases it.
     assert_eq!(lent(&mut rig, 1), Ok(()));
     assert_eq!(Contract::pair_lent(&mut rig.driver), Ok(true));
-    rig.host.release();
-    rig.step();
-    assert_eq!(Contract::pair_lent(&mut rig.driver), Ok(true));
-    rig.step();
     Driver::release_endpoints(&mut rig.driver, CallerId(1)).expect("release");
     assert_eq!(Contract::pair_lent(&mut rig.driver), Ok(false));
+    // A let-go ends a hold.
+    assert_eq!(lent(&mut rig, 1), Ok(()));
+    rig.host.release();
+    rig.step();
+    assert_eq!(Contract::pair_lent(&mut rig.driver), Ok(false));
+    rig.step();
     // A holder that goes frees it too.
     assert_eq!(lent(&mut rig, 2), Ok(()));
     assert_eq!(Contract::pair_lent(&mut rig.driver), Ok(true));
@@ -1883,10 +1903,12 @@ fn an_in_path_that_stops_under_a_host_that_sends_is_taken_down_after_3_checks_wi
         (3..=4).contains(&probes),
         "probes before the rebind: {probes}"
     );
-    assert_eq!(
-        rig.host.descriptors(),
-        None,
-        "taken down before the next attempt"
+    // Reset with what it was enabled with kept: a holder's endpoints stay valid through it, and
+    // nothing is described again.
+    assert_eq!(rig.host.restarts(), 1, "restarted, not disabled");
+    assert!(
+        rig.host.descriptors().is_some(),
+        "the descriptors are kept for the bind again"
     );
     let said = said(&mut rig);
     for text in [

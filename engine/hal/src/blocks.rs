@@ -914,6 +914,16 @@ pub trait UsbFunction {
     /// Disconnects from the host and forgets the descriptors. `Ok` on a function that is
     /// already disabled. A pending control request and every halt go with it.
     fn disable(&mut self) -> Result<(), Self::Error>;
+    /// Takes the function off its controller and keeps what it was enabled with, as a
+    /// controller that lets go does: the endpoints a holder borrowed stay valid, and the next
+    /// [`enable`](Self::enable) with the same descriptors binds again on them, off the bus long
+    /// enough for a host that held the device configured to enumerate it again. Nothing is
+    /// described to the kernel again, so no holder has to let go first. What a driver uses to
+    /// reset a controller that stopped completing transfers with nothing said. A function that
+    /// keeps nothing across a let-go disables instead (the default).
+    fn restart(&mut self) -> Result<(), Self::Error> {
+        self.disable()
+    }
     /// The network interface the host side of the function's NCM network function got, written
     /// into `into` as text, once [`enable`](Self::enable) has bound the gadget: its length, or
     /// `None` when the function has no NCM function or the backend cannot say. Read after the

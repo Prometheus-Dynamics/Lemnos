@@ -236,9 +236,8 @@ fn the_hold_ends_when_the_gadget_goes_down_and_a_new_hand_off_comes_once_it_is_u
     until(&mut watch, |state| state[0]);
     take_pair(&mut one, device).unwrap();
 
-    // The controller lets go: the gadget comes down. The hold stays with its holder, whose copies
-    // are still open, so another connection is refused while the gadget is down and after it is up
-    // again.
+    // The controller lets go: the gadget comes down, and the driver ends the hold, so its holder
+    // lets go at once. Nothing is lent while the gadget is down.
     host.function.release();
     until(&mut watch, |state| !state[0]);
     let mut two = connect(&running.socket, "two");
@@ -247,17 +246,11 @@ fn the_hold_ends_when_the_gadget_goes_down_and_a_new_hand_off_comes_once_it_is_u
             .err()
             .unwrap(),
     );
-    assert_eq!(status, Status::BUSY);
-    until(&mut watch, |state| state[0]);
-    let status = refused(
-        two.usb_endpoints(device, std::sync::Arc::new(LinuxStreams))
-            .err()
-            .unwrap(),
-    );
-    assert_eq!(status, Status::BUSY);
+    assert_eq!(status, Status::NO_DEVICE, "nothing lent while down");
 
-    // The holder gives the pair up; then another connection gets a fresh pair.
-    one.usb_endpoints_release(device).unwrap();
+    // Once it is up again, another connection gets a fresh pair with no release by the first: the
+    // hold was over with the let-go.
+    until(&mut watch, |state| state[0]);
     let (mut out, _input) = take_pair(&mut two, device).unwrap();
     host.to_device.write_all(b"back").unwrap();
     assert_eq!(read_exact(&mut out, 4), b"back");
@@ -278,6 +271,17 @@ fn take_end(session: &mut Session, device: u32) -> Result<lemnos_client::UsbEndp
             Err(error) => return Err(error),
         }
     }
+}
+
+/// Reads END on a thread, and gives what it read once it has: `Some(0)` is EOF.
+fn end_watch(end: OwnedFd) -> std::sync::mpsc::Receiver<Option<usize>> {
+    let (sent, got) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut file = std::fs::File::from(end);
+        let mut byte = [0u8; 1];
+        let _ = sent.send(file.read(&mut byte).ok());
+    });
+    got
 }
 
 /// Reads END on a thread, so the test can wait for it without blocking itself: `Some(0)` is EOF,
@@ -449,12 +453,22 @@ fn a_tick_that_overruns_keeps_the_holders_pair_and_the_gadget_on_the_bus() {
         until(&mut seen, |state| state[1])
     };
     assert_eq!(state, [true, true, false, false]);
-    // And the host going away is seen by the new instance.
+    // The hold stood through the rebind.
+    let end = end_watch(lent.end);
+    assert!(
+        end.recv_timeout(Duration::from_millis(300)).is_err(),
+        "END still open"
+    );
+    // And the host going away is seen by the new instance, which ends the hold so the holder
+    // lets go at once and takes the pair again once the host is back.
     host.function.event(UsbFunctionEvent::Deconfigured);
     assert_eq!(
         until(&mut seen, |state| !state[1]),
         [true, false, false, false]
     );
-    // The hold stood through it all.
-    assert_eq!(end_reads(lent.end, Duration::from_millis(300)), None);
+    assert_eq!(
+        end.recv_timeout(WAIT).ok().flatten(),
+        Some(0),
+        "END hangs up"
+    );
 }

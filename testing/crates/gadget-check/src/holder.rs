@@ -33,7 +33,8 @@ use crate::{CHUNK, GADGET_DIR};
 
 /// `ESHUTDOWN`: a request in flight when the endpoint was disabled.
 const ESHUTDOWN: i32 = 108;
-/// `EAGAIN`: a request on a disabled endpoint, on a descriptor that is non-blocking.
+/// `EAGAIN`: a request on a disabled endpoint, on a descriptor that is non-blocking (the holder's
+/// own open, [`non_blocking`]).
 const EAGAIN: i32 = 11;
 /// `EBUSY`: a mount or unmount while the instance is still in use.
 const EBUSY: i32 = 16;
@@ -89,8 +90,8 @@ impl Hold {
         Ok(Self {
             session,
             device,
-            out: lent.out,
-            input: lent.input,
+            out: non_blocking(&lent.out)?,
+            input: non_blocking(&lent.input)?,
             end: watch_end(lent.end),
             end_answer: None,
         })
@@ -113,6 +114,32 @@ impl Hold {
     fn end_hung_up(&mut self, within: Duration) -> bool {
         matches!(self.end_within(within), Some(Ok(0)))
     }
+}
+
+/// The holder's own non-blocking open of a lent endpoint, through `/proc/self/fd`. The daemon lends
+/// blocking files (a transfer on them waits for the host to enable the endpoint, as Orion wants).
+/// These checks measure what a request made while the function is down gets, so the holder opens
+/// the same endpoint again with `O_NONBLOCK`: an open file of its own, which any holder may make.
+/// The lent file is checked blocking first.
+fn non_blocking(lent: &OwnedFd) -> io::Result<OwnedFd> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+    let at = format!("/proc/self/fd/{}", lent.as_raw_fd());
+    let info = fs::read_to_string(format!("/proc/self/fdinfo/{}", lent.as_raw_fd()))?;
+    let flags = info
+        .lines()
+        .find_map(|line| line.strip_prefix("flags:"))
+        .and_then(|flags| i32::from_str_radix(flags.trim(), 8).ok())
+        .ok_or_else(|| io::Error::other("the lent endpoint's flags can't be read"))?;
+    if flags & libc::O_NONBLOCK != 0 {
+        return Err(io::Error::other("the daemon lent a non-blocking endpoint"));
+    }
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(at)?;
+    Ok(OwnedFd::from(file))
 }
 
 /// Reads END on a thread, so the cases can ask whether it has hung up without blocking.

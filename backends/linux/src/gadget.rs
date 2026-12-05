@@ -668,10 +668,19 @@ pub fn teardown(roots: &Roots<'_>, udc_name: &str, system: &mut dyn Mounts) -> i
 impl Paths {
     /// Steps 3 to 5 of the daemon's [`FunctionFsGadget::enable`]: ep0, the endpoint files and
     /// the bind. On an error the caller unbinds. A piece that went missing since `ready`
-    /// looked is `ENOENT` from the step that needs it.
-    fn attach(&self, plan: &Plan, bind: &mut dyn FnMut() -> io::Result<()>) -> io::Result<FfsWire> {
+    /// looked is `ENOENT` from the step that needs it. Without `describe`, nothing is written to
+    /// `ep0`: the instance is still active with the descriptors it has, and a fresh `ep0` is its
+    /// `ep0` again (see `Wired::bring_up`).
+    fn attach(
+        &self,
+        plan: &Plan,
+        describe: bool,
+        bind: &mut dyn FnMut() -> io::Result<()>,
+    ) -> io::Result<FfsWire> {
         let ep0 = Ep0::open(&self.mount.join("ep0"))?;
-        ep0.describe(&plan.descriptors, &plan.function_strings)?;
+        if describe {
+            ep0.describe(&plan.descriptors, &plan.function_strings)?;
+        }
         let mut endpoints = Vec::with_capacity(plan.endpoints.len());
         // The kernel numbers a function's endpoint files in the order its descriptors list the
         // endpoints, from 1 (f_fs.c: `ep%u`), which is the plan's order.
@@ -688,6 +697,7 @@ impl Paths {
                 None => Transfers::One(aio::Queue::new(TRANSFER_BYTES)?),
             });
         }
+        let lent = lent_copies(&endpoints, plan.lend)?;
         let bell = Arc::new(Bell::default());
         let stage = Ep0Stage::spawn(Arc::clone(&bell))?;
         let watch = Ep0Watch::spawn(&ep0, Arc::clone(&bell))?;
@@ -695,6 +705,7 @@ impl Paths {
         Ok(FfsWire {
             ep0,
             endpoints,
+            lent,
             queues,
             stage,
             bell,
@@ -755,6 +766,10 @@ enum Transfers {
 struct FfsWire {
     ep0: Ep0,
     endpoints: Vec<Endpoint>,
+    /// The bulk pair opened again, blocking, as what a holder is lent ([`lent_copies`]): the
+    /// holder's copies share these open files and never `endpoints`', so nothing a holder does to
+    /// its flags reaches the transfers here.
+    lent: Option<[Endpoint; 2]>,
     /// Each endpoint's transfers, in the endpoints' order.
     queues: Vec<Transfers>,
     /// Endpoint 0's data stages, on their own thread.
@@ -763,6 +778,27 @@ struct FfsWire {
     bell: Arc<Bell>,
     /// The thread that rings the bell for `ep0`'s events.
     watch: Ep0Watch,
+}
+
+/// The bulk pair at `lend` in `endpoints`, each opened again as a blocking file of its own: what
+/// a holder is lent. A holder's copy of an endpoint shares its open file description, so a flag
+/// it sets is set on every copy of that description. The function's own files stay non-blocking
+/// (a transfer submitted while the host has not enabled the endpoint fails at once), and the
+/// holder gets the blocking files it opens for itself anyway.
+fn lent_copies(
+    endpoints: &[Endpoint],
+    lend: Option<[usize; 2]>,
+) -> io::Result<Option<[Endpoint; 2]>> {
+    let Some([out, input]) = lend else {
+        return Ok(None);
+    };
+    let pick = |at: usize| {
+        endpoints
+            .get(at)
+            .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?
+            .reopen_blocking()
+    };
+    Ok(Some([pick(out)?, pick(input)?]))
 }
 
 /// The eventfd a wire rings, shared with its threads: none until a function gives one.
@@ -1133,6 +1169,13 @@ struct Session<W> {
     suspended: bool,
     /// The gadget was unbound from its controller.
     released: bool,
+    /// The function took the gadget off its controller itself ([`UsbFunction::restart`]): the
+    /// unbind's event is still to come on `ep0`, and is this function's own, not a let-go. A bind's
+    /// event clears it, so an unbind that never came does not hide a later one.
+    unbind_ahead: bool,
+    /// The function took the gadget off itself, and the bind again waits out the gap so a host that
+    /// still holds the device configured enumerates it again.
+    restarted: bool,
     pending: Option<Setup>,
     /// What a function that took this session up is told first: its state as the function
     /// before it had it (see [`Session::taken_up`]).
@@ -1187,6 +1230,8 @@ impl<W: Wire> Session<W> {
             configured: false,
             suspended: false,
             released: false,
+            unbind_ahead: false,
+            restarted: false,
             pending: None,
             replay: std::collections::VecDeque::new(),
             stage: None,
@@ -1276,12 +1321,14 @@ impl<W: Wire> Session<W> {
                         }
                         Event::Suspend => self.suspended = true,
                         Event::Resume => self.suspended = false,
+                        Event::Unbind if std::mem::take(&mut self.unbind_ahead) => {}
                         Event::Unbind => {
                             self.released = true;
                             self.configured = false;
                             self.suspended = false;
                         }
-                        Event::Bind | Event::Setup(_) => {}
+                        Event::Bind => self.unbind_ahead = false,
+                        Event::Setup(_) => {}
                     }
                 }
                 Ok(None) => break,
@@ -1396,7 +1443,12 @@ impl<W: Wire> Session<W> {
                 return Ok(None);
             };
             return Ok(Some(match event {
-                Event::Bind => continue,
+                Event::Bind => {
+                    self.unbind_ahead = false;
+                    continue;
+                }
+                // The function's own unbind ([`UsbFunction::restart`]), read after its bind again.
+                Event::Unbind if std::mem::take(&mut self.unbind_ahead) => continue,
                 Event::Unbind => {
                     self.released = true;
                     self.configured = false;
@@ -1618,6 +1670,17 @@ struct Wired {
     /// that then fails for another reason (seen: the controller busy): the attempt that binds
     /// finds no network function, and would report nothing missing without this.
     network_seen: Arc<std::sync::atomic::AtomicBool>,
+    /// Since when `ep0` has refused descriptors because the instance is still held ([`STILL_HELD`]),
+    /// until a bring-up gets through.
+    held_since: Arc<Mutex<Option<Instant>>>,
+    /// The descriptors and strings this gadget last wrote to its instance, as one key: what an
+    /// instance still held past [`HELD_LIMIT`] must still have for it to be adopted.
+    described: Arc<Mutex<Option<Vec<u8>>>>,
+    /// [`HELD_LIMIT`]; shorter in this crate's tests.
+    held_limit: Duration,
+    /// A test's kernel: `ep0` refuses descriptors as an instance still held does.
+    #[cfg(test)]
+    refuse_describe: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// What a gadget's own thread does: everything that waits, so no caller of the function waits on
@@ -1711,8 +1774,43 @@ pub const SETTING_UP: &str = "being set up and bound, off the caller's thread";
 pub const SETTING_UP_SLOW: &str = "still being set up: the gadget helper or the kernel has not finished for over 10 s; waiting for it, not asking again";
 
 /// What a gadget says when a same-namespace enable is refused by FunctionFS (`ESRCH` or `EBADFD`
-/// on `ep0` descriptor write) because an earlier holder still holds endpoint files open.
-pub const STILL_HELD: &str = "the FunctionFS instance is still held: ep0 refused descriptors while endpoint files stay open; retrying";
+/// on `ep0` descriptor write) because an earlier holder still holds endpoint files open. It is
+/// not retried for ever: past [`HELD_LIMIT`] the instance is adopted as it is (`Wired::bring_up`).
+pub const STILL_HELD: &str = "the FunctionFS instance is still held: ep0 refused descriptors while endpoint files stay open; adopted as it is once held for 10 s";
+
+/// What a gadget says when an instance still held past [`HELD_LIMIT`] has descriptors other than
+/// the ones this gadget wrote: it can't be adopted, and only its holders closing frees it.
+pub const HELD_OTHER: &str = "the FunctionFS instance is still held with descriptors other than the board file's: it can't be adopted, and waits for its holders to close";
+
+/// The processes this one can see holding a file under `mount` open, as `pid (name)`, read from
+/// `proc`'s `<pid>/fd` links. A process whose links this one may not read is not listed.
+fn holders(proc: &Path, mount: &Path) -> Vec<String> {
+    let mut found = Vec::new();
+    let Ok(entries) = fs::read_dir(proc) else {
+        return found;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(pid) = name
+            .to_str()
+            .filter(|n| n.bytes().all(|b| b.is_ascii_digit()))
+        else {
+            continue;
+        };
+        let Ok(fds) = fs::read_dir(entry.path().join("fd")) else {
+            continue;
+        };
+        let holds = fds
+            .flatten()
+            .any(|fd| fs::read_link(fd.path()).is_ok_and(|to| to.starts_with(mount)));
+        if holds {
+            let comm = fs::read_to_string(entry.path().join("comm")).unwrap_or_default();
+            found.push(format!("{pid} ({})", comm.trim()));
+        }
+    }
+    found.sort();
+    found
+}
 
 /// Returns the kernel errno when `attach` fails because FunctionFS endpoints are still held open
 /// (`ESRCH` when `f_fs` is still active on the same mount, or `EBADFD` on other ep0 states).
@@ -1943,8 +2041,9 @@ impl Wired {
             // are still the kernel's, and a fresh ep0 could not describe them again while a holder
             // keeps the endpoints open, so only the attribute is written.
             // A failed bind keeps the session for the holder, as a let-go does: the helper's bind
-            // never leaves a network function that failed for the next one (`Trees::bind`).
-            self.bind_now().map_err(|e| setup_kind(&e))?;
+            // never leaves a network function that failed for the next one (`Trees::bind`). A
+            // gadget the function took off itself (`restart`) is bound so the host sees it go.
+            self.bind_seen(host_may_hold).map_err(|e| setup_kind(&e))?;
             return Ok(Brought {
                 wire: None,
                 plan,
@@ -1960,34 +2059,102 @@ impl Wired {
             // the gap runs from now.
             self.note_unbound();
         }
-        let attached = self
-            .paths
-            .attach(&plan, &mut || self.bind_seen(host_may_hold));
+        let key = [plan.descriptors.as_slice(), &plan.function_strings].concat();
+        let same = self
+            .described
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            == Some(&key);
+        let adopt = same && self.held_past_limit();
+        if adopt {
+            say(
+                &self.paths.name,
+                &format!(
+                    "the FunctionFS instance has been held for over {} s: adopted as it is, with the descriptors this gadget wrote, and bound again; holders: {}",
+                    self.held_limit.as_secs(),
+                    self.holders_text()
+                ),
+            );
+        }
+        #[cfg(test)]
+        let refused = !adopt
+            && self
+                .refuse_describe
+                .load(std::sync::atomic::Ordering::Relaxed);
+        #[cfg(not(test))]
+        let refused = false;
+        let attached = if refused {
+            Err(io::Error::from_raw_os_error(libc::ESRCH))
+        } else {
+            self.paths
+                .attach(&plan, !adopt, &mut || self.bind_seen(host_may_hold))
+        };
         match attached {
-            Ok(wire) => Ok(Brought {
-                wire: Some(wire),
-                plan,
-                serial,
-                network_refused: had_network && !network.is_dir(),
-                network_before,
-                template,
-            }),
+            Ok(wire) => {
+                *self
+                    .held_since
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner) = None;
+                *self
+                    .described
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner) = Some(key);
+                Ok(Brought {
+                    wire: Some(wire),
+                    plan,
+                    serial,
+                    network_refused: had_network && !network.is_dir(),
+                    network_before,
+                    template,
+                })
+            }
             Err(error) => {
                 self.unbind_now();
                 if let Some(errno) = held_enable_errno(&error) {
+                    let past = {
+                        let mut since = self
+                            .held_since
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner);
+                        since.get_or_insert_with(Instant::now).elapsed() >= self.held_limit
+                    };
                     say(
                         &self.paths.name,
                         &format!(
-                            "ep0 descriptor write refused (errno {errno}): FunctionFS instance is still held"
+                            "ep0 descriptor write refused (errno {errno}): FunctionFS instance is still held; holders: {}",
+                            self.holders_text()
                         ),
                     );
                     return Err(Failed {
                         kind: ErrorKind::Busy,
-                        note: Some(STILL_HELD),
+                        note: Some(if past && !same {
+                            HELD_OTHER
+                        } else {
+                            STILL_HELD
+                        }),
                     });
                 }
                 Err(setup_kind(&error).into())
             }
+        }
+    }
+
+    /// Whether `ep0` has refused descriptors for [`HELD_LIMIT`] or more.
+    fn held_past_limit(&self) -> bool {
+        self.held_since
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some_and(|since| since.elapsed() >= self.held_limit)
+    }
+
+    /// The holders of the instance's files, as `holders` reads them, for a log line.
+    fn holders_text(&self) -> String {
+        let found = holders(Path::new("/proc"), &self.paths.mount);
+        if found.is_empty() {
+            "none this process can see".to_string()
+        } else {
+            found.join(", ")
         }
     }
 
@@ -2425,10 +2592,17 @@ fn parked_from(kept: keep::Given) -> Result<(Parked, Vec<String>), (String, usiz
         .map_err(|e| (format!("its ep0 thread can't start ({e})"), n))?;
     let watch = Ep0Watch::spawn(&ep0, Arc::clone(&bell))
         .map_err(|e| (format!("its ep0 watch can't start ({e})"), n))?;
+    let lent = lent_copies(&endpoints, recorded.lend).map_err(|e| {
+        (
+            format!("its endpoints can't be opened again to lend ({e})"),
+            n,
+        )
+    })?;
     let mut session = Session::new(
         FfsWire {
             ep0,
             endpoints,
+            lent,
             queues,
             stage,
             bell,
@@ -2531,6 +2705,15 @@ impl FunctionFsGadget {
                 },
                 gap_waits: Arc::default(),
                 network_seen: Arc::default(),
+                held_since: Arc::default(),
+                described: Arc::default(),
+                held_limit: if cfg!(test) {
+                    Duration::from_millis(100)
+                } else {
+                    HELD_LIMIT
+                },
+                #[cfg(test)]
+                refuse_describe: Arc::default(),
             },
             work: Work::default(),
             session: None,
@@ -2762,7 +2945,7 @@ impl UsbFunction for FunctionFsGadget {
 
     type Error = ErrorKind;
 
-    /// The bulk pair's files, as the session holds them: the daemon's own descriptors, which a
+    /// The bulk pair's files to lend: the session's blocking copies ([`lent_copies`]), which a
     /// holder dups by taking a borrow of them. Nothing is opened here.
     fn endpoint_handles(&self) -> Result<[BufferHandle<'_>; 2], ErrorKind> {
         let session = self.session.as_ref().ok_or(ErrorKind::Unavailable)?;
@@ -2771,10 +2954,10 @@ impl UsbFunction for FunctionFsGadget {
         if session.released {
             return Err(ErrorKind::Unavailable);
         }
-        let [out, input] = session.lend.ok_or(ErrorKind::Unsupported)?;
+        let [out, input] = session.wire.lent.as_ref().ok_or(ErrorKind::Unsupported)?;
         Ok([
-            BufferHandle::from(session.wire.endpoints[out].as_fd()),
-            BufferHandle::from(session.wire.endpoints[input].as_fd()),
+            BufferHandle::from(out.as_fd()),
+            BufferHandle::from(input.as_fd()),
         ])
     }
 
@@ -2882,10 +3065,10 @@ impl UsbFunction for FunctionFsGadget {
                 self.took_up = Some(TookUp::Replaced);
             }
         }
-        let released = match self.session.as_ref() {
-            Some(session) if session.released => true,
+        let (released, restarted) = match self.session.as_mut() {
+            Some(session) if session.released => (true, std::mem::take(&mut session.restarted)),
             Some(_) => return Err(ErrorKind::Busy),
-            None => false,
+            None => (false, false),
         };
         let plan = Plan::of(&UsbDescriptors::parse(descriptors)?)?;
         // The files a store kept for the session before are closed first: a fresh instance can't
@@ -2901,10 +3084,13 @@ impl UsbFunction for FunctionFsGadget {
         // first time this function enables it, a tree that was already there (a daemon before
         // this one made it, and when it came off its controller is not known). Either is bound
         // again only after `UDC` has been clear for the gap.
-        let host_may_hold = !released
-            && (self.wired.udc_bound()
-                || (!std::mem::replace(&mut self.enabled_before, true)
-                    && self.wired.paths.gadget.is_dir()));
+        // A gadget this function took off itself (`restart`) was configured by a host that saw no
+        // disconnect: it is bound again only after the gap, as one found bound is.
+        let host_may_hold = restarted
+            || (!released
+                && (self.wired.udc_bound()
+                    || (!std::mem::replace(&mut self.enabled_before, true)
+                        && self.wired.paths.gadget.is_dir())));
         self.note = Some(SETTING_UP);
         self.work.submit(
             &self.wired,
@@ -2919,6 +3105,48 @@ impl UsbFunction for FunctionFsGadget {
 
     fn enable_pending(&self) -> bool {
         self.work.up_pending()
+    }
+
+    /// Takes the gadget off its controller and keeps the session: ep0 and the endpoint files stay
+    /// open, so a holder's copies stay valid, and the next `enable` writes only the bind, after the
+    /// gap ([`REBIND_GAP`]), on the descriptors the kernel still has. No descriptors are written
+    /// again: FunctionFS refuses that while any holder keeps an endpoint open (`ESRCH`, see
+    /// [`STILL_HELD`]). The unbind's event that comes on `ep0` is this function's own, not a let-go.
+    /// A session parked for the next daemon is disabled as `disable` does.
+    fn restart(&mut self) -> Result<(), ErrorKind> {
+        self.work.cancel_up(&self.wired);
+        if self.parked_here.is_some() {
+            return self.disable();
+        }
+        // Kept for the next daemon: as `disable` does.
+        if self.session.as_ref().is_some_and(|s| self.left_for_next(s)) {
+            return self.disable();
+        }
+        let bound = self.wired.udc_bound();
+        match self.session.as_mut() {
+            Some(session) if session.released => Ok(()),
+            Some(session) => {
+                session.released = true;
+                session.restarted = true;
+                session.unbind_ahead = bound;
+                session.configured = false;
+                session.suspended = false;
+                session.note_state();
+                say(
+                    &self.wired.paths.name,
+                    "taken off its controller with its session kept: the endpoints stay open for their holder, and the gadget is bound again on the same descriptors",
+                );
+                self.work.submit(
+                    &self.wired,
+                    Job::Down {
+                        unbind: true,
+                        close: None,
+                    },
+                );
+                Ok(())
+            }
+            None => Ok(()),
+        }
     }
 
     fn disable(&mut self) -> Result<(), ErrorKind> {

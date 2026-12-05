@@ -15,7 +15,13 @@
 //! 3. the gadget is enabled again with no restart: the host sees the device go and come back
 //!    configured;
 //! 4. on the new enumeration the host's `cdc_ncm` driver binds again, with its interface down: it
-//!    reads nothing and sends nothing, and the gadget stays up (a quiet host is never judged).
+//!    reads nothing and sends nothing, and the gadget stays up (a quiet host is never judged);
+//! 5. the Orion link comes back with no restart of anything: the link's bridge held the bulk pair
+//!    through the stall, with the comm core holding its copies, as on the board where the stall
+//!    left the gadget refused ("the FunctionFS instance is still held") until a power cycle. The
+//!    gadget is restarted with its session kept, the hold ends, the bridge offers the pair again
+//!    once the host has configured the gadget, and a host session over the link is up with round
+//!    trips.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -197,6 +203,23 @@ pub fn run() -> bool {
             QUIET_FOR.as_secs()
         ),
     );
+    // The Orion link: the bridge's new offer reaches the comm core, and a host session runs over it.
+    // A host session started before the offer has no link to find, so a few tries are allowed.
+    let until = Instant::now() + LINK_BACK_WITHIN;
+    let mut link_back = false;
+    while !link_back && Instant::now() < until {
+        link_back = std::process::Command::new(LINK_CHECK)
+            .args(["host", "3"])
+            .status()
+            .is_ok_and(|status| status.success());
+        if !link_back {
+            std::thread::sleep(Duration::from_secs(1));
+        }
+    }
+    check(
+        link_back,
+        "the Orion link is back after the stall with no restart: a host session over it is up, with round trips",
+    );
     check(
         session
             .list()
@@ -205,6 +228,12 @@ pub fn run() -> bool {
     );
     failures == 0
 }
+
+/// The link check's binary, whose `host N` role is a host session over the Orion link.
+const LINK_CHECK: &str = "/lemnos-orion-link-check";
+/// How long the link may take to come back after the gadget is enabled again: the bridge's wait
+/// before it takes the pair again, the offer, and the host session's own handshake.
+const LINK_BACK_WITHIN: Duration = Duration::from_secs(40);
 
 /// Sets interface `name` up: one routing netlink request, `RTM_NEWLINK` with `IFF_UP`.
 fn set_up(name: &str) -> std::io::Result<()> {

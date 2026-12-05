@@ -617,9 +617,13 @@ no END.
 EndpointsOpen takes the pair for this connection. The answer is Endpoints, with two descriptors over
 `SCM_RIGHTS` in one message: the OUT endpoint's first, then the IN endpoint's. A client reads them
 with `recvmsg`, as for StreamHandles, and closes the connection on an Endpoints that came with other
-than two descriptors. The descriptors are the function's endpoint files, opened `O_NONBLOCK`: a
-read, write or AIO submit made while the function is down gets `EAGAIN`, not a wait (see What a
-holder sees). The host keeps its own copies, which it never reads while the pair is held.
+than two descriptors. The descriptors are the function's endpoint files, opened blocking and apart
+from the files the function's own transfers use: a read, write or AIO submit made while the function
+is down waits for the host to enable the endpoint (`ffs_epfile_wait_ep`). A holder's copies share
+the open file description of what it was lent, so a flag it sets reaches only those copies, never the
+function's own files. A holder that wants `EAGAIN` instead opens the endpoint again with
+`O_NONBLOCK` through `/proc/self/fd`, as the holder checks do (see What a holder sees). The host
+keeps its own copies, which it never reads while the pair is held.
 
 | Refusal | Why |
 |---|---|
@@ -636,10 +640,12 @@ connection holds none. A connection that closes gives it up (rule 6). While a co
 pair, the host serves no bytes on it itself: the data stream of `usb.function/1` waits, and the
 control requests on endpoint 0 are still answered by the host, as they are without a client.
 
-The pair outlives a host disconnect, a suspend, a bus reset and a configuration change made by the
-host: the same descriptors work again once the host is back, and nothing is handed over again. While
-the function is down, reads, writes and AIO submits get `EAGAIN`, and a transfer in flight when it
-went down fails with `ESHUTDOWN` once. A holder keeps its descriptors and retries.
+The pair outlives a suspend. The kernel would keep it working across a host disconnect, a bus reset
+and a configuration change too, but the usb-gadget driver ends its endpoints when the host takes the
+configuration away (FunctionFS `DISABLE` or `UNBIND`), so a holder lets go at once instead of meeting
+an error later, and takes the pair again once the host configures it. While the function is down,
+reads, writes and AIO submits get `EAGAIN`, and a transfer in flight when it went down fails with
+`ESHUTDOWN` once.
 
 The hold ends for good only when the host ends it, and END (below) says so. The daemon ends it when
 the holder releases the pair or goes, when the device is switched off, reloaded or shut down, and
@@ -650,17 +656,18 @@ closes all three and asks again.
 
 Measured on the QEMU harness (`testing/crates/gadget-check`, the holder checks) with the pinned
 7.3.3 kernel, with the holder a client of lemnosd (`usb_endpoints_end`) and the daemon its own
-process. Rows: (a) a blocking read in flight, (b) a queued AIO read, (c) a write after the event, (d)
+process. The holder measures through its own `O_NONBLOCK` opens of the lent endpoints; on the lent
+blocking files, a request that gets `EAGAIN` here waits instead. Rows: (a) a blocking read in flight, (b) a queued AIO read, (c) a write after the event, (d)
 a new read afterwards. Each cell is the code the holder gets. ESHUTDOWN is returned once; every later
 call while the function is down gets EAGAIN.
 
 | Case | (a) read in flight | (b) AIO in flight | (c) write | (d) new read | What the holder does |
 |---|---|---|---|---|---|
-| 1 host disconnect (port off) | ESHUTDOWN | ESHUTDOWN | EAGAIN | EAGAIN | keeps the descriptors; the same ones work after on and bulk; END stays open |
+| 1 host disconnect (port off) | ESHUTDOWN | ESHUTDOWN | EAGAIN | EAGAIN | END hangs up (the driver ends its endpoints); the kernel would keep the same descriptors working after on and bulk |
 | 2a suspend, resume | keeps waiting, no code | not measured | not measured | waits, then takes the host's bytes | nothing: the same descriptors; END stays open |
-| 2b bus reset | ESHUTDOWN | not measured | not measured | waits for the host to configure, then works | keeps them; the host reconfigures; END stays open |
-| 3 configuration 0, then 1 | ESHUTDOWN | new AIO EAGAIN | EAGAIN | EAGAIN | keeps them; they work again after configuration 1; END stays open |
-| 4 UDC unbound; the daemon binds it again | ESHUTDOWN | ESHUTDOWN | EAGAIN, not ENODEV | EAGAIN, not ENODEV | keeps them; the daemon keeps ep0 open and binds again, and the same descriptors work; END stays open |
+| 2b bus reset | ESHUTDOWN | not measured | not measured | waits for the host to configure, then works | END hangs up; the kernel keeps them working once the host reconfigures |
+| 3 configuration 0, then 1 | ESHUTDOWN | new AIO EAGAIN | EAGAIN | EAGAIN | END hangs up; the kernel keeps them working again after configuration 1 |
+| 4 UDC unbound; the daemon binds it again | ESHUTDOWN | ESHUTDOWN | EAGAIN, not ENODEV | EAGAIN, not ENODEV | END hangs up; the daemon keeps ep0 open and binds again on the same descriptors, and the holder takes the pair again |
 | 5 daemon switches the device off (client `set_power`) | not measured as sync | ESHUTDOWN | EAGAIN | EAGAIN; descriptors live | keeps its copies: umount and remount are EBUSY until it closes them; END hangs up |
 | halted OUT endpoint (host SET_FEATURE halt) | keeps waiting, no code | not measured | not measured | takes the bytes once the host clears the halt | nothing |
 | pending control request on ep0 (no data stream: the daemon stalls it at once) | keeps waiting, no code (the request is not on the pair) | not measured | not measured | not measured | the host sees the stall (EPIPE); the pair sees nothing |
@@ -670,8 +677,10 @@ Notes on case 6: the endpoints stay enabled while the holder's copies are open, 
 the device and the reads and writes wait for it rather than failing. On a same-namespace mount, the
 new daemon's enable opens `ep0` again and the kernel refuses the descriptors while the endpoint files
 are open (`ESRCH` is seen on active FunctionFS mounts; `EBADFD` on other ep0 states), so the daemon
-logs the errno and reports the instance as `still held` while retrying. END is the only signal that
-the old daemon is gone.
+logs the errno and the holders it can see, and reports the instance as `still held`. Past
+`HELD_LIMIT` (10 s) the instance is adopted as it is, when its descriptors are the ones the gadget
+wrote: the new `ep0` is opened and not written to ([The daemon](daemon.md), "A gadget comes back by
+itself"). END is the only signal that the old daemon is gone.
 
 Two things can mislead. `ENODEV` never reaches a holder that keeps a file open: the function stays
 enabled while any copy is open, so the code alone cannot tell case 1 (host away) from case 4 (gadget
@@ -682,26 +691,29 @@ direction gets `EBADMSG` and halts the endpoint.
 
 END is the third descriptor of `EndpointsEnd` (above). The host writes nothing to it. It reads EOF,
 or hangs up, once the host ends the hold for good: a release, the holder going away, the device
-switched off or reloaded, or the driver's endpoints ended. A holder that sees END readable closes all
+switched off or reloaded, or the driver's endpoints ended. The usb-gadget driver ends its endpoints
+when its stall watch takes the gadget down, when the host lets it go, and when the host takes its
+configuration away, so the holder lets go at once and offers the link again once the gadget is
+configured. A holder that sees END readable closes all
 three descriptors and asks again. A holder that sees only `ESHUTDOWN` or `EAGAIN` keeps its
 descriptors and retries: the function is down for now.
 
 A holder that keeps its copies blocks a remount of the function's mount (EBUSY), so the daemon's
 setup of a gadget that a previous holder still has open cannot remount until that holder closes them.
 END is how the holder learns that it must. A new daemon's enable does not reattach ep0 while those
-copies are open: the kernel refuses the descriptors, and the daemon retries (with its backoff) until
-the holder closes them.
+copies are open: the kernel refuses the descriptors (`still held`, with the holders named), and past
+`HELD_LIMIT` (10 s) the gadget adopts the instance as it is when its descriptors are the gadget's own.
 
-A controller that lets go of the gadget does not end the hold, as the daemon sees it: the daemon keeps
-ep0 and the endpoint files open and binds the gadget again by writing `UDC`, END stays open, and the
-holder's copies are the same open files and work again once the gadget is up (case 4 above). While the
-gadget is down the daemon lends no new copies (`NO_DEVICE`). What a holder does about that is its own
-choice, and the bridge (`service/orion/src/links.rs`) keeps its hold through it: when the function's
-`up` or the host's configuration goes, the bridge keeps the pair and its offer on the comm core, and
-logs the change. It offers the pair again only when END says the hold is over, because only then are the
-endpoints new. The comm core's reader retries an endpoint that is down (`ESHUTDOWN`, `EAGAIN`), and a
-host that comes back and says hello again on the same stream is welcomed in a new session (the comm core's
-rule that a hello on a link always begins a session). The check on a board is in
+A controller that lets go of the gadget ends the hold: the usb-gadget driver ends its endpoints, END
+hangs up, and the holder closes every copy at once. The daemon keeps ep0 and the endpoint files open
+and binds the gadget again by writing `UDC`, so nothing is described again and a copy not yet closed
+is still a valid endpoint (case 4 above). While the gadget is down the daemon lends no new copies
+(`NO_DEVICE`). The bridge (`service/orion/src/links.rs`) ends its hold the same way when the
+function's `up` or the host's configuration goes, waits until the gadget is up and configured, takes
+the pair again and offers it to the comm core with a fresh `LinkOffer` for the same link name. That
+offer is Orion's signal to open the link again. A stall the driver's watch finds runs the same path
+(`UsbFunction::restart`: the gadget is taken off its controller with its session kept). The check on
+a board is in
 `testing/board-runs/R1.md`, and the QEMU check `testing/crates/orion-link-check` makes the let-go with the
 pinned comm core and a host session on the emulated bus.
 
