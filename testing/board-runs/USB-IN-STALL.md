@@ -1,7 +1,8 @@
 # USB-IN-STALL: the gadget's stall watch on the reference board
 
-Status: untested on board. Step 5, the wedge's capture, is approved and waits for the round 9
-image on Raze #2. The watch's logic is proved by the driver's unit tests
+Status: untested on board. Step 5, the wedge's capture, ran on Raze #2 on 2026-12-05: no stall in
+the 60-minute hold; one stall came 4 minutes before the arm and the board recovered it by itself.
+Step 6, the sibling port's trigger, is approved and waits for a slot with both Razes. The watch's logic is proved by the driver's unit tests
 (`drivers/usb-gadget/src/tests.rs`, the `watch` group) and by the QEMU stand-in
 (`testing/crates/gadget-check/src/stall.rs`, stanza `in-stall`): a host side that takes the NCM
 pair, selects alternate setting 1, sends, and never reads IN. What only the board can show is
@@ -174,3 +175,89 @@ read after the fact would miss it. The ring keeps the minutes before and after.
   asking. Also the second the device went `absent`, and its new device number when it came back.
 - **`pc-kernel.log`:** the PC kernel's lines about the device before it went: resets, `cdc_ncm`
   errors, the disconnect, and the enumeration that followed.
+
+## 6. The sibling port's trigger (Raze #1 and Raze #2)
+
+Approved by the coordinator on 2026-12-05. Atlas runs it with both Razes on the PC's hub 1-4, under
+the bench's locks for both boards.
+
+What it is for. Step 5's set put Raze #2's 21:22:30Z stall right after Raze #1, on port 1-4.1 of the
+same hub, went off the bus at 21:22:16Z (its reboot into a new slot). Raze #2's transmit count stopped
+between about 21:22:15 and 21:22:20Z: the watch needs three standing checks 5 s apart. A second event
+on 1-4.1 at 21:24:46Z brought no stall, and the morning's stall came with no event on the hub's
+ports. So the sibling lead is 1 of 2. This step asks it 20 more times: Raze #1's device goes off the
+bus for 2 s and back for 20 s while Raze #2 carries the preview, with step 5's capture armed. If a
+stall follows, the board's snapshots and the PC's `urbnum` say which side stopped (see "What the
+capture is read for" above).
+
+### Set up
+
+1. Raze #2: step 5's items 1 to 7, unchanged (the PC watch for `a317bcbee5226d57`, `journalctl -k`,
+   the board's capture with `NET_IF`, lemnosd's log, the 640 px preview, the rate checked).
+2. The PC: a second watch for Raze #1, into the same capture directory, so its comings and goings are
+   timed to the millisecond beside Raze #2's:
+
+   ```sh needs:board
+   testing/board-runs/scripts/pc-usb-watch.sh 0708c973b00a37bc <capture dir>/pc-usb-raze1.log &
+   ```
+
+3. Raze #1, as root: find its controller's name, then put the script in `/run` and check it:
+
+   ```sh needs:board
+   ls /sys/class/udc
+   ls -l /sys/class/udc/1000480000.usb/soft_connect
+   sha256sum /run/sibling-port-cycle.sh
+   ```
+
+   The name is `1000480000.usb` on both Razes; if `ls` shows another, give it as `UDC=` below. The
+   `soft_connect` file is write-only (`DEVICE_ATTR_WO` in the UDC core), so it is listed, not read. Compare the
+   sha256 with `testing/board-runs/scripts/sibling-port-cycle.sh` at the rev under test.
+
+### The cycles
+
+4. Raze #1, as root, from its Orion root shell. The script runs as a transient unit, because Raze #1's
+   Orion link runs over the same USB port and goes down at each disconnect:
+
+   ```sh needs:board
+   systemd-run --unit=r10-sibling-cycle /run/sibling-port-cycle.sh
+   ```
+
+   It writes, 20 times, `disconnect` to `/sys/class/udc/1000480000.usb/soft_connect`, waits 2 s,
+   writes `connect`, and waits 20 s: about 7.5 minutes in all. Each write is logged in
+   `/run/sibling-cycle.log` with the UTC time and the uptime. The same writes by hand, if a single
+   one is wanted:
+
+   ```sh needs:board
+   cat > /sys/class/udc/1000480000.usb/soft_connect <<EOF
+   disconnect
+   EOF
+   sleep 2
+   cat > /sys/class/udc/1000480000.usb/soft_connect <<EOF
+   connect
+   EOF
+   ```
+
+   The board's PATH has no `echo`; `cat` with a here-document writes the word and its newline, which
+   the kernel accepts. However the unit ends (the last cycle, or `systemctl stop r10-sibling-cycle`,
+   which sends TERM), it writes `connect` last, so Raze #1 is never left off the bus. The rehearsal,
+   `scripts/rehearse/sibling-port-cycle-rehearse.sh BUSYBOX WORKDIR`, runs it with the board's applets
+   only against a stand-in file: the order of the writes, the log lines, `connect` after a TERM while
+   off the bus, and exit 2 for a controller that is not there.
+5. Touch nothing else on either board, the hub or their power while it runs. When `/run/sibling-cycle.log`
+   ends with `done: 20 cycles`, wait 60 s more with the preview still open, then stop Raze #2's
+   capture and save as in step 5's items 9 to 11. Add to the set:
+   - Raze #1's `/run/sibling-cycle.log` and its lemnosd journal for the run;
+   - `pc-usb-raze1.log`;
+   - the unit's end: `systemctl status r10-sibling-cycle` (it should have exited 0).
+
+### What the cycles are read for
+
+- For each `disconnect` in `sibling-cycle.log`: whether Raze #2's lemnosd logged an `IN path stall`
+  within the next 20 s, and whether Raze #2's `pc-usb.log` shows `rx_bytes` standing still in that
+  window. A count of stalls out of 20 is the answer to the sibling question; 0 of 20 makes the lead
+  weak.
+- For a stall: Raze #2's snapshots from the second before the `disconnect` to the record, read as in
+  step 5; and whether Raze #2's `urbnum` kept rising while its `rx_bytes` stood still (the PC kept
+  asking) or both stood still (the PC stopped asking).
+- `pc-kernel.log`: any line about 1-4.2 while 1-4.1 came and went (resets, errors), and the hub's own
+  lines.
