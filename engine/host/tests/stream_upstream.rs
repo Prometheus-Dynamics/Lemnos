@@ -29,6 +29,10 @@ pub trait Node {
     /// Publishes one frame (a device that has a stream).
     #[method(3)]
     fn emit(&mut self) -> Result<u32>;
+    /// The fault clears, but the driver's health shows it only at its next watch, as a device
+    /// that reads its own state on a slow tick does.
+    #[method(4)]
+    fn clear_at_next_watch(&mut self) -> Result<u32>;
 }
 
 /// The device with the stream: holder-shaped.
@@ -43,7 +47,14 @@ pub struct Holder {
 #[driver("feeder", provides = [Node])]
 pub struct Feeder {
     failed: bool,
+    /// What `failed` becomes at the next watch.
+    pending: bool,
+    /// When the next watch is due.
+    watch_at_ns: u64,
 }
+
+/// How often a feeder reads its own state on its tick.
+const WATCH_NS: u64 = 1_000_000_000;
 
 impl Lifecycle for Holder {
     type Needs = HolderNeeds;
@@ -74,7 +85,11 @@ impl Lifecycle for Feeder {
     const TICKS: bool = true;
 
     fn start(_: FeederNeeds, _: &Config<'_>) -> Result<Self> {
-        Ok(Self { failed: false })
+        Ok(Self {
+            failed: false,
+            pending: false,
+            watch_at_ns: 0,
+        })
     }
 
     fn health(&self) -> Health {
@@ -86,6 +101,10 @@ impl Lifecycle for Feeder {
     }
 
     fn tick(&mut self, now_ns: u64) -> Option<u64> {
+        if now_ns >= self.watch_at_ns {
+            self.failed = self.pending;
+            self.watch_at_ns = now_ns + WATCH_NS;
+        }
         Some(now_ns + 1_000)
     }
 }
@@ -118,11 +137,16 @@ impl Node for Holder {
             .map_err(|_| Status::IO)?;
         Ok(buffer)
     }
+
+    fn clear_at_next_watch(&mut self) -> Result<u32> {
+        Err(Status::NOT_SUPPORTED)
+    }
 }
 
 impl Node for Feeder {
     fn set_failed(&mut self, failed: u32) -> Result<u32> {
         self.failed = failed != 0;
+        self.pending = self.failed;
         Ok(0)
     }
 
@@ -132,6 +156,11 @@ impl Node for Feeder {
 
     fn emit(&mut self) -> Result<u32> {
         Err(Status::NOT_SUPPORTED)
+    }
+
+    fn clear_at_next_watch(&mut self) -> Result<u32> {
+        self.pending = false;
+        Ok(0)
     }
 }
 
@@ -508,4 +537,46 @@ fn a_stall_the_host_backs_off_keeps_the_bind_reason_until_the_device_is_back() {
     assert_eq!((ended.since_ns, &*ended.reason), (since, reason.as_str()));
     assert!(ended.ended_ns.is_some(), "{ended:?}");
     assert_eq!(words(&consumer).state, producer::RUNNING);
+}
+
+#[test]
+fn a_frame_published_while_the_stream_reads_retrying_marks_it_back_before_the_frame() {
+    // The fault clears in the feeder, but its health shows it only at its next watch, which has not
+    // come yet. The holder publishes first. A frame from the chain is proof that it runs, so the
+    // consumer finds the stream running, kept, when it finds the frame. The clock does not move
+    // between the fault clearing and the frame, so nothing here depends on timing.
+    let rig = Rig::new();
+    let mut consumer = rig.attach(R);
+    rig.set_failed(S, true);
+    assert_eq!(words(&consumer).state, producer::RETRYING);
+    rig.call(S, 4).unwrap();
+    assert_eq!(
+        words(&consumer).state,
+        producer::RETRYING,
+        "no watch yet: the feeder still reports failed"
+    );
+    rig.call(R, 3).unwrap();
+    let back = words(&consumer);
+    assert_eq!(
+        (back.state, back.edges, back.recovery),
+        (producer::RUNNING, 2, producer::KEPT)
+    );
+    assert!(
+        consumer.pop_entry().unwrap().is_some(),
+        "the frame is there"
+    );
+
+    // The feeder's watch then reads it back: no second edge, and its stall ends.
+    rig.clock.advance(Duration::from_nanos(WATCH_NS));
+    rig.host.tick();
+    assert_eq!(rig.host.device("s").unwrap().health, Health::Ok);
+    assert_eq!(words(&consumer).edges, 2);
+    assert!(last_stall(&rig, "s").unwrap().ended_ns.is_some());
+
+    // A later failure is a new edge as before.
+    rig.set_failed(S, true);
+    assert_eq!(
+        (words(&consumer).state, words(&consumer).edges),
+        (producer::RETRYING, 3)
+    );
 }

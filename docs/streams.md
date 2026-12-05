@@ -527,6 +527,12 @@ instance reports `Health::Failed` or `Health::Gone`. The rule:
 - It reads `Running` again only when every covered device is back. The recovery is `Kept` only if
   each came back as the same driver instance, and `Lost` if the host bound any of them again during
   the stall.
+- A frame is proof that the chain runs. When the stream reads `Retrying` and a frame with bytes is
+  published, the host marks the stream back first (`Kept`, or `Lost` as above), so a consumer never
+  finds a frame under retrying words. A device upstream often recovers before its own tick reads
+  its health, while the device with the stream publishes at once; that tick then finds the stream
+  back already and makes no second edge. A stream that comes back with no frame is marked back by
+  the ticks as before.
 - A device that links to nothing, and is linked to by nothing, covers only itself, as before. A
   stream is never affected by a device that is not upstream of it (a sensor's recovery says nothing
   to a stream of another device).

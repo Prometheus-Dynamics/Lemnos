@@ -1080,6 +1080,14 @@ impl StreamCore {
             _ => return Err(ErrorKind::InvalidInput),
         };
         self.counters.published += 1;
+        // A frame from the chain is proof that it runs: a stream still read retrying is marked
+        // back before the frame, so the consumer never finds a frame under retrying words. A
+        // device upstream may have recovered before its own tick reads its health; that tick then
+        // finds the stream back already. An empty frame, or one from an earlier epoch, proves
+        // nothing.
+        if current && frame.bytes > 0 {
+            self.producer_back();
+        }
         // Filled on the memory waiting on standby: the newest is kept for the next consumer.
         // An empty frame is a buffer given up, and is not one to keep.
         if current && self.attached.is_none() && self.waiting.is_some() && frame.bytes > 0 {
