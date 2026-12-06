@@ -150,6 +150,67 @@ fake_vector!(
     {}
 );
 
+/// A fake accelerometer that takes samples at its own rate, as a chip with its own clock does: `read`
+/// answers the newest sample, and a new sample is there every `1 / rate_hz` seconds from the bind
+/// (`rate_hz`, default 100). Sample `n` reads `x = y = z = n`, so each sample differs from the one
+/// before. It is how the bridge's sample-series publishing is tested: a reader at the read floor sees
+/// every sample, and a reader at a slower period sees one in many.
+#[driver("fake-sampled-accelerometer", provides = [Accelerometer])]
+pub struct FakeSampledAccelerometer {
+    started: std::time::Instant,
+    rate_hz: u64,
+}
+
+impl Lifecycle for FakeSampledAccelerometer {
+    type Needs = FakeSampledAccelerometerNeeds;
+
+    fn check_config<'a>(cfg: &Config<'a>) -> core::result::Result<(), ConfigError<'a>> {
+        cfg.check_keys(&[Key::optional("rate_hz", Kind::Int)])
+    }
+
+    fn start(_needs: FakeSampledAccelerometerNeeds, cfg: &Config<'_>) -> Result<Self> {
+        let rate_hz = cfg.int("rate_hz").unwrap_or(100);
+        if rate_hz <= 0 {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+        Ok(Self {
+            started: std::time::Instant::now(),
+            rate_hz: rate_hz as u64,
+        })
+    }
+
+    fn describe(&self, out: &mut Description) {
+        let read = MethodId {
+            contract: 0,
+            method: 1,
+        };
+        for name in ["x", "y", "z"] {
+            out.add(
+                Item::value(name, read)
+                    .unit(Unit::MetrePerSecondSquared, 0)
+                    .field(name),
+            );
+        }
+    }
+}
+
+impl Accelerometer for FakeSampledAccelerometer {
+    fn read(&mut self) -> Result<Vector3> {
+        let elapsed = u64::try_from(self.started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        let n = elapsed / (1_000_000_000 / self.rate_hz).max(1);
+        let n = n as f32;
+        Ok(Vector3 { x: n, y: n, z: n })
+    }
+
+    fn read_batch(&mut self, _into: &mut [u8]) -> Result<usize> {
+        Err(Status::NOT_SUPPORTED)
+    }
+
+    fn read_batch_stamped(&mut self, _into: &mut [u8]) -> Result<usize> {
+        Err(Status::NOT_SUPPORTED)
+    }
+}
+
 /// How many counters have bound, across the process.
 pub static COUNTER_BINDS: AtomicU32 = AtomicU32::new(0);
 

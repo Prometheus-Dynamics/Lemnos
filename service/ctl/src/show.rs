@@ -318,6 +318,7 @@ mod unit_tests {
             warn_low: None,
             warn_high: None,
             group: None,
+            samples: false,
         };
         item_row(&item)
     }

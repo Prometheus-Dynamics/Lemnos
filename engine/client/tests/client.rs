@@ -338,6 +338,7 @@ fn a_typed_contract_whose_encoding_differs_on_the_device_is_refused() {
             reads: false,
             reading: None,
             added: false,
+            samples: false,
         }],
     };
     let host = FakeHost::start();

@@ -75,6 +75,8 @@ struct Method {
     reading: Option<Ident>,
     /// The method only reads: `#[reads]`.
     reads: bool,
+    /// The method answers the newest of a series of samples: `#[samples]`.
+    samples: bool,
     /// An addition after the base shape: `#[added]`, unless `#[breaking]`.
     added: bool,
 
@@ -266,6 +268,7 @@ fn parse_method(method: &mut TraitItemFn) -> Result<Method> {
     }
     let (id, job, stall_secs, result_text, reading) = remove_method_id(method)?;
     let reads = take_flag(&mut method.attrs, "reads");
+    let samples = take_flag(&mut method.attrs, "samples");
     let marked_added = take_flag(&mut method.attrs, "added");
     let breaking = take_flag(&mut method.attrs, "breaking");
     let added = marked_added && !breaking;
@@ -365,6 +368,7 @@ fn parse_method(method: &mut TraitItemFn) -> Result<Method> {
         result_text: result_text || out_text,
         reading,
         reads,
+        samples,
         added,
 
         ident: method.sig.ident.clone(),
@@ -453,6 +457,7 @@ fn method_info(method: &Method) -> TokenStream {
     };
     let added = method.added;
     let reads = method.reads;
+    let samples = method.samples;
 
     // An #[out] method's reply is its buffer, and a job's is its result: both are read whole, in
     // the form the contract declares, text (`Str`) or bytes. A job's start returns a JobId, which
@@ -479,6 +484,7 @@ fn method_info(method: &Method) -> TokenStream {
             job: #job,
             stall_secs: #stall_secs,
             reads: #reads,
+            samples: #samples,
             reading: #reading,
             added: #added,
 

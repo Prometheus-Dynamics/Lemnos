@@ -283,6 +283,7 @@ mod tests {
                     reads: false,
                     reading: None,
                     added: false,
+                    samples: false,
                 }],
             }
         };
@@ -299,6 +300,7 @@ mod tests {
         reads: false,
         reading: None,
         added: false,
+        samples: false,
     };
 
     /// A second method, appended: an addition or a base method.
@@ -313,6 +315,7 @@ mod tests {
         reads: false,
         reading: None,
         added: true,
+        samples: false,
     };
 
     const SECOND_BASE: MethodInfo = MethodInfo {

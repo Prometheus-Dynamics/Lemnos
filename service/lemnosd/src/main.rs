@@ -147,7 +147,7 @@ fn drivers() -> Vec<lemnos_host::DriverEntry> {
     {
         use lemnos_fake_devices::{
             FakeAccelerometer, FakeCounter, FakeFan, FakeFifoAccelerometer, FakeFifoGyroscope,
-            FakeGyroscope, FakeMagnetometer, FakeThermalZone,
+            FakeGyroscope, FakeMagnetometer, FakeSampledAccelerometer, FakeThermalZone,
         };
         use lemnos_host::entry;
         drivers.extend([
@@ -157,6 +157,7 @@ fn drivers() -> Vec<lemnos_host::DriverEntry> {
             entry::<FakeCounter>(),
             entry::<FakeFifoAccelerometer>(),
             entry::<FakeFifoGyroscope>(),
+            entry::<FakeSampledAccelerometer>(),
             entry::<FakeFan>(),
             entry::<FakeThermalZone>(),
         ]);

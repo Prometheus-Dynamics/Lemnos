@@ -332,6 +332,7 @@ fn serve_connection(mut stream: UnixStream, control: Arc<Control>, session: u32)
                             reads: false,
                             reading: None,
                             added: false,
+                            samples: false,
                         }],
                     };
                     let provided: &'static [lemnos_core::ContractInfo] =

@@ -27,6 +27,7 @@ const INFO: ContractInfo = ContractInfo {
         reads: false,
         reading: None,
         added: false,
+        samples: false,
     }],
 };
 
@@ -278,6 +279,7 @@ mod package {
                     reads: false,
                     reading: None,
                     added: false,
+                    samples: false,
                 }],
             },
         ],
@@ -315,6 +317,7 @@ mod package {
                     reads: false,
                     reading: None,
                     added: false,
+                    samples: false,
                 },
                 MethodInfo {
                     id: 2,
@@ -327,6 +330,7 @@ mod package {
                     reads: true,
                     reading: None,
                     added: false,
+                    samples: false,
                 },
             ],
         }],

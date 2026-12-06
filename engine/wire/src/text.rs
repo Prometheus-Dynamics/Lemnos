@@ -498,6 +498,7 @@ pub fn render_reply(method: &OwnedMethod, reply: &[u8]) -> Result<String, String
         warn_low: None,
         warn_high: None,
         group: None,
+        samples: false,
     };
     render(&method.returns, method.has_out_buffer, reply, &bare)
 }
@@ -615,6 +616,7 @@ mod tests {
             warn_low: None,
             warn_high: None,
             group: None,
+            samples: false,
         }
     }
 

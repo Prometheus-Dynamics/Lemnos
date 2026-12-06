@@ -757,6 +757,7 @@ fn wire_item(item: &lemnos_core::Item) -> lemnos_wire::OwnedItem {
         warn_low: item.warn_low,
         warn_high: item.warn_high,
         group: item.group.map(str::to_string),
+        samples: false,
     }
 }
 

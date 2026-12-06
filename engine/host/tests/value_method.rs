@@ -38,6 +38,7 @@ macro_rules! declaring {
                         reads: false,
                         reading: None,
                         added: false,
+                        samples: false,
                     }],
                 }],
             };

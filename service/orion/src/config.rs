@@ -35,7 +35,8 @@ pub struct Config {
     /// (`LEMNOS_ORION_STREAMS`).
     pub streams: Vec<(String, Vec<String>)>,
     /// How often each published reading is asked of lemnosd (`LEMNOS_ORION_PERIOD_MS`). A value is
-    /// sent on only when it changed.
+    /// sent on only when it changed. A value that reads a series of samples is not read at this
+    /// period: it is read at lemnosd's read floor (`source::SAMPLES_PERIOD`).
     pub period: Duration,
 }
 
@@ -261,7 +262,8 @@ pub const LEASE: Duration = Duration::from_secs(60);
 
 /// How often a published reading is asked of lemnosd when `LEMNOS_ORION_PERIOD_MS` is unset: four
 /// times a second. The topics carry status for a person or a dashboard; a consumer that needs a
-/// fast series takes the device's stream from lemnosd.
+/// fast series takes the device's stream from lemnosd. A series of samples (an IMU's) is published
+/// as it comes whatever the period, so the period need not be short for its sake.
 pub const PERIOD: Duration = Duration::from_millis(250);
 /// The longest `LEMNOS_ORION_PERIOD_MS`.
 pub const MAX_PERIOD_MS: u64 = 60_000;

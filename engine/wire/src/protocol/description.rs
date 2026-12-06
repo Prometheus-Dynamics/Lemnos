@@ -146,6 +146,10 @@ pub struct OwnedItem {
     pub warn_high: Option<i64>,
     /// The vector this item is one part of, when it is one.
     pub group: Option<String>,
+    /// The item reads the newest of a series of samples the driver takes at its own rate (its
+    /// method is marked `#[samples]`): a reader that follows it reads it as the samples come, not
+    /// on a timer. False from a host before it.
+    pub samples: bool,
 }
 
 /// Everything a tool with no code for a device needs to use it.
@@ -506,6 +510,9 @@ struct DescItemExtra<'a> {
     /// Appended after the real range: the real warning limits (a host from before them reads none).
     real_warn_low: Option<f64>,
     real_warn_high: Option<f64>,
+    /// Appended after the real warning limits: whether the item reads a series of samples (a host
+    /// from before it reads none, which is false).
+    samples: Option<bool>,
 }
 
 /// The item's extras as a host from before the unit state and the real ranges wrote them: the same
@@ -622,7 +629,7 @@ fn decode_shape(from: &mut Reader<'_>, depth: u32) -> Result<OwnedShape> {
     })
 }
 
-pub use lemnos_core::describe::{device_kind, effective_reading};
+pub use lemnos_core::describe::{device_kind, effective_reading, item_samples};
 
 fn encode_contract(contract: &ContractInfo, out: &mut Writer<'_>) -> Result<()> {
     DescContract {
@@ -813,6 +820,7 @@ pub(crate) fn encode_trailer(
             real_step: item.real_step,
             real_warn_low: item.real_warn_low,
             real_warn_high: item.real_warn_high,
+            samples: Some(item_samples(manifest, item)),
         }
         .encode(out)?;
     }
@@ -884,6 +892,7 @@ pub fn decode_description(bytes: &[u8]) -> Result<DeviceDescription> {
             warn_low: None,
             warn_high: None,
             group: None,
+            samples: false,
         });
     }
     // A host from before job methods ends here.
@@ -949,6 +958,7 @@ pub fn decode_description(bytes: &[u8]) -> Result<DeviceDescription> {
                 item.real_step = extra.real_step;
                 item.real_warn_low = extra.real_warn_low;
                 item.real_warn_high = extra.real_warn_high;
+                item.samples = extra.samples.unwrap_or(false);
             }
         }
     }

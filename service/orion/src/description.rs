@@ -510,6 +510,7 @@ mod tests {
             warn_low: None,
             warn_high: None,
             group: None,
+            samples: false,
         }
     }
 

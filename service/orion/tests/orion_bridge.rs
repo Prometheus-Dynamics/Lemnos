@@ -481,6 +481,83 @@ fn the_bridge_reads_each_published_value_at_its_period_and_no_faster() {
     });
 }
 
+/// A board with a device that takes its own samples at 100 Hz (`imu`) and one that answers when read
+/// (`thing`).
+const SAMPLED_BOARD: &str = "format = \"lemnos.board\"\nschema_version = 1\n[board]\nid = \"t\"\n\
+    [[devices]]\nid = \"imu\"\ndriver = \"fake-sampled-accelerometer\"\n\
+    [devices.config]\nrate_hz = 100\n\
+    [[devices]]\nid = \"thing\"\ndriver = \"fake-counter\"\n[devices.config]\nstart = 41\n";
+
+/// The distinct values of `field` a subscriber is sent over `span`: one per message that changed it.
+fn arrivals(subscriber: &mut Subscriber, field: u16, span: Duration) -> usize {
+    let mut seen = Vec::new();
+    let end = Instant::now() + span;
+    while Instant::now() < end {
+        let _ = subscriber.wait(Duration::from_millis(2));
+        if let Some(value) = subscriber
+            .latest(FieldId(field))
+            .and_then(|sample| float(sample.payload))
+            && seen.last() != Some(&value)
+        {
+            seen.push(value);
+        }
+    }
+    seen.len()
+}
+
+/// SAMPLES: a device whose contract is a series of samples (here `accelerometer/1`, its `read`
+/// marked `#[samples]`) is published as it takes them, at its own rate, whatever the bridge's
+/// period: a 100 Hz device arrives at about 100 Hz with the period at 250 ms. A device read on demand
+/// (the counter) stays at the period.
+/// Fails before the change: the 100 Hz device arrived about four times a second.
+#[test]
+fn a_sample_series_is_published_at_the_devices_rate_and_a_polled_device_at_the_period() {
+    let dir = dir("sampled");
+    let lemnosd = lemnos_socket_dir::socket(&dir, "lemnosd.sock").unwrap();
+    let board = Board::start_for_node(&dir);
+    let _logic = Logic::start(&dir);
+    let _service = start_lemnosd_with(
+        &lemnosd,
+        SAMPLED_BOARD,
+        vec![
+            entry::<lemnos_fake_devices::FakeSampledAccelerometer>(),
+            entry::<FakeCounter>(),
+        ],
+    );
+    let period = Duration::from_millis(250);
+    let _bridge = start_bridge_paced(&lemnosd, board.socket(), None, None, period);
+    let dashboard = dashboard(board.socket());
+    wait_for("the imu's resource", || resource(&dashboard, "lemnos.imu"));
+    wait_for("the counter's resource", || {
+        resource(&dashboard, "lemnos.thing")
+    });
+    let mut imu = dashboard.subscribe("lemnos.imu.values").expect("subscribe");
+    let mut thing = dashboard
+        .subscribe("lemnos.thing.values")
+        .expect("subscribe");
+    wait_for("the imu's first samples", || {
+        let _ = imu.wait(Duration::from_millis(50));
+        latest(&mut imu, 0).and_then(|bytes| float(&bytes))
+    });
+    wait_for("the counter's first reads", || {
+        let _ = thing.wait(Duration::from_millis(50));
+        latest(&mut thing, 0).and_then(|bytes| float(&bytes))
+    });
+
+    let span = Duration::from_secs(2);
+    let samples = arrivals(&mut imu, 0, span);
+    assert!(
+        (120..=202).contains(&samples),
+        "{samples} imu samples in {span:?}: want about 100 a second, not one each {period:?}"
+    );
+    let counts = arrivals(&mut thing, 0, span);
+    let most = usize::try_from(span.as_millis() / period.as_millis()).unwrap() + 2;
+    assert!(
+        (2..=most).contains(&counts),
+        "{counts} counter values in {span:?}: want about one each {period:?}, at most {most}"
+    );
+}
+
 #[test]
 fn a_device_state_topic_is_declared_latest_so_a_late_subscriber_is_given_it() {
     let dir = dir("latest");

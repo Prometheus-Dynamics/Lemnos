@@ -33,6 +33,11 @@ const FACTS_EVERY: Duration = Duration::from_secs(2);
 /// How often the daemon's own liveness and device health summary is polled when no device event
 /// wakes the loop.
 const HEALTH_EVERY: Duration = Duration::from_secs(2);
+/// The period a method that answers a series of samples (`#[samples]`) is subscribed at, in place
+/// of the bridge's period: shorter than any read floor, so lemnosd reads it at its board's read
+/// floor (10 ms by default) and, as the subscription asks only for changes, sends each new sample.
+/// Samples faster than the floor are coalesced to the newest.
+pub const SAMPLES_PERIOD: Duration = Duration::from_micros(1);
 
 /// Reads the daemon's health summary, returning `None` when the service predates `DAEMON_HEALTH`.
 fn read_health(client: &Client) -> Result<Option<DaemonHealth>, Error> {
@@ -58,13 +63,33 @@ struct PlannedItem {
     exponent: i8,
     plain: Plain,
     out_buffer: bool,
+    /// The item reads a series of samples: it is subscribed at [`SAMPLES_PERIOD`].
+    samples: bool,
 }
 
-/// How to turn one subscription's reply into a value for one item.
+/// The period a method of `items` is subscribed at: [`SAMPLES_PERIOD`] when any of its items reads
+/// a series of samples, the bridge's own `period` otherwise.
+fn period_for(items: &[&PlannedItem], period: Duration) -> Duration {
+    if items.iter().any(|item| item.samples) {
+        SAMPLES_PERIOD
+    } else {
+        period
+    }
+}
+
+/// How to turn one subscription's reply into values: one method's reply, for every item that
+/// reads that method (the three axes of a vector, say), so one sample is one reply and one wake of
+/// the publisher.
 #[derive(Debug)]
 struct Route {
     /// lemnosd's index for the device: the mirror finds the device by it.
     device: u32,
+    items: Vec<RouteItem>,
+}
+
+/// How to turn a reply into a value for one item.
+#[derive(Debug)]
+struct RouteItem {
     item: usize,
     shape: OwnedShape,
     field: Option<String>,
@@ -248,28 +273,36 @@ fn session(
         let Some(route) = routes.get_mut(&value.subscription) else {
             continue;
         };
-        let decoded = if route.out_buffer {
-            values::read_out(route.plain, &reply[..value.len])
-        } else {
-            values::read(
-                &route.shape,
-                route.field.as_deref(),
-                route.exponent,
-                &reply[..value.len],
-            )
-        };
-        match decoded {
-            Ok(reading) => {
-                let stamp = value.stamp_ns;
-                shared.with(|mirror| mirror.set_reading(route.device, route.item, reading, stamp));
-                shared.changed();
-            }
-            Err(error) => {
-                if !route.reported {
-                    route.reported = true;
-                    log(&format!("a reply did not read: {error}"));
+        let device = route.device;
+        let mut read_any = false;
+        for item in &mut route.items {
+            let decoded = if item.out_buffer {
+                values::read_out(item.plain, &reply[..value.len])
+            } else {
+                values::read(
+                    &item.shape,
+                    item.field.as_deref(),
+                    item.exponent,
+                    &reply[..value.len],
+                )
+            };
+            match decoded {
+                Ok(reading) => {
+                    let stamp = value.stamp_ns;
+                    shared.with(|mirror| mirror.set_reading(device, item.item, reading, stamp));
+                    read_any = true;
+                }
+                Err(error) => {
+                    if !item.reported {
+                        item.reported = true;
+                        log(&format!("a reply did not read: {error}"));
+                    }
                 }
             }
+        }
+        // One wake for the reply: its items are written in the same publisher turn.
+        if read_any {
+            shared.changed();
         }
     }
     Ok(Ended::Stopped)
@@ -312,14 +345,21 @@ fn sync_subscriptions(
         let Some(items) = planned.get(&device) else {
             continue;
         };
-        let mut subs = Vec::with_capacity(items.len());
-        for item in items {
-            match subscribe(client, &item.device_name, &item.tag, item.method_id, period) {
+        let mut subs = Vec::new();
+        for group in by_method(items) {
+            let first = group[0];
+            let every = period_for(&group, period);
+            match subscribe(
+                client,
+                &first.device_name,
+                &first.tag,
+                first.method_id,
+                every,
+            ) {
                 Ok(subscription) => {
-                    routes.insert(
-                        subscription,
-                        Route {
-                            device: item.device,
+                    let items = group
+                        .iter()
+                        .map(|item| RouteItem {
                             item: item.item,
                             shape: item.shape.clone(),
                             field: item.field.clone(),
@@ -327,22 +367,47 @@ fn sync_subscriptions(
                             plain: item.plain,
                             out_buffer: item.out_buffer,
                             reported: false,
+                        })
+                        .collect();
+                    routes.insert(
+                        subscription,
+                        Route {
+                            device: first.device,
+                            items,
                         },
                     );
                     subs.push(subscription);
                 }
                 Err(error) if transient(&error) => return Err(error),
                 Err(error) => {
-                    log(&format!(
-                        "{}: {} not subscribed: {error}",
-                        item.device_name, item.item_name
-                    ));
+                    for item in &group {
+                        log(&format!(
+                            "{}: {} not subscribed: {error}",
+                            item.device_name, item.item_name
+                        ));
+                    }
                 }
             }
         }
         active.insert(device, subs);
     }
     Ok(())
+}
+
+/// A device's planned items, one group per method they read (by contract and method), in the order
+/// each method first appears: each group is one subscription.
+fn by_method(items: &[PlannedItem]) -> Vec<Vec<&PlannedItem>> {
+    let mut groups: Vec<Vec<&PlannedItem>> = Vec::new();
+    for item in items {
+        match groups
+            .iter_mut()
+            .find(|group| group[0].tag == item.tag && group[0].method_id == item.method_id)
+        {
+            Some(group) => group.push(item),
+            None => groups.push(vec![item]),
+        }
+    }
+    groups
 }
 
 /// Every device lemnosd has, with the value items that can be published and their subscription
@@ -414,6 +479,7 @@ fn discover(
                         exponent: item.exponent,
                         plain,
                         out_buffer: method.has_out_buffer,
+                        samples: item.samples,
                     });
                     items.push(ItemSpec {
                         name: item.name.clone(),
@@ -683,6 +749,7 @@ mod tests {
             warn_low: None,
             warn_high: None,
             group: None,
+            samples: false,
         }
     }
 
@@ -839,6 +906,59 @@ mod tests {
                 takes: "u32".to_owned(),
             }]
         );
+    }
+
+    fn planned(item: usize, tag: &str, method_id: u16, samples: bool) -> PlannedItem {
+        PlannedItem {
+            device: 1,
+            device_name: "d".to_owned(),
+            item,
+            item_name: format!("i{item}"),
+            tag: tag.to_owned(),
+            method_id,
+            shape: OwnedShape::F32,
+            field: None,
+            exponent: 0,
+            plain: Plain::Number { float: true },
+            out_buffer: false,
+            samples,
+        }
+    }
+
+    /// The items that read one method are one subscription: the three axes of a vector come in one
+    /// reply. A method of another contract with the same number is another subscription.
+    #[test]
+    fn the_items_of_one_method_are_one_subscription() {
+        let items = [
+            planned(0, "accelerometer", 1, true),
+            planned(1, "accelerometer", 1, true),
+            planned(2, "temperature", 1, false),
+            planned(3, "accelerometer", 1, true),
+            planned(4, "accelerometer", 2, false),
+        ];
+        let groups: Vec<Vec<usize>> = by_method(&items)
+            .iter()
+            .map(|group| group.iter().map(|item| item.item).collect())
+            .collect();
+        assert_eq!(groups, [vec![0, 1, 3], vec![2], vec![4]]);
+    }
+
+    /// A method whose items read samples is subscribed at [`SAMPLES_PERIOD`], for lemnosd to clamp
+    /// to its read floor; any other at the bridge's period.
+    #[test]
+    fn a_method_of_samples_is_subscribed_below_any_floor_and_any_other_at_the_period() {
+        let period = Duration::from_millis(250);
+        let sampled = [planned(0, "a", 1, true), planned(1, "a", 1, true)];
+        let polled = [planned(2, "t", 1, false)];
+        assert_eq!(
+            period_for(&sampled.iter().collect::<Vec<_>>(), period),
+            SAMPLES_PERIOD
+        );
+        assert_eq!(
+            period_for(&polled.iter().collect::<Vec<_>>(), period),
+            period
+        );
+        assert!(SAMPLES_PERIOD < Duration::from_millis(1));
     }
 
     #[test]

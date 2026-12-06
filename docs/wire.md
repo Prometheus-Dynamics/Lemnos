@@ -822,9 +822,12 @@ job list, and takes the identity as unknown (an empty label, no state, no kind, 
   items of one group are one vector, each part named by its `field`), and `unit_state` (a presence
   bool, then a u8: 0 known, 1 dimensionless, 2 unknown), and then `real_min`, `real_max` and
   `real_step`, and then `real_warn_low` and `real_warn_high` (each a presence bool, then an f64: the
-  range, the step and the warning limits as real numbers in the item's unit, for a float value).
-  Those five are the last fields of the block. A host from before
-  the unit state sends none of them, and its item's state is decided by its unit string: unknown when
+  range, the step and the warning limits as real numbers in the item's unit, for a float value),
+  and then `samples` (a presence bool, then a bool: the value reads the newest of a series of
+  samples, its method marked `#[samples]`; the Orion bridge publishes such a value as it changes,
+  at the read floor, not at its period). `samples` is the last field of the block, and moves no
+  hash. A host from before it sends none, which reads as false. A host from before
+  the unit state sends none of the fields from `unit_state` on, and its item's state is decided by its unit string: unknown when
   the string is empty, known otherwise. An item with no real range reads the integer one.
   A float reply (the item's method returns a float, by the manifest's contract, or the named field of
   a record reply does) at a nonzero exponent is refused at bind, as a real declaration at a nonzero

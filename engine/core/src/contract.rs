@@ -36,6 +36,11 @@ pub struct MethodInfo {
     /// Set by `#[reads]`, for a method no item names as a value (a batch read, say). Not part of
     /// the method's hash: it is host policy, as `stall_secs` is.
     pub reads: bool,
+    /// The method answers the newest of a series of samples the driver takes at its own rate (an
+    /// accelerometer's `read`, say): a reader that follows the value reads it as the samples come,
+    /// not on a timer. Set by `#[samples]`. Not part of the method's hash: it says how to follow
+    /// the value, not what a caller and a device must agree on.
+    pub samples: bool,
     /// An addition after the base shape: appended after every base method. Set by `#[added]`
     /// (unless `#[breaking]`). Left out of the contract's base hash.
     pub added: bool,

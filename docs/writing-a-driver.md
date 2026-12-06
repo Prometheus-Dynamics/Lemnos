@@ -802,6 +802,14 @@ does a device with `callers = "users"` for any caller, even when no item names i
 reading, it is not part of any hash, so marking a method changes no contract's compatibility. A
 packaged driver carries it as `LEMNOS_METHOD_READS` in the method's flags.
 
+A contract marks a method that answers the newest of a series of samples the device takes on its
+own clock with `#[samples]` after its `#[method(N)]`: `accelerometer/1`, `gyroscope/1`,
+`magnetometer/1` and `orientation/1` mark their `read`. lemnosd says so in each value item that
+reads the method, and the Orion bridge publishes those values as new samples come (read at the
+board's read floor, sent when they change), not at its period ([daemon.md](daemon.md)). It is not
+part of any hash. The package ABI has no bit for it, so a packaged driver's methods read as
+unmarked.
+
 A driver fills in a range only when it knows one: a sensor's full scale from its configured range,
 a fan's duty from its per-mille limits. Where it does not know, it leaves the item without one. An
 unknown figure is never a guess. A float value's range, which no integer scale states exactly, is

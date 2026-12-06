@@ -563,6 +563,18 @@ pub fn effective_reading(manifest: &Manifest, item: &Item) -> Reading {
     shape_reading(info, item.field)
 }
 
+/// Whether an item reads a method its contract marks as the newest of a series of samples
+/// ([`MethodInfo::samples`]): a value item only, as a control or an action is not followed.
+pub fn item_samples(manifest: &Manifest, item: &Item) -> bool {
+    let MethodId { contract, method } = item.method;
+    item.kind == ItemKind::Value
+        && manifest
+            .provides
+            .get(usize::from(contract))
+            .and_then(|c| c.methods.iter().find(|m| m.id == method))
+            .is_some_and(|m| m.samples)
+}
+
 fn shape_reading(info: Option<&MethodInfo>, field: Option<&str>) -> Reading {
     let Some(info) = info else {
         return Reading::Number;

@@ -762,6 +762,10 @@ pub fn manifest_in(
                 job: method.flags & METHOD_JOB != 0,
                 stall_secs: stall_in(method.id, method.flags)?,
                 reads: method.flags & METHOD_READS != 0,
+                // The package ABI carries no samples mark: an older host refuses a method flag it
+                // does not know, so a bit for it would keep a new package off an older host. A
+                // packaged method is followed at its reader's period.
+                samples: false,
                 reading: extras
                     .iter()
                     .find(|e| {

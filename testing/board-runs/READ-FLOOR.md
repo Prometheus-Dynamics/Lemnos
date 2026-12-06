@@ -19,6 +19,9 @@ ended. On change only stopped the value being sent. Each read is a call on the d
 ## The change
 - lemnosd: no reading is read faster than `[host] read_floor_ms` (10 by default, 1 to 60000).
 - lemnos-orion: asks at `LEMNOS_ORION_PERIOD_MS` (250 by default, 1 to 60000).
+- Since SAMPLES-RATE (round 12): a value that reads a series of samples (`#[samples]`) is asked
+  for below any floor again, so it is read at the floor, 100 a second by default, while its topic
+  is watched. Every other value stays at the period. See `SAMPLES-RATE.md`.
 
 ## Steps
 1. Build lemnosd and lemnos-orion at the READ-FLOOR head; boot the board; leave it idle 5 minutes.
@@ -40,7 +43,8 @@ ended. On change only stopped the value being sent. Each read is a call on the d
 - A board that needs a faster subscription sets `read_floor_ms` down to 1.
 
 ## Other things that poll, found by looking for the same shape (rates from the code, not measured)
-Nothing else in the daemon, the bridge or `lemnos-ctl` asks for the fastest period, and no driver's
+Nothing else in the daemon, the bridge or `lemnos-ctl` asks for the fastest period (since
+SAMPLES-RATE, the bridge does for a series of samples, held to the floor), and no driver's
 tick rearms itself at once without work having moved. What polls on a timer:
 - `usb-gadget`: every 20 ms while up, to read endpoint 0 events (50 a second, always); every 1 ms
   while a consumer has its data stream open and nothing moves (1,000 a second). Both could wait on

@@ -9,5 +9,6 @@ pub trait Orientation {
     /// Roll, pitch and yaw in radians.
     #[method(1, reading = three_axes)]
     #[reads]
+    #[samples]
     fn read(&mut self) -> Result<Vector3>;
 }

@@ -1065,6 +1065,7 @@ mod tests {
         reads: true,
         reading: None,
         added: false,
+        samples: false,
     }];
 
     const MANIFEST: Manifest = Manifest {

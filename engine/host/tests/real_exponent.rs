@@ -117,6 +117,7 @@ macro_rules! contract_returning {
                 reads: false,
                 reading: None,
                 added: false,
+                samples: false,
             }],
         }
     };

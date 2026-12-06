@@ -1155,6 +1155,21 @@ its board's read floor (`[host]` `read_floor_ms`, 10 ms by default), so a period
 read at the floor. The topics carry status for a person or a dashboard; a consumer that needs a
 fast series takes the device's stream, or its batch call, from lemnosd.
 
+**A series of samples is published as it comes.** A value whose contract method answers the newest
+of a series of samples the device takes on its own clock is marked so by its contract (`#[samples]`
+on the method: `accelerometer/1`, `gyroscope/1`, `magnetometer/1` and `orientation/1` `read`), and
+lemnosd says so in the description (the item's `samples`, see [wire.md](wire.md)). The bridge does
+not read such a value at its period. It subscribes to it below any read floor, so lemnosd reads it
+at its board's read floor, and as the subscription asks only for changes, each new sample goes to
+the topic once, at the device's own rate up to the floor. Samples faster than the floor are
+coalesced: a read takes the newest, and the ones between are not published. The items that read
+one method (x, y and z of a vector) are one subscription, so a sample is one reply and its axes are
+written in the same publisher turn. Every other value keeps the period. So the period no longer has
+to be short for an IMU's sake: a consumer that set `LEMNOS_ORION_PERIOD_MS` low (33 ms, say) to get
+IMU samples over Orion can drop that override once the values it needs fast are all sample series.
+A device whose driver comes from a package carries no mark (the package ABI has no bit for it), so
+its values stay at the period.
+
 **Leases.** The bridge also bounds the holds of a caller by a lease, for the case no session end reaches it
 (a caller that holds and then says nothing). When a caller has been silent for the lease, the bridge drops
 that caller's lemnosd connection, its jobs end with it, and lemnosd tells the drivers the caller is gone

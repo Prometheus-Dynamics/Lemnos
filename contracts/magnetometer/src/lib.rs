@@ -9,5 +9,6 @@ pub trait Magnetometer {
     /// Magnetic field in tesla.
     #[method(1, reading = three_axes)]
     #[reads]
+    #[samples]
     fn read(&mut self) -> Result<Vector3>;
 }

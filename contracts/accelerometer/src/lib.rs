@@ -78,6 +78,7 @@ pub trait Accelerometer {
     /// Acceleration in m/s²..
     #[method(1, reading = three_axes)]
     #[reads]
+    #[samples]
     fn read(&mut self) -> Result<Vector3>;
     /// The samples since the last batch, oldest first, as records into `into` (see the module
     /// docs). Returns the bytes written: 0 when there is no new sample. Samples that do not fit

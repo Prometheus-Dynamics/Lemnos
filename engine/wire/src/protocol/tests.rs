@@ -660,6 +660,7 @@ mod description {
                 reads: false,
                 reading: None,
                 added: false,
+                samples: false,
             },
             MethodInfo {
                 id: 5,
@@ -672,6 +673,7 @@ mod description {
                 reads: false,
                 reading: Some(Reading::Switch),
                 added: false,
+                samples: false,
             },
         ],
     };
