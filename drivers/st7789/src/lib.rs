@@ -609,12 +609,54 @@ impl<B: CommandBus> St7789<B> {
         self.set_window(window)?;
         let buf = &mut scratch[..usable];
         let initial = self.remaining_bytes.min(usable);
-        for pair in buf[..initial].as_chunks_mut::<2>().0 {
-            *pair = rgb565_be;
-        }
+        fill_rgb565_pattern(&mut buf[..initial], rgb565_be);
         while self.remaining_bytes > 0 {
             let n = self.remaining_bytes.min(usable);
             self.write_pixels(&buf[..n])?;
+        }
+        Ok(())
+    }
+
+    /// Streams only the dirty sub-rectangle `window` from a strided `Rgb565Be` `framebuffer`,
+    /// coalescing multiple narrow rows into `scratch` so each SPI/DMA transfer carries as many
+    /// rows as fit instead of one bus transaction per row.
+    ///
+    /// Full-width contiguous bands stream directly from `framebuffer` with zero copy (ignoring
+    /// `scratch`). When `scratch.len() < window.width * 2`, falls back to row-by-row streaming.
+    pub fn blit_window_strided_buffered(
+        &mut self,
+        window: Window,
+        framebuffer: &[u8],
+        src_stride_bytes: usize,
+        scratch: &mut [u8],
+    ) -> Result<()> {
+        let layout = self.validate_strided_blit(window, framebuffer.len(), src_stride_bytes)?;
+        self.set_window(window)?;
+        if layout.contiguous {
+            let start = layout.first_row * layout.stride;
+            let total = layout.rows * layout.row_bytes;
+            return self.write_pixels(&framebuffer[start..start + total]);
+        }
+        let rows_per_batch = scratch.len() / layout.row_bytes;
+        if rows_per_batch <= 1 {
+            for r in 0..layout.rows {
+                let start = (layout.first_row + r) * layout.stride + layout.x_byte_off;
+                self.write_pixels(&framebuffer[start..start + layout.row_bytes])?;
+            }
+            return Ok(());
+        }
+        let mut r = 0;
+        while r < layout.rows {
+            let batch = (layout.rows - r).min(rows_per_batch);
+            let mut off = 0;
+            for i in 0..batch {
+                let start = (layout.first_row + r + i) * layout.stride + layout.x_byte_off;
+                let end = off + layout.row_bytes;
+                scratch[off..end].copy_from_slice(&framebuffer[start..start + layout.row_bytes]);
+                off = end;
+            }
+            self.write_pixels(&scratch[..off])?;
+            r += batch;
         }
         Ok(())
     }
@@ -912,12 +954,54 @@ impl<B: lemnos_hal::AsyncCommandBus> St7789<B> {
         self.set_window_async(window).await?;
         let buf = &mut scratch[..usable];
         let initial = self.remaining_bytes.min(usable);
-        for pair in buf[..initial].as_chunks_mut::<2>().0 {
-            *pair = rgb565_be;
-        }
+        fill_rgb565_pattern(&mut buf[..initial], rgb565_be);
         while self.remaining_bytes > 0 {
             let n = self.remaining_bytes.min(usable);
             self.write_pixels_async(&buf[..n]).await?;
+        }
+        Ok(())
+    }
+
+    /// Async twin of [`blit_window_strided_buffered`](Self::blit_window_strided_buffered): packs
+    /// multiple narrow dirty rows into `scratch` (for example a DMA buffer) to cut SPI/DMA
+    /// transactions per dirty sub-rectangle.
+    pub async fn blit_window_strided_buffered_async(
+        &mut self,
+        window: Window,
+        framebuffer: &[u8],
+        src_stride_bytes: usize,
+        scratch: &mut [u8],
+    ) -> Result<()> {
+        let layout = self.validate_strided_blit(window, framebuffer.len(), src_stride_bytes)?;
+        self.set_window_async(window).await?;
+        if layout.contiguous {
+            let start = layout.first_row * layout.stride;
+            let total = layout.rows * layout.row_bytes;
+            return self
+                .write_pixels_async(&framebuffer[start..start + total])
+                .await;
+        }
+        let rows_per_batch = scratch.len() / layout.row_bytes;
+        if rows_per_batch <= 1 {
+            for r in 0..layout.rows {
+                let start = (layout.first_row + r) * layout.stride + layout.x_byte_off;
+                self.write_pixels_async(&framebuffer[start..start + layout.row_bytes])
+                    .await?;
+            }
+            return Ok(());
+        }
+        let mut r = 0;
+        while r < layout.rows {
+            let batch = (layout.rows - r).min(rows_per_batch);
+            let mut off = 0;
+            for i in 0..batch {
+                let start = (layout.first_row + r + i) * layout.stride + layout.x_byte_off;
+                let end = off + layout.row_bytes;
+                scratch[off..end].copy_from_slice(&framebuffer[start..start + layout.row_bytes]);
+                off = end;
+            }
+            self.write_pixels_async(&scratch[..off]).await?;
+            r += batch;
         }
         Ok(())
     }
@@ -946,6 +1030,20 @@ impl<B: lemnos_hal::AsyncCommandBus> St7789<B> {
                 .await?;
         }
         Ok(())
+    }
+}
+
+/// Fills an even-length slice with repeated 2-byte `rgb565_be` pixels, writing 4 bytes (2 pixels)
+/// per iteration on 32-bit MCUs.
+#[inline]
+fn fill_rgb565_pattern(buf: &mut [u8], rgb565_be: [u8; 2]) {
+    let quad = [rgb565_be[0], rgb565_be[1], rgb565_be[0], rgb565_be[1]];
+    let (chunks, rem) = buf.as_chunks_mut::<4>();
+    for slot in chunks {
+        *slot = quad;
+    }
+    if rem.len() == 2 {
+        rem.copy_from_slice(&rgb565_be);
     }
 }
 

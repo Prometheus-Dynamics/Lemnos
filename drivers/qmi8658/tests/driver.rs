@@ -359,3 +359,61 @@ fn generic_async_temp_sensor_reads_qmi8658_without_alloc() {
     assert_eq!(allocs, 0);
     assert_eq!(got, (-1050, -105));
 }
+
+#[test]
+fn read_fixed_6dof_matches_exact_64bit_rounding_across_all_ranges_without_alloc() {
+    fn ref_round(raw: i16, div: i32) -> i32 {
+        let num = i64::from(raw) * 1_000;
+        let den = i64::from(div);
+        let q = if num >= 0 {
+            (num + den / 2) / den
+        } else {
+            (num - den / 2) / den
+        };
+        q as i32
+    }
+
+    let samples: [i16; 6] = [i16::MIN, -4097, -1, 0, 1, i16::MAX];
+    let mut payload = [0u8; 12];
+    for (i, v) in samples.iter().enumerate() {
+        payload[i * 2..i * 2 + 2].copy_from_slice(&v.to_le_bytes());
+    }
+    let bus = mock_chip(ADDR_HIGH).with_registers(ADDR_HIGH, u16::from(reg::AX_L), &payload);
+
+    for ar in [
+        AccelRange::G2,
+        AccelRange::G4,
+        AccelRange::G8,
+        AccelRange::G16,
+    ] {
+        for gr in [
+            GyroRange::Dps16,
+            GyroRange::Dps32,
+            GyroRange::Dps64,
+            GyroRange::Dps128,
+            GyroRange::Dps256,
+            GyroRange::Dps512,
+            GyroRange::Dps1024,
+            GyroRange::Dps2048,
+        ] {
+            let cfg = ImuConfig::new(ADDR_HIGH)
+                .with_accel(ar, Odr::Hz250)
+                .with_gyro(gr, Odr::Hz250);
+            let mut imu = Qmi8658::new(bus.clone(), cfg).unwrap();
+            let (accel, gyro) = imu.read_fixed_6dof().unwrap();
+            for i in 0..3 {
+                assert_eq!(accel[i], ref_round(samples[i], ar.lsb_per_g_int()));
+                assert_eq!(gyro[i], ref_round(samples[i + 3], gr.lsb_per_dps_int()));
+            }
+        }
+    }
+
+    bus.set_logging(false);
+    let mut imu = Qmi8658::new(bus, ImuConfig::new(ADDR_HIGH)).unwrap();
+    let (_, allocs) = allocations(|| {
+        for _ in 0..100 {
+            let _ = imu.read_fixed_6dof().unwrap();
+        }
+    });
+    assert_eq!(allocs, 0);
+}

@@ -119,11 +119,16 @@ impl AccelRange {
 
     /// Exact integer sensitivity in LSB per `g` for zero-float fixed-point scaling.
     pub const fn lsb_per_g_int(self) -> i32 {
+        1i32 << self.lsb_shift()
+    }
+
+    /// Exact power-of-two shift (`log2(lsb_per_g_int)`) for single-cycle fixed-point scaling.
+    pub const fn lsb_shift(self) -> u32 {
         match self {
-            Self::G2 => 16_384,
-            Self::G4 => 8_192,
-            Self::G8 => 4_096,
-            Self::G16 => 2_048,
+            Self::G2 => 14,
+            Self::G4 => 13,
+            Self::G8 => 12,
+            Self::G16 => 11,
         }
     }
 
@@ -173,15 +178,20 @@ impl GyroRange {
 
     /// Exact integer sensitivity in LSB per deg/s for zero-float fixed-point scaling.
     pub const fn lsb_per_dps_int(self) -> i32 {
+        1i32 << self.lsb_shift()
+    }
+
+    /// Exact power-of-two shift (`log2(lsb_per_dps_int)`) for single-cycle fixed-point scaling.
+    pub const fn lsb_shift(self) -> u32 {
         match self {
-            Self::Dps16 => 2_048,
-            Self::Dps32 => 1_024,
-            Self::Dps64 => 512,
-            Self::Dps128 => 256,
-            Self::Dps256 => 128,
-            Self::Dps512 => 64,
-            Self::Dps1024 => 32,
-            Self::Dps2048 => 16,
+            Self::Dps16 => 11,
+            Self::Dps32 => 10,
+            Self::Dps64 => 9,
+            Self::Dps128 => 8,
+            Self::Dps256 => 7,
+            Self::Dps512 => 6,
+            Self::Dps1024 => 5,
+            Self::Dps2048 => 4,
         }
     }
 
@@ -499,6 +509,19 @@ impl<I: I2c> Qmi8658<I> {
         ))
     }
 
+    /// Reads all 6 IMU axes in one contiguous 12-byte burst (`0x35..=0x40`, skipping die
+    /// temperature) as `(accel_mg, gyro_mdps)` using pure 32-bit integer shift scaling (zero
+    /// floats, zero 64-bit divisions).
+    pub fn read_fixed_6dof(&mut self) -> Result<([i32; 3], [i32; 3])> {
+        let mut buf = [0u8; 12];
+        self.read_burst(reg::AX_L, &mut buf)?;
+        Ok(decode_axes_fixed(
+            &buf,
+            self.config.accel_range,
+            self.config.gyro_range,
+        ))
+    }
+
     fn read_reg(&mut self, register: u8) -> Result<u8> {
         let mut out = [0u8; 1];
         self.read_burst(register, &mut out)?;
@@ -626,6 +649,17 @@ impl<I: lemnos_hal::asynch::i2c::I2c> Qmi8658<I> {
         ))
     }
 
+    /// Async twin of [`read_fixed_6dof`](Self::read_fixed_6dof).
+    pub async fn read_fixed_6dof_async(&mut self) -> Result<([i32; 3], [i32; 3])> {
+        let mut buf = [0u8; 12];
+        self.read_burst_async(reg::AX_L, &mut buf).await?;
+        Ok(decode_axes_fixed(
+            &buf,
+            self.config.accel_range,
+            self.config.gyro_range,
+        ))
+    }
+
     async fn read_reg_async(&mut self, register: u8) -> Result<u8> {
         let mut out = [0u8; 1];
         self.read_burst_async(register, &mut out).await?;
@@ -691,12 +725,47 @@ fn scale_axes(raw: [i16; 3], scale: f32) -> Vector3 {
     }
 }
 
-const fn round_div_i64(num: i64, den: i64) -> i64 {
+/// Half-away-from-zero signed division by `2^shift` (`shift >= 1`) in pure 32-bit arithmetic.
+/// All QMI8658 sensitivities (`16..=16_384`) and Q8.8 temperature (`256`) are exact powers of two,
+/// and `|i16::MIN| * 1_000 = 32_768_000 << i32::MAX`, so this avoids 64-bit arithmetic and
+/// `__divdi3` libcalls on 32-bit MCUs while matching exact integer rounding bit-for-bit.
+#[inline]
+const fn round_shr_i32(num: i32, shift: u32) -> i32 {
+    let half = 1i32 << (shift - 1);
     if num >= 0 {
-        (num + den / 2) / den
+        (num + half) >> shift
     } else {
-        (num - den / 2) / den
+        -((-num + half) >> shift)
     }
+}
+
+#[inline]
+fn decode_axes_fixed(
+    buf: &[u8; 12],
+    accel_range: AccelRange,
+    gyro_range: GyroRange,
+) -> ([i32; 3], [i32; 3]) {
+    let ax = i16::from_le_bytes([buf[0], buf[1]]) as i32;
+    let ay = i16::from_le_bytes([buf[2], buf[3]]) as i32;
+    let az = i16::from_le_bytes([buf[4], buf[5]]) as i32;
+    let gx = i16::from_le_bytes([buf[6], buf[7]]) as i32;
+    let gy = i16::from_le_bytes([buf[8], buf[9]]) as i32;
+    let gz = i16::from_le_bytes([buf[10], buf[11]]) as i32;
+
+    let a_shift = accel_range.lsb_shift();
+    let g_shift = gyro_range.lsb_shift();
+    (
+        [
+            round_shr_i32(ax * 1_000, a_shift),
+            round_shr_i32(ay * 1_000, a_shift),
+            round_shr_i32(az * 1_000, a_shift),
+        ],
+        [
+            round_shr_i32(gx * 1_000, g_shift),
+            round_shr_i32(gy * 1_000, g_shift),
+            round_shr_i32(gz * 1_000, g_shift),
+        ],
+    )
 }
 
 fn decode_imu_fixed_sample(
@@ -704,24 +773,15 @@ fn decode_imu_fixed_sample(
     accel_range: AccelRange,
     gyro_range: GyroRange,
 ) -> ImuFixedSample {
-    let temp_raw = i16::from_le_bytes([buf[0], buf[1]]);
-    let accel_raw = decode_axes(&[buf[2], buf[3], buf[4], buf[5], buf[6], buf[7]]);
-    let gyro_raw = decode_axes(&[buf[8], buf[9], buf[10], buf[11], buf[12], buf[13]]);
-
-    let accel_div = i64::from(accel_range.lsb_per_g_int());
-    let gyro_div = i64::from(gyro_range.lsb_per_dps_int());
+    let axes = [
+        buf[2], buf[3], buf[4], buf[5], buf[6], buf[7], buf[8], buf[9], buf[10], buf[11], buf[12],
+        buf[13],
+    ];
+    let (accel_mg, gyro_mdps) = decode_axes_fixed(&axes, accel_range, gyro_range);
     ImuFixedSample {
-        accel_mg: [
-            round_div_i64(i64::from(accel_raw[0]) * 1_000, accel_div) as i32,
-            round_div_i64(i64::from(accel_raw[1]) * 1_000, accel_div) as i32,
-            round_div_i64(i64::from(accel_raw[2]) * 1_000, accel_div) as i32,
-        ],
-        gyro_mdps: [
-            round_div_i64(i64::from(gyro_raw[0]) * 1_000, gyro_div) as i32,
-            round_div_i64(i64::from(gyro_raw[1]) * 1_000, gyro_div) as i32,
-            round_div_i64(i64::from(gyro_raw[2]) * 1_000, gyro_div) as i32,
-        ],
-        temp_c_x100: round_div_i64(i64::from(temp_raw) * 100, 256) as i16,
+        accel_mg,
+        gyro_mdps,
+        temp_c_x100: decode_temp_c_x100([buf[0], buf[1]]),
     }
 }
 
@@ -730,12 +790,16 @@ fn decode_fixed_sample(
     accel_range: AccelRange,
     gyro_range: GyroRange,
 ) -> FixedSample {
-    let temp_raw = i16::from_le_bytes([buf[0], buf[1]]);
-    let sample = decode_imu_fixed_sample(buf, accel_range, gyro_range);
+    let temp_raw = i16::from_le_bytes([buf[0], buf[1]]) as i32;
+    let axes = [
+        buf[2], buf[3], buf[4], buf[5], buf[6], buf[7], buf[8], buf[9], buf[10], buf[11], buf[12],
+        buf[13],
+    ];
+    let (accel_mg, gyro_mdps) = decode_axes_fixed(&axes, accel_range, gyro_range);
     FixedSample {
-        accel_mg: sample.accel_mg,
-        gyro_mdps: sample.gyro_mdps,
-        temp_c_x10: round_div_i64(i64::from(temp_raw) * 10, 256) as i16,
+        accel_mg,
+        gyro_mdps,
+        temp_c_x10: round_shr_i32(temp_raw * 10, 8) as i16,
     }
 }
 
@@ -799,12 +863,7 @@ impl<I: lemnos_hal::asynch::i2c::I2c> AsyncImu6Dof for Qmi8658<I> {
 
 const fn decode_temp_c_x100(buf: [u8; 2]) -> i16 {
     let raw = (i16::from_le_bytes(buf) as i32) * 100;
-    let rounded = if raw >= 0 {
-        (raw + 128) / 256
-    } else {
-        (raw - 128) / 256
-    };
-    rounded as i16
+    round_shr_i32(raw, 8) as i16
 }
 
 fn i2c_status<E: lemnos_hal::i2c::Error>(err: E) -> Status {

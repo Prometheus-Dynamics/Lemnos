@@ -497,3 +497,48 @@ fn display_timing_info_validates_bus_and_allocates_nothing() {
     assert_eq!(metrics.1, m80);
     assert_eq!(metrics.2, m80);
 }
+
+#[test]
+fn blit_window_strided_buffered_batches_rows_and_allocates_nothing() {
+    let bus = MockCommandBus::new();
+    let cfg = PanelConfig::new(8, 6);
+    let mut panel = St7789::new(bus.clone(), cfg).unwrap();
+
+    let stride = 8 * 2;
+    let mut fb = vec![0u8; stride * 6];
+    for y in 0..6u8 {
+        for x in 0..8u8 {
+            let off = usize::from(y) * stride + usize::from(x) * 2;
+            fb[off] = y;
+            fb[off + 1] = x;
+        }
+    }
+
+    // 3x5 sub-rect = 6 bytes/row * 5 rows = 30 bytes.
+    // With a 14-byte scratch (fits 2 rows = 12 bytes per batch): 3 Data writes (2 + 2 + 1 rows)
+    // instead of 5 separate row transactions.
+    let mut scratch = [0u8; 14];
+    panel
+        .blit_window_strided_buffered(Window::new(2, 1, 3, 5), &fb, stride, &mut scratch)
+        .unwrap();
+    assert_eq!(
+        bus.records(),
+        vec![
+            CommandRecord::Command(cmd::CASET, vec![0x00, 0x02, 0x00, 0x04]),
+            CommandRecord::Command(cmd::RASET, vec![0x00, 0x01, 0x00, 0x05]),
+            CommandRecord::Command(cmd::RAMWR, vec![]),
+            CommandRecord::Data(vec![1, 2, 1, 3, 1, 4, 2, 2, 2, 3, 2, 4]),
+            CommandRecord::Data(vec![3, 2, 3, 3, 3, 4, 4, 2, 4, 3, 4, 4]),
+            CommandRecord::Data(vec![5, 2, 5, 3, 5, 4]),
+        ]
+    );
+
+    // Zero allocations in steady state.
+    bus.set_logging(false);
+    let ((), allocs) = allocations(|| {
+        panel
+            .blit_window_strided_buffered(Window::new(2, 1, 3, 5), &fb, stride, &mut scratch)
+            .unwrap();
+    });
+    assert_eq!(allocs, 0);
+}
