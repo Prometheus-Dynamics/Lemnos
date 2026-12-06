@@ -168,9 +168,9 @@ dependencies = [
 
 [[package]]
 name = "bumpalo"
-version = "3.20.4"
+version = "3.20.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "87a0cf66fd1eb2fb7b822cb78370d82303750809bc6ba855f3f58e517d3238db"
+checksum = "72f5acc6cb2ba439de613abc23857ec3d78374d8ed5ac84e9d11336e87da8649"
 
 [[package]]
 name = "byteorder"
@@ -418,6 +418,240 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "daedalus"
+version = "3.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Daedalus.git?rev=520c49b7510c73eadb5e7160f24ff46e783b3380#520c49b7510c73eadb5e7160f24ff46e783b3380"
+dependencies = [
+ "daedalus-derive",
+ "daedalus-graph",
+ "daedalus-host",
+ "daedalus-macros",
+ "daedalus-planner",
+ "daedalus-registry",
+ "daedalus-runner",
+ "daedalus-types",
+ "daedalus-value",
+]
+
+[[package]]
+name = "daedalus-abi"
+version = "3.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Daedalus.git?rev=520c49b7510c73eadb5e7160f24ff46e783b3380#520c49b7510c73eadb5e7160f24ff46e783b3380"
+
+[[package]]
+name = "daedalus-backend"
+version = "3.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Daedalus.git?rev=520c49b7510c73eadb5e7160f24ff46e783b3380#520c49b7510c73eadb5e7160f24ff46e783b3380"
+dependencies = [
+ "daedalus-abi",
+ "daedalus-graph",
+ "daedalus-types",
+ "daedalus-value",
+]
+
+[[package]]
+name = "daedalus-cpu"
+version = "3.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Daedalus.git?rev=520c49b7510c73eadb5e7160f24ff46e783b3380#520c49b7510c73eadb5e7160f24ff46e783b3380"
+dependencies = [
+ "bumpalo",
+ "daedalus-abi",
+ "daedalus-backend",
+ "daedalus-graph",
+ "daedalus-plan",
+ "daedalus-registry",
+ "daedalus-runner",
+ "daedalus-types",
+ "daedalus-value",
+]
+
+[[package]]
+name = "daedalus-cpu-author"
+version = "3.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Daedalus.git?rev=520c49b7510c73eadb5e7160f24ff46e783b3380#520c49b7510c73eadb5e7160f24ff46e783b3380"
+dependencies = [
+ "daedalus-cpu",
+ "daedalus-registry",
+]
+
+[[package]]
+name = "daedalus-cpu-plugin"
+version = "3.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Daedalus.git?rev=520c49b7510c73eadb5e7160f24ff46e783b3380#520c49b7510c73eadb5e7160f24ff46e783b3380"
+dependencies = [
+ "daedalus-abi",
+ "daedalus-cpu",
+ "daedalus-loader",
+ "daedalus-made",
+ "daedalus-registry",
+]
+
+[[package]]
+name = "daedalus-derive"
+version = "3.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Daedalus.git?rev=520c49b7510c73eadb5e7160f24ff46e783b3380#520c49b7510c73eadb5e7160f24ff46e783b3380"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
+]
+
+[[package]]
+name = "daedalus-graph"
+version = "3.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Daedalus.git?rev=520c49b7510c73eadb5e7160f24ff46e783b3380#520c49b7510c73eadb5e7160f24ff46e783b3380"
+dependencies = [
+ "daedalus-types",
+ "serde",
+ "serde_json",
+ "serde_path_to_error",
+]
+
+[[package]]
+name = "daedalus-host"
+version = "3.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Daedalus.git?rev=520c49b7510c73eadb5e7160f24ff46e783b3380#520c49b7510c73eadb5e7160f24ff46e783b3380"
+dependencies = [
+ "daedalus-abi",
+ "daedalus-backend",
+ "daedalus-graph",
+ "daedalus-made",
+ "daedalus-plan",
+ "daedalus-planner",
+ "daedalus-registry",
+ "daedalus-runner",
+ "daedalus-types",
+ "daedalus-value",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "daedalus-integrity"
+version = "3.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Daedalus.git?rev=520c49b7510c73eadb5e7160f24ff46e783b3380#520c49b7510c73eadb5e7160f24ff46e783b3380"
+dependencies = [
+ "sha2 0.11.1",
+]
+
+[[package]]
+name = "daedalus-loader"
+version = "3.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Daedalus.git?rev=520c49b7510c73eadb5e7160f24ff46e783b3380#520c49b7510c73eadb5e7160f24ff46e783b3380"
+dependencies = [
+ "daedalus-abi",
+ "daedalus-backend",
+ "daedalus-graph",
+ "daedalus-integrity",
+ "daedalus-made",
+ "daedalus-registry",
+ "daedalus-runner",
+ "daedalus-types",
+ "daedalus-value",
+ "libloading",
+]
+
+[[package]]
+name = "daedalus-macros"
+version = "3.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Daedalus.git?rev=520c49b7510c73eadb5e7160f24ff46e783b3380#520c49b7510c73eadb5e7160f24ff46e783b3380"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
+]
+
+[[package]]
+name = "daedalus-made"
+version = "3.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Daedalus.git?rev=520c49b7510c73eadb5e7160f24ff46e783b3380#520c49b7510c73eadb5e7160f24ff46e783b3380"
+dependencies = [
+ "daedalus-abi",
+ "daedalus-backend",
+ "daedalus-graph",
+ "daedalus-plan",
+ "daedalus-registry",
+ "daedalus-types",
+ "daedalus-wire",
+]
+
+[[package]]
+name = "daedalus-plan"
+version = "3.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Daedalus.git?rev=520c49b7510c73eadb5e7160f24ff46e783b3380#520c49b7510c73eadb5e7160f24ff46e783b3380"
+dependencies = [
+ "daedalus-types",
+]
+
+[[package]]
+name = "daedalus-planner"
+version = "3.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Daedalus.git?rev=520c49b7510c73eadb5e7160f24ff46e783b3380#520c49b7510c73eadb5e7160f24ff46e783b3380"
+dependencies = [
+ "daedalus-abi",
+ "daedalus-backend",
+ "daedalus-graph",
+ "daedalus-made",
+ "daedalus-plan",
+ "daedalus-registry",
+ "daedalus-runner",
+ "daedalus-types",
+ "daedalus-value",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "daedalus-registry"
+version = "3.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Daedalus.git?rev=520c49b7510c73eadb5e7160f24ff46e783b3380#520c49b7510c73eadb5e7160f24ff46e783b3380"
+dependencies = [
+ "daedalus-abi",
+ "daedalus-backend",
+ "daedalus-graph",
+ "daedalus-runner",
+ "daedalus-types",
+ "daedalus-value",
+]
+
+[[package]]
+name = "daedalus-runner"
+version = "3.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Daedalus.git?rev=520c49b7510c73eadb5e7160f24ff46e783b3380#520c49b7510c73eadb5e7160f24ff46e783b3380"
+dependencies = [
+ "daedalus-abi",
+ "daedalus-plan",
+ "daedalus-types",
+ "daedalus-value",
+ "libc",
+ "spin",
+]
+
+[[package]]
+name = "daedalus-types"
+version = "3.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Daedalus.git?rev=520c49b7510c73eadb5e7160f24ff46e783b3380#520c49b7510c73eadb5e7160f24ff46e783b3380"
+
+[[package]]
+name = "daedalus-value"
+version = "3.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Daedalus.git?rev=520c49b7510c73eadb5e7160f24ff46e783b3380#520c49b7510c73eadb5e7160f24ff46e783b3380"
+dependencies = [
+ "daedalus-abi",
+ "daedalus-types",
+ "spin",
+]
+
+[[package]]
+name = "daedalus-wire"
+version = "3.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Daedalus.git?rev=520c49b7510c73eadb5e7160f24ff46e783b3380#520c49b7510c73eadb5e7160f24ff46e783b3380"
+dependencies = [
+ "daedalus-abi",
+ "daedalus-types",
 ]
 
 [[package]]
@@ -1758,6 +1992,38 @@ dependencies = [
  "sha2 0.10.9",
  "syn 3.0.10",
  "toml",
+]
+
+[[package]]
+name = "lemnos-daedalus-source"
+version = "2.0.1-dev"
+dependencies = [
+ "daedalus",
+ "daedalus-backend",
+ "daedalus-cpu",
+ "daedalus-cpu-author",
+ "daedalus-cpu-plugin",
+ "daedalus-derive",
+ "daedalus-loader",
+ "daedalus-macros",
+ "daedalus-registry",
+ "daedalus-types",
+ "lemnos-client",
+ "lemnos-contract-accelerometer",
+ "lemnos-contract-gyroscope",
+ "lemnos-contract-indicator",
+ "lemnos-contract-magnetometer",
+ "lemnos-contract-orientation",
+ "lemnos-contract-pixels",
+ "lemnos-contract-power-monitor",
+ "lemnos-contract-temperature",
+ "lemnos-core",
+ "lemnos-host",
+ "lemnos-measure",
+ "lemnos-sim",
+ "lemnos-socket-dir",
+ "lemnos-test-options",
+ "lemnosd",
 ]
 
 [[package]]
@@ -4971,6 +5237,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
+name = "libloading"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a1832accd5a4ca2795ace4d05d15c4039be15b62d3b950eff99746a990e3cc10"
+dependencies = [
+ "cfg-if",
+ "windows-link",
+]
+
+[[package]]
 name = "libusb1-sys"
 version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6745,6 +7021,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "serde_path_to_error"
+version = "0.1.20"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "10a9ff822e371bb5403e391ecd83e182e0e77ba7f6fe0160b795797109d1b457"
+dependencies = [
+ "itoa",
+ "serde",
+ "serde_core",
+]
+
+[[package]]
 name = "serde_spanned"
 version = "1.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6998,6 +7285,12 @@ dependencies = [
  "libc",
  "windows-sys 0.61.2",
 ]
+
+[[package]]
+name = "spin"
+version = "0.12.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0134f9043ed38b087ac4f7d4af44c79e2c9e5094421fe3164f435ce585953b10"
 
 [[package]]
 name = "spki"

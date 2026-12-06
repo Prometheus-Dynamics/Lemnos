@@ -77,18 +77,20 @@ check_tree() (
     fi
   done < <(lines_of "$crates")
 
-  # The engine and the service don't know kinds of hardware.
+  # The engine and the service don't know kinds of hardware (except the Daedalus contract-adapter
+  # plugin `service/daedalus-source`, which bridges typed sensor/indicator contracts to graph nodes).
   local tree hits
   for tree in engine service; do
     [[ -d "$tree" ]] || continue
     hits=$(grep_any -rHnoP --include='*.rs' '\b(?:struct|enum|trait|type|union|mod)\s+\K\w+' "$tree" |
         perl -ne '
           chomp; my ($f, $l, $n) = split /:/;
+          next if $f =~ m{^service/daedalus-source/};
           (my $w = $n) =~ s/([a-z0-9])([A-Z])/$1 $2/g; $w =~ s/_/ /g;
           print "$f:$l: $n\n" if lc($w) =~ /\b('"$hardware"')s?\b/;
         ')
     while read -r hit; do fail "named after hardware: $hit"; done < <(lines_of "$hits")
-    hits=$(find "$tree" -name '*.rs' | perl -ne 'chomp; my ($b) = m{([^/]+)\.rs$}; (my $w = $b) =~ s/_/ /g; print "$_\n" if lc($w) =~ /\b('"$hardware"')s?\b/;')
+    hits=$(find "$tree" -name '*.rs' | perl -ne 'chomp; next if m{^service/daedalus-source/}; my ($b) = m{([^/]+)\.rs$}; (my $w = $b) =~ s/_/ /g; print "$_\n" if lc($w) =~ /\b('"$hardware"')s?\b/;')
     while read -r hit; do fail "file named after hardware: $hit"; done < <(lines_of "$hits")
   done
 

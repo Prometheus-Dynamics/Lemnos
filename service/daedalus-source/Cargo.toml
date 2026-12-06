@@ -1,0 +1,46 @@
+[package]
+name = "lemnos-daedalus-source"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+description = "Daedalus cdylib plugin exposing Lemnos daemon sensor and indicator contracts as non-blocking graph nodes"
+
+[lib]
+# cdylib is loaded from disk by Daedalus hosts; rlib lets in-process hosts and tests use the nodes
+# and canonical wire types directly.
+crate-type = ["cdylib", "rlib"]
+
+[lints]
+workspace = true
+
+[dependencies]
+lemnos-client = { path = "../../engine/client" }
+lemnos-core = { path = "../../engine/core", features = ["std"] }
+lemnos-contract-power-monitor = { path = "../../contracts/power-monitor" }
+daedalus-cpu = { git = "https://github.com/Prometheus-Dynamics/Daedalus.git", rev = "520c49b7510c73eadb5e7160f24ff46e783b3380" }
+daedalus-cpu-author = { git = "https://github.com/Prometheus-Dynamics/Daedalus.git", rev = "520c49b7510c73eadb5e7160f24ff46e783b3380" }
+daedalus-cpu-plugin = { git = "https://github.com/Prometheus-Dynamics/Daedalus.git", rev = "520c49b7510c73eadb5e7160f24ff46e783b3380" }
+daedalus-derive = { git = "https://github.com/Prometheus-Dynamics/Daedalus.git", rev = "520c49b7510c73eadb5e7160f24ff46e783b3380" }
+daedalus-macros = { git = "https://github.com/Prometheus-Dynamics/Daedalus.git", rev = "520c49b7510c73eadb5e7160f24ff46e783b3380" }
+daedalus-registry = { git = "https://github.com/Prometheus-Dynamics/Daedalus.git", rev = "520c49b7510c73eadb5e7160f24ff46e783b3380" }
+daedalus-types = { git = "https://github.com/Prometheus-Dynamics/Daedalus.git", rev = "520c49b7510c73eadb5e7160f24ff46e783b3380" }
+
+[dev-dependencies]
+daedalus = { git = "https://github.com/Prometheus-Dynamics/Daedalus.git", rev = "520c49b7510c73eadb5e7160f24ff46e783b3380", features = ["std"] }
+daedalus-backend = { git = "https://github.com/Prometheus-Dynamics/Daedalus.git", rev = "520c49b7510c73eadb5e7160f24ff46e783b3380" }
+daedalus-loader = { git = "https://github.com/Prometheus-Dynamics/Daedalus.git", rev = "520c49b7510c73eadb5e7160f24ff46e783b3380" }
+lemnos-contract-accelerometer = { path = "../../contracts/accelerometer" }
+lemnos-contract-gyroscope = { path = "../../contracts/gyroscope" }
+lemnos-contract-indicator = { path = "../../contracts/indicator" }
+lemnos-contract-magnetometer = { path = "../../contracts/magnetometer" }
+lemnos-contract-orientation = { path = "../../contracts/orientation" }
+lemnos-contract-pixels = { path = "../../contracts/pixels" }
+lemnos-contract-temperature = { path = "../../contracts/temperature" }
+lemnos-host = { path = "../../engine/host" }
+lemnos-measure = { path = "../../engine/measure", features = ["alloc-count"] }
+lemnos-sim = { path = "../../backends/sim" }
+lemnos-socket-dir = { path = "../../testing/crates/socket-dir" }
+lemnos-test-options = { path = "../../testing/crates/test-options" }
+lemnosd = { path = "../lemnosd", default-features = false }
