@@ -55,9 +55,10 @@ fn main() -> ExitCode {
             let socket = config.lemnosd_socket.clone();
             let shared = Arc::clone(&shared);
             let period = config.period;
+            let samples_period = config.samples_period;
             std::thread::Builder::new()
                 .name("lemnosd".to_owned())
-                .spawn(move || source::run(&socket, &shared, period))
+                .spawn(move || source::run(&socket, &shared, period, samples_period))
         },
         {
             let socket = config.lemnosd_socket.clone();

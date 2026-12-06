@@ -174,18 +174,21 @@ fn start_bridge_opt(
     start_bridge_paced(lemnosd, orion, node, lease, lemnos_orion::config::PERIOD)
 }
 
-/// A bridge that reads values every `period` (`LEMNOS_ORION_PERIOD_MS`).
-fn start_bridge_paced(
+/// A bridge that reads values every `period` (`LEMNOS_ORION_PERIOD_MS`), and sample-series
+/// readings every `samples_period` (`LEMNOS_ORION_SAMPLES_PERIOD_MS`).
+fn start_bridge_paced_with(
     lemnosd: &Path,
     orion: &Path,
     node: Option<&str>,
     lease: Option<Duration>,
     period: Duration,
+    samples_period: Duration,
 ) -> Bridge {
     let shared = Arc::new(Shared::new().expect("shared"));
     let config = Config {
         lemnosd_socket: lemnosd.to_path_buf(),
         period,
+        samples_period,
         orion: Address::Local(orion.to_path_buf()),
         node_id: node.map(str::to_owned),
         run_as: None,
@@ -199,7 +202,7 @@ fn start_bridge_paced(
     let threads = vec![
         {
             let (socket, shared) = (lemnosd.to_path_buf(), Arc::clone(&shared));
-            std::thread::spawn(move || source::run(&socket, &shared, period))
+            std::thread::spawn(move || source::run(&socket, &shared, period, samples_period))
         },
         {
             let (socket, shared) = (lemnosd.to_path_buf(), Arc::clone(&shared));
@@ -211,6 +214,17 @@ fn start_bridge_paced(
         },
     ];
     Bridge { shared, threads }
+}
+
+/// A bridge that reads values every `period` (`LEMNOS_ORION_PERIOD_MS`).
+fn start_bridge_paced(
+    lemnosd: &Path,
+    orion: &Path,
+    node: Option<&str>,
+    lease: Option<Duration>,
+    period: Duration,
+) -> Bridge {
+    start_bridge_paced_with(lemnosd, orion, node, lease, period, source::SAMPLES_PERIOD)
 }
 
 impl Drop for Bridge {
@@ -549,6 +563,59 @@ fn a_sample_series_is_published_at_the_devices_rate_and_a_polled_device_at_the_p
     assert!(
         (120..=202).contains(&samples),
         "{samples} imu samples in {span:?}: want about 100 a second, not one each {period:?}"
+    );
+    let counts = arrivals(&mut thing, 0, span);
+    let most = usize::try_from(span.as_millis() / period.as_millis()).unwrap() + 2;
+    assert!(
+        (2..=most).contains(&counts),
+        "{counts} counter values in {span:?}: want about one each {period:?}, at most {most}"
+    );
+}
+
+/// `LEMNOS_ORION_SAMPLES_PERIOD_MS`: setting `samples_period` caps a 100 Hz `#[samples]` device
+/// (here to 50 ms, about 20 a second) while polled devices stay at `period` (250 ms).
+#[test]
+fn a_sample_series_period_caps_sampled_devices_without_changing_polled_ones() {
+    let dir = dir("sampled-capped");
+    let lemnosd = lemnos_socket_dir::socket(&dir, "lemnosd.sock").unwrap();
+    let board = Board::start_for_node(&dir);
+    let _logic = Logic::start(&dir);
+    let _service = start_lemnosd_with(
+        &lemnosd,
+        SAMPLED_BOARD,
+        vec![
+            entry::<lemnos_fake_devices::FakeSampledAccelerometer>(),
+            entry::<FakeCounter>(),
+        ],
+    );
+    let period = Duration::from_millis(250);
+    let samples_period = Duration::from_millis(50);
+    let _bridge =
+        start_bridge_paced_with(&lemnosd, board.socket(), None, None, period, samples_period);
+    let dashboard = dashboard(board.socket());
+    wait_for("the imu's resource", || resource(&dashboard, "lemnos.imu"));
+    wait_for("the counter's resource", || {
+        resource(&dashboard, "lemnos.thing")
+    });
+    let mut imu = dashboard.subscribe("lemnos.imu.values").expect("subscribe");
+    let mut thing = dashboard
+        .subscribe("lemnos.thing.values")
+        .expect("subscribe");
+    wait_for("the imu's first samples", || {
+        let _ = imu.wait(Duration::from_millis(50));
+        latest(&mut imu, 0).and_then(|bytes| float(&bytes))
+    });
+    wait_for("the counter's first reads", || {
+        let _ = thing.wait(Duration::from_millis(50));
+        latest(&mut thing, 0).and_then(|bytes| float(&bytes))
+    });
+
+    let span = Duration::from_secs(2);
+    let samples = arrivals(&mut imu, 0, span);
+    let max_samples = usize::try_from(span.as_millis() / samples_period.as_millis()).unwrap() + 4;
+    assert!(
+        (20..=max_samples).contains(&samples),
+        "{samples} imu samples in {span:?}: want about one each {samples_period:?}, at most {max_samples}"
     );
     let counts = arrivals(&mut thing, 0, span);
     let most = usize::try_from(span.as_millis() / period.as_millis()).unwrap() + 2;

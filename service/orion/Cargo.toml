@@ -72,4 +72,5 @@ orion-keys = { git = "https://github.com/Prometheus-Dynamics/Orion.git", rev = "
 lemnos-host = { path = "../../engine/host" }
 lemnos-sim-walk = { path = "../../testing/crates/sim-walk" }
 lemnos-sim = { path = "../../backends/sim" }
+lemnos-measure = { path = "../../engine/measure", features = ["alloc-count"] }
 tokio = { workspace = true, features = ["rt", "sync", "macros", "time"] }

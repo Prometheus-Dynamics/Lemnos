@@ -432,21 +432,23 @@ impl Mirror {
     }
 
     /// A value read at `stamp` for item `item` of the device with lemnosd's index `index`. A
-    /// value equal to the held one is not a change.
-    pub fn set_reading(&mut self, index: u32, item: usize, reading: Reading, stamp: u64) {
+    /// value equal to the held one is not a change. Returns `true` when the held reading changed.
+    pub fn set_reading(&mut self, index: u32, item: usize, reading: Reading, stamp: u64) -> bool {
         let Some(item) = self
             .devices
             .iter_mut()
             .find(|d| d.spec.index == index)
             .and_then(|d| d.items.get_mut(item))
         else {
-            return;
+            return false;
         };
         if item.value.as_ref() != Some(&reading) {
             item.value = Some(reading);
             item.stamp = stamp;
             item.dirty = true;
+            return true;
         }
+        false
     }
 
     /// Drops cached readings for `index` when its Orion `values` topic has no subscribers, so a
@@ -721,12 +723,12 @@ mod tests {
         let mut mirror = Mirror::new();
         mirror.set_devices(vec![spec(0, "thing", &["count"])], None);
         let _ = take(&mut mirror);
-        mirror.set_reading(0, 0, Reading::Number(1.5), 42);
+        assert!(mirror.set_reading(0, 0, Reading::Number(1.5), 42));
         assert_eq!(
             take(&mut mirror).readings,
             [(0, 0, Reading::Number(1.5), 42)]
         );
-        mirror.set_reading(0, 0, Reading::Number(1.5), 43);
+        assert!(!mirror.set_reading(0, 0, Reading::Number(1.5), 43));
         assert!(
             take(&mut mirror).is_empty(),
             "the same value is not a change"

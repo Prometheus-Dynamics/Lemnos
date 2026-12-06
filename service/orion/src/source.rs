@@ -15,7 +15,7 @@ use lemnos_wire::{DeviceDescription, OwnedItem, OwnedMethod, OwnedShape};
 use crate::backoff::Backoff;
 use crate::hello;
 use crate::mirror::{ControlSpec, DeviceSpec, ItemSpec, Mirror, Status};
-use crate::values::{self, Plain, plain_of};
+use crate::values::{self, Plain, Reading, plain_of};
 use crate::{LEMNOSD_NAME, Shared, log};
 
 /// How long one wait for a value lasts. The loop checks for stop and for a lost connection
@@ -38,6 +38,9 @@ const HEALTH_EVERY: Duration = Duration::from_secs(2);
 /// floor (10 ms by default) and, as the subscription asks only for changes, sends each new sample.
 /// Samples faster than the floor are coalesced to the newest.
 pub const SAMPLES_PERIOD: Duration = Duration::from_micros(1);
+/// Maximum already-queued values drained before waking the publisher once. Bounds work per loop
+/// turn while coalescing simultaneous multi-device replies into a single wake.
+const VALUE_BURST_MAX: usize = 32;
 
 /// Reads the daemon's health summary, returning `None` when the service predates `DAEMON_HEALTH`.
 fn read_health(client: &Client) -> Result<Option<DaemonHealth>, Error> {
@@ -67,11 +70,11 @@ struct PlannedItem {
     samples: bool,
 }
 
-/// The period a method of `items` is subscribed at: [`SAMPLES_PERIOD`] when any of its items reads
+/// The period a method of `items` is subscribed at: `samples_period` when any of its items reads
 /// a series of samples, the bridge's own `period` otherwise.
-fn period_for(items: &[&PlannedItem], period: Duration) -> Duration {
+fn period_for(items: &[&PlannedItem], period: Duration, samples_period: Duration) -> Duration {
     if items.iter().any(|item| item.samples) {
-        SAMPLES_PERIOD
+        samples_period
     } else {
         period
     }
@@ -127,8 +130,8 @@ impl IdentityRead {
         }
     }
 
-    fn due(&self) -> bool {
-        Instant::now() >= self.next
+    fn due(&self, now: Instant) -> bool {
+        now >= self.next
     }
 
     /// Reads the facts now. `None` when they cannot be read: then none of the identity facts is
@@ -163,11 +166,11 @@ impl IdentityRead {
 
 /// Keeps the mirror in step with lemnosd until the shared state is stopped. Each time the
 /// connection is lost, the devices are removed from the mirror and the connection is made again.
-pub fn run(socket: &Path, shared: &Shared, period: Duration) {
+pub fn run(socket: &Path, shared: &Shared, period: Duration, samples_period: Duration) {
     let mut backoff = Backoff::new();
     while !shared.stopping() {
         let client = Client::connecting(socket, LEMNOSD_NAME);
-        match session(&client, shared, &mut backoff, period) {
+        match session(&client, shared, &mut backoff, period, samples_period) {
             // A device that could not be described is running now: read every device again
             // on a fresh connection. The list the mirror holds stays until the new one
             // replaces it.
@@ -203,12 +206,14 @@ fn session(
     shared: &Shared,
     backoff: &mut Backoff,
     period: Duration,
+    samples_period: Duration,
 ) -> Result<Ended, Error> {
     let (specs, planned, undescribed, identity_device) = discover(client)?;
     let mut routes: HashMap<u64, Route> = HashMap::new();
     let mut active: HashMap<u32, Vec<u64>> = HashMap::new();
     let mut seen_watched = u64::MAX;
     let mut reply = vec![0; REPLY_MAX];
+    let mut decoded: Vec<(usize, Reading)> = Vec::new();
     // The identity device's facts are read before the list is published, so the first list
     // Orion sees already carries them.
     let mut identity = match identity_device {
@@ -235,7 +240,15 @@ fn session(
         let version = shared.watched_version();
         if version != seen_watched {
             seen_watched = version;
-            sync_subscriptions(client, shared, period, &planned, &mut active, &mut routes)?;
+            sync_subscriptions(
+                client,
+                shared,
+                period,
+                samples_period,
+                &planned,
+                &mut active,
+                &mut routes,
+            )?;
         }
         let mut had_events = false;
         while let Some(event) = client.next_event() {
@@ -245,12 +258,13 @@ fn session(
             shared.with(|mirror| apply_event(mirror, &event));
             had_events = true;
         }
+        let now = Instant::now();
         if had_events {
-            next_health = Instant::now();
+            next_health = now;
             shared.changed();
         }
-        if Instant::now() >= next_health {
-            next_health = Instant::now() + HEALTH_EVERY;
+        if now >= next_health {
+            next_health = now + HEALTH_EVERY;
             let current = read_health(client)?;
             let changed = shared.with(|mirror| {
                 let summary = current.unwrap_or_else(|| mirror.summarize_health(true));
@@ -261,51 +275,77 @@ fn session(
             }
         }
         if let Some(read) = identity.as_mut()
-            && read.due()
+            && read.due(now)
         {
             let facts = read.read(client, &mut reply)?;
             shared.with(|mirror| mirror.set_identity(facts));
             shared.changed();
         }
-        let Some(value) = client.next_value(&mut reply, WAIT)? else {
+        let Some(first) = client.next_value(&mut reply, WAIT)? else {
             continue;
         };
-        let Some(route) = routes.get_mut(&value.subscription) else {
-            continue;
-        };
-        let device = route.device;
-        let mut read_any = false;
-        for item in &mut route.items {
-            let decoded = if item.out_buffer {
-                values::read_out(item.plain, &reply[..value.len])
-            } else {
-                values::read(
-                    &item.shape,
-                    item.field.as_deref(),
-                    item.exponent,
-                    &reply[..value.len],
-                )
+        let mut changed_any = apply_value(first, &reply, &mut routes, shared, &mut decoded);
+        // Drain any already-queued values (e.g. a burst from simultaneous subscriptions) so the
+        // publisher wakes once for the whole batch.
+        for _ in 1..VALUE_BURST_MAX {
+            let Some(next) = client.next_value(&mut reply, Duration::ZERO)? else {
+                break;
             };
-            match decoded {
-                Ok(reading) => {
-                    let stamp = value.stamp_ns;
-                    shared.with(|mirror| mirror.set_reading(device, item.item, reading, stamp));
-                    read_any = true;
-                }
-                Err(error) => {
-                    if !item.reported {
-                        item.reported = true;
-                        log(&format!("a reply did not read: {error}"));
-                    }
-                }
+            if apply_value(next, &reply, &mut routes, shared, &mut decoded) {
+                changed_any = true;
             }
         }
-        // One wake for the reply: its items are written in the same publisher turn.
-        if read_any {
+        if changed_any {
             shared.changed();
         }
     }
     Ok(Ended::Stopped)
+}
+
+/// Decodes one subscription reply into `decoded` and applies every item under a single mirror
+/// lock. Returns `true` when at least one item's held reading changed.
+fn apply_value(
+    value: lemnos_client::ValueInfo,
+    reply: &[u8],
+    routes: &mut HashMap<u64, Route>,
+    shared: &Shared,
+    decoded: &mut Vec<(usize, Reading)>,
+) -> bool {
+    let Some(route) = routes.get_mut(&value.subscription) else {
+        return false;
+    };
+    let device = route.device;
+    let payload = &reply[..value.len];
+    decoded.clear();
+    for item in &mut route.items {
+        let reading = if item.out_buffer {
+            values::read_out(item.plain, payload)
+        } else {
+            values::read(&item.shape, item.field.as_deref(), item.exponent, payload)
+        };
+        match reading {
+            Ok(reading) => decoded.push((item.item, reading)),
+            Err(error) => {
+                if !item.reported {
+                    item.reported = true;
+                    log(&format!("a reply did not read: {error}"));
+                }
+            }
+        }
+    }
+    if decoded.is_empty() {
+        return false;
+    }
+    let stamp = value.stamp_ns;
+    shared.with(|mirror| {
+        let mut changed = false;
+        for (item, reading) in decoded.drain(..) {
+            if mirror.set_reading(device, item, reading, stamp) {
+                changed = true;
+            }
+        }
+        changed
+    })
 }
 
 /// Brings `lemnosd` value subscriptions in step with `shared.watched()`: subscribes each planned
@@ -315,6 +355,7 @@ fn sync_subscriptions(
     client: &Client,
     shared: &Shared,
     period: Duration,
+    samples_period: Duration,
     planned: &HashMap<u32, Vec<PlannedItem>>,
     active: &mut HashMap<u32, Vec<u64>>,
     routes: &mut HashMap<u64, Route>,
@@ -348,7 +389,7 @@ fn sync_subscriptions(
         let mut subs = Vec::new();
         for group in by_method(items) {
             let first = group[0];
-            let every = period_for(&group, period);
+            let every = period_for(&group, period, samples_period);
             match subscribe(
                 client,
                 &first.device_name,
@@ -943,19 +984,35 @@ mod tests {
         assert_eq!(groups, [vec![0, 1, 3], vec![2], vec![4]]);
     }
 
-    /// A method whose items read samples is subscribed at [`SAMPLES_PERIOD`], for lemnosd to clamp
-    /// to its read floor; any other at the bridge's period.
+    /// A method whose items read samples is subscribed at `samples_period` ([`SAMPLES_PERIOD`] by
+    /// default, for lemnosd to clamp to its read floor); any other at the bridge's period.
     #[test]
     fn a_method_of_samples_is_subscribed_below_any_floor_and_any_other_at_the_period() {
         let period = Duration::from_millis(250);
         let sampled = [planned(0, "a", 1, true), planned(1, "a", 1, true)];
         let polled = [planned(2, "t", 1, false)];
         assert_eq!(
-            period_for(&sampled.iter().collect::<Vec<_>>(), period),
+            period_for(&sampled.iter().collect::<Vec<_>>(), period, SAMPLES_PERIOD),
             SAMPLES_PERIOD
         );
         assert_eq!(
-            period_for(&polled.iter().collect::<Vec<_>>(), period),
+            period_for(
+                &sampled.iter().collect::<Vec<_>>(),
+                period,
+                Duration::from_millis(33)
+            ),
+            Duration::from_millis(33)
+        );
+        assert_eq!(
+            period_for(&polled.iter().collect::<Vec<_>>(), period, SAMPLES_PERIOD),
+            period
+        );
+        assert_eq!(
+            period_for(
+                &polled.iter().collect::<Vec<_>>(),
+                period,
+                Duration::from_millis(33)
+            ),
             period
         );
         assert!(SAMPLES_PERIOD < Duration::from_millis(1));

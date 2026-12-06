@@ -56,6 +56,14 @@ pub const RESOURCE_PREFIX: &str = "lemnos.";
 /// The kind of every device's resource. Orion keeps it as this service's word.
 pub const RESOURCE_KIND: &str = "lemnos.device";
 
+/// Watched `lemnosd` device indices and a reusable scratch set so steady-state updates allocate
+/// nothing.
+#[derive(Debug, Default)]
+struct Watched {
+    current: HashSet<u32>,
+    scratch: HashSet<u32>,
+}
+
 /// The mirror, finished calls, and the signals between the threads.
 #[derive(Debug)]
 pub struct Shared {
@@ -76,9 +84,12 @@ pub struct Shared {
     bell: UnixStream,
     /// What the publisher waits on.
     woken: UnixStream,
+    /// Whether a wake-up byte is already pending on [`Self::bell`], so a burst of changes writes
+    /// once until the publisher clears it.
+    bell_armed: AtomicBool,
     /// `lemnosd` device indices whose Orion `values` topic currently has at least one subscriber.
     /// `source` subscribes to a device's value methods only while its index is in this set.
-    watched: Mutex<HashSet<u32>>,
+    watched: Mutex<Watched>,
     /// Monotonic generation bumped whenever [`Self::watched`] changes.
     watched_version: AtomicU64,
     stop: AtomicBool,
@@ -101,7 +112,8 @@ impl Shared {
             named_files: Mutex::new(String::from("not started")),
             bell,
             woken,
-            watched: Mutex::new(HashSet::new()),
+            bell_armed: AtomicBool::new(false),
+            watched: Mutex::new(Watched::default()),
             watched_version: AtomicU64::new(0),
             stop: AtomicBool::new(false),
         })
@@ -159,11 +171,14 @@ impl Shared {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Tells the publisher there may be something for it.
+    /// Tells the publisher there may be something for it. Coalesces back-to-back wakes until the
+    /// publisher clears the bell.
     pub fn changed(&self) {
-        // A full socket already holds a wake-up; any other error leaves the publisher to its
-        // next tick.
-        let _ = (&self.bell).write(&[1]);
+        if !self.bell_armed.swap(true, Ordering::AcqRel) {
+            // A full socket already holds a wake-up; any other error leaves the publisher to its
+            // next tick.
+            let _ = (&self.bell).write(&[1]);
+        }
     }
 
     /// A call that ended, for the publisher to answer.
@@ -204,27 +219,47 @@ impl Shared {
         self.woken.as_fd()
     }
 
-    /// Clears the wake-ups that came.
+    /// Clears the wake-ups that came. Call before reading shared state so a wake queued
+    /// afterwards is never lost.
     pub fn quiet(&self) {
-        let mut sink = [0u8; 64];
-        // `WouldBlock` ends them; any other error is the same as no wake-up.
-        while matches!((&self.woken).read(&mut sink), Ok(n) if n > 0) {}
+        self.clear_bell(true);
+    }
+
+    /// Drains the wake-up socket when `ready` (poll reported `PollFlags::IN`) and re-arms the
+    /// bell before the publisher reads shared state.
+    pub(crate) fn clear_bell(&self, ready: bool) {
+        if ready {
+            let mut sink = [0u8; 64];
+            // `WouldBlock` ends them; any other error is the same as no wake-up.
+            while matches!((&self.woken).read(&mut sink), Ok(n) if n > 0) {}
+        }
+        self.bell_armed.store(false, Ordering::Release);
     }
 
     /// Replaces the set of `lemnosd` device indices whose Orion `values` topics have subscribers.
-    /// Bumps [`Self::watched_version`] only when the set changes.
+    /// Bumps [`Self::watched_version`] only when the set changes. Allocates nothing in steady
+    /// state once capacity is settled.
     pub fn set_watched(&self, indices: impl IntoIterator<Item = u32>) {
-        let next: HashSet<u32> = indices.into_iter().collect();
         let mut guard = self.watched.lock().unwrap_or_else(PoisonError::into_inner);
-        if *guard != next {
-            *guard = next;
+        let Watched { current, scratch } = &mut *guard;
+        scratch.clear();
+        scratch.extend(indices);
+        if *current != *scratch {
+            std::mem::swap(current, scratch);
+            if scratch.capacity() < current.len() {
+                scratch.reserve(current.len());
+            }
             self.watched_version.fetch_add(1, Ordering::Release);
         }
     }
 
     /// Clears the watched set (for example when the Orion session ends).
     pub fn clear_watched(&self) {
-        self.set_watched(std::iter::empty());
+        let mut guard = self.watched.lock().unwrap_or_else(PoisonError::into_inner);
+        if !guard.current.is_empty() {
+            guard.current.clear();
+            self.watched_version.fetch_add(1, Ordering::Release);
+        }
     }
 
     /// Current generation of [`Self::watched`].
@@ -237,6 +272,7 @@ impl Shared {
         self.watched
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+            .current
             .clone()
     }
 

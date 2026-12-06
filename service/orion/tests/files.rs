@@ -221,6 +221,7 @@ fn start_bridge(lemnosd: &Path, orion: &Path, incoming: &Path) -> Bridge {
     let config = Config {
         lemnosd_socket: lemnosd.to_path_buf(),
         period: lemnos_orion::config::PERIOD,
+        samples_period: source::SAMPLES_PERIOD,
         orion: Address::Local(orion.to_path_buf()),
         node_id: None,
         run_as: None,
@@ -234,7 +235,14 @@ fn start_bridge(lemnosd: &Path, orion: &Path, incoming: &Path) -> Bridge {
     let threads = vec![
         {
             let (socket, shared) = (lemnosd.to_path_buf(), Arc::clone(&shared));
-            std::thread::spawn(move || source::run(&socket, &shared, lemnos_orion::config::PERIOD))
+            std::thread::spawn(move || {
+                source::run(
+                    &socket,
+                    &shared,
+                    lemnos_orion::config::PERIOD,
+                    source::SAMPLES_PERIOD,
+                )
+            })
         },
         {
             let (socket, shared) = (lemnosd.to_path_buf(), Arc::clone(&shared));

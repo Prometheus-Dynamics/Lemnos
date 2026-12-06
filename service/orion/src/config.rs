@@ -36,8 +36,12 @@ pub struct Config {
     pub streams: Vec<(String, Vec<String>)>,
     /// How often each published reading is asked of lemnosd (`LEMNOS_ORION_PERIOD_MS`). A value is
     /// sent on only when it changed. A value that reads a series of samples is not read at this
-    /// period: it is read at lemnosd's read floor (`source::SAMPLES_PERIOD`).
+    /// period: it uses [`Self::samples_period`].
     pub period: Duration,
+    /// How often a sample-series reading (`#[samples]`) is asked of lemnosd
+    /// (`LEMNOS_ORION_SAMPLES_PERIOD_MS`). Unset uses [`crate::source::SAMPLES_PERIOD`], below any
+    /// read floor, so lemnosd reads it at the board's read floor.
+    pub samples_period: Duration,
 }
 
 /// A device's bulk endpoints offered to the comm core as a link.
@@ -86,6 +90,11 @@ impl Config {
             lease: lease(std::env::var("LEMNOS_ORION_LEASE").ok().as_deref())?,
             stall: crate::files::IDLE,
             period: period(std::env::var("LEMNOS_ORION_PERIOD_MS").ok().as_deref())?,
+            samples_period: samples_period(
+                std::env::var("LEMNOS_ORION_SAMPLES_PERIOD_MS")
+                    .ok()
+                    .as_deref(),
+            )?,
         })
     }
 }
@@ -287,6 +296,27 @@ pub fn period(value: Option<&str>) -> Result<Duration, String> {
     }
 }
 
+/// `LEMNOS_ORION_SAMPLES_PERIOD_MS`: whole milliseconds, 1 to [`MAX_PERIOD_MS`]. Unset is
+/// [`crate::source::SAMPLES_PERIOD`], so lemnosd reads sample-series methods (`#[samples]`) at
+/// the board's read floor. Setting a larger period caps Orion's subscription rate for sample
+/// series without raising `lemnosd`'s read floor for local clients or changing
+/// `LEMNOS_ORION_PERIOD_MS`.
+///
+/// # Errors
+///
+/// When the value is not a whole number of milliseconds in that range.
+pub fn samples_period(value: Option<&str>) -> Result<Duration, String> {
+    let Some(text) = value.filter(|text| !text.trim().is_empty()) else {
+        return Ok(crate::source::SAMPLES_PERIOD);
+    };
+    match text.trim().parse::<u64>() {
+        Ok(ms) if (1..=MAX_PERIOD_MS).contains(&ms) => Ok(Duration::from_millis(ms)),
+        _ => Err(format!(
+            "LEMNOS_ORION_SAMPLES_PERIOD_MS {text:?}: want whole milliseconds, 1 to {MAX_PERIOD_MS}"
+        )),
+    }
+}
+
 /// `LEMNOS_ORION_LEASE`: whole seconds. Unset is [`LEASE`]; `0` turns the lease off (`None`).
 ///
 /// # Errors
@@ -336,6 +366,17 @@ mod tests {
         assert_eq!(period(Some("60000")), Ok(Duration::from_secs(60)));
         for bad in ["0", "60001", "0.5", "fast", "-1"] {
             assert!(period(Some(bad)).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_samples_period_defaults_below_any_floor_and_accepts_whole_milliseconds() {
+        assert_eq!(samples_period(None), Ok(crate::source::SAMPLES_PERIOD));
+        assert_eq!(samples_period(Some(" ")), Ok(crate::source::SAMPLES_PERIOD));
+        assert_eq!(samples_period(Some("33")), Ok(Duration::from_millis(33)));
+        assert_eq!(samples_period(Some("60000")), Ok(Duration::from_secs(60)));
+        for bad in ["0", "60001", "0.5", "fast", "-1"] {
+            assert!(samples_period(Some(bad)).is_err(), "{bad}");
         }
     }
 

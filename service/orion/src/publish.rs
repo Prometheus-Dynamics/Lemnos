@@ -800,6 +800,13 @@ struct Session {
     device_set: Publisher,
     /// `lemnos.health`: the daemon's own liveness and device health summary.
     health: Publisher,
+    /// Sorted `lemnosd` device indices last reported to `shared.set_watched`, and a scratch buffer
+    /// reused every turn so `sync_watched` allocates nothing and skips locking when unchanged.
+    watched: Vec<u32>,
+    watched_scratch: Vec<u32>,
+    /// Earliest instant any live watched value item (or its `live` flag) is due for refresh.
+    /// `None` when no live watched item has been written since the last full scan.
+    next_refresh: Option<Instant>,
 }
 
 /// A run handed to the call thread that has not been answered.
@@ -963,6 +970,9 @@ impl Session {
             facts: Vec::new(),
             device_set,
             health,
+            watched: Vec::new(),
+            watched_scratch: Vec::new(),
+            next_refresh: None,
         };
         for (slot, spec) in devices {
             match session.adopt(*slot, spec) {
@@ -1071,7 +1081,9 @@ impl Session {
     ) -> Result<(), Error> {
         self.orion.client().drain()?;
         kept_runs.take_ended(done);
-        kept_runs.expire(Instant::now());
+        if !kept_runs.runs.is_empty() {
+            kept_runs.expire(Instant::now());
+        }
         for p in progress.drain(..) {
             if self
                 .pending
@@ -1316,12 +1328,18 @@ impl Session {
         if let Some(facts) = &changes.hello {
             self.publish_facts(facts)?;
         }
-        let time = now();
+        let mut stamp_now: Option<SampleTime> = None;
+        let mut current_time = || *stamp_now.get_or_insert_with(now);
         if let Some(set) = changes.set {
-            sample(&mut self.device_set, 0, time, &generation_bytes(set))?;
+            sample(
+                &mut self.device_set,
+                0,
+                current_time(),
+                &generation_bytes(set),
+            )?;
         }
         if let Some(health) = changes.health {
-            say_health(&mut self.health, health, time)?;
+            say_health(&mut self.health, health, current_time())?;
         }
         for &(slot, generation) in &changes.described {
             let Some(device) = self.devices.get_mut(&slot) else {
@@ -1330,7 +1348,7 @@ impl Session {
             sample(
                 &mut device.description,
                 0,
-                time,
+                current_time(),
                 &generation_bytes(generation),
             )?;
         }
@@ -1338,7 +1356,7 @@ impl Session {
             let Some(device) = self.devices.get_mut(slot) else {
                 continue;
             };
-            say_status(&mut device.status, status, time)?;
+            say_status(&mut device.status, status, current_time())?;
             device.wanted = resource_state(status);
             if device.wanted != device.written {
                 match device.resource.set_state(device.wanted) {
@@ -1354,46 +1372,54 @@ impl Session {
                 }
             }
         }
-        for (slot, item, reading, stamp) in &changes.readings {
-            let Some(device) = self.devices.get_mut(slot) else {
-                continue;
-            };
-            let Some(values) = device.values.as_mut() else {
-                continue;
-            };
-            let Some(&layout) = device.layout.get(*item) else {
-                continue;
-            };
-            let time = SampleTime::from_nanos(*stamp);
+        if !changes.readings.is_empty() {
             let written = Instant::now();
-            if !device.live {
-                sample(values, device.live_field, time, &[1])?;
-                device.live = true;
-                device.live_at = Some(written);
+            for (slot, item, reading, stamp) in &changes.readings {
+                let Some(device) = self.devices.get_mut(slot) else {
+                    continue;
+                };
+                let Some(values) = device.values.as_mut() else {
+                    continue;
+                };
+                let Some(&layout) = device.layout.get(*item) else {
+                    continue;
+                };
+                let time = SampleTime::from_nanos(*stamp);
+                if !device.live {
+                    sample(values, device.live_field, time, &[1])?;
+                    device.live = true;
+                    device.live_at = Some(written);
+                    if self.next_refresh.is_none() {
+                        self.next_refresh = Some(written + VALUES_REFRESH);
+                    }
+                }
+                if let Some(slot_reading) = device.last_readings.get_mut(*item) {
+                    *slot_reading = Some(reading.clone());
+                }
+                if let Some(at) = device.written_at.get_mut(*item) {
+                    *at = Some(written);
+                    if self.next_refresh.is_none() {
+                        self.next_refresh = Some(written + VALUES_REFRESH);
+                    }
+                }
+                publish_reading(values, layout, reading, time)?;
             }
-            if let Some(slot_reading) = device.last_readings.get_mut(*item) {
-                *slot_reading = Some(reading.clone());
-            }
-            if let Some(at) = device.written_at.get_mut(*item) {
-                *at = Some(written);
-            }
-            publish_reading(values, layout, reading, time)?;
         }
         Ok(())
     }
 
     /// Tells `source` which `lemnosd` devices currently have at least one Orion subscriber on
     /// their `values` topic, and clears `live` when a topic drops to zero subscribers so the next
-    /// subscriber waits for a fresh reading.
+    /// subscriber waits for a fresh reading. Allocates nothing and skips locking in steady state.
     fn sync_watched(&mut self, shared: &Shared) {
-        let mut watched = Vec::new();
+        self.watched_scratch.clear();
         for device in self.devices.values_mut() {
             let has_watchers = device
                 .values
                 .as_ref()
                 .is_some_and(|publisher| publisher.subscribers() > 0);
             if has_watchers {
-                watched.push(device.device_index);
+                self.watched_scratch.push(device.device_index);
             } else if device.live || device.live_at.is_some() {
                 device.live = false;
                 device.live_at = None;
@@ -1401,19 +1427,30 @@ impl Session {
                 device.last_readings.fill(None);
             }
         }
-        shared.set_watched(watched);
+        self.watched_scratch.sort_unstable();
+        if self.watched_scratch != self.watched {
+            std::mem::swap(&mut self.watched, &mut self.watched_scratch);
+            shared.set_watched(self.watched.iter().copied());
+        }
     }
 
     /// Sends again each item of a live watched `values` topic, `live` included, that was not
     /// written within [`VALUES_REFRESH`], whatever else changed: every item then has a sample
     /// younger than [`VALUES_EXPIRY_MS`], so a subscriber that joins late is given all of them.
-    /// Allocates nothing.
+    /// Allocates nothing and returns in O(1) while no item is due.
     fn refresh_watched(&mut self) -> Result<(), Error> {
+        let Some(next_due) = self.next_refresh else {
+            return Ok(());
+        };
         let now_instant = Instant::now();
-        let time = now();
+        if now_instant < next_due {
+            return Ok(());
+        }
+        let mut time: Option<SampleTime> = None;
         let due = |at: Option<Instant>| {
             at.is_some_and(|at| now_instant.saturating_duration_since(at) >= VALUES_REFRESH)
         };
+        let mut earliest: Option<Instant> = None;
         for device in self.devices.values_mut() {
             if !device.live {
                 continue;
@@ -1425,8 +1462,12 @@ impl Session {
                 continue;
             }
             if due(device.live_at) {
-                sample(values, device.live_field, time, &[1])?;
+                let t = *time.get_or_insert_with(now);
+                sample(values, device.live_field, t, &[1])?;
                 device.live_at = Some(now_instant);
+            }
+            if let Some(at) = device.live_at {
+                earliest = Some(earliest.map_or(at, |e| e.min(at)));
             }
             for ((layout, reading), at) in device
                 .layout
@@ -1435,14 +1476,19 @@ impl Session {
                 .zip(&device.last_readings)
                 .zip(device.written_at.iter_mut())
             {
-                if let Some(reading) = reading.as_ref()
-                    && due(*at)
-                {
-                    publish_reading(values, layout, reading, time)?;
-                    *at = Some(now_instant);
+                if let Some(reading) = reading.as_ref() {
+                    if due(*at) {
+                        let t = *time.get_or_insert_with(now);
+                        publish_reading(values, layout, reading, t)?;
+                        *at = Some(now_instant);
+                    }
+                    if let Some(written) = *at {
+                        earliest = Some(earliest.map_or(written, |e| e.min(written)));
+                    }
                 }
             }
         }
+        self.next_refresh = earliest.map(|at| at + VALUES_REFRESH);
         Ok(())
     }
 
@@ -1540,37 +1586,28 @@ impl Session {
         let mut wait = (welcomed.heartbeat / 2)
             .min(welcomed.idle / 4)
             .max(Duration::from_millis(10));
-        if let Some(at) = self.retry_at {
-            wait = wait.min(at.saturating_duration_since(Instant::now()));
-        }
-        let now_instant = Instant::now();
-        for device in self.devices.values() {
-            if device.live && device.values.as_ref().is_some_and(|v| v.subscribers() > 0) {
-                // The oldest write among `live` and the items that have a reading is the next due.
-                let oldest = device
-                    .written_at
-                    .iter()
-                    .zip(&device.last_readings)
-                    .filter(|(_, reading)| reading.is_some())
-                    .filter_map(|(at, _)| *at)
-                    .chain(device.live_at)
-                    .min();
-                if let Some(at) = oldest {
-                    let until = (at + VALUES_REFRESH).saturating_duration_since(now_instant);
-                    wait = wait.min(until);
-                }
+        if self.retry_at.is_some() || self.next_refresh.is_some() {
+            let now_instant = Instant::now();
+            if let Some(at) = self.retry_at {
+                wait = wait.min(at.saturating_duration_since(now_instant));
+            }
+            if let Some(at) = self.next_refresh {
+                wait = wait.min(at.saturating_duration_since(now_instant));
             }
         }
         let timeout = timespec(wait);
+        let mut bell_ready = false;
         self.orion.client().session(|session| {
             let mut fds = [
                 PollFd::from_borrowed_fd(session.as_fd(), PollFlags::IN),
                 PollFd::from_borrowed_fd(shared.bell_fd(), PollFlags::IN),
             ];
             // An error here is an interrupted wait; the loop looks again.
-            let _ = poll(&mut fds, Some(&timeout));
+            if poll(&mut fds, Some(&timeout)).is_ok() {
+                bell_ready = fds[1].revents().contains(PollFlags::IN);
+            }
         });
-        shared.quiet();
+        shared.clear_bell(bell_ready);
     }
 
     /// Takes every device away, each with its status said `gone`, and ends the session. The
@@ -1955,8 +1992,9 @@ fn wait_bell(shared: &Shared, wait: Duration) {
         return;
     }
     let mut fds = [PollFd::from_borrowed_fd(shared.bell_fd(), PollFlags::IN)];
-    let _ = poll(&mut fds, Some(&timespec(wait)));
-    shared.quiet();
+    let bell_ready =
+        poll(&mut fds, Some(&timespec(wait))).is_ok() && fds[0].revents().contains(PollFlags::IN);
+    shared.clear_bell(bell_ready);
 }
 
 /// A comm core welcoming this service as another node than `ORION_NODE_ID` gets nothing.

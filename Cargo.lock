@@ -4388,6 +4388,7 @@ dependencies = [
  "lemnos-host",
  "lemnos-linux-stream",
  "lemnos-linux-sys",
+ "lemnos-measure",
  "lemnos-shipped-features",
  "lemnos-sim",
  "lemnos-sim-walk",
