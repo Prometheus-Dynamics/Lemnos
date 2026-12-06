@@ -36,6 +36,34 @@ pub const DEFAULT_ALPHA_Q8: u8 = 250;
 const ACCEL_MIN_NORM_SQ: u64 = 500 * 500;
 const ACCEL_MAX_NORM_SQ: u64 = 1_500 * 1_500;
 
+/// Tighter accelerometer bounds for stillness detection (`0.9 g` .. `1.1 g` in milli-g²).
+const STILL_ACCEL_MIN_NORM_SQ: u64 = 900 * 900;
+const STILL_ACCEL_MAX_NORM_SQ: u64 = 1_100 * 1_100;
+/// Maximum Manhattan accelerometer delta between consecutive samples considered still (milli-g).
+const STILL_ACCEL_DELTA_MG: u32 = 60;
+/// Maximum corrected per-axis gyro rate considered still (milli-deg/s, 3.5 deg/s).
+const STILL_GYRO_MDPS: u32 = 3_500;
+/// Maximum stillness-tracked gyro bias magnitude per axis (milli-deg/s, 6.0 deg/s).
+const STILL_BIAS_MAX_MDPS: i32 = 6_000;
+const STILL_BIAS_MAX_Q8: i32 = STILL_BIAS_MAX_MDPS << 8;
+/// Continuous stillness required before gyro bias updates and stationary yaw clamps (µs).
+const STILL_BIAS_HOLD_US: u32 = 150_000;
+/// Cumulative confirmed stillness duration using fast initial bias lock (µs).
+const STILL_BIAS_FAST_WINDOW_US: u32 = 1_000_000;
+/// Fast initial bias capture time constant (µs, 200 ms).
+const STILL_BIAS_FAST_TAU_US: u32 = 200_000;
+/// Steady bias tracking time constant after initial lock (µs, 1.0 s).
+const STILL_BIAS_SLOW_TAU_US: u32 = 1_000_000;
+/// Nominal step `alpha_q8` is defined at (µs, 100 Hz).
+const NOMINAL_DT_US: u32 = 10_000;
+/// Maximum `dt_us` used to scale per-step filter weights (µs, 0.5 s).
+const MAX_WEIGHT_DT_US: u32 = 500_000;
+/// Stillness gravity convergence weight per 10 ms in Q0.8 (`38 / 256 ≈ 14.8%` per 10 ms,
+/// settling a 30° error to < 0.5° in < 0.3 s at any update rate).
+const STILL_WEIGHT_Q8_PER_10MS: u32 = 38;
+/// Maximum per-step gravity correction weight in Q0.8 (`166 / 256 ≈ 0.65`, zero overshoot).
+const MAX_ACCEL_WEIGHT_Q8: i32 = 166;
+
 /// Pure-integer, zero-float 6-DOF complementary attitude filter for soft-float `#![no_std]` MCUs.
 ///
 /// Fuses milli-g accelerometer readings (`[ax, ay, az]`) and milli-degrees-per-second gyroscope
@@ -44,7 +72,9 @@ const ACCEL_MAX_NORM_SQ: u64 = 1_500 * 1_500;
 ///
 /// Internally maintains millidegree (`deg * 1000`) state so high-rate IMU steps (100–400 Hz)
 /// integrate cleanly without deadband truncation. Rejects gravity correction while acceleration
-/// magnitude is outside `0.5 g..=1.5 g` (impact/shaking).
+/// magnitude is outside `0.5 g..=1.5 g` (impact/shaking), scales gravity correction with `dt_us`,
+/// converges briskly when stationary on a surface (`< 0.3 s`), and tracks stillness gyro bias to
+/// eliminate stationary yaw drift.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ComplementaryFixed {
     alpha_q8: u8,
@@ -52,6 +82,13 @@ pub struct ComplementaryFixed {
     roll_mdeg: i32,
     pitch_mdeg: i32,
     yaw_mdeg: i32,
+    /// Learned stillness gyro zero-rate bias per axis in `mdps << 8` (1/256 mdps resolution).
+    still_bias_q8: [i32; 3],
+    prev_accel_mg: [i32; 3],
+    /// Continuous time spent still (µs).
+    still_us: u32,
+    /// Cumulative confirmed-still time (µs), for fast initial bias capture.
+    bias_captured_us: u32,
 }
 
 impl Default for ComplementaryFixed {
@@ -62,7 +99,7 @@ impl Default for ComplementaryFixed {
 
 impl ComplementaryFixed {
     /// Creates a new filter with gyroscope weight `alpha_q8` (`0..=255`, representing
-    /// `alpha_q8 / 256`; accelerometer weight is `(256 - alpha_q8) / 256`).
+    /// `alpha_q8 / 256` at a nominal 10 ms step; accelerometer weight scales with `dt_us`).
     pub const fn new(alpha_q8: u8) -> Self {
         Self {
             alpha_q8,
@@ -70,10 +107,14 @@ impl ComplementaryFixed {
             roll_mdeg: 0,
             pitch_mdeg: 0,
             yaw_mdeg: 0,
+            still_bias_q8: [0; 3],
+            prev_accel_mg: [0; 3],
+            still_us: 0,
+            bias_captured_us: 0,
         }
     }
 
-    /// Configured gyroscope weight in Q0.8 (`alpha_q8 / 256`).
+    /// Configured gyroscope weight in Q0.8 (`alpha_q8 / 256` at 10 ms).
     pub const fn alpha_q8(&self) -> u8 {
         self.alpha_q8
     }
@@ -83,12 +124,31 @@ impl ComplementaryFixed {
         self.initialized
     }
 
-    /// Resets attitude and clears the initialized flag so the next sample re-seeds from gravity.
+    /// Whether the sensor is currently confirmed stationary (stillness hold satisfied).
+    pub const fn is_still(&self) -> bool {
+        self.still_us >= STILL_BIAS_HOLD_US
+    }
+
+    /// Current stillness-tracked gyroscope bias estimate in milli-degrees per second (`[x, y, z]`).
+    pub const fn gyro_bias_mdps(&self) -> [i32; 3] {
+        [
+            round_div_256_i32(self.still_bias_q8[0]),
+            round_div_256_i32(self.still_bias_q8[1]),
+            round_div_256_i32(self.still_bias_q8[2]),
+        ]
+    }
+
+    /// Resets attitude, stillness bias estimate, and clears the initialized flag so the next
+    /// sample re-seeds from gravity.
     pub const fn reset(&mut self) {
         self.initialized = false;
         self.roll_mdeg = 0;
         self.pitch_mdeg = 0;
         self.yaw_mdeg = 0;
+        self.still_bias_q8 = [0; 3];
+        self.prev_accel_mg = [0; 3];
+        self.still_us = 0;
+        self.bias_captured_us = 0;
     }
 
     /// Sets the integrated yaw angle in tenths of a degree (wrapped to `-1800..=1800`).
@@ -117,34 +177,127 @@ impl ComplementaryFixed {
         dt_us: u32,
     ) -> AttitudeFixed {
         if !self.initialized {
-            if let Some(tilt) = tilt_from_accel_mg(accel_mg) {
-                self.roll_mdeg = tilt.roll_deg_x10 as i32 * 100;
-                self.pitch_mdeg = tilt.pitch_deg_x10 as i32 * 100;
+            if let Some((roll_mdeg, pitch_mdeg)) = tilt_from_accel_mg_mdeg(accel_mg) {
+                self.roll_mdeg = roll_mdeg;
+                self.pitch_mdeg = pitch_mdeg;
                 self.yaw_mdeg = 0;
+                self.prev_accel_mg = accel_mg;
+                self.still_us = 0;
                 self.initialized = true;
             }
             return self.attitude();
         }
+        if dt_us == 0 {
+            return self.attitude();
+        }
 
-        let dt = dt_us as i64;
-        let d_roll = round_div_1_000_000_i64(gyro_mdps[0] as i64 * dt);
-        let d_pitch = round_div_1_000_000_i64(gyro_mdps[1] as i64 * dt);
-        let d_yaw = round_div_1_000_000_i64(gyro_mdps[2] as i64 * dt);
-
-        let roll_pred = wrap_mdeg_180(self.roll_mdeg.saturating_add(d_roll));
-        let pitch_pred = clamp_i32(self.pitch_mdeg.saturating_add(d_pitch), -90_000, 90_000);
-        self.yaw_mdeg = wrap_mdeg_180(self.yaw_mdeg.saturating_add(d_yaw));
-
-        // Apply gravity correction only when total acceleration is near 1 g (0.5 g..=1.5 g).
         let ax = accel_mg[0] as i64;
         let ay = accel_mg[1] as i64;
         let az = accel_mg[2] as i64;
         let norm_sq = (ax * ax) as u64 + (ay * ay) as u64 + (az * az) as u64;
+
+        let accel_delta = abs_diff_i32(accel_mg[0], self.prev_accel_mg[0])
+            .saturating_add(abs_diff_i32(accel_mg[1], self.prev_accel_mg[1]))
+            .saturating_add(abs_diff_i32(accel_mg[2], self.prev_accel_mg[2]));
+        self.prev_accel_mg = accel_mg;
+
+        let bias = self.gyro_bias_mdps();
+        let gx_corr = gyro_mdps[0].saturating_sub(bias[0]);
+        let gy_corr = gyro_mdps[1].saturating_sub(bias[1]);
+        let gz_corr = gyro_mdps[2].saturating_sub(bias[2]);
+
+        let near_1g = norm_sq >= STILL_ACCEL_MIN_NORM_SQ && norm_sq <= STILL_ACCEL_MAX_NORM_SQ;
+        let gyro_quiet = gx_corr.unsigned_abs() <= STILL_GYRO_MDPS
+            && gy_corr.unsigned_abs() <= STILL_GYRO_MDPS
+            && gz_corr.unsigned_abs() <= STILL_GYRO_MDPS;
+        let still_steady = near_1g && gyro_quiet && accel_delta <= STILL_ACCEL_DELTA_MG;
+
+        let dt_w = if dt_us > MAX_WEIGHT_DT_US {
+            MAX_WEIGHT_DT_US
+        } else {
+            dt_us
+        };
+
+        if still_steady {
+            self.still_us = self.still_us.saturating_add(dt_us);
+            if self.still_us >= STILL_BIAS_HOLD_US {
+                self.bias_captured_us = self.bias_captured_us.saturating_add(dt_us);
+                let (tau_us, cap_q8) = if self.bias_captured_us <= STILL_BIAS_FAST_WINDOW_US {
+                    (STILL_BIAS_FAST_TAU_US, 64i32)
+                } else {
+                    (STILL_BIAS_SLOW_TAU_US, 32i32)
+                };
+                // (dt_w * 256) <= 500_000 * 256 = 128_000_000 < u32::MAX: pure 32-bit division.
+                let alpha_q8 = clamp_i32(((dt_w << 8) / tau_us) as i32, 1, cap_q8);
+                let mut i = 0usize;
+                while i < 3 {
+                    // Since gyro_quiet holds, |gyro_mdps[i] - bias[i]| <= STILL_GYRO_MDPS (3_500),
+                    // so |err_q8| <= 900_000 and |err_q8 * alpha_q8| <= 57_600_000 << i32::MAX.
+                    let raw_q8 = clamp_i32(
+                        gyro_mdps[i],
+                        -STILL_BIAS_MAX_MDPS * 2,
+                        STILL_BIAS_MAX_MDPS * 2,
+                    ) << 8;
+                    let err_q8 = raw_q8 - self.still_bias_q8[i];
+                    let delta_q8 = round_div_256_i32(err_q8 * alpha_q8);
+                    self.still_bias_q8[i] = clamp_i32(
+                        self.still_bias_q8[i] + delta_q8,
+                        -STILL_BIAS_MAX_Q8,
+                        STILL_BIAS_MAX_Q8,
+                    );
+                    i += 1;
+                }
+            }
+        } else {
+            self.still_us = 0;
+        }
+
+        let (roll_pred, pitch_pred) = if self.still_us >= STILL_BIAS_HOLD_US {
+            // Confirmed stationary on a surface: clamp gyro integration to zero so yaw does not
+            // drift while gravity correction finishes converging roll and pitch.
+            (self.roll_mdeg, self.pitch_mdeg)
+        } else {
+            let bias = self.gyro_bias_mdps();
+            let gx = gyro_mdps[0].saturating_sub(bias[0]);
+            let gy = gyro_mdps[1].saturating_sub(bias[1]);
+            let gz = gyro_mdps[2].saturating_sub(bias[2]);
+            let dt = dt_us as i64;
+            let d_roll = round_div_1_000_000_i64(gx as i64 * dt);
+            let d_pitch = round_div_1_000_000_i64(gy as i64 * dt);
+            let d_yaw = round_div_1_000_000_i64(gz as i64 * dt);
+
+            self.yaw_mdeg = wrap_mdeg_180(self.yaw_mdeg.saturating_add(d_yaw));
+            (
+                wrap_mdeg_180(self.roll_mdeg.saturating_add(d_roll)),
+                clamp_i32(self.pitch_mdeg.saturating_add(d_pitch), -90_000, 90_000),
+            )
+        };
+
+        // Apply dt-scaled gravity correction when total acceleration is near 1 g (0.5 g..=1.5 g),
+        // with brisk stillness convergence when stationary on a surface.
         if norm_sq >= ACCEL_MIN_NORM_SQ && norm_sq <= ACCEL_MAX_NORM_SQ {
-            if let Some(tilt) = tilt_from_accel_mg(accel_mg) {
-                let acc_roll = tilt.roll_deg_x10 as i32 * 100;
-                let acc_pitch = tilt.pitch_deg_x10 as i32 * 100;
-                let accel_w = 256i32 - self.alpha_q8 as i32;
+            if let Some((acc_roll, acc_pitch)) = tilt_from_accel_mg_mdeg(accel_mg) {
+                let nominal_w = 256u32 - self.alpha_q8 as u32;
+                let base_w = if nominal_w == 0 {
+                    0
+                } else {
+                    clamp_i32(
+                        ((nominal_w * dt_w + (NOMINAL_DT_US / 2)) / NOMINAL_DT_US) as i32,
+                        1,
+                        MAX_ACCEL_WEIGHT_Q8,
+                    )
+                };
+                let accel_w = if still_steady && nominal_w > 0 {
+                    let still_w = clamp_i32(
+                        ((STILL_WEIGHT_Q8_PER_10MS * dt_w + (NOMINAL_DT_US / 2)) / NOMINAL_DT_US)
+                            as i32,
+                        1,
+                        MAX_ACCEL_WEIGHT_Q8,
+                    );
+                    if still_w > base_w { still_w } else { base_w }
+                } else {
+                    base_w
+                };
 
                 let err_roll = wrap_mdeg_180(acc_roll - roll_pred);
                 let corr_roll = round_div_256_i32(err_roll * accel_w);
@@ -164,6 +317,10 @@ impl ComplementaryFixed {
 
         self.attitude()
     }
+}
+
+const fn abs_diff_i32(a: i32, b: i32) -> u32 {
+    (a as i64 - b as i64).unsigned_abs() as u32
 }
 
 /// Exact rounded division of a signed 64-bit value by `1_000_000` (`64 * 15_625`) using only
@@ -230,11 +387,9 @@ const fn mdeg_to_deg_x10(mdeg: i32) -> i16 {
     q as i16
 }
 
-/// Pure-integer four-quadrant `atan2(y, x)` in tenths of a degree (`-1800..=1800`), accurate to
-/// within `0.1°` across the full `[-180°, +180°]` circle using 15-iteration integer CORDIC.
-///
-/// Returns `0` when `x == 0 && y == 0`. Uses `i64` intermediates so `i32::MIN` never overflows.
-pub const fn atan2_deg_x10(y: i32, x: i32) -> i16 {
+/// Pure-integer four-quadrant `atan2(y, x)` in millidegrees (`-180_000..=180_000`) using
+/// 15-iteration integer CORDIC.
+const fn atan2_mdeg(y: i32, x: i32) -> i32 {
     if x == 0 && y == 0 {
         return 0;
     }
@@ -278,13 +433,15 @@ pub const fn atan2_deg_x10(y: i32, x: i32) -> i16 {
         k += 1;
     }
 
-    // Round millidegrees to tenths of a degree.
-    let deg_x10 = if angle_mdeg >= 0 {
-        (angle_mdeg + 50) / 100
-    } else {
-        (angle_mdeg - 50) / 100
-    };
-    deg_x10 as i16
+    angle_mdeg
+}
+
+/// Pure-integer four-quadrant `atan2(y, x)` in tenths of a degree (`-1800..=1800`), accurate to
+/// within `0.1°` across the full `[-180°, +180°]` circle using 15-iteration integer CORDIC.
+///
+/// Returns `0` when `x == 0 && y == 0`. Uses `i64` intermediates so `i32::MIN` never overflows.
+pub const fn atan2_deg_x10(y: i32, x: i32) -> i16 {
+    mdeg_to_deg_x10(atan2_mdeg(y, x))
 }
 
 /// Pure-integer square root (`floor(sqrt(n))`), zero float and zero 64-bit division codegen.
@@ -309,16 +466,8 @@ pub const fn isqrt_u64(n: u64) -> u32 {
     root as u32
 }
 
-/// Computes static gravity roll and pitch in tenths of a degree from an integer accelerometer
-/// reading `[ax, ay, az]` (for example milli-g from `Qmi8658::read_fixed` or
-/// `Bmi088I2c::read_fixed`), with zero float codegen.
-///
-/// Follows the standard aerospace/ENU convention matching `fusion::Orientation`:
-/// - `roll = atan2(ay, az)` (`0°` when level with `+Z` up)
-/// - `pitch = atan2(-ax, sqrt(ay^2 + az^2))`
-///
-/// Returns `None` if all three axes are zero.
-pub const fn tilt_from_accel_mg(accel_mg: [i32; 3]) -> Option<TiltFixed> {
+/// Computes static gravity `(roll_mdeg, pitch_mdeg)` in millidegrees from `[ax, ay, az]`.
+const fn tilt_from_accel_mg_mdeg(accel_mg: [i32; 3]) -> Option<(i32, i32)> {
     let ax = accel_mg[0] as i64;
     let ay = accel_mg[1] as i64;
     let az = accel_mg[2] as i64;
@@ -339,10 +488,29 @@ pub const fn tilt_from_accel_mg(accel_mg: [i32; 3]) -> Option<TiltFixed> {
     } else {
         -accel_mg[0]
     };
-    Some(TiltFixed {
-        roll_deg_x10: atan2_deg_x10(accel_mg[1], accel_mg[2]),
-        pitch_deg_x10: atan2_deg_x10(neg_ax, yz_i32),
-    })
+    Some((
+        atan2_mdeg(accel_mg[1], accel_mg[2]),
+        atan2_mdeg(neg_ax, yz_i32),
+    ))
+}
+
+/// Computes static gravity roll and pitch in tenths of a degree from an integer accelerometer
+/// reading `[ax, ay, az]` (for example milli-g from `Qmi8658::read_fixed` or
+/// `Bmi088I2c::read_fixed`), with zero float codegen.
+///
+/// Follows the standard aerospace/ENU convention matching `fusion::Orientation`:
+/// - `roll = atan2(ay, az)` (`0°` when level with `+Z` up)
+/// - `pitch = atan2(-ax, sqrt(ay^2 + az^2))`
+///
+/// Returns `None` if all three axes are zero.
+pub const fn tilt_from_accel_mg(accel_mg: [i32; 3]) -> Option<TiltFixed> {
+    match tilt_from_accel_mg_mdeg(accel_mg) {
+        Some((roll_mdeg, pitch_mdeg)) => Some(TiltFixed {
+            roll_deg_x10: mdeg_to_deg_x10(roll_mdeg),
+            pitch_deg_x10: mdeg_to_deg_x10(pitch_mdeg),
+        }),
+        None => None,
+    }
 }
 
 /// Computes a 2D compass heading in `[0, 3599]` (`0.0°..=359.9°`) from horizontal magnetometer
@@ -516,5 +684,102 @@ mod tests {
             };
             assert_eq!(round_div_1_000_000_i64(val), expected as i32, "val={val}");
         }
+    }
+
+    #[test]
+    fn placing_on_table_after_dynamic_tilt_error_settles_within_300ms_at_any_rate() {
+        for dt_us in [10_000u32, 20_000u32, 33_333u32, 50_000u32] {
+            let mut f = ComplementaryFixed::default();
+            f.update([0, 0, 1000], [0, 0, 0], dt_us);
+
+            // 0.4 s of high-g shake (2 g -> gravity ignored) with 65 deg/s roll -> ~26 deg error.
+            let shake_steps = (400_000 / dt_us).max(1);
+            for _ in 0..shake_steps {
+                f.update([0, 0, 2000], [65_000, -40_000, 0], dt_us);
+            }
+            let landing = f.attitude();
+            assert!(
+                landing.roll_deg_x10 > 200,
+                "dt={dt_us}: expected >20 deg error at landing, got {}",
+                landing.roll_deg_x10
+            );
+
+            // Place flat and still on the table for 300 ms: must settle to <= 1.0 deg without overshoot.
+            let mut elapsed = 0u32;
+            let mut min_roll = landing.roll_deg_x10;
+            while elapsed < 300_000 {
+                let a = f.update([0, 0, 1000], [0, 0, 0], dt_us);
+                elapsed += dt_us;
+                if a.roll_deg_x10 < min_roll {
+                    min_roll = a.roll_deg_x10;
+                }
+            }
+            let settled = f.attitude();
+            assert!(
+                settled.roll_deg_x10.abs() <= 10,
+                "dt={dt_us}: roll still {} deg_x10 after {elapsed} us on table",
+                settled.roll_deg_x10
+            );
+            assert!(
+                settled.pitch_deg_x10.abs() <= 10,
+                "dt={dt_us}: pitch still {} deg_x10 after {elapsed} us on table",
+                settled.pitch_deg_x10
+            );
+            assert!(
+                min_roll >= -10,
+                "dt={dt_us}: roll overshot to {min_roll} deg_x10"
+            );
+        }
+    }
+
+    #[test]
+    fn stillness_gyro_bias_cancels_stationary_drift_and_preserves_turns() {
+        let bias = [1_200i32, -900, 1_800]; // 1.2, -0.9, 1.8 deg/s
+        let dt_us = 20_000u32; // 50 Hz
+        let mut f = ComplementaryFixed::default();
+        f.update([0, 0, 1000], bias, dt_us);
+
+        // Sit still for 1 s so bias locks and yaw clamps.
+        for _ in 0..50 {
+            f.update([0, 0, 1000], bias, dt_us);
+        }
+        assert!(f.is_still());
+        let learned = f.gyro_bias_mdps();
+        for axis in 0..3 {
+            assert!(
+                (learned[axis] - bias[axis]).abs() <= 150,
+                "axis {axis} bias after 1 s: {} vs {}",
+                learned[axis],
+                bias[axis]
+            );
+        }
+        let yaw_1s = f.attitude().yaw_deg_x10;
+
+        // Sit still for 10 more seconds: yaw must not drift at all (vs +18 deg without bias/clamp).
+        for _ in 0..500 {
+            f.update([0, 0, 1000], bias, dt_us);
+        }
+        let drift = (i32::from(f.attitude().yaw_deg_x10) - i32::from(yaw_1s)).abs();
+        assert_eq!(
+            drift, 0,
+            "stationary yaw drifted by {drift} deg_x10 over 10 s"
+        );
+
+        // Turn 90 deg at 90 deg/s for 1 s: bias must stay frozen and turn must be accurate.
+        let yaw_before = f.attitude().yaw_deg_x10;
+        let turn = [bias[0], bias[1], bias[2] + 90_000];
+        for _ in 0..50 {
+            f.update([0, 0, 1000], turn, dt_us);
+        }
+        let mut delta = i32::from(f.attitude().yaw_deg_x10) - i32::from(yaw_before);
+        if delta > 1800 {
+            delta -= 3600;
+        } else if delta < -1800 {
+            delta += 3600;
+        }
+        assert!(
+            (delta - 900).abs() <= 20,
+            "90 deg turn produced {delta} deg_x10 (expected ~900)"
+        );
     }
 }

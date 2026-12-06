@@ -598,3 +598,118 @@ fn auto_gyro_bias_cancels_six_axis_yaw_drift_while_still() {
     let turned = o.output().yaw - yaw_before_turn;
     assert!((turned - 1.0).abs() < 0.01, "turned {turned} rad, want 1.0");
 }
+
+#[test]
+fn placing_on_table_after_dynamic_tilt_error_settles_within_400ms() {
+    // Reproduce Raze bench feedback at both 100 Hz and 30 Hz (LEMNOS_ORION_SAMPLES_PERIOD_MS=33):
+    // during brisk motion with high linear acceleration (accel_w = 0), gyro accumulates a ~25 deg
+    // tilt error, then the board is placed flat and still on a table. It must settle cleanly within
+    // 0.4 s instead of creeping for 3-5 s, and must not overshoot.
+    for step_us in [10_000u64, 33_333u64] {
+        let cfg = OrientationConfig {
+            mode: Mode::SixAxis,
+            kp: 1.0,
+            ki: 0.05,
+            auto_gyro_bias: true,
+            ..OrientationConfig::default()
+        };
+        let mut o = Orientation::new(cfg);
+        let level = [0.0, 0.0, G];
+        let mut t_us = 0u64;
+        o.update_imu(t_us, [0.0; 3], level);
+
+        // 0.4 s of high-g linear acceleration (~2 g) with uncancelled roll/pitch gyro drift -> ~25 deg error.
+        let shake_steps = (400_000 / step_us).max(1);
+        for _ in 0..shake_steps {
+            t_us += step_us;
+            o.update_imu(t_us, [1.1, -0.7, 0.0], [0.0, 0.0, 2.0 * G]);
+        }
+        let err_at_landing = deg(abs(o.output().roll));
+        assert!(
+            err_at_landing > 20.0,
+            "expected large dynamic tilt error at landing, got {err_at_landing} deg"
+        );
+
+        // Place level and still on the table for 0.4 s: must settle to < 1.0 deg without overshoot.
+        let settle_end = t_us + 400_000;
+        let mut min_roll = deg(o.output().roll);
+        while t_us < settle_end {
+            t_us += step_us;
+            o.update_imu(t_us, [0.0; 3], level);
+            let r = deg(o.output().roll);
+            if r < min_roll {
+                min_roll = r;
+            }
+        }
+        let out = o.output();
+        assert!(
+            deg(abs(out.roll)) < 1.0,
+            "step={step_us}us: roll still {} deg after 400 ms on table",
+            deg(out.roll)
+        );
+        assert!(
+            deg(abs(out.pitch)) < 1.0,
+            "step={step_us}us: pitch still {} deg after 400 ms on table",
+            deg(out.pitch)
+        );
+        assert!(
+            min_roll > -1.0,
+            "step={step_us}us: roll overshot to {min_roll} deg"
+        );
+    }
+}
+
+#[test]
+fn auto_gyro_bias_locks_quickly_and_holds_zero_stationary_yaw_drift() {
+    let bias = [0.008_f32, -0.006, 0.015];
+    let cfg = OrientationConfig {
+        mode: Mode::SixAxis,
+        kp: 1.0,
+        ki: 0.05,
+        auto_gyro_bias: true,
+        ..OrientationConfig::default()
+    };
+    let mut o = Orientation::new(cfg);
+    let level = [0.0, 0.0, G];
+
+    // Sit still for just 1.0 s at 30 Hz: initial bias must lock quickly.
+    let step_us = 33_333u64;
+    let mut t_us = 0u64;
+    o.update_imu(t_us, bias, level);
+    for _ in 0..30 {
+        t_us += step_us;
+        o.update_imu(t_us, bias, level);
+    }
+    let out_1s = o.output();
+    assert!(
+        (out_1s.gyro_bias[2] - bias[2]).abs() < 0.002,
+        "z bias after 1 s: {} vs {}",
+        out_1s.gyro_bias[2],
+        bias[2]
+    );
+    let yaw_at_1s = out_1s.yaw;
+
+    // Stay still for 10 more seconds: stationary yaw drift must be effectively zero.
+    for _ in 0..300 {
+        t_us += step_us;
+        o.update_imu(t_us, bias, level);
+    }
+    let drift = abs(o.output().yaw - yaw_at_1s);
+    assert!(
+        drift < 1e-4,
+        "stationary yaw drifted by {drift} rad over 10 s"
+    );
+
+    // Real 1.0 rad turn at 1.0 rad/s (30 Hz) must stay accurate.
+    let yaw_before = o.output().yaw;
+    let turn = math::add(bias, [0.0, 0.0, 1.0]);
+    for _ in 0..30 {
+        t_us += step_us;
+        o.update_imu(t_us, turn, level);
+    }
+    let turned = o.output().yaw - yaw_before;
+    assert!(
+        (turned - 1.0).abs() < 0.02,
+        "turned {turned} rad at 30 Hz, want ~1.0"
+    );
+}

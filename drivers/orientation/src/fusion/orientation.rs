@@ -133,12 +133,28 @@ const GAP_US: u64 = 500_000;
 const INTEGRAL_MAX: f32 = 0.5;
 /// Maximum automatic stillness gyro bias magnitude per axis (rad/s).
 const AUTO_GYRO_BIAS_MAX: f32 = 0.1;
-/// Continuous stillness required before automatic gyro bias tracking updates (µs).
-const AUTO_GYRO_BIAS_HOLD_US: u64 = 500_000;
-/// Time constant for stillness gyro bias tracking when `auto_gyro_bias` is enabled (s).
-const AUTO_GYRO_BIAS_TAU_S: f32 = 1.5;
-/// Maximum sample-to-sample accelerometer change considered still for bias tracking (m/s²).
+/// Continuous stillness required before automatic gyro bias tracking updates and clamps yaw (µs).
+const AUTO_GYRO_BIAS_HOLD_US: u64 = 150_000;
+/// Fast initial capture time constant for automatic gyro bias during the first second of
+/// confirmed stillness (s).
+const AUTO_GYRO_BIAS_FAST_TAU_S: f32 = 0.20;
+/// Cumulative confirmed stillness duration using the fast initial bias capture time constant (µs).
+const AUTO_GYRO_BIAS_FAST_WINDOW_US: u64 = 1_000_000;
+/// Steady tracking time constant for stillness gyro bias after initial lock (s).
+const AUTO_GYRO_BIAS_TAU_S: f32 = 1.0;
+/// Maximum sample-to-sample accelerometer change considered still (m/s²).
 const AUTO_GYRO_ACCEL_DELTA_MAX: f32 = 0.15;
+/// Proportional gravity gain while confirmed still on a surface (rad/s per sin(err)).
+/// Capped per step by `STILL_KP_DT_CAP / dt` so convergence is brisk (< 0.4 s) without overshoot.
+const STILL_KP: f32 = 12.0;
+/// Maximum dimensionless `kp * dt` step fraction for stillness gravity correction (zero overshoot).
+const STILL_KP_DT_CAP: f32 = 0.65;
+/// Decay time constant for the Mahony integral term while still with `auto_gyro_bias` enabled (s),
+/// so integral state never fights `still_gyro_bias` or unwinds slowly on a table.
+const STILL_INTEGRAL_DECAY_TAU_S: f32 = 0.20;
+/// Maximum `|sin(tilt_err)|` allowed to feed the Mahony integral term (`~8.5°`), preventing large
+/// transient tilt recovery from winding up `self.integral`.
+const ACCEL_INTEGRAL_SIN_MAX: f32 = 0.15;
 /// Maximum `|sin(yaw_err)|` allowed to feed the Mahony integral term (`~14.5°`).
 /// Prevents a disturbed or uncalibrated magnetometer from winding up `self.integral`.
 const MAG_INTEGRAL_SIN_MAX: f32 = 0.25;
@@ -146,8 +162,8 @@ const MAG_INTEGRAL_SIN_MAX: f32 = 0.25;
 const ACCEL_FULL: f32 = 0.1;
 /// ...zero beyond this, linear between.
 const ACCEL_ZERO: f32 = 0.5;
-/// A still sample: below this gyro magnitude (rad/s) and trusted accelerometer.
-const STILL_GYRO: f32 = 0.05;
+/// A still sample: below this gyro magnitude (rad/s, ~3.4°/s) and trusted accelerometer.
+const STILL_GYRO: f32 = 0.06;
 /// Magnetic disturbance: magnitude off the reference by more than this fraction.
 const FIELD_TOL: f32 = 0.15;
 /// Magnetic disturbance: dip angle off the reference by more than this (rad).
@@ -185,6 +201,8 @@ pub struct Orientation {
     still_gyro_bias: Vec3,
     /// Continuous time spent still (µs), for gating automatic gyro bias tracking.
     still_us: u64,
+    /// Cumulative confirmed-still time (µs), for fast initial bias capture vs gentle tracking.
+    still_captured_us: u64,
     /// Previous accelerometer reading (m/s², sensor frame), for stillness delta checks.
     prev_accel: Vec3,
     accel: Vec3,
@@ -192,6 +210,8 @@ pub struct Orientation {
     accel_w: f32,
     accel_dip_ok: bool,
     still: bool,
+    /// Confirmed still with low sample-to-sample accelerometer delta (on a surface, not a zero-crossing).
+    still_steady: bool,
     mag_seen: bool,
     mag_t: u64,
     mag_ok: bool,
@@ -218,12 +238,14 @@ impl Orientation {
             integral: [0.0; 3],
             still_gyro_bias: config.gyro_bias,
             still_us: 0,
+            still_captured_us: 0,
             prev_accel: [0.0; 3],
             accel: [0.0; 3],
             accel_dir: [0.0; 3],
             accel_w: 0.0,
             accel_dip_ok: false,
             still: false,
+            still_steady: false,
             mag_seen: false,
             mag_t: 0,
             mag_ok: false,
@@ -294,12 +316,19 @@ impl Orientation {
         self.last_t = t_us;
         self.reseeded = false;
         let dt = dt_us as f32 * 1e-6;
+        self.still_steady = self.still && accel_delta < AUTO_GYRO_ACCEL_DELTA_MAX;
 
         if self.config.auto_gyro_bias {
-            if self.still && accel_delta < AUTO_GYRO_ACCEL_DELTA_MAX {
+            if self.still_steady {
                 self.still_us = self.still_us.saturating_add(dt_us);
                 if self.still_us >= AUTO_GYRO_BIAS_HOLD_US {
-                    let alpha = clamp(dt / AUTO_GYRO_BIAS_TAU_S, 0.0, 0.25);
+                    self.still_captured_us = self.still_captured_us.saturating_add(dt_us);
+                    let tau = if self.still_captured_us <= AUTO_GYRO_BIAS_FAST_WINDOW_US {
+                        AUTO_GYRO_BIAS_FAST_TAU_S
+                    } else {
+                        AUTO_GYRO_BIAS_TAU_S
+                    };
+                    let alpha = clamp(dt / tau, 0.0, 0.4);
                     for i in 0..3 {
                         let updated =
                             self.still_gyro_bias[i] + alpha * (gyro[i] - self.still_gyro_bias[i]);
@@ -311,7 +340,13 @@ impl Orientation {
                 self.still_us = 0;
             }
         }
-        let gyro = math::sub(gyro, self.still_gyro_bias);
+        // When auto_gyro_bias is enabled and the board is confirmed stationary on a surface, clamp
+        // residual gyro rate to zero so yaw does not visibly drift while bias finishes locking.
+        let gyro = if self.config.auto_gyro_bias && self.still_us >= AUTO_GYRO_BIAS_HOLD_US {
+            [0.0; 3]
+        } else {
+            math::sub(gyro, self.still_gyro_bias)
+        };
 
         let mag_fresh = self.mag_fresh();
         let mag = if self.config.mode == Mode::NineAxis && mag_fresh && self.mag_ok {
@@ -543,15 +578,34 @@ impl Orientation {
                 }
             }
         }
-        let e_prop = math::add(e_accel, e_mag);
-        let e_int = math::add(e_accel, e_mag_for_integral);
         let cfg = self.config;
-        if cfg.ki > 0.0 {
+        let kp_accel = if self.still_steady && cfg.kp > 0.0 {
+            math::max(cfg.kp, math::min(STILL_KP, STILL_KP_DT_CAP / dt))
+        } else {
+            cfg.kp
+        };
+        if cfg.auto_gyro_bias && self.still_steady {
+            // While stationary with auto_gyro_bias active, still_gyro_bias tracks zero-rate bias
+            // directly; decay integral state so it never fights still_gyro_bias or unwinds on a table.
+            let keep = clamp(1.0 - dt / STILL_INTEGRAL_DECAY_TAU_S, 0.0, 1.0);
+            for i in &mut self.integral {
+                *i *= keep;
+            }
+        } else if cfg.ki > 0.0 {
+            // Gate large transient tilt errors from winding up the integral term while recovering
+            // from dynamic motion.
+            let e_accel_int = if norm(e_accel) <= ACCEL_INTEGRAL_SIN_MAX {
+                e_accel
+            } else {
+                [0.0; 3]
+            };
+            let e_int = math::add(e_accel_int, e_mag_for_integral);
             for (i, ei) in self.integral.iter_mut().zip(e_int.iter()) {
                 *i = clamp(*i + cfg.ki * ei * dt, -INTEGRAL_MAX, INTEGRAL_MAX);
             }
         }
-        let omega = math::add(math::add(gyro, scale(e_prop, cfg.kp)), self.integral);
+        let prop = math::add(scale(e_accel, kp_accel), scale(e_mag, cfg.kp));
+        let omega = math::add(math::add(gyro, prop), self.integral);
         self.q = integrate(self.q, omega, dt);
     }
 
@@ -675,21 +729,28 @@ fn accel_trust(a_mag: f32) -> f32 {
     }
 }
 
-/// `q + dt · ½ q ⊗ (0, ω)`, normalised.
+/// `q ⊗ exp(½ · ω · dt)`, exact for constant angular velocity over `dt`.
 fn integrate(q: Quat, omega: Vec3, dt: f32) -> Quat {
-    let qw = q.mul(Quat {
-        w: 0.0,
-        x: omega[0],
-        y: omega[1],
-        z: omega[2],
-    });
-    Quat {
-        w: q.w + 0.5 * qw.w * dt,
-        x: q.x + 0.5 * qw.x * dt,
-        y: q.y + 0.5 * qw.y * dt,
-        z: q.z + 0.5 * qw.z * dt,
-    }
-    .normalized()
+    let w_mag = norm(omega);
+    let half_angle = 0.5 * w_mag * dt;
+    let dq = if half_angle > 1e-4 {
+        let (s, c) = math::sin_cos(half_angle);
+        let k = s / w_mag;
+        Quat {
+            w: c,
+            x: omega[0] * k,
+            y: omega[1] * k,
+            z: omega[2] * k,
+        }
+    } else {
+        Quat {
+            w: 1.0,
+            x: 0.5 * omega[0] * dt,
+            y: 0.5 * omega[1] * dt,
+            z: 0.5 * omega[2] * dt,
+        }
+    };
+    q.mul(dq).normalized()
 }
 
 #[cfg(test)]
