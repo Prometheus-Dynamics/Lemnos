@@ -2,7 +2,7 @@
 
 Status: untested on board. Step 5, the wedge's capture, ran on Raze #2 on 2026-12-05: no stall in
 the 60-minute hold; one stall came 4 minutes before the arm and the board recovered it by itself.
-Step 6, the sibling port's trigger, is approved and waits for a slot with both Razes. Step 7, the always-armed register record, rides the next image. The watch's logic is proved by the driver's unit tests
+Step 6, the sibling port's trigger, runs in the round 11 slot (both Razes); its results are pending. Step 7, the always-armed register record: item 1 passed on Raze #2 (dev.1156); items 2 and 3 wait for the first stall the board sees. The watch's logic is proved by the driver's unit tests
 (`drivers/usb-gadget/src/tests.rs`, the `watch` group) and by the QEMU stand-in
 (`testing/crates/gadget-check/src/stall.rs`, stanza `in-stall`): a host side that takes the NCM
 pair, selects alternate setting 1, sends, and never reads IN. What only the board can show is
@@ -281,8 +281,16 @@ gadget's reason, `controller record:` lines:
 
 What to check, with the board's next image and nothing else changed:
 
-1. At start, no line says the look is refused; `lemnosd` holds `CAP_SYS_RAWIO` for it (the unit at
-   this rev keeps it).
+1. `lemnosd` holds `CAP_SYS_RAWIO`, which every look needs (the unit at this rev keeps it). lemnosd
+   prints nothing about looks at start: a refused look shows only inside a record. So read the
+   capability itself, as root: `systemctl show -p MainPID lemnosd`, then `cat /proc/<that
+   pid>/status`. Its `CapEff` line has bit 17 set (`0000000000020000`, the one capability the
+   daemon keeps). Without it every look in a record reads `not read: the daemon lacks
+   CAP_SYS_RAWIO`.
+
+   Ran on Raze #2 on 2026-12-05 (image dev.1156, `lemnosd` and `lemnos.ko` at `67152c12`, by
+   Atlas): `CapEff` 0x20000, the module loaded with 13 users, the gadget running Ok 107 ms after
+   its bind. Item 1 passed.
 2. A forced record: none can be made without a stall, so the first stall the board sees is the check.
    Its record has four `look` lines, each with 99 registers, and the `read twice` line.
 3. Read it with step 5's questions: DIEPCTL/DIEPINT/DIEPTSIZ of the NCM IN endpoint over the four
