@@ -169,7 +169,7 @@ impl Readers {
                 Action::Read(plan) => {
                     let point = state.points[plan.device as usize];
                     drop(state);
-                    let started = clock.now_us();
+                    let started = now;
                     let args: &[u8] = if point.out { &capacity } else { &[] };
                     let result = host.call(point.device, point.method, args, &mut scratch);
                     let ended = clock.now_us();
@@ -179,14 +179,11 @@ impl Readers {
                         continue;
                     };
                     state.scheduler.finished(plan.device, started, ended);
-                    recipients.clear();
-                    recipients.extend(state.scheduler.subscribers(plan.device).map(|(id, _)| id));
                     let bytes = &scratch[..len];
+                    state.scheduler.deliver(plan.device, bytes, &mut recipients);
                     let stamp_ns = ended * 1000;
                     for &subscription in &recipients {
-                        if state.scheduler.should_deliver(subscription, bytes)
-                            && let Some(owner) = state.owners.get(&subscription)
-                        {
+                        if let Some(owner) = state.owners.get(&subscription) {
                             owner.value(&Frame::Value {
                                 subscription,
                                 stamp_ns,

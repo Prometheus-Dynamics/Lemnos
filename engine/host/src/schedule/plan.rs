@@ -265,6 +265,25 @@ impl Scheduler {
             .filter(move |(_, s)| s.device == device)
             .map(|(id, s)| (*id, s.mask))
     }
+
+    /// Collects into `out` every subscription of `device` that should receive `values`, applying
+    /// each subscription's `only_changes` filter in a single pass with zero allocations once `out`
+    /// has capacity.
+    pub fn deliver(&mut self, device: u32, values: &[u8], out: &mut Vec<u64>) {
+        out.clear();
+        for (&id, subscription) in &mut self.subscriptions {
+            if subscription.device != device {
+                continue;
+            }
+            if subscription.only_changes && subscription.delivered && subscription.last == values {
+                continue;
+            }
+            subscription.delivered = true;
+            subscription.last.clear();
+            subscription.last.extend_from_slice(values);
+            out.push(id);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -501,5 +520,25 @@ mod tests {
         scheduler.subscribe(1, 1, period, false, 0).unwrap();
         scheduler.failed(1, 0, 100);
         assert_eq!(scheduler.next(100), Action::WaitUntil(100 + period));
+    }
+
+    #[test]
+    fn deliver_collects_matching_subscriptions_and_filters_repeats() {
+        let mut scheduler = Scheduler::new();
+        scheduler.add_device(1, DevicePace::default());
+        scheduler.add_device(2, DevicePace::default());
+        let changed_only = scheduler.subscribe(1, 1, 1_000, true, 0).unwrap();
+        let always = scheduler.subscribe(1, 1, 1_000, false, 0).unwrap();
+        let _other = scheduler.subscribe(2, 1, 1_000, false, 0).unwrap();
+
+        let mut out = Vec::new();
+        scheduler.deliver(1, &[1, 2], &mut out);
+        assert_eq!(out, [changed_only.id, always.id]);
+
+        scheduler.deliver(1, &[1, 2], &mut out);
+        assert_eq!(out, [always.id]);
+
+        scheduler.deliver(1, &[1, 3], &mut out);
+        assert_eq!(out, [changed_only.id, always.id]);
     }
 }

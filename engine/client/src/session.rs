@@ -955,7 +955,7 @@ impl Session {
                 return None;
             }
             let wait = match self.mode {
-                Mode::Blocking => Some(left.min(BLOCKING_WAIT_SLICE)),
+                Mode::Blocking => Some(self.blocking_wait(left)),
                 Mode::Polled => self.wait_slice(),
             };
             self.turn(wait, &mut |_| false);
@@ -980,7 +980,7 @@ impl Session {
                 return None;
             }
             let wait = match self.mode {
-                Mode::Blocking => Some(left.min(BLOCKING_WAIT_SLICE)),
+                Mode::Blocking => Some(self.blocking_wait(left)),
                 Mode::Polled => self.wait_slice(),
             };
             self.turn(wait, &mut |_| false);
@@ -1208,10 +1208,20 @@ impl Session {
         }
     }
 
+    /// Caps a blocking poll slice to [`BLOCKING_WAIT_SLICE`] only while a stream is held or
+    /// queued to close, so idle waits without streams avoid waking every 20 ms.
+    fn blocking_wait(&self, left: Duration) -> Duration {
+        if self.shared.holds.needs_wait_slice() {
+            left.min(BLOCKING_WAIT_SLICE)
+        } else {
+            left
+        }
+    }
+
     /// In polled mode a helper that must wait does so here.
     fn wait_slice(&self) -> Option<Duration> {
         match self.mode {
-            Mode::Blocking => Some(self.timeout.min(BLOCKING_WAIT_SLICE)),
+            Mode::Blocking => Some(self.blocking_wait(self.timeout)),
             Mode::Polled => {
                 std::thread::sleep(Duration::from_micros(200));
                 None
@@ -2198,7 +2208,7 @@ impl Session {
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
             let wait = match self.mode {
-                Mode::Blocking => Some(left.min(BLOCKING_WAIT_SLICE).max(Duration::from_millis(1))),
+                Mode::Blocking => Some(self.blocking_wait(left).max(Duration::from_millis(1))),
                 Mode::Polled => self.wait_slice(),
             };
             if let Some(end) = self.try_job(wait, job, progress) {
@@ -2240,23 +2250,24 @@ impl Session {
         into: &mut [u8],
         timeout: Duration,
     ) -> Result<Option<ValueInfo>, Error> {
+        if let Some(value) = self.pop_value(into) {
+            return value.map(Some);
+        }
+        if timeout.is_zero() {
+            return Ok(None);
+        }
         let deadline = Instant::now() + timeout;
+        let mut left = timeout;
         loop {
-            if let Some(value) = self.pop_value(into) {
-                return value.map(Some);
-            }
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                return Ok(None);
-            }
             let wait = match self.mode {
-                Mode::Blocking => Some(left.min(BLOCKING_WAIT_SLICE)),
+                Mode::Blocking => Some(self.blocking_wait(left)),
                 Mode::Polled => self.wait_slice(),
             };
             if let Some(value) = self.try_value(wait, into) {
                 return value.map(Some);
             }
-            if Instant::now() >= deadline {
+            left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
                 return Ok(None);
             }
         }

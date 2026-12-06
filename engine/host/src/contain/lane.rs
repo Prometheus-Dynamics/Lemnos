@@ -64,6 +64,9 @@ struct State {
     queued: usize,
     args: Vec<u8>,
     reply: Vec<u8>,
+    /// Active slice length of `reply` for the current work item. `reply` itself grows
+    /// monotonically so interleaving ticks (`reply_len = 0`) with large reads never re-zeroes it.
+    reply_len: usize,
 }
 
 /// A caller's deadline is its timed wait on `done_ready` / `free_ready`, and a timed wait takes
@@ -276,12 +279,13 @@ fn serve(shared: &Shared) {
         };
         let args = std::mem::take(&mut state.args);
         let mut reply = std::mem::take(&mut state.reply);
+        let reply_len = state.reply_len;
         drop(state);
 
         let result = match work {
-            Work::Call(call) => call.run(&args, &mut reply),
+            Work::Call(call) => call.run(&args, &mut reply[..reply_len]),
             Work::Tick(tick) => tick.run(),
-            Work::Once(once) => once(&args, &mut reply),
+            Work::Once(once) => once(&args, &mut reply[..reply_len]),
         };
 
         state = shared.lock();
@@ -385,7 +389,9 @@ impl Lane {
         // up either. Past it, by the same rule, this work never starts. A lane given up (its call
         // judged hung) never serves again: queued work is refused at once, and never judged by
         // that lane's thread, which ends when its call returns.
+        let mut waited_busy = false;
         while state.busy {
+            waited_busy = true;
             if state.stop {
                 return Err(LaneError::Busy);
             }
@@ -422,39 +428,51 @@ impl Lane {
         state.done = None;
         state.args.clear();
         state.args.extend_from_slice(args);
-        state.reply.resize(reply.len(), 0);
+        if state.reply.len() < reply.len() {
+            state.reply.resize(reply.len(), 0);
+        }
+        state.reply_len = reply.len();
         state.work = Some(work);
         shared.work_ready.notify_one();
 
+        let mut first_wait = !waited_busy && !deadline.is_zero();
         while state.done.is_none() {
-            let now = Instant::now();
-            let mut left = until.saturating_duration_since(now);
-            if left.is_zero() {
-                // The read runs with the lane's mutex released (only bookkeeping runs under it).
-                drop(state);
-                let past = self.past(&mut sample, now, until, cap, deadline);
-                state = shared.lock();
-                if state.done.is_some() {
-                    break;
-                }
-                match past {
-                    Past::Extended(to) => {
-                        until = to;
-                        left = until.saturating_duration_since(Instant::now());
-                    }
-                    Past::Hung => {
-                        // Whatever the driver is doing, this lane never serves again, and the
-                        // work queued behind it is told so now.
-                        state.stop = true;
-                        shared.work_ready.notify_one();
-                        shared.free_ready.notify_all();
-                        return Err(LaneError::Deadline);
-                    }
-                }
+            let left = if first_wait {
+                first_wait = false;
+                deadline
+            } else {
+                let now = Instant::now();
+                let left = until.saturating_duration_since(now);
                 if left.is_zero() {
-                    continue;
+                    // The read runs with the lane's mutex released (only bookkeeping runs under it).
+                    drop(state);
+                    let past = self.past(&mut sample, now, until, cap, deadline);
+                    state = shared.lock();
+                    if state.done.is_some() {
+                        break;
+                    }
+                    match past {
+                        Past::Extended(to) => {
+                            until = to;
+                            let rem = until.saturating_duration_since(Instant::now());
+                            if rem.is_zero() {
+                                continue;
+                            }
+                            rem
+                        }
+                        Past::Hung => {
+                            // Whatever the driver is doing, this lane never serves again, and the
+                            // work queued behind it is told so now.
+                            state.stop = true;
+                            shared.work_ready.notify_one();
+                            shared.free_ready.notify_all();
+                            return Err(LaneError::Deadline);
+                        }
+                    }
+                } else {
+                    left
                 }
-            }
+            };
             state = shared
                 .done_ready
                 .wait_timeout(state, left)
@@ -465,8 +483,9 @@ impl Lane {
         let result = state.done.take().unwrap_or(Err(lemnos_core::Status::IO));
         if let Ok(n) = result
             && let Some(from) = state.reply.get(..n)
+            && let Some(to) = reply.get_mut(..n)
         {
-            reply[..n].copy_from_slice(from);
+            to.copy_from_slice(from);
         }
         state.busy = false;
         if state.queued > 0 {
@@ -1057,5 +1076,45 @@ mod tests {
             wakes <= total,
             "expected at most 1 worker wake per contended call: {wakes} wakes for {total} calls"
         );
+    }
+
+    #[test]
+    fn reply_buffer_keeps_capacity_across_short_and_large_calls() {
+        let lane = Lane::spawn("lane-reply".into(), 256 * 1024).unwrap();
+        let mut big = vec![0u8; 4096];
+        let work = Work::Once(Box::new(|_: &[u8], out: &mut [u8]| {
+            assert_eq!(out.len(), 4096);
+            out[..4].copy_from_slice(&[1, 2, 3, 4]);
+            Ok(4)
+        }));
+        assert_eq!(
+            lane.run(&[], &mut big, Duration::from_secs(2), work),
+            Ok(Ok(4))
+        );
+        assert_eq!(&big[..4], &[1, 2, 3, 4]);
+
+        // Interleave a 0-length call (like a tick): the backing buffer stays allocated and sized.
+        let tick = Work::Once(Box::new(|_: &[u8], out: &mut [u8]| {
+            assert_eq!(out.len(), 0);
+            Ok(0)
+        }));
+        assert_eq!(
+            lane.run(&[], &mut [], Duration::from_secs(2), tick),
+            Ok(Ok(0))
+        );
+        assert_eq!(lane.shared.lock().reply.len(), 4096);
+
+        // Next large call sees the exact requested slice length and writes fresh bytes cleanly.
+        let mut small = [0u8; 8];
+        let work2 = Work::Once(Box::new(|_: &[u8], out: &mut [u8]| {
+            assert_eq!(out.len(), 8);
+            out[..3].copy_from_slice(&[9, 8, 7]);
+            Ok(3)
+        }));
+        assert_eq!(
+            lane.run(&[], &mut small, Duration::from_secs(2), work2),
+            Ok(Ok(3))
+        );
+        assert_eq!(&small[..3], &[9, 8, 7]);
     }
 }

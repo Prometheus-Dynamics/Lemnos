@@ -1363,7 +1363,7 @@ struct Inner {
     /// Devices are only ever added, so a device's index stays its own.
     slots: RwLock<Vec<Arc<Slot>>>,
     rules: Vec<Rule>,
-    lanes: Mutex<HashMap<String, Arc<Lane>>>,
+    lanes: RwLock<HashMap<String, Arc<Lane>>>,
     /// Goes up whenever any device changes state.
     changes: AtomicU64,
     backend: Mutex<Box<dyn Provider + Send>>,
@@ -3013,7 +3013,15 @@ impl Inner {
     }
 
     fn lane(&self, slot: &Slot) -> core::result::Result<Arc<Lane>, LaneError> {
-        let mut lanes = lock(&self.lanes);
+        if let Some(lane) = self
+            .lanes
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(slot.lane_key.as_str())
+        {
+            return Ok(Arc::clone(lane));
+        }
+        let mut lanes = self.lanes.write().unwrap_or_else(PoisonError::into_inner);
         if let Some(lane) = lanes.get(slot.lane_key.as_str()) {
             return Ok(Arc::clone(lane));
         }
@@ -3042,7 +3050,10 @@ impl Inner {
     }
 
     fn abandon_lane(&self, slot: &Slot) {
-        lock(&self.lanes).remove(slot.lane_key.as_str());
+        self.lanes
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(slot.lane_key.as_str());
     }
 
     /// Whichever call was running, the lane is gone. Every device on it
@@ -4297,7 +4308,7 @@ impl Host {
             daemon_version,
             slots: RwLock::new(slots),
             rules,
-            lanes: Mutex::new(HashMap::new()),
+            lanes: RwLock::new(HashMap::new()),
             changes: AtomicU64::new(0),
             backend: Mutex::new(backend),
             clock,
@@ -5334,7 +5345,11 @@ impl Host {
                 drop(catch_unwind(AssertUnwindSafe(move || drop(dead))));
             }
         }
-        lock(&self.inner.lanes).clear();
+        self.inner
+            .lanes
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
     }
 
     /// The drivers this host can start, by name.

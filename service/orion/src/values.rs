@@ -107,11 +107,187 @@ fn select<'a>(shape: &'a OwnedShape, field: Option<&str>) -> Option<&'a OwnedSha
         .map(|(_, inner)| inner)
 }
 
+/// Fixed scalar wire kind for direct O(1) decoding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScalarKind {
+    Bool,
+    U8,
+    I8,
+    U16,
+    I16,
+    U32,
+    I32,
+    F32,
+    U64,
+    I64,
+    F64,
+}
+
+impl ScalarKind {
+    const fn of(shape: &OwnedShape) -> Option<Self> {
+        match shape {
+            OwnedShape::Bool => Some(Self::Bool),
+            OwnedShape::U8 => Some(Self::U8),
+            OwnedShape::I8 => Some(Self::I8),
+            OwnedShape::U16 => Some(Self::U16),
+            OwnedShape::I16 => Some(Self::I16),
+            OwnedShape::U32 => Some(Self::U32),
+            OwnedShape::I32 => Some(Self::I32),
+            OwnedShape::F32 => Some(Self::F32),
+            OwnedShape::U64 => Some(Self::U64),
+            OwnedShape::I64 => Some(Self::I64),
+            OwnedShape::F64 => Some(Self::F64),
+            _ => None,
+        }
+    }
+
+    fn read(self, scale: f64, cursor: &mut Cursor<'_>) -> Result<Reading, ReadError> {
+        Ok(match self {
+            Self::Bool => match cursor.take::<1>()?[0] {
+                0 => Reading::Flag(false),
+                1 => Reading::Flag(true),
+                other => return Err(ReadError::NotBool(other)),
+            },
+            Self::U8 => Reading::Number(f64::from(u8::from_le_bytes(cursor.take()?)) * scale),
+            Self::I8 => Reading::Number(f64::from(i8::from_le_bytes(cursor.take()?)) * scale),
+            Self::U16 => Reading::Number(f64::from(u16::from_le_bytes(cursor.take()?)) * scale),
+            Self::I16 => Reading::Number(f64::from(i16::from_le_bytes(cursor.take()?)) * scale),
+            Self::U32 => Reading::Number(f64::from(u32::from_le_bytes(cursor.take()?)) * scale),
+            Self::I32 => Reading::Number(f64::from(i32::from_le_bytes(cursor.take()?)) * scale),
+            Self::F32 => Reading::Number(f64::from(f32::from_le_bytes(cursor.take()?)) * scale),
+            Self::U64 => Reading::Number(u64::from_le_bytes(cursor.take()?) as f64 * scale),
+            Self::I64 => Reading::Number(i64::from_le_bytes(cursor.take()?) as f64 * scale),
+            Self::F64 => Reading::Number(f64::from_le_bytes(cursor.take()?) * scale),
+        })
+    }
+}
+
+fn fixed_wire_size(shape: &OwnedShape) -> Option<usize> {
+    match shape {
+        OwnedShape::Unit => Some(0),
+        OwnedShape::Bool | OwnedShape::U8 | OwnedShape::I8 => Some(1),
+        OwnedShape::U16 | OwnedShape::I16 => Some(2),
+        OwnedShape::U32 | OwnedShape::I32 | OwnedShape::F32 => Some(4),
+        OwnedShape::U64 | OwnedShape::I64 | OwnedShape::F64 => Some(8),
+        OwnedShape::Array(inner, count) => {
+            fixed_wire_size(inner)?.checked_mul(usize::try_from(*count).ok()?)
+        }
+        OwnedShape::Str | OwnedShape::Bytes | OwnedShape::Option(_) | OwnedShape::Record(_) => None,
+    }
+}
+
+#[derive(Debug, Clone)]
+enum CompiledPlan {
+    Direct {
+        offset: usize,
+        optional: bool,
+        kind: ScalarKind,
+        scale: f64,
+    },
+    Dynamic {
+        shape: OwnedShape,
+        field: Option<String>,
+        scale: f64,
+    },
+}
+
+/// Precompiled reader for one value item: resolves fixed record field offsets and `10^exponent`
+/// scale once so steady-state reads decode in O(1) without field scans or `powi`.
+#[derive(Debug, Clone)]
+pub struct CompiledReader {
+    plan: CompiledPlan,
+}
+
+impl CompiledReader {
+    pub fn compile(shape: &OwnedShape, field: Option<&str>, exponent: i8) -> Self {
+        let scale = 10f64.powi(i32::from(exponent));
+        if let Some((offset, target)) = fixed_target(shape, field) {
+            let direct = match target {
+                OwnedShape::Option(inner) => ScalarKind::of(inner).map(|kind| (true, kind)),
+                other => ScalarKind::of(other).map(|kind| (false, kind)),
+            };
+            if let Some((optional, kind)) = direct {
+                return Self {
+                    plan: CompiledPlan::Direct {
+                        offset,
+                        optional,
+                        kind,
+                        scale,
+                    },
+                };
+            }
+        }
+        Self {
+            plan: CompiledPlan::Dynamic {
+                shape: shape.clone(),
+                field: field.map(str::to_owned),
+                scale,
+            },
+        }
+    }
+
+    pub fn read(&self, reply: &[u8]) -> Result<Reading, ReadError> {
+        match &self.plan {
+            CompiledPlan::Direct {
+                offset,
+                optional,
+                kind,
+                scale,
+            } => {
+                let tail = reply.get(*offset..).ok_or(ReadError::Short)?;
+                let mut cursor = Cursor(tail);
+                if *optional {
+                    match cursor.take::<1>()?[0] {
+                        0 => Ok(Reading::Absent),
+                        1 => kind.read(*scale, &mut cursor),
+                        other => Err(ReadError::NotOption(other)),
+                    }
+                } else {
+                    kind.read(*scale, &mut cursor)
+                }
+            }
+            CompiledPlan::Dynamic {
+                shape,
+                field,
+                scale,
+            } => read_scaled(shape, field.as_deref(), *scale, reply),
+        }
+    }
+}
+
+fn fixed_target<'a>(shape: &'a OwnedShape, field: Option<&str>) -> Option<(usize, &'a OwnedShape)> {
+    let Some(wanted) = field else {
+        return Some((0, shape));
+    };
+    let OwnedShape::Record(fields) = shape else {
+        return None;
+    };
+    // A record starts with a 4-byte block length prefix.
+    let mut offset = 4usize;
+    for (name, inner) in fields {
+        if name == wanted {
+            return Some((offset, inner));
+        }
+        offset = offset.checked_add(fixed_wire_size(inner)?)?;
+    }
+    None
+}
+
 /// Reads a reply. A number is scaled by `10^exponent`, as the item's unit says.
 pub fn read(
     shape: &OwnedShape,
     field: Option<&str>,
     exponent: i8,
+    reply: &[u8],
+) -> Result<Reading, ReadError> {
+    let scale = 10f64.powi(i32::from(exponent));
+    read_scaled(shape, field, scale, reply)
+}
+
+fn read_scaled(
+    shape: &OwnedShape,
+    field: Option<&str>,
+    scale: f64,
     reply: &[u8],
 ) -> Result<Reading, ReadError> {
     let mut cursor = Cursor(reply);
@@ -134,7 +310,6 @@ pub fn read(
             found.ok_or(ReadError::NoField)?
         }
     };
-    let scale = 10f64.powi(i32::from(exponent));
     read_value(shape, scale, &mut cursor)
 }
 
@@ -390,6 +565,49 @@ mod tests {
         assert_eq!(
             read_out(Plain::Bytes, &[1, 2, 3, 4]),
             Ok(Reading::Bytes(vec![1, 2, 3, 4]))
+        );
+    }
+
+    #[test]
+    fn compiled_reader_matches_generic_read_for_fixed_and_variable_records() {
+        let fixed = record(&[
+            ("ax", OwnedShape::I32),
+            ("ay", OwnedShape::I32),
+            ("ok", OwnedShape::Bool),
+            ("opt", OwnedShape::Option(Box::new(OwnedShape::I16))),
+        ]);
+        let mut reply = Vec::new();
+        reply.extend_from_slice(&12u32.to_le_bytes());
+        reply.extend_from_slice(&(-1234i32).to_le_bytes());
+        reply.extend_from_slice(&5678i32.to_le_bytes());
+        reply.push(1);
+        reply.push(1);
+        reply.extend_from_slice(&250i16.to_le_bytes());
+
+        for (field, exp) in [("ax", -3), ("ay", -3), ("ok", 0), ("opt", -1)] {
+            let compiled = CompiledReader::compile(&fixed, Some(field), exp);
+            assert!(matches!(compiled.plan, CompiledPlan::Direct { .. }));
+            assert_eq!(
+                compiled.read(&reply),
+                read(&fixed, Some(field), exp, &reply)
+            );
+        }
+        // Short buffer returns Short just like generic read.
+        let compiled_ay = CompiledReader::compile(&fixed, Some("ay"), -3);
+        assert_eq!(compiled_ay.read(&reply[..6]), Err(ReadError::Short));
+
+        // Variable-length prefix falls back cleanly and matches generic read.
+        let variable = record(&[("tag", OwnedShape::Str), ("count", OwnedShape::U16)]);
+        let mut var_reply = Vec::new();
+        var_reply.extend_from_slice(&9u32.to_le_bytes());
+        var_reply.extend_from_slice(&3u32.to_le_bytes());
+        var_reply.extend_from_slice(b"abc");
+        var_reply.extend_from_slice(&500u16.to_le_bytes());
+        let compiled_var = CompiledReader::compile(&variable, Some("count"), -1);
+        assert!(matches!(compiled_var.plan, CompiledPlan::Dynamic { .. }));
+        assert_eq!(
+            compiled_var.read(&var_reply),
+            read(&variable, Some("count"), -1, &var_reply)
         );
     }
 }

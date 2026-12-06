@@ -135,6 +135,8 @@ struct Device {
     slot: u64,
     spec: DeviceSpec,
     items: Vec<Item>,
+    /// True when at least one entry in `items` has `dirty == true`.
+    items_dirty: bool,
     status_dirty: bool,
     /// Counts each change of what the device's description says (its state and reason, which
     /// `describe` carries). Starts at 1 when the device comes.
@@ -147,6 +149,8 @@ pub struct Mirror {
     /// The next slot to give. Slots are never reused.
     next_slot: u64,
     devices: Vec<Device>,
+    /// True when any change is pending for the next [`Mirror::take`].
+    any_dirty: bool,
     /// Slots that left since the last take, and slots that came: announced by the next take.
     removed: Vec<u64>,
     added: Vec<u64>,
@@ -259,6 +263,7 @@ impl Mirror {
                                 dirty: false,
                             })
                             .collect(),
+                        items_dirty: false,
                         spec,
                         status_dirty: true,
                     });
@@ -277,6 +282,7 @@ impl Mirror {
         self.devices = kept;
         self.identity = identity;
         self.rebuild_hello();
+        self.any_dirty = true;
     }
 
     /// What the device named `name` says of pushes now: empty until the files thread says.
@@ -299,6 +305,7 @@ impl Mirror {
         for device in self.devices.iter_mut().filter(|d| d.spec.name == name) {
             text.clone_into(&mut device.spec.status.pushes);
             device.status_dirty = true;
+            self.any_dirty = true;
         }
     }
 
@@ -331,6 +338,9 @@ impl Mirror {
         for device in &mut self.devices {
             device.generation_dirty = true;
         }
+        if !self.devices.is_empty() {
+            self.any_dirty = true;
+        }
         (
             self.devices
                 .iter()
@@ -360,6 +370,7 @@ impl Mirror {
         if document != self.hello {
             self.hello = document;
             self.hello_dirty = true;
+            self.any_dirty = true;
         }
     }
 
@@ -425,6 +436,7 @@ impl Mirror {
         reason.clone_into(&mut status.reason);
         status.refusal = refusal;
         device.status_dirty = true;
+        self.any_dirty = true;
         // Only a running device offers its contracts, so a change of state can change offers.
         if moved {
             self.rebuild_hello();
@@ -434,21 +446,51 @@ impl Mirror {
     /// A value read at `stamp` for item `item` of the device with lemnosd's index `index`. A
     /// value equal to the held one is not a change. Returns `true` when the held reading changed.
     pub fn set_reading(&mut self, index: u32, item: usize, reading: Reading, stamp: u64) -> bool {
-        let Some(item) = self
-            .devices
-            .iter_mut()
-            .find(|d| d.spec.index == index)
-            .and_then(|d| d.items.get_mut(item))
-        else {
+        let Some(device) = self.devices.iter_mut().find(|d| d.spec.index == index) else {
             return false;
         };
-        if item.value.as_ref() != Some(&reading) {
-            item.value = Some(reading);
-            item.stamp = stamp;
-            item.dirty = true;
+        let Some(slot) = device.items.get_mut(item) else {
+            return false;
+        };
+        if slot.value.as_ref() != Some(&reading) {
+            slot.value = Some(reading);
+            slot.stamp = stamp;
+            slot.dirty = true;
+            device.items_dirty = true;
+            self.any_dirty = true;
             return true;
         }
         false
+    }
+
+    /// Applies a batch of `(item, reading)` values read at `stamp` for one device in a single
+    /// device lookup. Returns `true` when at least one item's held reading changed.
+    pub fn set_readings(
+        &mut self,
+        index: u32,
+        stamp: u64,
+        readings: impl IntoIterator<Item = (usize, Reading)>,
+    ) -> bool {
+        let Some(device) = self.devices.iter_mut().find(|d| d.spec.index == index) else {
+            return false;
+        };
+        let mut changed = false;
+        for (item, reading) in readings {
+            let Some(slot) = device.items.get_mut(item) else {
+                continue;
+            };
+            if slot.value.as_ref() != Some(&reading) {
+                slot.value = Some(reading);
+                slot.stamp = stamp;
+                slot.dirty = true;
+                changed = true;
+            }
+        }
+        if changed {
+            device.items_dirty = true;
+            self.any_dirty = true;
+        }
+        changed
     }
 
     /// Drops cached readings for `index` when its Orion `values` topic has no subscribers, so a
@@ -461,21 +503,32 @@ impl Mirror {
             item.value = None;
             item.dirty = false;
         }
+        device.items_dirty = false;
     }
 
     /// Everything the mirror holds is due again: a new Orion session has none of it.
     pub fn mark_all(&mut self) {
         for device in &mut self.devices {
             device.status_dirty = true;
+            let mut any_item = false;
             for item in &mut device.items {
                 item.dirty = item.value.is_some();
+                any_item |= item.dirty;
             }
+            device.items_dirty = any_item;
+        }
+        if !self.devices.is_empty() {
+            self.any_dirty = true;
         }
     }
 
     /// Takes what is due into `into`, which is cleared first, and clears it here.
     pub fn take(&mut self, into: &mut Changes) {
         into.clear();
+        if !self.any_dirty {
+            return;
+        }
+        self.any_dirty = false;
         into.removed.append(&mut self.removed);
         for slot in self.added.drain(..) {
             // A device that came and went before this take is not announced at all: its removal
@@ -500,11 +553,13 @@ impl Mirror {
             if std::mem::take(&mut device.status_dirty) {
                 into.status.push((device.slot, device.spec.status.clone()));
             }
-            for (index, item) in device.items.iter_mut().enumerate() {
-                if std::mem::take(&mut item.dirty)
-                    && let Some(value) = item.value.clone()
-                {
-                    into.readings.push((device.slot, index, value, item.stamp));
+            if std::mem::take(&mut device.items_dirty) {
+                for (index, item) in device.items.iter_mut().enumerate() {
+                    if std::mem::take(&mut item.dirty)
+                        && let Some(value) = item.value.clone()
+                    {
+                        into.readings.push((device.slot, index, value, item.stamp));
+                    }
                 }
             }
         }
@@ -535,6 +590,7 @@ impl Mirror {
         }
         self.health = health;
         self.health_dirty = true;
+        self.any_dirty = true;
         true
     }
 
@@ -1077,5 +1133,42 @@ mod tests {
                 fact("leases.ended", "0")
             ])
         );
+    }
+
+    #[test]
+    fn set_readings_batches_changes_and_skips_unchanged() {
+        let mut mirror = Mirror::new();
+        mirror.set_devices(
+            vec![
+                spec(0, "imu", &["ax", "ay", "az"]),
+                spec(1, "other", &["t"]),
+            ],
+            None,
+        );
+        let _ = take(&mut mirror);
+        assert!(take(&mut mirror).is_empty());
+
+        assert!(mirror.set_readings(
+            0,
+            100,
+            [(0, Reading::Number(1.0)), (2, Reading::Number(3.0))]
+        ));
+        let first = take(&mut mirror);
+        assert_eq!(
+            first.readings,
+            [
+                (0, 0, Reading::Number(1.0), 100),
+                (0, 2, Reading::Number(3.0), 100),
+            ]
+        );
+        assert!(take(&mut mirror).is_empty());
+
+        // Same values are skipped and leave mirror clean.
+        assert!(!mirror.set_readings(
+            0,
+            200,
+            [(0, Reading::Number(1.0)), (2, Reading::Number(3.0))]
+        ));
+        assert!(take(&mut mirror).is_empty());
     }
 }

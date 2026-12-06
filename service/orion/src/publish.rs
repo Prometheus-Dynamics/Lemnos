@@ -1314,7 +1314,7 @@ impl Session {
 
     /// Publishes what changed, in order: devices that went, devices that came, facts, then
     /// states and values.
-    fn publish(&mut self, changes: &Changes) -> Result<(), Error> {
+    fn publish(&mut self, changes: &mut Changes) -> Result<(), Error> {
         for &slot in &changes.removed {
             self.remove(slot)?;
         }
@@ -1374,35 +1374,44 @@ impl Session {
         }
         if !changes.readings.is_empty() {
             let written = Instant::now();
-            for (slot, item, reading, stamp) in &changes.readings {
-                let Some(device) = self.devices.get_mut(slot) else {
+            let mut readings = changes.readings.drain(..).peekable();
+            while let Some((slot, item, reading, stamp)) = readings.next() {
+                let Some(device) = self.devices.get_mut(&slot) else {
+                    while readings.next_if(|(s, ..)| *s == slot).is_some() {}
                     continue;
                 };
-                let Some(values) = device.values.as_mut() else {
-                    continue;
-                };
-                let Some(&layout) = device.layout.get(*item) else {
-                    continue;
-                };
-                let time = SampleTime::from_nanos(*stamp);
-                if !device.live {
-                    sample(values, device.live_field, time, &[1])?;
-                    device.live = true;
-                    device.live_at = Some(written);
-                    if self.next_refresh.is_none() {
-                        self.next_refresh = Some(written + VALUES_REFRESH);
+                let mut current = Some((item, reading, stamp));
+                while let Some((item, reading, stamp)) = current.take().or_else(|| {
+                    readings
+                        .next_if(|(s, ..)| *s == slot)
+                        .map(|(_, i, r, st)| (i, r, st))
+                }) {
+                    let Some(values) = device.values.as_mut() else {
+                        break;
+                    };
+                    let Some(&layout) = device.layout.get(item) else {
+                        continue;
+                    };
+                    let time = SampleTime::from_nanos(stamp);
+                    if !device.live {
+                        sample(values, device.live_field, time, &[1])?;
+                        device.live = true;
+                        device.live_at = Some(written);
+                        if self.next_refresh.is_none() {
+                            self.next_refresh = Some(written + VALUES_REFRESH);
+                        }
+                    }
+                    publish_reading(values, layout, &reading, time)?;
+                    if let Some(slot_reading) = device.last_readings.get_mut(item) {
+                        *slot_reading = Some(reading);
+                    }
+                    if let Some(at) = device.written_at.get_mut(item) {
+                        *at = Some(written);
+                        if self.next_refresh.is_none() {
+                            self.next_refresh = Some(written + VALUES_REFRESH);
+                        }
                     }
                 }
-                if let Some(slot_reading) = device.last_readings.get_mut(*item) {
-                    *slot_reading = Some(reading.clone());
-                }
-                if let Some(at) = device.written_at.get_mut(*item) {
-                    *at = Some(written);
-                    if self.next_refresh.is_none() {
-                        self.next_refresh = Some(written + VALUES_REFRESH);
-                    }
-                }
-                publish_reading(values, layout, reading, time)?;
             }
         }
         Ok(())

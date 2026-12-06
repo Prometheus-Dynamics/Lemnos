@@ -44,6 +44,9 @@ struct Inner {
 #[derive(Debug, Default)]
 pub(crate) struct Holds {
     inner: Mutex<Inner>,
+    /// True while at least one stream is currently held, so blocking waits know whether a stream
+    /// could be dropped from another thread while the session lock is held.
+    has_held: AtomicBool,
     /// Fast path so steady-state calls avoid locking `inner` when no stream was dropped.
     has_closing: AtomicBool,
     /// Set once when a [`Session`] is wrapped in a [`Client`](crate::Client) so dropping a stream
@@ -78,6 +81,7 @@ impl Holds {
             device,
             name: name.to_string(),
         });
+        self.has_held.store(true, Ordering::Release);
         token
     }
 
@@ -86,6 +90,8 @@ impl Holds {
         let mut inner = lock(&self.inner);
         let before = inner.held.len();
         inner.held.retain(|hold| hold.token != token);
+        self.has_held
+            .store(!inner.held.is_empty(), Ordering::Release);
         inner.held.len() != before
     }
 
@@ -100,11 +106,19 @@ impl Holds {
                 device: held.device,
                 name: held.name,
             });
+            self.has_held
+                .store(!inner.held.is_empty(), Ordering::Release);
             self.has_closing.store(true, Ordering::Release);
             true
         } else {
             false
         }
+    }
+
+    /// Whether a stream is held or already queued to close, so blocking waits should slice their
+    /// poll timeout to flush cross-thread stream drops promptly.
+    pub(crate) fn needs_wait_slice(&self) -> bool {
+        self.has_held.load(Ordering::Acquire) || self.has_closing.load(Ordering::Acquire)
     }
 
     /// Sends any queued closes immediately if the session mutex is free. Never blocks, so a drop
@@ -123,7 +137,9 @@ impl Holds {
 
     /// The closes queued since the last call, for the session to send or discard.
     pub(crate) fn take_closing(&self) -> Vec<Closing> {
-        if !self.has_closing.swap(false, Ordering::AcqRel) {
+        if !self.has_closing.load(Ordering::Acquire)
+            || !self.has_closing.swap(false, Ordering::AcqRel)
+        {
             return Vec::new();
         }
         std::mem::take(&mut lock(&self.inner).closing)
@@ -205,5 +221,24 @@ mod tests {
         let _b = holds.register(1, 0, "other");
         drop(a);
         assert_eq!(holds.take_closing().len(), 1);
+    }
+
+    #[test]
+    fn needs_wait_slice_tracks_live_and_closing_holds() {
+        let holds = Arc::new(Holds::default());
+        assert!(!holds.needs_wait_slice());
+
+        let token = holds.register(1, 0, "frames");
+        assert!(holds.needs_wait_slice());
+        assert!(holds.release(token));
+        assert!(!holds.needs_wait_slice());
+
+        let token = holds.register(1, 0, "frames");
+        let hold = Hold::new(Arc::clone(&holds), token);
+        assert!(holds.needs_wait_slice());
+        drop(hold);
+        assert!(holds.needs_wait_slice(), "closing still queued");
+        assert_eq!(holds.take_closing().len(), 1);
+        assert!(!holds.needs_wait_slice());
     }
 }

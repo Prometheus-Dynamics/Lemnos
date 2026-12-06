@@ -15,7 +15,7 @@ use lemnos_wire::{DeviceDescription, OwnedItem, OwnedMethod, OwnedShape};
 use crate::backoff::Backoff;
 use crate::hello;
 use crate::mirror::{ControlSpec, DeviceSpec, ItemSpec, Mirror, Status};
-use crate::values::{self, Plain, Reading, plain_of};
+use crate::values::{self, CompiledReader, Plain, Reading, plain_of};
 use crate::{LEMNOSD_NAME, Shared, log};
 
 /// How long one wait for a value lasts. The loop checks for stop and for a lost connection
@@ -94,9 +94,7 @@ struct Route {
 #[derive(Debug)]
 struct RouteItem {
     item: usize,
-    shape: OwnedShape,
-    field: Option<String>,
-    exponent: i8,
+    reader: CompiledReader,
     plain: Plain,
     out_buffer: bool,
     /// Whether a reply that did not read has been logged, so a bad device logs once.
@@ -321,7 +319,7 @@ fn apply_value(
         let reading = if item.out_buffer {
             values::read_out(item.plain, payload)
         } else {
-            values::read(&item.shape, item.field.as_deref(), item.exponent, payload)
+            item.reader.read(payload)
         };
         match reading {
             Ok(reading) => decoded.push((item.item, reading)),
@@ -337,15 +335,7 @@ fn apply_value(
         return false;
     }
     let stamp = value.stamp_ns;
-    shared.with(|mirror| {
-        let mut changed = false;
-        for (item, reading) in decoded.drain(..) {
-            if mirror.set_reading(device, item, reading, stamp) {
-                changed = true;
-            }
-        }
-        changed
-    })
+    shared.with(|mirror| mirror.set_readings(device, stamp, decoded.drain(..)))
 }
 
 /// Brings `lemnosd` value subscriptions in step with `shared.watched()`: subscribes each planned
@@ -402,9 +392,11 @@ fn sync_subscriptions(
                         .iter()
                         .map(|item| RouteItem {
                             item: item.item,
-                            shape: item.shape.clone(),
-                            field: item.field.clone(),
-                            exponent: item.exponent,
+                            reader: CompiledReader::compile(
+                                &item.shape,
+                                item.field.as_deref(),
+                                item.exponent,
+                            ),
                             plain: item.plain,
                             out_buffer: item.out_buffer,
                             reported: false,
