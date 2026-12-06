@@ -9,7 +9,8 @@
 //!   `uptime` (default `"/proc"`).
 
 use std::fs::File;
-use std::io::{ErrorKind, Read, Seek, SeekFrom};
+use std::io::ErrorKind;
+use std::os::unix::fs::FileExt;
 use std::path::Path;
 
 use lemnos_contract_system_stats::{Stats, SystemStats as SystemStatsContract};
@@ -148,18 +149,18 @@ impl SystemStatsContract for SystemStats {
 
 impl SystemStats {
     fn read_all(&mut self) -> Result<Stats> {
-        let stat_len = read_into(&mut self.stat, &mut self.buf)?;
+        let stat_len = read_into(&self.stat, &mut self.buf)?;
         let cpu = parse_proc_stat(&self.buf[..stat_len]).ok_or(Status::IO)?;
 
-        let mem_len = read_into(&mut self.meminfo, &mut self.buf)?;
+        let mem_len = read_into(&self.meminfo, &mut self.buf)?;
         let (mem_total_kib, mem_available_kib, mem_free_kib) =
             parse_proc_meminfo(&self.buf[..mem_len]).ok_or(Status::IO)?;
 
-        let load_len = read_into(&mut self.loadavg, &mut self.buf)?;
+        let load_len = read_into(&self.loadavg, &mut self.buf)?;
         let (load_1m_centi, load_5m_centi, load_15m_centi) =
             parse_proc_loadavg(&self.buf[..load_len]).ok_or(Status::IO)?;
 
-        let up_len = read_into(&mut self.uptime, &mut self.buf)?;
+        let up_len = read_into(&self.uptime, &mut self.buf)?;
         let uptime_ms = parse_proc_uptime(&self.buf[..up_len]).ok_or(Status::IO)?;
 
         let idle_all = cpu.idle.saturating_add(cpu.iowait);
@@ -197,19 +198,15 @@ impl SystemStats {
     }
 }
 
-/// Seeks `file` to byte 0 and reads fresh bytes into `buf` without allocating.
-fn read_into(file: &mut File, buf: &mut [u8]) -> Result<usize> {
-    file.seek(SeekFrom::Start(0)).map_err(|_| Status::IO)?;
-    let mut total = 0;
-    while total < buf.len() {
-        match file.read(&mut buf[total..]) {
-            Ok(0) => break,
-            Ok(n) => total += n,
+/// Reads fresh bytes from byte 0 of `file` into `buf` in a single `pread64` without allocating.
+fn read_into(file: &File, buf: &mut [u8]) -> Result<usize> {
+    loop {
+        match file.read_at(buf, 0) {
+            Ok(n) => return Ok(n),
             Err(err) if err.kind() == ErrorKind::Interrupted => continue,
             Err(_) => return Err(Status::IO),
         }
     }
-    Ok(total)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

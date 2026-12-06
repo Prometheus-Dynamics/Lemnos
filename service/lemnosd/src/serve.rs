@@ -72,9 +72,10 @@ impl Slot {
                 self.sending.clear();
                 self.sent = 0;
                 self.attachments.clear();
-                if !self
-                    .conn
-                    .take_queued(&mut self.sending, &mut self.attachments)
+                if !self.conn.has_queued()
+                    || !self
+                        .conn
+                        .take_queued(&mut self.sending, &mut self.attachments)
                 {
                     return;
                 }
@@ -146,6 +147,12 @@ fn drain(mut wake: &UnixStream) {
 }
 
 fn remove_finished(core: &Core, slots: &mut Vec<Slot>) {
+    if !slots
+        .iter()
+        .any(|slot| slot.finish_by.is_some() || slot.conn.is_closed())
+    {
+        return;
+    }
     let now = Instant::now();
     slots.retain(|slot| {
         if !slot.is_done(now) {
@@ -159,12 +166,11 @@ fn remove_finished(core: &Core, slots: &mut Vec<Slot>) {
 }
 
 fn wait_time(slots: &[Slot], accept_failed: bool) -> Option<Duration> {
-    let now = Instant::now();
     let finish = slots
         .iter()
         .filter_map(|slot| slot.finish_by)
         .min()
-        .map(|by| by.saturating_duration_since(now));
+        .map(|by| by.saturating_duration_since(Instant::now()));
     let retry = accept_failed.then_some(ACCEPT_RETRY);
     match (finish, retry) {
         (Some(a), Some(b)) => Some(a.min(b)),
@@ -203,7 +209,9 @@ pub(crate) fn run(core: &Arc<Core>, listener: &UnixListener, wake: &UnixStream) 
                 slot.begin_finish();
             }
         }
-        accept_failed = !accept(core, listener, &mut slots);
+        if accept_failed || fds[0].revents() != 0 {
+            accept_failed = !accept(core, listener, &mut slots);
+        }
         for slot in &mut slots {
             slot.flush();
         }

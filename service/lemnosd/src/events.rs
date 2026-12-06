@@ -277,28 +277,37 @@ pub(crate) fn run(core: &Arc<Core>, notifier: &Notifier) {
         let now = core.clock.now_ns();
         let retry = core.host.next_retry_ns();
         let changes = core.host.changes();
-        if changes != seen || retry.is_some_and(|at| at <= now) {
+        let mut next_tick = None;
+        let ticked = if changes != seen || retry.is_some_and(|at| at <= now) {
             core.host.tick();
-        } else if core.host.next_tick_ns().is_some_and(|at| at <= now) {
-            core.host.run_ticks();
-        }
+            true
+        } else {
+            next_tick = core.host.next_tick_ns();
+            if next_tick.is_some_and(|at| at <= now) {
+                core.host.run_ticks();
+                true
+            } else {
+                false
+            }
+        };
         // Read again: the tick may itself have changed something. Health is looked at only on
         // the look interval, not on every wake, since a driver's health costs a call into it.
         let changes = core.host.changes();
-        let looking = Instant::now() >= next_look;
+        let now_instant = Instant::now();
+        let looking = now_instant >= next_look;
         if changes != seen || looking {
             seen = changes;
             if looking {
-                next_look = Instant::now() + LOOK_EVERY;
+                next_look = now_instant + LOOK_EVERY;
             }
             send_changes(core, &mut told, &mut announced);
         }
         send_jobs(core, &mut updates);
         if let Some(interval) = watchdog
-            && Instant::now() >= next_ping
+            && now_instant >= next_ping
         {
             notifier.ping();
-            next_ping = Instant::now() + interval;
+            next_ping = now_instant + interval;
         }
         // Every stream's readers: their limits, and the slots of readers that have gone. On every
         // pass, so a dead reader's holds are released within one pass (MAX_SLEEP at most).
@@ -306,7 +315,17 @@ pub(crate) fn run(core: &Arc<Core>, notifier: &Notifier) {
         // The pass is finished: the loop is turning, as far as the liveness is concerned.
         core.liveness.turned();
         // Read after the ticks, which is when a driver says when it wants the next one.
-        let wake = match (retry, core.host.next_tick_ns()) {
+        let retry = if ticked {
+            core.host.next_retry_ns()
+        } else {
+            retry
+        };
+        let next_tick = if ticked {
+            core.host.next_tick_ns()
+        } else {
+            next_tick
+        };
+        let wake = match (retry, next_tick) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         };

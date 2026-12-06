@@ -189,3 +189,49 @@ fn a_panic_in_a_tick_is_contained_and_the_rebuilt_driver_ticks_again() {
     assert_eq!(host.device("t").unwrap().state, DeviceState::Running);
     assert_eq!(fired(&host), 1, "a new instance, ticked once");
 }
+
+#[test]
+fn run_ticks_ticks_more_than_eight_due_devices_in_one_call() {
+    let mut text =
+        String::from("format = \"lemnos.board\"\nschema_version = 1\n[board]\nid = \"t\"\n");
+    for i in 0..12 {
+        text.push_str(&format!(
+            "[[devices]]\nid = \"t{i}\"\ndriver = \"ticker\"\nconfig = {{ period_ns = 1000 }}\n"
+        ));
+    }
+    let sim = SimBoard::new();
+    let clock = sim.clock();
+    let host = Host::start(
+        &parse(&text).unwrap(),
+        &[entry::<Ticker>()],
+        Box::new(sim),
+        Arc::new(clock.clone()),
+        test_options::options(),
+    )
+    .unwrap();
+
+    host.run_ticks();
+    for i in 0..12 {
+        let index = host.device(&format!("t{i}")).unwrap().index;
+        let mut reply = [0; 4];
+        host.call(index, method(1), &[], &mut reply).unwrap();
+        assert_eq!(
+            u32::from_le_bytes(reply),
+            1,
+            "device t{i} missed first tick"
+        );
+    }
+
+    clock.advance(Duration::from_nanos(1_000));
+    host.run_ticks();
+    for i in 0..12 {
+        let index = host.device(&format!("t{i}")).unwrap().index;
+        let mut reply = [0; 4];
+        host.call(index, method(1), &[], &mut reply).unwrap();
+        assert_eq!(
+            u32::from_le_bytes(reply),
+            2,
+            "device t{i} missed second tick"
+        );
+    }
+}

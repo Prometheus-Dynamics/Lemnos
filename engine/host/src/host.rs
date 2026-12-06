@@ -5,7 +5,7 @@ use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
 
 use lemnos_core::{
@@ -660,6 +660,10 @@ struct Slot {
     /// rebind until a bind takes it up or the device is switched off or on.
     resume: Mutex<Option<ResumeRecord>>,
     state: Mutex<DeviceState>,
+    /// Lock-free mirror of `state`'s discriminant (`STATE_OFF`, `STATE_BACKOFF`, `STATE_RUNNING`).
+    state_tag: AtomicU8,
+    /// Lock-free mirror of `next_retry_ns` when `state` is `Backoff`, or [`NO_TICK`] otherwise.
+    backoff_due_ns: AtomicU64,
     /// Goes up after each change to `state`. See [`DeviceInfo::revision`].
     revision: AtomicU64,
     /// A call into this device never came back.
@@ -785,6 +789,9 @@ struct Kept {
 }
 
 const NO_TICK: u64 = u64::MAX;
+const STATE_OFF: u8 = 0;
+const STATE_BACKOFF: u8 = 1;
+const STATE_RUNNING: u8 = 2;
 
 /// How long a keep-alive device waits before it is asked again while the daemon is not healthy.
 const GATED_POLL_NS: u64 = 100_000_000;
@@ -998,6 +1005,8 @@ impl Slot {
                 kind: None,
             }
         };
+        let state_tag = Self::state_tag_of(&state);
+        let backoff_due_ns = Self::backoff_due_of(&state);
         let tags: Vec<&str> = entry
             .iter()
             .flat_map(|e| e.manifest.provides.iter().map(|c| c.tag.as_str()))
@@ -1017,6 +1026,8 @@ impl Slot {
             instance: Mutex::new(None),
             resume: Mutex::new(None),
             state: Mutex::new(state),
+            state_tag: AtomicU8::new(state_tag),
+            backoff_due_ns: AtomicU64::new(backoff_due_ns),
             revision: AtomicU64::new(0),
             hung: AtomicBool::new(false),
             in_tick: AtomicBool::new(false),
@@ -1051,8 +1062,54 @@ impl Slot {
         })
     }
 
+    const fn state_tag_of(state: &DeviceState) -> u8 {
+        match state {
+            DeviceState::Off(_) => STATE_OFF,
+            DeviceState::Backoff { .. } => STATE_BACKOFF,
+            DeviceState::Running => STATE_RUNNING,
+        }
+    }
+
+    const fn backoff_due_of(state: &DeviceState) -> u64 {
+        match state {
+            DeviceState::Backoff { next_retry_ns, .. } => {
+                if *next_retry_ns == NO_TICK {
+                    NO_TICK - 1
+                } else {
+                    *next_retry_ns
+                }
+            }
+            DeviceState::Off(_) | DeviceState::Running => NO_TICK,
+        }
+    }
+
+    fn set_state_locked(&self, guard: &mut DeviceState, next: DeviceState) {
+        let tag = Self::state_tag_of(&next);
+        let due = Self::backoff_due_of(&next);
+        *guard = next;
+        self.backoff_due_ns.store(due, Ordering::Release);
+        self.state_tag.store(tag, Ordering::Release);
+    }
+
+    fn set_state(&self, next: DeviceState) {
+        let mut state = lock(&self.state);
+        self.set_state_locked(&mut state, next);
+    }
+
     fn is_running(&self) -> bool {
-        matches!(*lock(&self.state), DeviceState::Running)
+        self.state_tag.load(Ordering::Acquire) == STATE_RUNNING
+    }
+
+    fn is_off(&self) -> bool {
+        self.state_tag.load(Ordering::Acquire) == STATE_OFF
+    }
+
+    fn backoff_due(&self) -> Option<u64> {
+        if self.state_tag.load(Ordering::Acquire) != STATE_BACKOFF {
+            return None;
+        }
+        let due = self.backoff_due_ns.load(Ordering::Acquire);
+        (due != NO_TICK).then_some(due)
     }
 
     fn ticks(&self) -> bool {
@@ -1625,7 +1682,7 @@ const NOT_OURS: Status = Status::NOT_PERMITTED;
 
 /// Whether the device is off. Decided by its state, which `off` sets first.
 fn is_off(slot: &Slot) -> bool {
-    matches!(*lock(&slot.state), DeviceState::Off(_))
+    slot.is_off()
 }
 
 /// What a bind refuses in a driver's description, named: two items with one name (a client finds
@@ -2320,7 +2377,7 @@ impl Inner {
         };
         // A driver that was running and failed: no refusal behind the wait, so no kind.
         let next = self.next_state(slot, attempts, reason, None);
-        *state = next.clone();
+        slot.set_state_locked(&mut state, next.clone());
         drop(state);
         if running {
             self.count_restart(slot, reason, cause);
@@ -2508,6 +2565,8 @@ impl Inner {
             return false;
         }
         *next_retry_ns = soonest;
+        slot.backoff_due_ns
+            .store(soonest.min(NO_TICK - 1), Ordering::Release);
         drop(state);
         self.changes.fetch_add(1, Ordering::Release);
         true
@@ -2549,7 +2608,7 @@ impl Inner {
         }
         self.fault(slot, why, Cause::Gone);
         // A device the failure rule's policy turned off keeps nothing for a bind that won't come.
-        if matches!(*lock(&slot.state), DeviceState::Off(_)) {
+        if slot.is_off() {
             slot.drop_kept("the device is off");
         }
         if slot.hinted.swap(false, Ordering::AcqRel) {
@@ -3412,7 +3471,7 @@ impl Inner {
                 if let Some(instance) = lock(&slot.instance).as_ref() {
                     self.stamp_running_ok(&slot, instance.as_ref(), true);
                 }
-                *lock(&slot.state) = DeviceState::Running;
+                slot.set_state(DeviceState::Running);
                 // A new instance starts not stalled: its own first failure is an edge.
                 slot.stalled.store(false, Ordering::Release);
                 self.unstall(&slot);
@@ -3465,7 +3524,7 @@ impl Inner {
             DeviceState::Running => 0,
         };
         let next = self.next_state(slot, attempts, reason, kind);
-        *state = next.clone();
+        slot.set_state_locked(&mut state, next.clone());
         drop(state);
         self.moved(slot);
         self.streams_follow(slot, &next);
@@ -3556,7 +3615,7 @@ impl Inner {
     /// The driver's own account of its retries, when it is running and says it is retrying. Read
     /// with `try_lock`: a driver in a call right now says nothing until the call returns.
     fn device_retry(&self, slot: &Slot) -> Option<Retry> {
-        if !matches!(*lock(&slot.state), DeviceState::Running) {
+        if !slot.is_running() {
             return None;
         }
         let guard = slot.instance.try_lock().ok()?;
@@ -3578,7 +3637,7 @@ impl Inner {
     /// stands they are the warning's: the restarts in the window, the window, and the deadline when
     /// a deadline was the last cause.
     fn device_figures(&self, slot: &Slot) -> Figures {
-        if !matches!(*lock(&slot.state), DeviceState::Running) {
+        if !slot.is_running() {
             return Figures::NONE;
         }
         if let Some((cause, count)) = self.restart_warning(slot) {
@@ -3596,11 +3655,10 @@ impl Inner {
     }
 
     fn health_of(&self, slot: &Slot, depth: u32) -> (Health, bool) {
-        // Read under the state's lock only, which is released before the driver is asked.
-        let fixed = match &*lock(&slot.state) {
-            DeviceState::Running => None,
-            DeviceState::Backoff { .. } => Some(Health::Failed("retrying")),
-            DeviceState::Off(_) => Some(Health::Failed("off")),
+        let fixed = match slot.state_tag.load(Ordering::Acquire) {
+            STATE_RUNNING => None,
+            STATE_BACKOFF => Some(Health::Failed("retrying")),
+            _ => Some(Health::Failed("off")),
         };
         let (own, mut settled) = match fixed {
             Some(health) => (health, true),
@@ -3696,7 +3754,7 @@ impl BoardView for BoardRead<'_> {
             let Some(slot) = self.inner.slot(index as u32) else {
                 continue;
             };
-            let bound = matches!(*lock(&slot.state), DeviceState::Running);
+            let bound = slot.is_running();
             let (health, _) = self.inner.health_of(&slot, MAX_DEPTH);
             let origin = if self.inner.hotplug_of(&slot, MAX_DEPTH) {
                 Origin::Hotplug
@@ -4909,11 +4967,7 @@ impl Host {
         self.inner.look();
         let now = self.inner.clock.now_ns();
         for slot in self.inner.all() {
-            let due = matches!(
-                &*lock(&slot.state),
-                DeviceState::Backoff { next_retry_ns, .. } if *next_retry_ns <= now
-            );
-            if due {
+            if slot.backoff_due().is_some_and(|at| at <= now) {
                 self.inner.bind(Arc::clone(&slot));
                 continue;
             }
@@ -4963,17 +5017,47 @@ impl Host {
     /// Ticks every device whose time has come. Allocates nothing, so it can run on every wake.
     pub fn run_ticks(&self) {
         let now = self.inner.clock.now_ns();
-        let mut index = 0;
-        while let Some(slot) = self.inner.slot(index) {
-            index += 1;
-            // A job over its bound is due too, so a silent job ends on time whether or not its
-            // driver ticks.
-            let next = slot
-                .next_tick_ns
-                .load(Ordering::Acquire)
-                .min(self.inner.job_due(&slot).unwrap_or(NO_TICK));
-            if next <= now && slot.is_running() {
-                self.inner.tick(slot);
+        let mut cursor = 0usize;
+        loop {
+            let mut due: [Option<Arc<Slot>>; 8] = [const { None }; 8];
+            let mut count = 0usize;
+            {
+                let slots = self
+                    .inner
+                    .slots
+                    .read()
+                    .unwrap_or_else(PoisonError::into_inner);
+                while cursor < slots.len() {
+                    let slot = &slots[cursor];
+                    cursor += 1;
+                    if !slot.is_running() {
+                        continue;
+                    }
+                    // A job over its bound is due too, so a silent job ends on time whether or not
+                    // its driver ticks.
+                    let next = slot
+                        .next_tick_ns
+                        .load(Ordering::Acquire)
+                        .min(self.inner.job_due(slot).unwrap_or(NO_TICK));
+                    if next <= now {
+                        due[count] = Some(Arc::clone(slot));
+                        count += 1;
+                        if count == due.len() {
+                            break;
+                        }
+                    }
+                }
+            }
+            if count == 0 {
+                break;
+            }
+            for slot in due.iter_mut().take(count) {
+                if let Some(slot) = slot.take() {
+                    self.inner.tick(slot);
+                }
+            }
+            if count < due.len() {
+                break;
             }
         }
     }
@@ -5012,6 +5096,14 @@ impl Host {
         let Some(entry) = slot.entry else {
             return false;
         };
+        if !entry
+            .manifest
+            .needs
+            .iter()
+            .any(|n| n.optional && matches!(n.kind, NeedKind::Device(_)))
+        {
+            return false;
+        }
         let Ok(guard) = slot.instance.try_lock() else {
             return false;
         };
@@ -5053,10 +5145,7 @@ impl Host {
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .iter()
-            .filter_map(|slot| match &*lock(&slot.state) {
-                DeviceState::Backoff { next_retry_ns, .. } => Some(*next_retry_ns),
-                _ => None,
-            })
+            .filter_map(|slot| slot.backoff_due())
             .chain(looks)
             .min()
     }
@@ -5138,7 +5227,7 @@ impl Host {
     pub fn off(&self, id: &str) -> core::result::Result<(), HostError> {
         let slot = self.require(id)?;
         self.inner.forget_record(&slot);
-        *lock(&slot.state) = DeviceState::Off(OffReason::Manual);
+        slot.set_state(DeviceState::Off(OffReason::Manual));
         self.inner.moved(&slot);
         self.inner.end_jobs(&slot, Status::INTERRUPTED);
         slot.drop_kept("the device is switched off");
@@ -5180,7 +5269,7 @@ impl Host {
             drop(catch_unwind(AssertUnwindSafe(move || drop(dead))));
         }
         if let Some(status) = failed {
-            *lock(&slot.state) = DeviceState::Off(OffReason::Failed(status));
+            slot.set_state(DeviceState::Off(OffReason::Failed(status)));
             self.inner.moved(&slot);
         }
         Ok(())
@@ -5194,7 +5283,7 @@ impl Host {
         // A switch on is a fresh start: what a rebind kept is not carried over it.
         self.inner.forget_record(&slot);
         slot.short_runs.store(0, Ordering::Release);
-        if matches!(*lock(&slot.state), DeviceState::Off(_)) {
+        if slot.is_off() {
             let switched = match slot.instance.try_lock() {
                 Ok(mut guard) => match guard.as_mut() {
                     Some(instance) => catch_unwind(AssertUnwindSafe(|| instance.on()))
@@ -5205,7 +5294,7 @@ impl Host {
                 Err(_) => false,
             };
             if switched {
-                *lock(&slot.state) = DeviceState::Running;
+                slot.set_state(DeviceState::Running);
                 slot.bound_ns
                     .store(self.inner.clock.now_ns(), Ordering::Release);
                 self.inner.moved(&slot);
@@ -5217,12 +5306,12 @@ impl Host {
         // Not announced: the bind that follows announces the device once, as running, or as
         // retrying with the reason its bind gave. Announcing "switched on" first would be a
         // second state change for one power-on.
-        *lock(&slot.state) = DeviceState::Backoff {
+        slot.set_state(DeviceState::Backoff {
             attempts: 0,
             next_retry_ns: 0,
             reason: "switched on".to_string(),
             kind: None,
-        };
+        });
         self.inner.bind(slot);
         Ok(())
     }
@@ -5232,7 +5321,7 @@ impl Host {
         self.inner.streams.close_all();
         let slots = self.inner.all();
         for slot in slots.iter().rev() {
-            *lock(&slot.state) = DeviceState::Off(OffReason::Manual);
+            slot.set_state(DeviceState::Off(OffReason::Manual));
             self.inner.moved(slot);
             self.inner.end_jobs(slot, Status::INTERRUPTED);
             slot.drop_kept("the host shuts down");

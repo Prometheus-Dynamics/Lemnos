@@ -31,7 +31,7 @@ impl Waker {
     }
 
     pub(crate) fn wake(&self) {
-        if !self.armed.swap(true, Ordering::AcqRel) {
+        if !self.armed.swap(true, Ordering::SeqCst) {
             // A full socket already holds a wake-up.
             let _ = (&self.tx).write(&[1]);
         }
@@ -40,7 +40,7 @@ impl Waker {
     /// Lets the next `wake` write again. The serving thread calls this before it looks at the
     /// queues, so nothing queued afterwards goes unnoticed.
     pub(crate) fn clear(&self) {
-        self.armed.store(false, Ordering::Release);
+        self.armed.store(false, Ordering::SeqCst);
     }
 }
 
@@ -60,6 +60,10 @@ struct Outbox {
 pub(crate) struct Conn {
     stream: UnixStream,
     outbox: Mutex<Outbox>,
+    /// True while `outbox.bytes` is non-empty. Lets the serving thread skip locking idle clients.
+    queued: AtomicBool,
+    /// Mirrors `outbox.closed` for lock-free checks on the serving thread.
+    closed: AtomicBool,
     waker: Arc<Waker>,
     pub(crate) events: AtomicBool,
     /// Subscriptions this client holds.
@@ -85,6 +89,8 @@ impl Conn {
                 attachments: VecDeque::new(),
                 closed: false,
             }),
+            queued: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
             waker,
             events: AtomicBool::new(false),
             subscriptions: Mutex::new(Vec::new()),
@@ -112,7 +118,9 @@ impl Conn {
         if outbox.bytes.len() > MAX_QUEUED_BYTES || append(frame, &mut outbox.bytes).is_err() {
             drop(outbox);
             self.close();
+            return;
         }
+        self.queued.store(true, Ordering::SeqCst);
     }
 
     /// Queues an answer carrying descriptors. They close here if the connection has gone.
@@ -128,6 +136,7 @@ impl Conn {
             return;
         }
         outbox.attachments.push_back(Attachment { at, fds });
+        self.queued.store(true, Ordering::SeqCst);
     }
 
     /// Queues an answer from another thread.
@@ -144,9 +153,15 @@ impl Conn {
             return;
         }
         if append(frame, &mut outbox.bytes).is_ok() {
+            self.queued.store(true, Ordering::SeqCst);
             drop(outbox);
             self.waker.wake();
         }
+    }
+
+    /// Whether any bytes are waiting in the outbox.
+    pub(crate) fn has_queued(&self) -> bool {
+        self.queued.load(Ordering::SeqCst)
     }
 
     /// Swaps the queued bytes for the empty `sending`, moving their descriptors into
@@ -158,20 +173,26 @@ impl Conn {
     ) -> bool {
         let mut outbox = self.lock();
         if outbox.bytes.is_empty() {
+            self.queued.store(false, Ordering::Release);
             return false;
         }
         core::mem::swap(&mut outbox.bytes, sending);
         core::mem::swap(&mut outbox.attachments, attachments);
+        self.queued.store(false, Ordering::Release);
         true
     }
 
     pub(crate) fn is_closed(&self) -> bool {
-        self.lock().closed
+        self.closed.load(Ordering::SeqCst)
     }
 
     /// Ends the connection.
     pub(crate) fn close(&self) {
-        self.lock().closed = true;
+        {
+            let mut outbox = self.lock();
+            outbox.closed = true;
+            self.closed.store(true, Ordering::SeqCst);
+        }
         let _ = self.stream.shutdown(Shutdown::Both);
         self.waker.wake();
     }
