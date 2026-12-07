@@ -32,11 +32,15 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
-      # apt packages from a cache of their .debs, keyed on the version below (only what is missing is downloaded).
-      - uses: awalsh128/cache-apt-pkgs-action@v1
-        with:
-          packages: qemu-system-x86 cpio flex bison bc libelf-dev libssl-dev dwarves clang lld llvm libclang-dev
-          version: kernel-qemu-v1
+      # Install QEMU, kernel build tools, and the LLVM/libclang toolchain directly with apt-get
+      # (cache-apt-pkgs-action@v1 archives 0 packages on Ubuntu 26.04 / apt 3.x).
+      - name: Install kernel and QEMU packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            qemu-system-x86 cpio flex bison bc libelf-dev libssl-dev dwarves \
+            clang lld llvm libclang-dev
+          command -v qemu-system-x86_64 clang lld llvm-ar
       # The rustup toolchain (1.100.1 with rust-src, from rust-toolchain.toml), keyed on that file.
       - uses: actions/cache@v4
         with:
@@ -59,11 +63,17 @@ jobs:
           rustup toolchain list
           [ "$here" = "$pin" ] && [ "$kernel" = "$pin" ] && [ "$RUSTUP_TOOLCHAIN" = "$pin" ] || {
             echo "::error::rustc $here (outside the checkout $kernel, RUSTUP_TOOLCHAIN $RUSTUP_TOOLCHAIN), rust-toolchain.toml pins $pin"; exit 1; }
-      # bindgen loads libclang from the clang package's directory: name it.
+      # bindgen loads libclang from the clang package's directory: match active clang's LLVM dir first.
       - run: |
-          libclang=$(find /usr/lib/llvm-*/lib /usr/lib/x86_64-linux-gnu /usr/lib -maxdepth 1 \( -name 'libclang.so*' -o -name 'libclang-*.so*' \) 2>/dev/null | sort -V | tail -1)
-          test -n "$libclang" || { echo "::error::libclang shared library not found"; exit 1; }
-          echo "LIBCLANG_PATH=$(dirname "$libclang")" >> "$GITHUB_ENV"
+          clang_major=$(clang -dumpversion | cut -d. -f1)
+          if ls "/usr/lib/llvm-${clang_major}/lib/libclang"*.so* >/dev/null 2>&1; then
+            libclang_dir="/usr/lib/llvm-${clang_major}/lib"
+          else
+            libclang=$(find /usr/lib/llvm-*/lib /usr/lib/x86_64-linux-gnu /usr/lib -maxdepth 1 \( -name 'libclang.so*' -o -name 'libclang-*.so*' \) 2>/dev/null | sort -V | tail -1)
+            test -n "$libclang" || { echo "::error::libclang shared library not found"; exit 1; }
+            libclang_dir=$(dirname "$libclang")
+          fi
+          echo "LIBCLANG_PATH=$libclang_dir" >> "$GITHUB_ENV"
       # bindgen-cli is cached as the binary, keyed on its version: no cargo install on a warm run.
       - uses: actions/cache@v4
         id: bindgen
@@ -108,11 +118,15 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
-      # apt packages from a cache of their .debs, keyed on the version below (only what is missing is downloaded).
-      - uses: awalsh128/cache-apt-pkgs-action@v1
-        with:
-          packages: qemu-system-x86 cpio flex bison bc libelf-dev libssl-dev dwarves clang lld llvm libclang-dev
-          version: kernel-qemu-v1
+      # Install QEMU, kernel build tools, and the LLVM/libclang toolchain directly with apt-get
+      # (cache-apt-pkgs-action@v1 archives 0 packages on Ubuntu 26.04 / apt 3.x).
+      - name: Install kernel and QEMU packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            qemu-system-x86 cpio flex bison bc libelf-dev libssl-dev dwarves \
+            clang lld llvm libclang-dev
+          command -v qemu-system-x86_64 clang lld llvm-ar
       # The rustup toolchain (1.100.1 with rust-src, from rust-toolchain.toml), keyed on that file.
       - uses: actions/cache@v4
         with:
@@ -135,11 +149,17 @@ jobs:
           rustup toolchain list
           [ "$here" = "$pin" ] && [ "$kernel" = "$pin" ] && [ "$RUSTUP_TOOLCHAIN" = "$pin" ] || {
             echo "::error::rustc $here (outside the checkout $kernel, RUSTUP_TOOLCHAIN $RUSTUP_TOOLCHAIN), rust-toolchain.toml pins $pin"; exit 1; }
-      # bindgen loads libclang from the clang package's directory: name it.
+      # bindgen loads libclang from the clang package's directory: match active clang's LLVM dir first.
       - run: |
-          libclang=$(find /usr/lib/llvm-*/lib /usr/lib/x86_64-linux-gnu /usr/lib -maxdepth 1 \( -name 'libclang.so*' -o -name 'libclang-*.so*' \) 2>/dev/null | sort -V | tail -1)
-          test -n "$libclang" || { echo "::error::libclang shared library not found"; exit 1; }
-          echo "LIBCLANG_PATH=$(dirname "$libclang")" >> "$GITHUB_ENV"
+          clang_major=$(clang -dumpversion | cut -d. -f1)
+          if ls "/usr/lib/llvm-${clang_major}/lib/libclang"*.so* >/dev/null 2>&1; then
+            libclang_dir="/usr/lib/llvm-${clang_major}/lib"
+          else
+            libclang=$(find /usr/lib/llvm-*/lib /usr/lib/x86_64-linux-gnu /usr/lib -maxdepth 1 \( -name 'libclang.so*' -o -name 'libclang-*.so*' \) 2>/dev/null | sort -V | tail -1)
+            test -n "$libclang" || { echo "::error::libclang shared library not found"; exit 1; }
+            libclang_dir=$(dirname "$libclang")
+          fi
+          echo "LIBCLANG_PATH=$libclang_dir" >> "$GITHUB_ENV"
       # bindgen-cli is cached as the binary, keyed on its version: no cargo install on a warm run.
       - uses: actions/cache@v4
         id: bindgen
