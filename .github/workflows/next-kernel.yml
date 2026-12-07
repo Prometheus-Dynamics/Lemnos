@@ -1,9 +1,9 @@
-name: Next kernel module
+name: Dev kernel module
 
 on:
   push:
     branches:
-      - next
+      - dev
     # The harness builds module-check, which links every contract and driver it checks, so a
     # change anywhere in the workspace can break it (M10: a contract's wire change did). Only
     # Markdown and the licence files are skipped; the QEMU harness reads none of them (M12).
@@ -12,7 +12,7 @@ on:
       - "LICENSE"
   pull_request:
     branches:
-      - next
+      - dev
     # The harness builds module-check, which links every contract and driver it checks, so a
     # change anywhere in the workspace can break it (M10: a contract's wire change did). Only
     # Markdown and the licence files are skipped; the QEMU harness reads none of them (M12).
@@ -21,11 +21,11 @@ on:
       - "LICENSE"
   workflow_dispatch:
 
-# Every commit landed on next gets its own conclusion: a push to next has a group of its own (its SHA) and
+# Every commit landed on dev gets its own conclusion: a push to dev has a group of its own (its SHA) and
 # is never cancelled. Pull requests and other refs keep one run per ref, the newest.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref == 'refs/heads/next' && github.sha || github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/next' }}
+  group: ${{ github.workflow }}-${{ github.ref == 'refs/heads/dev' && github.sha || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/dev' }}
 
 jobs:
   qemu:

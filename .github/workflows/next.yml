@@ -1,22 +1,22 @@
-name: Next
+name: Dev
 
 on:
   push:
     branches:
-      - next
+      - dev
     # The gate runs the documents' commands and checks their links, so a document counts.
     paths-ignore:
       - "LICENSE"
   pull_request:
     branches:
-      - next
+      - dev
   workflow_dispatch:
 
-# Every commit landed on next gets its own conclusion: a push to next has a group of its own (its SHA) and
+# Every commit landed on dev gets its own conclusion: a push to dev has a group of its own (its SHA) and
 # is never cancelled. Pull requests and other refs keep one run per ref, the newest.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref == 'refs/heads/next' && github.sha || github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/next' }}
+  group: ${{ github.workflow }}-${{ github.ref == 'refs/heads/dev' && github.sha || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/dev' }}
 
 # scripts/gate.sh runs in parts: the checks, and four shards of the workspace tests. The gate job at
 # the end is the one check to require: it passes only when every part passed.
