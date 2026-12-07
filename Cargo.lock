@@ -2010,6 +2010,7 @@ dependencies = [
  "daedalus-types",
  "lemnos-client",
  "lemnos-contract-accelerometer",
+ "lemnos-contract-fan-control",
  "lemnos-contract-gyroscope",
  "lemnos-contract-indicator",
  "lemnos-contract-magnetometer",
@@ -2023,6 +2024,7 @@ dependencies = [
  "lemnos-sim",
  "lemnos-socket-dir",
  "lemnos-test-options",
+ "lemnos-wire",
  "lemnosd",
 ]
 

@@ -18,6 +18,7 @@ workspace = true
 [dependencies]
 lemnos-client = { path = "../../engine/client" }
 lemnos-core = { path = "../../engine/core", features = ["std"] }
+lemnos-wire = { path = "../../engine/wire" }
 lemnos-contract-power-monitor = { path = "../../contracts/power-monitor" }
 daedalus-cpu = { git = "https://github.com/Prometheus-Dynamics/Daedalus.git", rev = "520c49b7510c73eadb5e7160f24ff46e783b3380" }
 daedalus-cpu-author = { git = "https://github.com/Prometheus-Dynamics/Daedalus.git", rev = "520c49b7510c73eadb5e7160f24ff46e783b3380" }
@@ -32,6 +33,7 @@ daedalus = { git = "https://github.com/Prometheus-Dynamics/Daedalus.git", rev = 
 daedalus-backend = { git = "https://github.com/Prometheus-Dynamics/Daedalus.git", rev = "520c49b7510c73eadb5e7160f24ff46e783b3380" }
 daedalus-loader = { git = "https://github.com/Prometheus-Dynamics/Daedalus.git", rev = "520c49b7510c73eadb5e7160f24ff46e783b3380" }
 lemnos-contract-accelerometer = { path = "../../contracts/accelerometer" }
+lemnos-contract-fan-control = { path = "../../contracts/fan-control" }
 lemnos-contract-gyroscope = { path = "../../contracts/gyroscope" }
 lemnos-contract-indicator = { path = "../../contracts/indicator" }
 lemnos-contract-magnetometer = { path = "../../contracts/magnetometer" }

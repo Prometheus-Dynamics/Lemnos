@@ -6,8 +6,9 @@ use daedalus_macros::node;
 use daedalus_registry::NodeRecord;
 
 use crate::feed::{
-    DEFAULT_SOCKET, LightsWorker, SampleFeed, run_imu_feed, run_mag_feed, run_orientation_feed,
-    run_power_feed, run_thermal_feed,
+    CatalogFeed, DEFAULT_CATALOG_REFRESH_MS, DEFAULT_READ_PERIOD_US, DEFAULT_SOCKET,
+    GenericReadFeed, GenericWriteWorker, LightsWorker, SampleFeed, run_imu_feed, run_mag_feed,
+    run_orientation_feed, run_power_feed, run_thermal_feed,
 };
 use crate::types::{ImuSample, MagSample, OrientationSample, PowerSample, ThermalSample};
 
@@ -477,14 +478,278 @@ fn lights(
     false
 }
 
+/// Configuration for [`READ_DEVICE_NODE`] (`lemnos.read`).
+#[derive(Clone, Debug, PartialEq, Eq, NodeConfig, Type)]
+#[type_key("lemnos:read_config")]
+pub struct ReadConfig {
+    #[port(
+        default = "/run/lemnos/lemnosd.sock",
+        description = "Path to the lemnosd Unix socket"
+    )]
+    pub socket: String,
+    #[port(default = "", description = "Device id on lemnosd")]
+    pub device: String,
+    #[port(
+        default = "",
+        description = "Contract tag (e.g. temperature/1); empty auto-picks the first readable contract"
+    )]
+    pub contract: String,
+    #[port(default = 50_000, description = "Subscription period in microseconds")]
+    pub period_us: u64,
+}
+
+impl Default for ReadConfig {
+    fn default() -> Self {
+        Self {
+            socket: DEFAULT_SOCKET.to_owned(),
+            device: String::new(),
+            contract: String::new(),
+            period_us: DEFAULT_READ_PERIOD_US,
+        }
+    }
+}
+
+/// Persistent per-node state for [`READ_DEVICE_NODE`].
+#[derive(Default)]
+pub struct ReadState {
+    feed: Option<GenericReadFeed>,
+}
+
+impl std::fmt::Debug for ReadState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReadState")
+            .field("active", &self.feed.is_some())
+            .finish()
+    }
+}
+
+/// Non-blocking generic subscriber decoding any `lemnosd` device contract to self-describing JSON.
+#[node(
+    id = "lemnos.read",
+    summary = "Subscribe to any lemnosd device/contract dynamically as JSON without blocking",
+    inputs(config = ReadConfig),
+    outputs(value_json, timestamp_ns, valid),
+    state(ReadState),
+    metrics(valid = "count")
+)]
+fn read_device(config: &ReadConfig, state: &mut ReadState, ctx: &Ctx) -> (String, u64, bool) {
+    if config.socket.is_empty() || config.device.is_empty() {
+        state.feed = None;
+        return (String::new(), 0, false);
+    }
+    let needs_spawn = !state.feed.as_ref().is_some_and(|feed| {
+        feed.matches(
+            &config.socket,
+            &config.device,
+            &config.contract,
+            config.period_us,
+        )
+    });
+    if needs_spawn {
+        state.feed = Some(GenericReadFeed::spawn(
+            config.socket.clone(),
+            config.device.clone(),
+            config.contract.clone(),
+            config.period_us,
+        ));
+    }
+    let snap = state
+        .feed
+        .as_ref()
+        .map_or_else(Default::default, GenericReadFeed::snapshot);
+    if snap.valid {
+        ctx.metric(ReadDeviceMetric::Valid, 1);
+    }
+    (snap.value_json, snap.timestamp_ns, snap.valid)
+}
+
+/// Configuration for [`WRITE_DEVICE_NODE`] (`lemnos.write`).
+#[derive(Clone, Debug, PartialEq, Eq, NodeConfig, Type)]
+#[type_key("lemnos:write_config")]
+pub struct WriteConfig {
+    #[port(
+        default = "/run/lemnos/lemnosd.sock",
+        description = "Path to the lemnosd Unix socket"
+    )]
+    pub socket: String,
+    #[port(default = "", description = "Device id on lemnosd")]
+    pub device: String,
+    #[port(
+        default = "",
+        description = "Contract tag (empty searches contracts for the method)"
+    )]
+    pub contract: String,
+    #[port(
+        default = "",
+        description = "Method name from describe() or numeric method id"
+    )]
+    pub method: String,
+}
+
+impl Default for WriteConfig {
+    fn default() -> Self {
+        Self {
+            socket: DEFAULT_SOCKET.to_owned(),
+            device: String::new(),
+            contract: String::new(),
+            method: String::new(),
+        }
+    }
+}
+
+/// Persistent per-node state for [`WRITE_DEVICE_NODE`].
+#[derive(Default)]
+pub struct WriteState {
+    worker: Option<GenericWriteWorker>,
+    last_payload: String,
+    has_sent: bool,
+}
+
+impl std::fmt::Debug for WriteState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WriteState")
+            .field("active", &self.worker.is_some())
+            .field("has_sent", &self.has_sent)
+            .finish()
+    }
+}
+
+/// Non-blocking change-only generic actuator/command sink calling any `lemnosd` method from JSON.
+#[node(
+    id = "lemnos.write",
+    summary = "Invoke any lemnosd device method from JSON on change without blocking",
+    inputs(
+        config = WriteConfig,
+        port(
+            name = "payload_json",
+            default = "",
+            description = "JSON arguments matching the method parameters"
+        )
+    ),
+    outputs(ok),
+    state(WriteState),
+    metrics(updates = "count")
+)]
+fn write_device(
+    config: &WriteConfig,
+    payload_json: &str,
+    state: &mut WriteState,
+    ctx: &Ctx,
+) -> bool {
+    if config.socket.is_empty() || config.device.is_empty() || config.method.is_empty() {
+        state.worker = None;
+        state.has_sent = false;
+        return false;
+    }
+    let needs_spawn = !state.worker.as_ref().is_some_and(|w| {
+        w.matches(
+            &config.socket,
+            &config.device,
+            &config.contract,
+            &config.method,
+        )
+    });
+    if needs_spawn {
+        state.worker = Some(GenericWriteWorker::spawn(
+            config.socket.clone(),
+            config.device.clone(),
+            config.contract.clone(),
+            config.method.clone(),
+        ));
+        state.has_sent = false;
+    }
+    let changed = !state.has_sent || state.last_payload != payload_json;
+    if changed {
+        state.last_payload.clear();
+        state.last_payload.push_str(payload_json);
+        state.has_sent = true;
+        if let Some(worker) = state.worker.as_ref() {
+            worker.submit(payload_json);
+            ctx.metric(WriteDeviceMetric::Updates, 1);
+        }
+    }
+    state
+        .worker
+        .as_ref()
+        .is_some_and(GenericWriteWorker::last_ok)
+}
+
+/// Configuration for [`CATALOG_NODE`] (`lemnos.catalog`).
+#[derive(Clone, Debug, PartialEq, Eq, NodeConfig, Type)]
+#[type_key("lemnos:catalog_config")]
+pub struct CatalogConfig {
+    #[port(
+        default = "/run/lemnos/lemnosd.sock",
+        description = "Path to the lemnosd Unix socket"
+    )]
+    pub socket: String,
+    #[port(
+        default = 1_000,
+        description = "Refresh interval in milliseconds (events refresh earlier)"
+    )]
+    pub refresh_ms: u64,
+}
+
+impl Default for CatalogConfig {
+    fn default() -> Self {
+        Self {
+            socket: DEFAULT_SOCKET.to_owned(),
+            refresh_ms: DEFAULT_CATALOG_REFRESH_MS,
+        }
+    }
+}
+
+/// Persistent per-node state for [`CATALOG_NODE`].
+#[derive(Default)]
+pub struct CatalogState {
+    feed: Option<CatalogFeed>,
+}
+
+impl std::fmt::Debug for CatalogState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CatalogState")
+            .field("active", &self.feed.is_some())
+            .finish()
+    }
+}
+
+/// Non-blocking runtime discovery node listing all live `lemnosd` devices, contracts, and items.
+#[node(
+    id = "lemnos.catalog",
+    summary = "List live lemnosd devices, contracts, methods, and items as JSON without blocking",
+    inputs(config = CatalogConfig),
+    outputs(devices_json),
+    state(CatalogState)
+)]
+fn catalog(config: &CatalogConfig, state: &mut CatalogState) -> String {
+    if config.socket.is_empty() {
+        state.feed = None;
+        return "[]".to_owned();
+    }
+    let needs_spawn = !state
+        .feed
+        .as_ref()
+        .is_some_and(|feed| feed.matches(&config.socket, config.refresh_ms));
+    if needs_spawn {
+        state.feed = Some(CatalogFeed::spawn(config.socket.clone(), config.refresh_ms));
+    }
+    state
+        .feed
+        .as_ref()
+        .map_or_else(|| "[]".to_owned(), CatalogFeed::snapshot)
+}
+
 /// Every node exported by `lemnos-daedalus-source`.
-pub const NODES: [&NodeRecord; 6] = [
+pub const NODES: [&NodeRecord; 9] = [
     &IMU_NODE,
     &ORIENTATION_NODE,
     &MAGNETOMETER_NODE,
     &POWER_NODE,
     &THERMAL_NODE,
     &LIGHTS_NODE,
+    &READ_DEVICE_NODE,
+    &WRITE_DEVICE_NODE,
+    &CATALOG_NODE,
 ];
 
 daedalus_cpu_plugin::export_nodes!("lemnos-daedalus-source", NODES);

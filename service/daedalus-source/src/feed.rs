@@ -6,14 +6,19 @@
 //! joins cleanly on `Drop` so `cdylib` unload is always safe.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use lemnos_client::{Error as ClientError, Session};
 use lemnos_contract_power_monitor::PowerReading;
 use lemnos_core::{Decode, Encode, Reader, Vector3, Writer};
 
+use crate::dynamic::{
+    encode_params_from_json, format_catalog_json, format_reading_json, select_read_target,
+    select_write_target,
+};
 use crate::types::{
     ImuSample, MagSample, OrientationSample, PowerSample, ThermalSample, euler_to_quat,
 };
@@ -833,4 +838,523 @@ fn apply_rgb(
     session.call(handle, METHOD_PIXELS_SHOW, &[], reply)?;
     *drove_pixels = true;
     Ok(())
+}
+
+// --- Dynamic runtime-discovered feeds & workers (`lemnos.read`, `lemnos.write`, `lemnos.catalog`)
+
+/// Default subscription period for `lemnos.read` (µs, 20 Hz).
+pub(crate) const DEFAULT_READ_PERIOD_US: u64 = 50_000;
+/// Minimum allowed subscription period for `lemnos.read` (µs, 1 kHz).
+const MIN_READ_PERIOD_US: u64 = 1_000;
+/// Default refresh interval for `lemnos.catalog` (ms).
+pub(crate) const DEFAULT_CATALOG_REFRESH_MS: u64 = 1_000;
+/// Minimum refresh interval for `lemnos.catalog` (ms).
+const MIN_CATALOG_REFRESH_MS: u64 = 50;
+/// Scratch reply buffer size for generic contract reads/writes.
+const GENERIC_REPLY_BUF: usize = 4_096;
+
+/// Latest snapshot cached by [`GenericReadFeed`].
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ReadSnapshot {
+    pub value_json: String,
+    pub timestamp_ns: u64,
+    pub valid: bool,
+}
+
+/// Non-blocking background reader for any `lemnosd` device/contract discovered via `describe()`.
+pub(crate) struct GenericReadFeed {
+    socket: String,
+    device: String,
+    contract: String,
+    period_us: u64,
+    latest: Arc<Mutex<ReadSnapshot>>,
+    stop: Arc<StopSignal>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl GenericReadFeed {
+    pub(crate) fn spawn(socket: String, device: String, contract: String, period_us: u64) -> Self {
+        let period_us = period_us.max(MIN_READ_PERIOD_US);
+        let latest = Arc::new(Mutex::new(ReadSnapshot::default()));
+        let stop = Arc::new(StopSignal::new());
+        let w_latest = Arc::clone(&latest);
+        let w_stop = Arc::clone(&stop);
+        let w_socket = socket.clone();
+        let w_device = device.clone();
+        let w_contract = contract.clone();
+        let worker = thread::Builder::new()
+            .name("lemnos-daedalus-read".to_owned())
+            .spawn(move || {
+                run_generic_read(
+                    &w_socket,
+                    &w_device,
+                    &w_contract,
+                    period_us,
+                    &w_latest,
+                    &w_stop,
+                )
+            })
+            .ok();
+        Self {
+            socket,
+            device,
+            contract,
+            period_us,
+            latest,
+            stop,
+            worker,
+        }
+    }
+
+    pub(crate) fn matches(
+        &self,
+        socket: &str,
+        device: &str,
+        contract: &str,
+        period_us: u64,
+    ) -> bool {
+        self.socket == socket
+            && self.device == device
+            && self.contract == contract
+            && self.period_us == period_us.max(MIN_READ_PERIOD_US)
+    }
+
+    pub(crate) fn snapshot(&self) -> ReadSnapshot {
+        self.latest
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+}
+
+impl Drop for GenericReadFeed {
+    fn drop(&mut self) {
+        self.stop.stop();
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn run_generic_read(
+    socket: &str,
+    device: &str,
+    requested_contract: &str,
+    period_us: u64,
+    latest: &Mutex<ReadSnapshot>,
+    stop: &StopSignal,
+) {
+    let mut buf = vec![0u8; GENERIC_REPLY_BUF];
+    let invalidate = || {
+        *latest.lock().unwrap_or_else(PoisonError::into_inner) = ReadSnapshot::default();
+    };
+    run_with_backoff(
+        || {
+            let Ok(mut session) = connect_once(socket, "daedalus-read") else {
+                return false;
+            };
+            let Ok(devices) = session.list() else {
+                return false;
+            };
+            let Some(entry) = devices.iter().find(|d| d.name == device) else {
+                return false;
+            };
+            let Ok(desc) = session.describe(entry.index) else {
+                return false;
+            };
+            let Some(target) = select_read_target(&desc, requested_contract) else {
+                return false;
+            };
+            let Ok(mut handle) = session.open(device, &target.contract_tag) else {
+                return false;
+            };
+
+            let mut progressed = false;
+            if let Ok(sub) = session.subscribe(&mut handle, target.method.id, period_us, true) {
+                while !stop.is_stopped() && session.is_connected() {
+                    let mut newest = match session.next_value(&mut buf, VALUE_WAIT) {
+                        Ok(Some(v)) => v,
+                        Ok(None) => continue,
+                        Err(_) => break,
+                    };
+                    let mut len = newest.len;
+                    for _ in 1..BURST_MAX {
+                        match session.next_value(&mut buf, Duration::ZERO) {
+                            Ok(Some(v)) => {
+                                newest = v;
+                                len = v.len;
+                            }
+                            Ok(None) => break,
+                            Err(_) => return progressed,
+                        }
+                    }
+                    if newest.subscription == sub.id
+                        && let Some(value_json) = format_reading_json(device, &target, &buf[..len])
+                    {
+                        *latest.lock().unwrap_or_else(PoisonError::into_inner) = ReadSnapshot {
+                            value_json,
+                            timestamp_ns: newest.stamp_ns,
+                            valid: true,
+                        };
+                        progressed = true;
+                    }
+                }
+                return progressed;
+            }
+
+            // Fallback for non-subscribable zero-arg methods: periodic direct `call()`.
+            let interval = Duration::from_micros(period_us);
+            let origin = Instant::now();
+            while !stop.is_stopped() && session.is_connected() {
+                match session.call(&mut handle, target.method.id, &[], &mut buf) {
+                    Ok(len) => {
+                        if let Some(value_json) = format_reading_json(device, &target, &buf[..len])
+                        {
+                            let stamp_ns =
+                                u64::try_from(origin.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                            *latest.lock().unwrap_or_else(PoisonError::into_inner) = ReadSnapshot {
+                                value_json,
+                                timestamp_ns: stamp_ns,
+                                valid: true,
+                            };
+                            progressed = true;
+                        }
+                    }
+                    Err(_) if !session.is_connected() => break,
+                    Err(_) => {}
+                }
+                if stop.sleep(interval) {
+                    break;
+                }
+            }
+            progressed
+        },
+        invalidate,
+        stop,
+    );
+}
+
+#[derive(Default)]
+struct WriteCommand {
+    generation: u64,
+    payload_json: String,
+    stop: bool,
+}
+
+struct WriteShared {
+    cmd: Mutex<WriteCommand>,
+    wake: Condvar,
+    last_ok: AtomicBool,
+}
+
+/// Non-blocking change-only background worker invoking any `lemnosd` method discovered via
+/// `describe()`.
+pub(crate) struct GenericWriteWorker {
+    socket: String,
+    device: String,
+    contract: String,
+    method: String,
+    shared: Arc<WriteShared>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl GenericWriteWorker {
+    pub(crate) fn spawn(socket: String, device: String, contract: String, method: String) -> Self {
+        let shared = Arc::new(WriteShared {
+            cmd: Mutex::new(WriteCommand::default()),
+            wake: Condvar::new(),
+            last_ok: AtomicBool::new(false),
+        });
+        let w_shared = Arc::clone(&shared);
+        let w_socket = socket.clone();
+        let w_device = device.clone();
+        let w_contract = contract.clone();
+        let w_method = method.clone();
+        let worker = thread::Builder::new()
+            .name("lemnos-daedalus-write".to_owned())
+            .spawn(move || {
+                run_generic_write(&w_socket, &w_device, &w_contract, &w_method, &w_shared)
+            })
+            .ok();
+        Self {
+            socket,
+            device,
+            contract,
+            method,
+            shared,
+            worker,
+        }
+    }
+
+    pub(crate) fn matches(&self, socket: &str, device: &str, contract: &str, method: &str) -> bool {
+        self.socket == socket
+            && self.device == device
+            && self.contract == contract
+            && self.method == method
+    }
+
+    pub(crate) fn submit(&self, payload_json: &str) {
+        let mut guard = self
+            .shared
+            .cmd
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        guard.payload_json.clear();
+        guard.payload_json.push_str(payload_json);
+        guard.generation = guard.generation.wrapping_add(1);
+        self.shared.wake.notify_all();
+    }
+
+    pub(crate) fn last_ok(&self) -> bool {
+        self.shared.last_ok.load(Ordering::Acquire)
+    }
+}
+
+impl Drop for GenericWriteWorker {
+    fn drop(&mut self) {
+        {
+            let mut guard = self
+                .shared
+                .cmd
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            guard.stop = true;
+            self.shared.wake.notify_all();
+        }
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn sleep_write(shared: &WriteShared, duration: Duration) -> bool {
+    let guard = shared.cmd.lock().unwrap_or_else(PoisonError::into_inner);
+    if guard.stop {
+        return true;
+    }
+    let (guard, _) = shared
+        .wake
+        .wait_timeout(guard, duration)
+        .unwrap_or_else(PoisonError::into_inner);
+    guard.stop
+}
+
+fn run_generic_write(
+    socket: &str,
+    device: &str,
+    requested_contract: &str,
+    requested_method: &str,
+    shared: &WriteShared,
+) {
+    let mut delay = RETRY_FIRST;
+    let mut args_buf: Vec<u8> = Vec::new();
+    let mut reply = vec![0u8; GENERIC_REPLY_BUF];
+    let mut local_payload = String::new();
+
+    loop {
+        {
+            let mut guard = shared.cmd.lock().unwrap_or_else(PoisonError::into_inner);
+            while !guard.stop && guard.generation == 0 {
+                guard = shared
+                    .wake
+                    .wait(guard)
+                    .unwrap_or_else(PoisonError::into_inner);
+            }
+            if guard.stop {
+                return;
+            }
+        }
+
+        let Ok(mut session) = connect_once(socket, "daedalus-write") else {
+            shared.last_ok.store(false, Ordering::Release);
+            if sleep_write(shared, delay) {
+                return;
+            }
+            delay = (delay * 2).min(RETRY_CAP);
+            continue;
+        };
+
+        let target = session
+            .list()
+            .ok()
+            .and_then(|list| list.into_iter().find(|d| d.name == device))
+            .and_then(|entry| session.describe(entry.index).ok())
+            .and_then(|desc| select_write_target(&desc, requested_contract, requested_method));
+        let Some(target) = target else {
+            shared.last_ok.store(false, Ordering::Release);
+            if sleep_write(shared, delay) {
+                return;
+            }
+            delay = (delay * 2).min(RETRY_CAP);
+            continue;
+        };
+
+        let Ok(mut handle) = session.open(device, &target.contract_tag) else {
+            shared.last_ok.store(false, Ordering::Release);
+            if sleep_write(shared, delay) {
+                return;
+            }
+            delay = (delay * 2).min(RETRY_CAP);
+            continue;
+        };
+
+        delay = RETRY_FIRST;
+        let mut applied_gen = 0u64;
+
+        loop {
+            let cmd_gen = {
+                let mut guard = shared.cmd.lock().unwrap_or_else(PoisonError::into_inner);
+                while !guard.stop && guard.generation == applied_gen {
+                    guard = shared
+                        .wake
+                        .wait(guard)
+                        .unwrap_or_else(PoisonError::into_inner);
+                }
+                if guard.stop {
+                    return;
+                }
+                local_payload.clear();
+                local_payload.push_str(&guard.payload_json);
+                guard.generation
+            };
+
+            let encoded =
+                encode_params_from_json(&target.method.params, &local_payload, &mut args_buf);
+            match encoded {
+                Ok(arg_len) => {
+                    match session.call(
+                        &mut handle,
+                        target.method.id,
+                        &args_buf[..arg_len],
+                        &mut reply,
+                    ) {
+                        Ok(_) => {
+                            shared.last_ok.store(true, Ordering::Release);
+                            applied_gen = cmd_gen;
+                        }
+                        Err(_) => {
+                            shared.last_ok.store(false, Ordering::Release);
+                            if !session.is_connected() {
+                                break;
+                            }
+                            applied_gen = cmd_gen;
+                        }
+                    }
+                }
+                Err(_) => {
+                    shared.last_ok.store(false, Ordering::Release);
+                    applied_gen = cmd_gen;
+                }
+            }
+        }
+
+        if sleep_write(shared, delay) {
+            return;
+        }
+        delay = (delay * 2).min(RETRY_CAP);
+    }
+}
+
+/// Non-blocking background discovery feed listing every live `lemnosd` device and its contracts.
+pub(crate) struct CatalogFeed {
+    socket: String,
+    refresh_ms: u64,
+    latest: Arc<Mutex<String>>,
+    stop: Arc<StopSignal>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl CatalogFeed {
+    pub(crate) fn spawn(socket: String, refresh_ms: u64) -> Self {
+        let refresh_ms = refresh_ms.max(MIN_CATALOG_REFRESH_MS);
+        let latest = Arc::new(Mutex::new("[]".to_owned()));
+        let stop = Arc::new(StopSignal::new());
+        let w_latest = Arc::clone(&latest);
+        let w_stop = Arc::clone(&stop);
+        let w_socket = socket.clone();
+        let worker = thread::Builder::new()
+            .name("lemnos-daedalus-catalog".to_owned())
+            .spawn(move || run_catalog_feed(&w_socket, refresh_ms, &w_latest, &w_stop))
+            .ok();
+        Self {
+            socket,
+            refresh_ms,
+            latest,
+            stop,
+            worker,
+        }
+    }
+
+    pub(crate) fn matches(&self, socket: &str, refresh_ms: u64) -> bool {
+        self.socket == socket && self.refresh_ms == refresh_ms.max(MIN_CATALOG_REFRESH_MS)
+    }
+
+    pub(crate) fn snapshot(&self) -> String {
+        self.latest
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+}
+
+impl Drop for CatalogFeed {
+    fn drop(&mut self) {
+        self.stop.stop();
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn run_catalog_feed(socket: &str, refresh_ms: u64, latest: &Mutex<String>, stop: &StopSignal) {
+    let refresh = Duration::from_millis(refresh_ms);
+    let invalidate = || {
+        *latest.lock().unwrap_or_else(PoisonError::into_inner) = "[]".to_owned();
+    };
+    run_with_backoff(
+        || {
+            let Ok(mut session) = connect_once(socket, "daedalus-catalog") else {
+                return false;
+            };
+            let mut progressed = false;
+            while !stop.is_stopped() && session.is_connected() {
+                let Ok(devices) = session.list() else {
+                    break;
+                };
+                let mut entries = Vec::with_capacity(devices.len());
+                for dev in devices {
+                    let desc = session.describe(dev.index).ok();
+                    entries.push((dev, desc));
+                }
+                let json = format_catalog_json(&entries);
+                {
+                    let mut guard = latest.lock().unwrap_or_else(PoisonError::into_inner);
+                    if *guard != json {
+                        *guard = json;
+                    }
+                }
+                progressed = true;
+
+                // Wait until `refresh` elapses, waking early on stop or daemon state events.
+                let deadline = Instant::now() + refresh;
+                while !stop.is_stopped() && session.is_connected() {
+                    if session.next_event().is_some() {
+                        while session.next_event().is_some() {}
+                        break;
+                    }
+                    let now = Instant::now();
+                    if now >= deadline {
+                        break;
+                    }
+                    let slice = (deadline - now).min(VALUE_WAIT);
+                    if stop.sleep(slice) {
+                        return progressed;
+                    }
+                }
+            }
+            progressed
+        },
+        invalidate,
+        stop,
+    );
 }

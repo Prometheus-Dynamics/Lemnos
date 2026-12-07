@@ -20,6 +20,7 @@ use daedalus_loader::{Loader, PluginSet};
 use daedalus_types::WireForm;
 
 use lemnos_contract_accelerometer::Accelerometer;
+use lemnos_contract_fan_control::{FanControl, Settings as FanSettings, State as FanState};
 use lemnos_contract_gyroscope::Gyroscope;
 use lemnos_contract_indicator::Indicator;
 use lemnos_contract_magnetometer::Magnetometer;
@@ -28,7 +29,8 @@ use lemnos_contract_pixels::Pixels;
 use lemnos_contract_power_monitor::{PowerMonitor, PowerReading};
 use lemnos_contract_temperature::Temperature;
 use lemnos_core::{
-    Config as LemnosConfig, Lifecycle, Result as LemnosResult, Status, Vector3, driver,
+    Config as LemnosConfig, Description, Item, Lifecycle, MethodId, Result as LemnosResult, Status,
+    Unit, Vector3, driver,
 };
 use lemnos_daedalus_source::{
     ImuSample, MagSample, NODES, OrientationSample, PowerSample, ThermalSample,
@@ -309,6 +311,96 @@ impl Indicator for FakeLights {
     }
 }
 
+struct FanLog {
+    hold_calls: AtomicU32,
+    enable_calls: AtomicU32,
+    state: Mutex<FanState>,
+    enabled: Mutex<bool>,
+}
+
+impl Default for FanLog {
+    fn default() -> Self {
+        Self {
+            hold_calls: AtomicU32::new(0),
+            enable_calls: AtomicU32::new(0),
+            state: Mutex::new(FanState {
+                demand: 425,
+                duty: 425,
+                degraded: false,
+                source: Some(2),
+                held: false,
+            }),
+            enabled: Mutex::new(true),
+        }
+    }
+}
+
+fn fan_log() -> &'static FanLog {
+    static LOG: OnceLock<FanLog> = OnceLock::new();
+    LOG.get_or_init(FanLog::default)
+}
+
+#[driver("fake-fan-ctrl", provides = [FanControl])]
+struct FakeFanCtrl {}
+
+impl Lifecycle for FakeFanCtrl {
+    type Needs = FakeFanCtrlNeeds;
+    fn start(_: FakeFanCtrlNeeds, _: &LemnosConfig<'_>) -> LemnosResult<Self> {
+        Ok(Self {})
+    }
+
+    fn describe(&self, out: &mut Description) {
+        let state_method = MethodId {
+            contract: 0,
+            method: 1,
+        };
+        out.add(
+            Item::value("duty", state_method)
+                .unit(Unit::One, -3)
+                .field("duty"),
+        );
+        out.add(
+            Item::value("demand", state_method)
+                .unit(Unit::One, -3)
+                .field("demand"),
+        );
+    }
+}
+
+impl FanControl for FakeFanCtrl {
+    fn state(&mut self) -> LemnosResult<FanState> {
+        Ok(*fan_log().state.lock().unwrap())
+    }
+    fn settings(&mut self) -> LemnosResult<FanSettings> {
+        Ok(FanSettings::default())
+    }
+    fn set_settings(&mut self, _: FanSettings) -> LemnosResult<()> {
+        Ok(())
+    }
+    fn curve(&mut self, _: u8, _: &mut [u8]) -> LemnosResult<usize> {
+        Ok(0)
+    }
+    fn set_curve(&mut self, _: u8, _: &[u8]) -> LemnosResult<()> {
+        Ok(())
+    }
+    fn hold(&mut self, duty: i32, _ms: u32) -> LemnosResult<()> {
+        let mut st = fan_log().state.lock().unwrap();
+        st.duty = duty;
+        st.held = true;
+        fan_log().hold_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+    fn release_hold(&mut self) -> LemnosResult<()> {
+        fan_log().state.lock().unwrap().held = false;
+        Ok(())
+    }
+    fn set_enabled(&mut self, enabled: bool) -> LemnosResult<()> {
+        *fan_log().enabled.lock().unwrap() = enabled;
+        fan_log().enable_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
 fn start_fake_lemnosd(socket: PathBuf) -> Service {
     let board = parse(
         r#"
@@ -334,6 +426,9 @@ driver = "fake-therm"
 [[devices]]
 id = "lights"
 driver = "fake-lights"
+[[devices]]
+id = "fan-ctrl"
+driver = "fake-fan-ctrl"
 "#,
     )
     .expect("parse board");
@@ -350,6 +445,7 @@ driver = "fake-lights"
             entry::<FakePower>(),
             entry::<FakeTherm>(),
             entry::<FakeLights>(),
+            entry::<FakeFanCtrl>(),
         ],
         backend: Box::new(SimBoard::new()),
         options: opts,
@@ -360,20 +456,24 @@ driver = "fake-lights"
 #[test]
 fn in_process_registry_and_cdylib_load_cleanly() {
     let mut reg = Registry::new();
-    reg.register_all(&NODES).expect("register all 6 nodes");
+    reg.register_all(&NODES).expect("register all 9 nodes");
     assert_eq!(
         reg.config_faults(),
         Vec::<String>::new(),
         "every node config must pass self-check"
     );
-    for id in [
+    let expected_ids = [
         "lemnos.imu",
         "lemnos.orientation",
         "lemnos.magnetometer",
         "lemnos.power",
         "lemnos.thermal",
         "lemnos.lights",
-    ] {
+        "lemnos.read",
+        "lemnos.write",
+        "lemnos.catalog",
+    ];
+    for id in expected_ids {
         assert!(reg.entry(id).is_some(), "missing node {id}");
     }
 
@@ -385,14 +485,7 @@ fn in_process_registry_and_cdylib_load_cleanly() {
         .expect("open liblemnos_daedalus_source.so");
     set.add(plugin, &mut registry, &mut backends)
         .expect("PluginSet::add");
-    for id in [
-        "lemnos.imu",
-        "lemnos.orientation",
-        "lemnos.magnetometer",
-        "lemnos.power",
-        "lemnos.thermal",
-        "lemnos.lights",
-    ] {
+    for id in expected_ids {
         assert!(registry.entry(id).is_some(), "cdylib missing node {id}");
     }
     let taken = set
@@ -600,6 +693,213 @@ fn loaded_cdylib_streams_all_sensors_non_blocking_and_drives_lights_on_change() 
     );
 
     // 6. Drop host (joins all background threads) and cleanly unload cdylib.
+    drop(host);
+    let taken = set
+        .take_out("lemnos-daedalus-source", &mut registry, &mut backends)
+        .expect("unload plugin");
+    assert!(taken.library_closed);
+}
+
+fn feed_str(host: &mut LoadedHost, port: &str, value: &str) {
+    let owned = value.to_owned();
+    let mut buf = vec![0u8; value.len() + 32];
+    let n = owned.write_cell(&mut buf);
+    host.host().feed_shared(port, Arc::from(&buf[..n])).unwrap();
+}
+
+#[test]
+fn loaded_cdylib_dynamic_catalog_read_and_write_nodes_work_end_to_end() {
+    let dir = SocketGuard(scratch_dir().expect("scratch_dir"));
+    let sock = socket_path(&dir.0, "lemnosd.sock").expect("socket path");
+    let sock_str = sock.to_str().expect("utf8 path");
+
+    let mut set = PluginSet::new();
+    let mut registry = Registry::new();
+    let mut backends: Vec<Arc<dyn Backend>> = Vec::new();
+    let plugin = Loader::new()
+        .open(plugin_cdylib())
+        .expect("open liblemnos_daedalus_source.so");
+    set.add(plugin, &mut registry, &mut backends)
+        .expect("PluginSet::add");
+
+    let catalog_consts = format!(
+        r#"{{"config": {{"type": "struct", "value": [{{"name": "socket", "value": {{"type": "str", "value": "{sock_str}"}}}}, {{"name": "refresh_ms", "value": {{"type": "int", "value": 100}}}}]}}}}"#
+    );
+    let read_fan_consts = format!(
+        r#"{{"config": {{"type": "struct", "value": [{{"name": "socket", "value": {{"type": "str", "value": "{sock_str}"}}}}, {{"name": "device", "value": {{"type": "str", "value": "fan-ctrl"}}}}, {{"name": "contract", "value": {{"type": "str", "value": ""}}}}, {{"name": "period_us", "value": {{"type": "int", "value": 20000}}}}]}}}}"#
+    );
+    let read_temp_consts = format!(
+        r#"{{"config": {{"type": "struct", "value": [{{"name": "socket", "value": {{"type": "str", "value": "{sock_str}"}}}}, {{"name": "device", "value": {{"type": "str", "value": "cpu-thermal"}}}}, {{"name": "contract", "value": {{"type": "str", "value": "temperature/1"}}}}, {{"name": "period_us", "value": {{"type": "int", "value": 20000}}}}]}}}}"#
+    );
+    let write_hold_consts = format!(
+        r#"{{"config": {{"type": "struct", "value": [{{"name": "socket", "value": {{"type": "str", "value": "{sock_str}"}}}}, {{"name": "device", "value": {{"type": "str", "value": "fan-ctrl"}}}}, {{"name": "contract", "value": {{"type": "str", "value": "fan-control/1"}}}}, {{"name": "method", "value": {{"type": "str", "value": "hold"}}}}]}}}}"#
+    );
+    let write_enable_consts = format!(
+        r#"{{"config": {{"type": "struct", "value": [{{"name": "socket", "value": {{"type": "str", "value": "{sock_str}"}}}}, {{"name": "device", "value": {{"type": "str", "value": "fan-ctrl"}}}}, {{"name": "contract", "value": {{"type": "str", "value": ""}}}}, {{"name": "method", "value": {{"type": "str", "value": "8"}}}}]}}}}"#
+    );
+
+    let graph_json = format!(
+        r#"{{
+          "format": "daedalus.graph",
+          "schema_version": 1,
+          "graph": {{
+            "nodes": [
+              {{"id": "host", "kind": "host_bridge",
+                "port_types": {{
+                  "devices_json": "string",
+                  "fan_json": "string",
+                  "fan_ts": "u64",
+                  "fan_valid": "bool",
+                  "temp_json": "string",
+                  "temp_ts": "u64",
+                  "temp_valid": "bool",
+                  "hold_payload": "string",
+                  "hold_ok": "bool",
+                  "enable_payload": "string",
+                  "enable_ok": "bool"
+                }}
+              }},
+              {{"id": "lemnos.catalog", "consts": {catalog_consts}}},
+              {{"id": "lemnos.read", "consts": {read_fan_consts}}},
+              {{"id": "lemnos.read", "consts": {read_temp_consts}}},
+              {{"id": "lemnos.write", "consts": {write_hold_consts}}},
+              {{"id": "lemnos.write", "consts": {write_enable_consts}}}
+            ],
+            "edges": [
+              {{"from": {{"node": 1, "port": "devices_json"}}, "to": {{"node": 0, "port": "devices_json"}}}},
+              {{"from": {{"node": 2, "port": "value_json"}}, "to": {{"node": 0, "port": "fan_json"}}}},
+              {{"from": {{"node": 2, "port": "timestamp_ns"}}, "to": {{"node": 0, "port": "fan_ts"}}}},
+              {{"from": {{"node": 2, "port": "valid"}}, "to": {{"node": 0, "port": "fan_valid"}}}},
+              {{"from": {{"node": 3, "port": "value_json"}}, "to": {{"node": 0, "port": "temp_json"}}}},
+              {{"from": {{"node": 3, "port": "timestamp_ns"}}, "to": {{"node": 0, "port": "temp_ts"}}}},
+              {{"from": {{"node": 3, "port": "valid"}}, "to": {{"node": 0, "port": "temp_valid"}}}},
+              {{"from": {{"node": 0, "port": "hold_payload"}}, "to": {{"node": 4, "port": "payload_json"}}}},
+              {{"from": {{"node": 4, "port": "ok"}}, "to": {{"node": 0, "port": "hold_ok"}}}},
+              {{"from": {{"node": 0, "port": "enable_payload"}}, "to": {{"node": 5, "port": "payload_json"}}}},
+              {{"from": {{"node": 5, "port": "ok"}}, "to": {{"node": 0, "port": "enable_ok"}}}}
+            ]
+          }}
+        }}"#
+    );
+
+    let refs: Vec<&dyn Backend> = backends.iter().map(Arc::as_ref).collect();
+    let graph = GraphDoc::parse(&graph_json).expect("parse graph").graph;
+    let planned = plan(&graph, &registry, &refs, &Config::default()).expect("plan");
+    let mut host = LoadedHost::load(planned, LoadOptions::default()).expect("load host");
+
+    // 1. Offline: strictly non-blocking, catalog == "[]", reads valid == false, writes ok == false.
+    let hold_cmd = r#"{"duty": 750, "ms": 5000}"#;
+    let enable_cmd = "false";
+    feed_str(&mut host, "hold_payload", hold_cmd);
+    feed_str(&mut host, "enable_payload", enable_cmd);
+    let t0 = Instant::now();
+    host.step().expect("offline step");
+    assert!(
+        t0.elapsed() < Duration::from_millis(50),
+        "dynamic nodes stalled while lemnosd was absent: {:?}",
+        t0.elapsed()
+    );
+    assert_eq!(take_wire::<String>(&mut host, "devices_json"), "[]");
+    assert!(!take_wire::<bool>(&mut host, "fan_valid"));
+    assert!(!take_wire::<bool>(&mut host, "temp_valid"));
+    assert!(!take_wire::<bool>(&mut host, "hold_ok"));
+    assert!(!take_wire::<bool>(&mut host, "enable_ok"));
+
+    // 2. Start lemnosd: catalog discovers all devices, read decodes arbitrary contracts, write calls methods.
+    let service = start_fake_lemnosd(sock.clone());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let (mut catalog_json, mut fan_json, mut temp_json) =
+        (String::new(), String::new(), String::new());
+    let (mut fan_ts, mut temp_ts) = (0u64, 0u64);
+    let (mut fan_valid, mut temp_valid, mut hold_ok, mut enable_ok) = (false, false, false, false);
+
+    while Instant::now() < deadline {
+        feed_str(&mut host, "hold_payload", hold_cmd);
+        feed_str(&mut host, "enable_payload", enable_cmd);
+        host.step().expect("online step");
+        catalog_json = take_wire(&mut host, "devices_json");
+        fan_json = take_wire(&mut host, "fan_json");
+        fan_ts = take_wire(&mut host, "fan_ts");
+        fan_valid = take_wire(&mut host, "fan_valid");
+        temp_json = take_wire(&mut host, "temp_json");
+        temp_ts = take_wire(&mut host, "temp_ts");
+        temp_valid = take_wire(&mut host, "temp_valid");
+        hold_ok = take_wire(&mut host, "hold_ok");
+        enable_ok = take_wire(&mut host, "enable_ok");
+        if catalog_json.contains("\"fan-ctrl\"")
+            && fan_valid
+            && fan_json.contains("\"duty\":750")
+            && temp_valid
+            && hold_ok
+            && enable_ok
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+
+    assert!(
+        catalog_json.contains("\"name\":\"fan-ctrl\"")
+            && catalog_json.contains("\"tag\":\"fan-control/1\"")
+            && catalog_json.contains("\"name\":\"hold\"")
+            && catalog_json.contains("\"name\":\"cpu-thermal\""),
+        "unexpected catalog_json: {catalog_json}"
+    );
+    assert!(fan_valid && fan_ts > 0, "fan read did not become valid");
+    assert!(
+        fan_json.contains("\"contract\":\"fan-control/1\"")
+            && fan_json.contains("\"duty\":750")
+            && fan_json.contains("\"held\":true")
+            && fan_json.contains("\"source\":2")
+            && fan_json.contains("\"items\":{\"duty\":{\"value\":0.75}"),
+        "unexpected fan_json: {fan_json}"
+    );
+    assert!(temp_valid && temp_ts > 0, "temp read did not become valid");
+    assert!(
+        temp_json.contains("\"contract\":\"temperature/1\"")
+            && temp_json.contains("\"value\":47.5"),
+        "unexpected temp_json: {temp_json}"
+    );
+    assert!(hold_ok && enable_ok);
+    assert!(!*fan_log().enabled.lock().unwrap());
+
+    // 3. Change-only write: 20 ticks with identical payloads must NOT re-call lemnosd.
+    let holds_before = fan_log().hold_calls.load(Ordering::SeqCst);
+    let enables_before = fan_log().enable_calls.load(Ordering::SeqCst);
+    for _ in 0..20 {
+        feed_str(&mut host, "hold_payload", hold_cmd);
+        feed_str(&mut host, "enable_payload", enable_cmd);
+        host.step().expect("unchanged write step");
+    }
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(fan_log().hold_calls.load(Ordering::SeqCst), holds_before);
+    assert_eq!(
+        fan_log().enable_calls.load(Ordering::SeqCst),
+        enables_before
+    );
+
+    // 4. Stop lemnosd: reads invalidate and catalog resets to "[]".
+    drop(service);
+    let down_deadline = Instant::now() + Duration::from_secs(2);
+    let mut went_down = false;
+    while Instant::now() < down_deadline {
+        feed_str(&mut host, "hold_payload", hold_cmd);
+        feed_str(&mut host, "enable_payload", enable_cmd);
+        host.step().expect("post-stop step");
+        let cat = take_wire::<String>(&mut host, "devices_json");
+        let fv = take_wire::<bool>(&mut host, "fan_valid");
+        if cat == "[]" && !fv {
+            went_down = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(
+        went_down,
+        "dynamic nodes must invalidate when lemnosd stops"
+    );
+
+    // 5. Drop host and cleanly unload cdylib.
     drop(host);
     let taken = set
         .take_out("lemnos-daedalus-source", &mut registry, &mut backends)
