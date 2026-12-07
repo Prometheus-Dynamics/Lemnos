@@ -60,7 +60,10 @@ jobs:
           [ "$here" = "$pin" ] && [ "$kernel" = "$pin" ] && [ "$RUSTUP_TOOLCHAIN" = "$pin" ] || {
             echo "::error::rustc $here (outside the checkout $kernel, RUSTUP_TOOLCHAIN $RUSTUP_TOOLCHAIN), rust-toolchain.toml pins $pin"; exit 1; }
       # bindgen loads libclang from the clang package's directory: name it.
-      - run: echo "LIBCLANG_PATH=$(dirname "$(ls /usr/lib/llvm-*/lib/libclang.so* | sort -V | tail -1)")" >> "$GITHUB_ENV"
+      - run: |
+          libclang=$(find /usr/lib/llvm-*/lib /usr/lib/x86_64-linux-gnu /usr/lib -maxdepth 1 \( -name 'libclang.so*' -o -name 'libclang-*.so*' \) 2>/dev/null | sort -V | tail -1)
+          test -n "$libclang" || { echo "::error::libclang shared library not found"; exit 1; }
+          echo "LIBCLANG_PATH=$(dirname "$libclang")" >> "$GITHUB_ENV"
       # bindgen-cli is cached as the binary, keyed on its version: no cargo install on a warm run.
       - uses: actions/cache@v4
         id: bindgen
@@ -133,7 +136,10 @@ jobs:
           [ "$here" = "$pin" ] && [ "$kernel" = "$pin" ] && [ "$RUSTUP_TOOLCHAIN" = "$pin" ] || {
             echo "::error::rustc $here (outside the checkout $kernel, RUSTUP_TOOLCHAIN $RUSTUP_TOOLCHAIN), rust-toolchain.toml pins $pin"; exit 1; }
       # bindgen loads libclang from the clang package's directory: name it.
-      - run: echo "LIBCLANG_PATH=$(dirname "$(ls /usr/lib/llvm-*/lib/libclang.so* | sort -V | tail -1)")" >> "$GITHUB_ENV"
+      - run: |
+          libclang=$(find /usr/lib/llvm-*/lib /usr/lib/x86_64-linux-gnu /usr/lib -maxdepth 1 \( -name 'libclang.so*' -o -name 'libclang-*.so*' \) 2>/dev/null | sort -V | tail -1)
+          test -n "$libclang" || { echo "::error::libclang shared library not found"; exit 1; }
+          echo "LIBCLANG_PATH=$(dirname "$libclang")" >> "$GITHUB_ENV"
       # bindgen-cli is cached as the binary, keyed on its version: no cargo install on a warm run.
       - uses: actions/cache@v4
         id: bindgen
