@@ -40,9 +40,17 @@ const ACCEL_MAX_NORM_SQ: u64 = 1_500 * 1_500;
 const STILL_ACCEL_MIN_NORM_SQ: u64 = 900 * 900;
 const STILL_ACCEL_MAX_NORM_SQ: u64 = 1_100 * 1_100;
 /// Maximum Manhattan accelerometer delta between consecutive samples considered still (milli-g).
-const STILL_ACCEL_DELTA_MG: u32 = 60;
+/// Sized above typical 3-axis MEMS rest noise so stationary boards stay locked in stillness.
+const STILL_ACCEL_DELTA_MG: u32 = 120;
 /// Maximum corrected per-axis gyro rate considered still (milli-deg/s, 3.5 deg/s).
 const STILL_GYRO_MDPS: u32 = 3_500;
+/// Upper per-axis gyro rate bound for hand-held settle when a noticeable tilt error remains
+/// (milli-deg/s, 8.0 deg/s).
+const SETTLE_HAND_GYRO_MDPS: u32 = 8_000;
+/// Maximum Manhattan accelerometer delta during hand-held settle (milli-g).
+const SETTLE_HAND_ACCEL_DELTA_MG: u32 = 240;
+/// Minimum tilt error (millidegrees, 1.5°) before hand-held tremor engages fast settle.
+const SETTLE_HAND_MIN_ERR_MDEG: u32 = 1_500;
 /// Maximum stillness-tracked gyro bias magnitude per axis (milli-deg/s, 6.0 deg/s).
 const STILL_BIAS_MAX_MDPS: i32 = 6_000;
 const STILL_BIAS_MAX_Q8: i32 = STILL_BIAS_MAX_MDPS << 8;
@@ -58,11 +66,11 @@ const STILL_BIAS_SLOW_TAU_US: u32 = 1_000_000;
 const NOMINAL_DT_US: u32 = 10_000;
 /// Maximum `dt_us` used to scale per-step filter weights (µs, 0.5 s).
 const MAX_WEIGHT_DT_US: u32 = 500_000;
-/// Stillness gravity convergence weight per 10 ms in Q0.8 (`38 / 256 ≈ 14.8%` per 10 ms,
-/// settling a 30° error to < 0.5° in < 0.3 s at any update rate).
-const STILL_WEIGHT_Q8_PER_10MS: u32 = 38;
-/// Maximum per-step gravity correction weight in Q0.8 (`166 / 256 ≈ 0.65`, zero overshoot).
-const MAX_ACCEL_WEIGHT_Q8: i32 = 166;
+/// Stillness discrete exponential rate (s⁻¹): `exp(-45 * 0.12) ≈ 0.0045`, settling 30° to < 0.5°
+/// in < 120 ms across 20–400 Hz without overshoot.
+const STILL_TILT_RATE_HZ: u32 = 45;
+/// Maximum per-step gravity correction weight in Q0.8 (`218 / 256 ≈ 0.85`, zero overshoot).
+const MAX_ACCEL_WEIGHT_Q8: i32 = 218;
 
 /// Pure-integer, zero-float 6-DOF complementary attitude filter for soft-float `#![no_std]` MCUs.
 ///
@@ -207,9 +215,11 @@ impl ComplementaryFixed {
         let gz_corr = gyro_mdps[2].saturating_sub(bias[2]);
 
         let near_1g = norm_sq >= STILL_ACCEL_MIN_NORM_SQ && norm_sq <= STILL_ACCEL_MAX_NORM_SQ;
-        let gyro_quiet = gx_corr.unsigned_abs() <= STILL_GYRO_MDPS
-            && gy_corr.unsigned_abs() <= STILL_GYRO_MDPS
-            && gz_corr.unsigned_abs() <= STILL_GYRO_MDPS;
+        let max_gyro = max_u32(
+            gx_corr.unsigned_abs(),
+            max_u32(gy_corr.unsigned_abs(), gz_corr.unsigned_abs()),
+        );
+        let gyro_quiet = max_gyro <= STILL_GYRO_MDPS;
         let still_steady = near_1g && gyro_quiet && accel_delta <= STILL_ACCEL_DELTA_MG;
 
         let dt_w = if dt_us > MAX_WEIGHT_DT_US {
@@ -274,9 +284,13 @@ impl ComplementaryFixed {
         };
 
         // Apply dt-scaled gravity correction when total acceleration is near 1 g (0.5 g..=1.5 g),
-        // with brisk stillness convergence when stationary on a surface.
+        // with crisp discrete-exponential convergence when stationary or held nearly still.
         if norm_sq >= ACCEL_MIN_NORM_SQ && norm_sq <= ACCEL_MAX_NORM_SQ {
             if let Some((acc_roll, acc_pitch)) = tilt_from_accel_mg_mdeg(accel_mg) {
+                let err_roll = wrap_mdeg_180(acc_roll - roll_pred);
+                let err_pitch = acc_pitch - pitch_pred;
+                let max_err = max_u32(err_roll.unsigned_abs(), err_pitch.unsigned_abs());
+
                 let nominal_w = 256u32 - self.alpha_q8 as u32;
                 let base_w = if nominal_w == 0 {
                     0
@@ -287,23 +301,31 @@ impl ComplementaryFixed {
                         MAX_ACCEL_WEIGHT_Q8,
                     )
                 };
-                let accel_w = if still_steady && nominal_w > 0 {
-                    let still_w = clamp_i32(
-                        ((STILL_WEIGHT_Q8_PER_10MS * dt_w + (NOMINAL_DT_US / 2)) / NOMINAL_DT_US)
-                            as i32,
-                        1,
-                        MAX_ACCEL_WEIGHT_Q8,
-                    );
-                    if still_w > base_w { still_w } else { base_w }
+                let accel_w = if nominal_w > 0 && near_1g {
+                    let rate_hz = if gyro_quiet {
+                        STILL_TILT_RATE_HZ
+                    } else if max_gyro < SETTLE_HAND_GYRO_MDPS
+                        && accel_delta <= SETTLE_HAND_ACCEL_DELTA_MG
+                        && max_err > SETTLE_HAND_MIN_ERR_MDEG
+                    {
+                        (STILL_TILT_RATE_HZ * (SETTLE_HAND_GYRO_MDPS - max_gyro))
+                            / (SETTLE_HAND_GYRO_MDPS - STILL_GYRO_MDPS)
+                    } else {
+                        0
+                    };
+                    if rate_hz > 0 {
+                        let still_w = exp_settle_weight_q8(rate_hz, dt_w);
+                        if still_w > base_w { still_w } else { base_w }
+                    } else {
+                        base_w
+                    }
                 } else {
                     base_w
                 };
 
-                let err_roll = wrap_mdeg_180(acc_roll - roll_pred);
                 let corr_roll = round_div_256_i32(err_roll * accel_w);
                 self.roll_mdeg = wrap_mdeg_180(roll_pred + corr_roll);
 
-                let err_pitch = acc_pitch - pitch_pred;
                 let corr_pitch = round_div_256_i32(err_pitch * accel_w);
                 self.pitch_mdeg = clamp_i32(pitch_pred + corr_pitch, -90_000, 90_000);
             } else {
@@ -317,6 +339,28 @@ impl ComplementaryFixed {
 
         self.attitude()
     }
+}
+
+const fn max_u32(a: u32, b: u32) -> u32 {
+    if a > b { a } else { b }
+}
+
+/// Pure 32-bit integer approximation of `round(256 * (1 - exp(-rate_hz * dt_us * 1e-6)))`,
+/// clamped to `[1, MAX_ACCEL_WEIGHT_Q8]`. Emits zero float and zero 64-bit division codegen.
+const fn exp_settle_weight_q8(rate_hz: u32, dt_us: u32) -> i32 {
+    // x_q8 = rate_hz * dt_us * 256 / 1_000_000 ≈ (rate_hz * dt_us) / 3_906.
+    // rate_hz <= 45 and dt_us <= 500_000 => product <= 22_500_000 << u32::MAX.
+    let mut x_q8 = (rate_hz * dt_us) / 3_906;
+    if x_q8 > 1_024 {
+        x_q8 = 1_024;
+    }
+    // 3rd-order denominator for exp(x) ≈ 1 + x + x^2/2 + x^3/6 in Q8:
+    // x_q8 <= 1024 => x_sq <= 1_048_576 and x_cu_q8 <= 4_194_304 << u32::MAX.
+    let x_sq = x_q8 * x_q8;
+    let denom_q8 = 256 + x_q8 + (x_sq >> 9) + (((x_sq >> 8) * x_q8) / 1_536);
+    let remain_q8 = 65_536 / denom_q8;
+    let weight = 256i32 - remain_q8 as i32;
+    clamp_i32(weight, 1, MAX_ACCEL_WEIGHT_Q8)
 }
 
 const fn abs_diff_i32(a: i32, b: i32) -> u32 {
@@ -687,7 +731,7 @@ mod tests {
     }
 
     #[test]
-    fn placing_on_table_after_dynamic_tilt_error_settles_within_300ms_at_any_rate() {
+    fn placing_on_table_after_dynamic_tilt_error_settles_within_150ms_at_any_rate() {
         for dt_us in [10_000u32, 20_000u32, 33_333u32, 50_000u32] {
             let mut f = ComplementaryFixed::default();
             f.update([0, 0, 1000], [0, 0, 0], dt_us);
@@ -704,29 +748,30 @@ mod tests {
                 landing.roll_deg_x10
             );
 
-            // Place flat and still on the table for 300 ms: must settle to <= 1.0 deg without overshoot.
+            // Place flat and still on the table for <= 150 ms: must settle to <= 0.5 deg without overshoot.
             let mut elapsed = 0u32;
             let mut min_roll = landing.roll_deg_x10;
-            while elapsed < 300_000 {
-                let a = f.update([0, 0, 1000], [0, 0, 0], dt_us);
-                elapsed += dt_us;
+            while elapsed < 150_000 {
+                let step = dt_us.min(150_000 - elapsed);
+                let a = f.update([0, 0, 1000], [0, 0, 0], step);
+                elapsed += step;
                 if a.roll_deg_x10 < min_roll {
                     min_roll = a.roll_deg_x10;
                 }
             }
             let settled = f.attitude();
             assert!(
-                settled.roll_deg_x10.abs() <= 10,
+                settled.roll_deg_x10.abs() <= 5,
                 "dt={dt_us}: roll still {} deg_x10 after {elapsed} us on table",
                 settled.roll_deg_x10
             );
             assert!(
-                settled.pitch_deg_x10.abs() <= 10,
+                settled.pitch_deg_x10.abs() <= 5,
                 "dt={dt_us}: pitch still {} deg_x10 after {elapsed} us on table",
                 settled.pitch_deg_x10
             );
             assert!(
-                min_roll >= -10,
+                min_roll >= 0,
                 "dt={dt_us}: roll overshot to {min_roll} deg_x10"
             );
         }

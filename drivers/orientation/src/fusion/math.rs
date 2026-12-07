@@ -2,7 +2,7 @@
 //! cosine, arctangent, and the linear solves the estimators need. Everything
 //! is bounded in cost and branch-free apart from range reduction.
 
-pub(crate) use core::f32::consts::{FRAC_2_PI, FRAC_PI_2, FRAC_PI_4, PI};
+pub(crate) use core::f32::consts::{FRAC_2_PI, FRAC_PI_2, FRAC_PI_4, LN_2, LOG2_E, PI};
 /// `tan(pi/8)`: the split point for the arctangent series.
 const TAN_PI_8: f32 = 0.414_213_57;
 
@@ -34,6 +34,25 @@ pub(crate) fn round_i32(x: f32) -> i32 {
     } else {
         (x - 0.5) as i32
     }
+}
+
+/// `e^(-x)` for `x >= 0`, accurate to ~1e-6 (clamped to `1.0` for `x <= 0` and `0.0` for `x >= 80`).
+#[inline]
+pub(crate) fn exp_neg(x: f32) -> f32 {
+    if x <= 0.0 {
+        return 1.0;
+    }
+    if x >= 80.0 {
+        return 0.0;
+    }
+    let k = (x * LOG2_E) as u32;
+    let r = x - k as f32 * LN_2;
+    let er = 1.0
+        + r * (-1.0
+            + r * (0.5
+                + r * (-1.0 / 6.0 + r * (1.0 / 24.0 + r * (-1.0 / 120.0 + r * (1.0 / 720.0))))));
+    let scale = f32::from_bits((127 - k) << 23);
+    er * scale
 }
 
 /// Square root by a bit-level first guess and four Newton steps. Returns 0
@@ -229,6 +248,23 @@ mod tests {
         }
         // Clamped outside [-1, 1].
         assert!(close(asin(1.5), core::f32::consts::FRAC_PI_2));
+    }
+
+    #[test]
+    fn exp_neg_matches_std() {
+        assert_eq!(exp_neg(-1.0), 1.0);
+        assert_eq!(exp_neg(0.0), 1.0);
+        assert_eq!(exp_neg(80.0), 0.0);
+        let mut x = 0.0_f32;
+        while x <= 20.0 {
+            let got = exp_neg(x);
+            let want = (-x).exp();
+            assert!(
+                (got - want).abs() <= 1e-5 * (1.0 + want),
+                "exp_neg({x}): got {got} want {want}"
+            );
+            x += 0.073;
+        }
     }
 
     #[test]

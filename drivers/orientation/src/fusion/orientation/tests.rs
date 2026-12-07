@@ -600,12 +600,101 @@ fn auto_gyro_bias_cancels_six_axis_yaw_drift_while_still() {
 }
 
 #[test]
-fn placing_on_table_after_dynamic_tilt_error_settles_within_400ms() {
-    // Reproduce Raze bench feedback at both 100 Hz and 30 Hz (LEMNOS_ORION_SAMPLES_PERIOD_MS=33):
-    // during brisk motion with high linear acceleration (accel_w = 0), gyro accumulates a ~25 deg
-    // tilt error, then the board is placed flat and still on a table. It must settle cleanly within
-    // 0.4 s instead of creeping for 3-5 s, and must not overshoot.
-    for step_us in [10_000u64, 33_333u64] {
+fn placing_on_table_after_dynamic_tilt_error_settles_within_150ms() {
+    // During brisk motion with high linear acceleration (accel_w = 0), gyro accumulates a ~25-45 deg
+    // tilt error, then the board is placed flat and still on a table. Across 30..200 Hz, both
+    // algorithms, and both auto_gyro_bias modes, tilt must settle to < 0.5 deg within 150 ms with
+    // zero overshoot and zero slow visible crawl.
+    for algorithm in [Algorithm::Mahony, Algorithm::Madgwick] {
+        for auto_gyro_bias in [false, true] {
+            for step_us in [5_000u64, 10_000u64, 20_000u64, 33_333u64] {
+                let cfg = OrientationConfig {
+                    algorithm,
+                    mode: Mode::SixAxis,
+                    kp: 1.0,
+                    ki: 0.05,
+                    beta: 0.1,
+                    auto_gyro_bias,
+                    ..OrientationConfig::default()
+                };
+                let mut o = Orientation::new(cfg);
+                let level = [0.0, 0.0, G];
+                let mut t_us = 0u64;
+                o.update_imu(t_us, [0.0; 3], level);
+
+                // 0.4 s of high-g linear acceleration (~2 g) with uncancelled roll/pitch gyro drift -> ~25 deg error.
+                let shake_steps = (400_000 / step_us).max(1);
+                for _ in 0..shake_steps {
+                    t_us += step_us;
+                    o.update_imu(t_us, [1.1, -0.7, 0.0], [0.0, 0.0, 2.0 * G]);
+                }
+                let err_at_landing = deg(abs(o.output().roll));
+                assert!(
+                    err_at_landing > 20.0,
+                    "expected large dynamic tilt error at landing, got {err_at_landing} deg"
+                );
+
+                // Place level and still on the table for <= 150 ms: must settle to < 0.5 deg without overshoot.
+                let landing_t = t_us;
+                let mut min_roll = deg(o.output().roll);
+                let mut max_pitch = deg(o.output().pitch);
+                let mut settled_us = None;
+                while t_us - landing_t < 150_000 {
+                    t_us += step_us;
+                    if t_us - landing_t > 150_000 {
+                        t_us = landing_t + 150_000;
+                    }
+                    o.update_imu(t_us, [0.0; 3], level);
+                    let out = o.output();
+                    let r = deg(out.roll);
+                    let p = deg(out.pitch);
+                    if r < min_roll {
+                        min_roll = r;
+                    }
+                    if p > max_pitch {
+                        max_pitch = p;
+                    }
+                    if settled_us.is_none() && abs(r) < 0.5 && abs(p) < 0.5 {
+                        settled_us = Some(t_us - landing_t);
+                    }
+                }
+                let out = o.output();
+                assert!(
+                    deg(abs(out.roll)) < 0.5,
+                    "{algorithm:?} auto={auto_gyro_bias} step={step_us}us: roll still {} deg after 150 ms on table",
+                    deg(out.roll)
+                );
+                assert!(
+                    deg(abs(out.pitch)) < 0.5,
+                    "{algorithm:?} auto={auto_gyro_bias} step={step_us}us: pitch still {} deg after 150 ms on table",
+                    deg(out.pitch)
+                );
+                assert!(
+                    min_roll > -0.1,
+                    "{algorithm:?} auto={auto_gyro_bias} step={step_us}us: roll overshot to {min_roll} deg"
+                );
+                assert!(
+                    max_pitch < 0.1,
+                    "{algorithm:?} auto={auto_gyro_bias} step={step_us}us: pitch overshot to {max_pitch} deg"
+                );
+                assert!(
+                    settled_us.is_some_and(|us| us <= 150_000),
+                    "{algorithm:?} auto={auto_gyro_bias} step={step_us}us: never settled within 150 ms"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn noisy_table_and_hand_held_stop_settle_within_150ms() {
+    // Realistic MEMS rest noise (~0.15-0.25 m/s^2 sample-to-sample accel delta) and hand-held
+    // micro-tremor (0.07 rad/s gyro) must not drop the filter back to a multi-second crawl.
+    let mut rng = Rng::new(4242);
+    for (label, gyro_tremor, accel_noise, max_err_deg) in [
+        ("noisy_table", [0.008_f32, -0.006, 0.01], 0.15_f32, 0.5_f32),
+        ("hand_held", [0.05_f32, -0.04, 0.03], 0.15_f32, 1.5_f32),
+    ] {
         let cfg = OrientationConfig {
             mode: Mode::SixAxis,
             kp: 1.0,
@@ -614,47 +703,33 @@ fn placing_on_table_after_dynamic_tilt_error_settles_within_400ms() {
             ..OrientationConfig::default()
         };
         let mut o = Orientation::new(cfg);
-        let level = [0.0, 0.0, G];
+        let step_us = 10_000u64;
         let mut t_us = 0u64;
-        o.update_imu(t_us, [0.0; 3], level);
+        o.update_imu(t_us, [0.0; 3], [0.0, 0.0, G]);
 
-        // 0.4 s of high-g linear acceleration (~2 g) with uncancelled roll/pitch gyro drift -> ~25 deg error.
-        let shake_steps = (400_000 / step_us).max(1);
-        for _ in 0..shake_steps {
+        // 0.4 s aggressive motion -> ~25 deg roll / -16 deg pitch error.
+        for _ in 0..40 {
             t_us += step_us;
-            o.update_imu(t_us, [1.1, -0.7, 0.0], [0.0, 0.0, 2.0 * G]);
+            o.update_imu(t_us, [1.1, -0.7, 0.5], [0.0, 0.0, 2.0 * G]);
         }
-        let err_at_landing = deg(abs(o.output().roll));
-        assert!(
-            err_at_landing > 20.0,
-            "expected large dynamic tilt error at landing, got {err_at_landing} deg"
-        );
+        assert!(deg(abs(o.output().roll)) > 20.0);
 
-        // Place level and still on the table for 0.4 s: must settle to < 1.0 deg without overshoot.
-        let settle_end = t_us + 400_000;
-        let mut min_roll = deg(o.output().roll);
-        while t_us < settle_end {
+        // Stop for 150 ms with realistic sensor noise / hand tremor.
+        for _ in 0..15 {
             t_us += step_us;
-            o.update_imu(t_us, [0.0; 3], level);
-            let r = deg(o.output().roll);
-            if r < min_roll {
-                min_roll = r;
-            }
+            let a = [
+                rng.signed() * accel_noise,
+                rng.signed() * accel_noise,
+                G + rng.signed() * accel_noise,
+            ];
+            o.update_imu(t_us, gyro_tremor, a);
         }
         let out = o.output();
         assert!(
-            deg(abs(out.roll)) < 1.0,
-            "step={step_us}us: roll still {} deg after 400 ms on table",
-            deg(out.roll)
-        );
-        assert!(
-            deg(abs(out.pitch)) < 1.0,
-            "step={step_us}us: pitch still {} deg after 400 ms on table",
+            deg(abs(out.roll)) < max_err_deg && deg(abs(out.pitch)) < max_err_deg,
+            "{label}: roll={} pitch={} deg after 150 ms (want < {max_err_deg})",
+            deg(out.roll),
             deg(out.pitch)
-        );
-        assert!(
-            min_roll > -1.0,
-            "step={step_us}us: roll overshot to {min_roll} deg"
         );
     }
 }

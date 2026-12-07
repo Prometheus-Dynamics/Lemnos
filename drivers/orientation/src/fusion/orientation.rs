@@ -142,16 +142,28 @@ const AUTO_GYRO_BIAS_FAST_TAU_S: f32 = 0.20;
 const AUTO_GYRO_BIAS_FAST_WINDOW_US: u64 = 1_000_000;
 /// Steady tracking time constant for stillness gyro bias after initial lock (s).
 const AUTO_GYRO_BIAS_TAU_S: f32 = 1.0;
-/// Maximum sample-to-sample accelerometer change considered still (m/s²).
-const AUTO_GYRO_ACCEL_DELTA_MAX: f32 = 0.15;
-/// Proportional gravity gain while confirmed still on a surface (rad/s per sin(err)).
-/// Capped per step by `STILL_KP_DT_CAP / dt` so convergence is brisk (< 0.4 s) without overshoot.
-const STILL_KP: f32 = 12.0;
-/// Maximum dimensionless `kp * dt` step fraction for stillness gravity correction (zero overshoot).
-const STILL_KP_DT_CAP: f32 = 0.65;
+/// Maximum sample-to-sample accelerometer change considered still on a surface (m/s²).
+/// Sized above typical MEMS rest noise (~0.05–0.15 m/s² 3-axis delta) so stationary boards
+/// do not drop out of stillness tracking.
+const AUTO_GYRO_ACCEL_DELTA_MAX: f32 = 0.40;
+/// Discrete exponential gravity convergence rate when stationary or nearly still (s⁻¹).
+/// At 45 s⁻¹ (τ ≈ 22 ms), a 30°–45° post-motion tilt error settles to < 0.5° within < 120 ms
+/// across all sample rates (30 Hz to 1 kHz) without overshoot.
+const STILL_TILT_RATE: f32 = 45.0;
+/// Maximum per-step tilt correction fraction (0..1), guaranteeing monotonic zero-overshoot settle
+/// even at low sample rates.
+const STILL_STEP_FRAC_MAX: f32 = 0.85;
+/// Upper gyro magnitude bound (rad/s, ~10°/s) for hand-held settle ramp when a noticeable
+/// tilt error remains after motion stops.
+const SETTLE_HAND_GYRO_MAX: f32 = 0.18;
+/// Maximum sample-to-sample accelerometer change allowed during hand-held settle ramp (m/s²).
+const SETTLE_HAND_ACCEL_DELTA_MAX: f32 = 0.80;
+/// Minimum tilt error (rad, ~1.4°) required before the hand-held tremor range ramps tilt
+/// convergence, leaving slow dynamic tracking governed by `cfg.kp`.
+const SETTLE_HAND_MIN_ERR_RAD: f32 = 0.025;
 /// Decay time constant for the Mahony integral term while still with `auto_gyro_bias` enabled (s),
 /// so integral state never fights `still_gyro_bias` or unwinds slowly on a table.
-const STILL_INTEGRAL_DECAY_TAU_S: f32 = 0.20;
+const STILL_INTEGRAL_DECAY_TAU_S: f32 = 0.05;
 /// Maximum `|sin(tilt_err)|` allowed to feed the Mahony integral term (`~8.5°`), preventing large
 /// transient tilt recovery from winding up `self.integral`.
 const ACCEL_INTEGRAL_SIN_MAX: f32 = 0.15;
@@ -205,6 +217,10 @@ pub struct Orientation {
     still_captured_us: u64,
     /// Previous accelerometer reading (m/s², sensor frame), for stillness delta checks.
     prev_accel: Vec3,
+    /// Last bias-corrected gyroscope magnitude (rad/s).
+    gyro_mag: f32,
+    /// Last sample-to-sample accelerometer change magnitude (m/s²).
+    accel_delta: f32,
     accel: Vec3,
     accel_dir: Vec3,
     accel_w: f32,
@@ -240,6 +256,8 @@ impl Orientation {
             still_us: 0,
             still_captured_us: 0,
             prev_accel: [0.0; 3],
+            gyro_mag: 0.0,
+            accel_delta: 0.0,
             accel: [0.0; 3],
             accel_dir: [0.0; 3],
             accel_w: 0.0,
@@ -273,6 +291,7 @@ impl Orientation {
     /// accelerometer (m/s²), sensor frame.
     pub fn update_imu(&mut self, t_us: u64, gyro: Vec3, accel: Vec3) {
         let accel_delta = norm(math::sub(accel, self.prev_accel));
+        self.accel_delta = accel_delta;
         let gyro_corr = math::sub(gyro, self.still_gyro_bias);
         self.take_inputs(gyro_corr, accel);
         self.prev_accel = accel;
@@ -369,11 +388,32 @@ impl Orientation {
         } else {
             ([0.0; 3], 0.0)
         };
+        let gyro_mag = norm(gyro);
+        self.gyro_mag = gyro_mag;
         self.accel = accel;
         self.accel_dir = dir;
         self.accel_w = w;
         self.accel_dip_ok = w >= 0.9;
-        self.still = norm(gyro) < STILL_GYRO && w >= 0.99;
+        self.still = gyro_mag < STILL_GYRO && w >= 0.99;
+    }
+
+    /// Discrete exponential tilt convergence rate (s⁻¹) when stationary or held nearly still at
+    /// ~1 g, or `0.0` when normal dynamic gains govern.
+    fn quiet_tilt_rate(&self, theta: f32, enabled: bool) -> f32 {
+        if !enabled || self.accel_w < 0.99 {
+            return 0.0;
+        }
+        if self.still {
+            return STILL_TILT_RATE;
+        }
+        if self.gyro_mag < SETTLE_HAND_GYRO_MAX
+            && self.accel_delta < SETTLE_HAND_ACCEL_DELTA_MAX
+            && theta > SETTLE_HAND_MIN_ERR_RAD
+        {
+            let t = (SETTLE_HAND_GYRO_MAX - self.gyro_mag) / (SETTLE_HAND_GYRO_MAX - STILL_GYRO);
+            return t * STILL_TILT_RATE;
+        }
+        0.0
     }
 
     /// A magnetometer sample taken with the IMU sample `gyro`, `accel` of the same time. The dip check
@@ -556,9 +596,25 @@ impl Orientation {
         // estimate one step ahead of a steady turn, by gyro * dt: a rate-dependent error.
         let q = integrate(self.q, gyro, dt);
         let v = q.conj().rotate([0.0, 0.0, 1.0]);
+        let cfg = self.config;
         let mut e_accel = [0.0_f32; 3];
+        let mut prop_accel = [0.0_f32; 3];
         if self.accel_w > 0.0 {
-            e_accel = scale(cross(self.accel_dir, v), self.accel_w);
+            let cross_av = cross(self.accel_dir, v);
+            let sin_err = norm(cross_av);
+            e_accel = scale(cross_av, self.accel_w);
+            if sin_err > 1e-6 {
+                let theta = atan2(sin_err, dot(self.accel_dir, v));
+                let rate = self.quiet_tilt_rate(theta, cfg.kp > 0.0);
+                if rate > cfg.kp {
+                    // Exact discrete exponential tilt alignment around the shortest-arc gravity
+                    // axis: rate-independent and strictly monotonic (zero overshoot).
+                    let frac = math::min(1.0 - math::exp_neg(rate * dt), STILL_STEP_FRAC_MAX);
+                    prop_accel = scale(cross_av, (frac * theta) / (sin_err * dt));
+                } else {
+                    prop_accel = scale(e_accel, cfg.kp);
+                }
+            }
         }
         // Decouple magnetometer heading correction onto the world vertical axis only:
         // in world frame `[hx, hy, 0] x [bx, 0, 0] = [0, 0, -hy * bx]`, rotated back to sensor
@@ -578,12 +634,6 @@ impl Orientation {
                 }
             }
         }
-        let cfg = self.config;
-        let kp_accel = if self.still_steady && cfg.kp > 0.0 {
-            math::max(cfg.kp, math::min(STILL_KP, STILL_KP_DT_CAP / dt))
-        } else {
-            cfg.kp
-        };
         if cfg.auto_gyro_bias && self.still_steady {
             // While stationary with auto_gyro_bias active, still_gyro_bias tracks zero-rate bias
             // directly; decay integral state so it never fights still_gyro_bias or unwinds on a table.
@@ -604,7 +654,7 @@ impl Orientation {
                 *i = clamp(*i + cfg.ki * ei * dt, -INTEGRAL_MAX, INTEGRAL_MAX);
             }
         }
-        let prop = math::add(scale(e_accel, kp_accel), scale(e_mag, cfg.kp));
+        let prop = math::add(prop_accel, scale(e_mag, cfg.kp));
         let omega = math::add(math::add(gyro, prop), self.integral);
         self.q = integrate(self.q, omega, dt);
     }
@@ -687,6 +737,20 @@ impl Orientation {
             z: q.z + qd[3] * dt,
         }
         .normalized();
+        if beta > 0.0 && self.accel_w >= 0.99 {
+            let v = self.q.conj().rotate([0.0, 0.0, 1.0]);
+            let cross_av = cross(self.accel_dir, v);
+            let sin_err = norm(cross_av);
+            if sin_err > 1e-6 {
+                let theta = atan2(sin_err, dot(self.accel_dir, v));
+                let rate = self.quiet_tilt_rate(theta, true);
+                if rate > 0.0 {
+                    let frac = math::min(1.0 - math::exp_neg(rate * dt), STILL_STEP_FRAC_MAX);
+                    let omega_corr = scale(cross_av, (frac * theta) / (sin_err * dt));
+                    self.q = integrate(self.q, omega_corr, dt);
+                }
+            }
+        }
     }
 
     fn refresh_output(&mut self) {
