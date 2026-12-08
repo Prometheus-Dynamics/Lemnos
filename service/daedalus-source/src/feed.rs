@@ -33,7 +33,7 @@ const RETRY_CAP: Duration = Duration::from_secs(8);
 /// Bounded wait per `next_value` call so teardown joins promptly while staying quiet when idle.
 const VALUE_WAIT: Duration = Duration::from_millis(50);
 /// Maximum already-queued values drained per turn to coalesce bursts onto the newest reading.
-const BURST_MAX: usize = 16;
+const BURST_MAX: usize = 32;
 /// Scratch buffer for wire replies (all sensor values are <= 64 bytes).
 const REPLY_BUF: usize = 256;
 
@@ -65,6 +65,7 @@ const METHOD_PIXELS_SHOW: u16 = 3;
 const TESLA_TO_MICROTESLA: f64 = 1_000_000.0;
 
 pub(crate) struct StopSignal {
+    stopped_flag: AtomicBool,
     stopped: Mutex<bool>,
     wake: Condvar,
 }
@@ -72,22 +73,31 @@ pub(crate) struct StopSignal {
 impl StopSignal {
     fn new() -> Self {
         Self {
+            stopped_flag: AtomicBool::new(false),
             stopped: Mutex::new(false),
             wake: Condvar::new(),
         }
     }
 
+    #[inline]
     fn is_stopped(&self) -> bool {
-        *self.stopped.lock().unwrap_or_else(PoisonError::into_inner)
+        self.stopped_flag.load(Ordering::Acquire)
     }
 
     fn stop(&self) {
-        *self.stopped.lock().unwrap_or_else(PoisonError::into_inner) = true;
+        self.stopped_flag.store(true, Ordering::Release);
+        {
+            let mut guard = self.stopped.lock().unwrap_or_else(PoisonError::into_inner);
+            *guard = true;
+        }
         self.wake.notify_all();
     }
 
     /// Sleeps up to `duration`, returning `true` immediately if stop was requested.
     fn sleep(&self, duration: Duration) -> bool {
+        if self.is_stopped() {
+            return true;
+        }
         let guard = self.stopped.lock().unwrap_or_else(PoisonError::into_inner);
         if *guard {
             return true;
@@ -610,17 +620,19 @@ impl LightsWorker {
     }
 
     pub(crate) fn submit(&self, r: u8, g: u8, b: u8, pattern: &str) {
-        let mut guard = self
-            .shared
-            .cmd
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        guard.r = r;
-        guard.g = g;
-        guard.b = b;
-        guard.pattern.clear();
-        guard.pattern.push_str(pattern);
-        guard.generation = guard.generation.wrapping_add(1);
+        {
+            let mut guard = self
+                .shared
+                .cmd
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            guard.r = r;
+            guard.g = g;
+            guard.b = b;
+            guard.pattern.clear();
+            guard.pattern.push_str(pattern);
+            guard.generation = guard.generation.wrapping_add(1);
+        }
         self.shared.wake.notify_all();
     }
 }
@@ -634,8 +646,8 @@ impl Drop for LightsWorker {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             guard.stop = true;
-            self.shared.wake.notify_all();
         }
+        self.shared.wake.notify_all();
         if let Some(handle) = self.worker.take() {
             let _ = handle.join();
         }
@@ -1094,14 +1106,16 @@ impl GenericWriteWorker {
     }
 
     pub(crate) fn submit(&self, payload_json: &str) {
-        let mut guard = self
-            .shared
-            .cmd
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        guard.payload_json.clear();
-        guard.payload_json.push_str(payload_json);
-        guard.generation = guard.generation.wrapping_add(1);
+        {
+            let mut guard = self
+                .shared
+                .cmd
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            guard.payload_json.clear();
+            guard.payload_json.push_str(payload_json);
+            guard.generation = guard.generation.wrapping_add(1);
+        }
         self.shared.wake.notify_all();
     }
 
@@ -1119,8 +1133,8 @@ impl Drop for GenericWriteWorker {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             guard.stop = true;
-            self.shared.wake.notify_all();
         }
+        self.shared.wake.notify_all();
         if let Some(handle) = self.worker.take() {
             let _ = handle.join();
         }

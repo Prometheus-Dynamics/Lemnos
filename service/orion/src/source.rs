@@ -212,6 +212,7 @@ fn session(
     let mut seen_watched = u64::MAX;
     let mut reply = vec![0; REPLY_MAX];
     let mut decoded: Vec<(usize, Reading)> = Vec::new();
+    let mut batches: Vec<(u32, u64, usize)> = Vec::new();
     // The identity device's facts are read before the list is published, so the first list
     // Orion sees already carries them.
     let mut identity = match identity_device {
@@ -282,39 +283,50 @@ fn session(
         let Some(first) = client.next_value(&mut reply, WAIT)? else {
             continue;
         };
-        let mut changed_any = apply_value(first, &reply, &mut routes, shared, &mut decoded);
+        decoded.clear();
+        batches.clear();
+        decode_value(first, &reply, &mut routes, &mut decoded, &mut batches);
         // Drain any already-queued values (e.g. a burst from simultaneous subscriptions) so the
-        // publisher wakes once for the whole batch.
+        // mirror is locked and the publisher wakes once for the whole batch.
         for _ in 1..VALUE_BURST_MAX {
             let Some(next) = client.next_value(&mut reply, Duration::ZERO)? else {
                 break;
             };
-            if apply_value(next, &reply, &mut routes, shared, &mut decoded) {
-                changed_any = true;
-            }
+            decode_value(next, &reply, &mut routes, &mut decoded, &mut batches);
         }
-        if changed_any {
-            shared.changed();
+        if !batches.is_empty() {
+            let changed_any = shared.with(|mirror| {
+                let mut changed = false;
+                let mut iter = decoded.drain(..);
+                for (device, stamp, count) in batches.drain(..) {
+                    if mirror.set_readings(device, stamp, iter.by_ref().take(count)) {
+                        changed = true;
+                    }
+                }
+                changed
+            });
+            if changed_any {
+                shared.changed();
+            }
         }
     }
     Ok(Ended::Stopped)
 }
 
-/// Decodes one subscription reply into `decoded` and applies every item under a single mirror
-/// lock. Returns `true` when at least one item's held reading changed.
-fn apply_value(
+/// Decodes one subscription reply into `decoded` and records its `(device, stamp, count)` in
+/// `batches` so a burst of values can be committed under a single mirror lock.
+fn decode_value(
     value: lemnos_client::ValueInfo,
     reply: &[u8],
     routes: &mut HashMap<u64, Route>,
-    shared: &Shared,
     decoded: &mut Vec<(usize, Reading)>,
-) -> bool {
+    batches: &mut Vec<(u32, u64, usize)>,
+) {
     let Some(route) = routes.get_mut(&value.subscription) else {
-        return false;
+        return;
     };
-    let device = route.device;
     let payload = &reply[..value.len];
-    decoded.clear();
+    let start = decoded.len();
     for item in &mut route.items {
         let reading = if item.out_buffer {
             values::read_out(item.plain, payload)
@@ -331,11 +343,10 @@ fn apply_value(
             }
         }
     }
-    if decoded.is_empty() {
-        return false;
+    let count = decoded.len() - start;
+    if count > 0 {
+        batches.push((route.device, value.stamp_ns, count));
     }
-    let stamp = value.stamp_ns;
-    shared.with(|mirror| mirror.set_readings(device, stamp, decoded.drain(..)))
 }
 
 /// Brings `lemnosd` value subscriptions in step with `shared.watched()`: subscribes each planned

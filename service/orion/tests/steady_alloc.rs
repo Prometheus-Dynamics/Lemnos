@@ -69,3 +69,58 @@ fn steady_state_watched_and_readings_allocate_nothing() {
         "steady-state watched check and numeric readings allocated {allocs} times"
     );
 }
+
+#[test]
+#[ignore]
+#[allow(clippy::print_stdout)]
+fn bench_mirror_high_rate_forwarding() {
+    // Realistic 24-device board where device 20 (IMU) and device 21 (gyro) push bursts of
+    // 3-axis readings while 22 other devices sit idle.
+    let mut specs = Vec::with_capacity(24);
+    for idx in 0u32..24 {
+        let mut spec = imu_spec();
+        spec.index = idx;
+        spec.name = format!("dev{idx}");
+        specs.push(spec);
+    }
+    let mut mirror = Mirror::new();
+    mirror.set_devices(specs, None);
+    let mut changes = Changes::default();
+    mirror.take(&mut changes);
+    // Warm up
+    for tick in 1u64..1000 {
+        for dev in [20u32, 21u32] {
+            let _ = mirror.set_readings(
+                dev,
+                tick,
+                [
+                    (0, Reading::Number(tick as f64)),
+                    (1, Reading::Number((tick + 1) as f64)),
+                    (2, Reading::Number((tick + 2) as f64)),
+                ],
+            );
+        }
+        mirror.take(&mut changes);
+    }
+    const ROUNDS: u64 = 500_000;
+    let started = std::time::Instant::now();
+    for tick in 1000u64..(1000 + ROUNDS) {
+        for dev in [20u32, 21u32] {
+            let _ = std::hint::black_box(mirror.set_readings(
+                dev,
+                tick,
+                [
+                    (0, Reading::Number(tick as f64)),
+                    (1, Reading::Number((tick + 1) as f64)),
+                    (2, Reading::Number((tick + 2) as f64)),
+                ],
+            ));
+        }
+        mirror.take(&mut changes);
+        std::hint::black_box(changes.readings.len());
+    }
+    let ns = started.elapsed().as_nanos() as f64 / ROUNDS as f64;
+    println!(
+        "lemnos-orion mirror (24 devices, 2 active IMUs, set_readings+take): {ns:.1} ns/batch"
+    );
+}

@@ -142,6 +142,8 @@ struct Device {
     /// `describe` carries). Starts at 1 when the device comes.
     generation: u64,
     generation_dirty: bool,
+    /// True while this device's index in `Mirror::devices` is queued in `Mirror::dirty_devices`.
+    in_dirty: bool,
 }
 
 #[derive(Debug, Default)]
@@ -149,6 +151,12 @@ pub struct Mirror {
     /// The next slot to give. Slots are never reused.
     next_slot: u64,
     devices: Vec<Device>,
+    /// Direct lookup from lemnosd's `DeviceSpec::index` (when `< 4096`) to its position in
+    /// `devices`, rebuilt on `set_devices`. Avoids an O(N) linear scan on every reading update.
+    by_index: Vec<Option<usize>>,
+    /// Positions in `devices` that have at least one pending change (`generation_dirty`,
+    /// `status_dirty`, or `items_dirty`), so [`Mirror::take`] is O(dirty devices).
+    dirty_devices: Vec<usize>,
     /// True when any change is pending for the next [`Mirror::take`].
     any_dirty: bool,
     /// Slots that left since the last take, and slots that came: announced by the next take.
@@ -202,6 +210,53 @@ fn same_shape(held: &DeviceSpec, new: &DeviceSpec) -> bool {
 impl Mirror {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Resolves lemnosd's device `index` to its position in `self.devices` in O(1) via `by_index`
+    /// (falling back to a scan only for out-of-range indices).
+    fn device_pos(&self, index: u32) -> Option<usize> {
+        let idx = index as usize;
+        if let Some(slot) = self.by_index.get(idx) {
+            return *slot;
+        }
+        self.devices.iter().position(|d| d.spec.index == index)
+    }
+
+    /// Rebuilds the direct `index -> position` lookup table after `self.devices` changes.
+    fn rebuild_index(&mut self) {
+        const MAX_DIRECT_INDEX: usize = 4096;
+        self.by_index.clear();
+        let max_idx = self
+            .devices
+            .iter()
+            .filter_map(|d| {
+                usize::try_from(d.spec.index)
+                    .ok()
+                    .filter(|&i| i < MAX_DIRECT_INDEX)
+            })
+            .max();
+        if let Some(max_idx) = max_idx {
+            self.by_index.resize(max_idx + 1, None);
+            for (pos, device) in self.devices.iter().enumerate() {
+                if let Ok(idx) = usize::try_from(device.spec.index)
+                    && let Some(slot) = self.by_index.get_mut(idx)
+                    && slot.is_none()
+                {
+                    *slot = Some(pos);
+                }
+            }
+        }
+    }
+
+    /// Marks the device at `pos` as having pending changes for the next [`Mirror::take`].
+    #[inline]
+    fn mark_device_dirty(&mut self, pos: usize) {
+        let device = &mut self.devices[pos];
+        if !device.in_dirty {
+            device.in_dirty = true;
+            self.dirty_devices.push(pos);
+        }
+        self.any_dirty = true;
     }
 
     /// Makes the device list `specs`, with the identity device's facts as read for it. Devices
@@ -266,6 +321,7 @@ impl Mirror {
                         items_dirty: false,
                         spec,
                         status_dirty: true,
+                        in_dirty: false,
                     });
                 }
             }
@@ -280,6 +336,15 @@ impl Mirror {
             self.set_dirty = true;
         }
         self.devices = kept;
+        self.rebuild_index();
+        self.dirty_devices.clear();
+        for (pos, device) in self.devices.iter_mut().enumerate() {
+            let dirty = device.generation_dirty || device.status_dirty || device.items_dirty;
+            device.in_dirty = dirty;
+            if dirty {
+                self.dirty_devices.push(pos);
+            }
+        }
         self.identity = identity;
         self.rebuild_hello();
         self.any_dirty = true;
@@ -302,10 +367,16 @@ impl Mirror {
             Some((_, held)) => text.clone_into(held),
             None => self.pushes.push((name.to_owned(), text.to_owned())),
         }
-        for device in self.devices.iter_mut().filter(|d| d.spec.name == name) {
-            text.clone_into(&mut device.spec.status.pushes);
-            device.status_dirty = true;
-            self.any_dirty = true;
+        for (pos, device) in self.devices.iter_mut().enumerate() {
+            if device.spec.name == name {
+                text.clone_into(&mut device.spec.status.pushes);
+                device.status_dirty = true;
+                if !device.in_dirty {
+                    device.in_dirty = true;
+                    self.dirty_devices.push(pos);
+                }
+                self.any_dirty = true;
+            }
         }
     }
 
@@ -335,8 +406,12 @@ impl Mirror {
         self.health_dirty = false;
         // A session starts with the device set's generation (it is given to `Session::open`), and
         // with each device's generation published once: the next take carries them all.
-        for device in &mut self.devices {
+        for (pos, device) in self.devices.iter_mut().enumerate() {
             device.generation_dirty = true;
+            if !device.in_dirty {
+                device.in_dirty = true;
+                self.dirty_devices.push(pos);
+            }
         }
         if !self.devices.is_empty() {
             self.any_dirty = true;
@@ -406,9 +481,10 @@ impl Mirror {
         reason: &str,
         refusal: u8,
     ) {
-        let Some(device) = self.devices.iter_mut().find(|d| d.spec.index == index) else {
+        let Some(pos) = self.device_pos(index) else {
             return;
         };
+        let device = &mut self.devices[pos];
         let status = &mut device.spec.status;
         if status.state == state
             && status.health == health
@@ -418,16 +494,7 @@ impl Mirror {
             return;
         }
         let moved = status.state != state;
-        if described_moved(
-            status,
-            &Status {
-                state,
-                health,
-                reason: reason.to_owned(),
-                refusal,
-                pushes: status.pushes.clone(),
-            },
-        ) {
+        if moved || status.reason != reason || status.refusal != refusal {
             device.generation += 1;
             device.generation_dirty = true;
         }
@@ -436,7 +503,7 @@ impl Mirror {
         reason.clone_into(&mut status.reason);
         status.refusal = refusal;
         device.status_dirty = true;
-        self.any_dirty = true;
+        self.mark_device_dirty(pos);
         // Only a running device offers its contracts, so a change of state can change offers.
         if moved {
             self.rebuild_hello();
@@ -446,9 +513,10 @@ impl Mirror {
     /// A value read at `stamp` for item `item` of the device with lemnosd's index `index`. A
     /// value equal to the held one is not a change. Returns `true` when the held reading changed.
     pub fn set_reading(&mut self, index: u32, item: usize, reading: Reading, stamp: u64) -> bool {
-        let Some(device) = self.devices.iter_mut().find(|d| d.spec.index == index) else {
+        let Some(pos) = self.device_pos(index) else {
             return false;
         };
+        let device = &mut self.devices[pos];
         let Some(slot) = device.items.get_mut(item) else {
             return false;
         };
@@ -457,7 +525,7 @@ impl Mirror {
             slot.stamp = stamp;
             slot.dirty = true;
             device.items_dirty = true;
-            self.any_dirty = true;
+            self.mark_device_dirty(pos);
             return true;
         }
         false
@@ -471,9 +539,10 @@ impl Mirror {
         stamp: u64,
         readings: impl IntoIterator<Item = (usize, Reading)>,
     ) -> bool {
-        let Some(device) = self.devices.iter_mut().find(|d| d.spec.index == index) else {
+        let Some(pos) = self.device_pos(index) else {
             return false;
         };
+        let device = &mut self.devices[pos];
         let mut changed = false;
         for (item, reading) in readings {
             let Some(slot) = device.items.get_mut(item) else {
@@ -488,7 +557,7 @@ impl Mirror {
         }
         if changed {
             device.items_dirty = true;
-            self.any_dirty = true;
+            self.mark_device_dirty(pos);
         }
         changed
     }
@@ -496,9 +565,10 @@ impl Mirror {
     /// Drops cached readings for `index` when its Orion `values` topic has no subscribers, so a
     /// future subscriber receives a fresh reading even if the value equals what it was before.
     pub fn clear_readings(&mut self, index: u32) {
-        let Some(device) = self.devices.iter_mut().find(|d| d.spec.index == index) else {
+        let Some(pos) = self.device_pos(index) else {
             return;
         };
+        let device = &mut self.devices[pos];
         for item in &mut device.items {
             item.value = None;
             item.dirty = false;
@@ -508,7 +578,7 @@ impl Mirror {
 
     /// Everything the mirror holds is due again: a new Orion session has none of it.
     pub fn mark_all(&mut self) {
-        for device in &mut self.devices {
+        for (pos, device) in self.devices.iter_mut().enumerate() {
             device.status_dirty = true;
             let mut any_item = false;
             for item in &mut device.items {
@@ -516,6 +586,10 @@ impl Mirror {
                 any_item |= item.dirty;
             }
             device.items_dirty = any_item;
+            if !device.in_dirty {
+                device.in_dirty = true;
+                self.dirty_devices.push(pos);
+            }
         }
         if !self.devices.is_empty() {
             self.any_dirty = true;
@@ -546,7 +620,12 @@ impl Mirror {
         if std::mem::take(&mut self.health_dirty) {
             into.health = Some(self.health);
         }
-        for device in &mut self.devices {
+        if self.dirty_devices.len() > 1 {
+            self.dirty_devices.sort_unstable();
+        }
+        for pos in self.dirty_devices.drain(..) {
+            let device = &mut self.devices[pos];
+            device.in_dirty = false;
             if std::mem::take(&mut device.generation_dirty) {
                 into.described.push((device.slot, device.generation));
             }

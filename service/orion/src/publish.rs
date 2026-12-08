@@ -685,8 +685,8 @@ type Sample = (usize, [u8; 8], usize);
 /// The samples a fixed-size reading makes, at most two. A present optional number sends its number
 /// and `present` true. An absent one sends its placeholder and `present` false, so the last real
 /// value is never the live one while it is absent.
-fn samples(layout: Layout, reading: Reading) -> [Option<Sample>; 2] {
-    match reading {
+fn samples(layout: Layout, reading: &Reading) -> [Option<Sample>; 2] {
+    match *reading {
         Reading::Number(value) => [
             Some(number_sample(layout.number, value)),
             layout.present.map(|field| flag_sample(field, true)),
@@ -724,7 +724,7 @@ fn publish_reading(
             sample(values, layout.number, time, &[])
         }
         other => {
-            for (field, bytes, len) in samples(layout, other.clone()).into_iter().flatten() {
+            for (field, bytes, len) in samples(layout, other).into_iter().flatten() {
                 sample(values, field, time, &bytes[..len])?;
             }
             Ok(())
@@ -2115,14 +2115,14 @@ mod tests {
         };
         let last = 2.5f64.to_le_bytes();
 
-        let [Some((0, some, 8)), Some((1, present, 1))] = samples(layout, Reading::Number(2.5))
+        let [Some((0, some, 8)), Some((1, present, 1))] = samples(layout, &Reading::Number(2.5))
         else {
             panic!("Some sends its number and present true");
         };
         assert_eq!(some, last);
         assert_eq!(present[0], 1);
 
-        let [Some((0, none, 8)), Some((1, absent, 1))] = samples(layout, Reading::Absent) else {
+        let [Some((0, none, 8)), Some((1, absent, 1))] = samples(layout, &Reading::Absent) else {
             panic!("None sends a placeholder and present false");
         };
         assert!(
@@ -2132,7 +2132,7 @@ mod tests {
         assert_ne!(none, last, "the last Some value is not live during None");
         assert_eq!(absent[0], 0);
 
-        let [Some((0, again, 8)), Some((1, back, 1))] = samples(layout, Reading::Number(7.0))
+        let [Some((0, again, 8)), Some((1, back, 1))] = samples(layout, &Reading::Number(7.0))
         else {
             panic!("Some again sends its number and present true");
         };
@@ -2148,7 +2148,7 @@ mod tests {
             present: Some(4),
             placeholder: Placeholder::Zero,
         };
-        let [Some((3, bytes, 8)), Some((4, flag, 1))] = samples(layout, Reading::Absent) else {
+        let [Some((3, bytes, 8)), Some((4, flag, 1))] = samples(layout, &Reading::Absent) else {
             panic!("an absent integer sends zero and present false");
         };
         assert_eq!(f64::from_le_bytes(bytes), 0.0);
@@ -2163,8 +2163,8 @@ mod tests {
             present: None,
             placeholder: Placeholder::Zero,
         };
-        assert!(samples(layout, Reading::Number(1.0))[1].is_none());
-        assert!(samples(layout, Reading::Flag(true))[1].is_none());
+        assert!(samples(layout, &Reading::Number(1.0))[1].is_none());
+        assert!(samples(layout, &Reading::Flag(true))[1].is_none());
     }
 
     /// Each value's placeholder is its kind's: NaN for a float, 0 for an integer, false for a flag.
@@ -2187,7 +2187,7 @@ mod tests {
             Placeholder::Off
         );
         let layout = Layout::of(Plain::Flag, 2, None);
-        let [Some((2, bytes, 1)), None] = samples(layout, Reading::Absent) else {
+        let [Some((2, bytes, 1)), None] = samples(layout, &Reading::Absent) else {
             panic!("a flag's placeholder is one false");
         };
         assert_eq!(bytes[0], 0);
