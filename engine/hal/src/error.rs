@@ -212,9 +212,9 @@ impl HalError for ErrorKind {
     }
 }
 
-impl HalError for core::convert::Infallible {
+impl HalError for ! {
     fn kind(&self) -> ErrorKind {
-        match *self {}
+        *self
     }
 }
 

@@ -87,18 +87,9 @@ impl ResultText {
         self.len = end;
     }
 
-    fn push_number(&mut self, mut n: u64) {
-        let mut digits = [0u8; 20];
-        let mut at = digits.len();
-        loop {
-            at -= 1;
-            digits[at] = b'0' + (n % 10) as u8;
-            n /= 10;
-            if n == 0 {
-                break;
-            }
-        }
-        self.push(&digits[at..]);
+    fn push_number(&mut self, n: u64) {
+        let mut buf = core::fmt::NumBuffer::new();
+        self.push(n.format_into(&mut buf).as_bytes());
     }
 }
 

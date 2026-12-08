@@ -1,7 +1,7 @@
 use super::*;
 use crate::mock::{MockI2c, MockOp, MockSpi, block_on};
 use crate::{ErrorKind, HalError};
-use core::convert::Infallible;
+use core::assert_matches;
 
 extern crate alloc;
 use alloc::vec;
@@ -32,7 +32,7 @@ fn writes_of(bus: &I2cRegisters<MockI2c>) -> Vec<Vec<u8>> {
 
 #[test]
 fn encodes_register_writes() {
-    let e = |a, b, v, w| encode_write::<Infallible>(a, b, v, w, Endian::Big);
+    let e = |a, b, v, w| encode_write::<!>(a, b, v, w, Endian::Big);
     let (b, n) = e(0x3008, 1, 0x82, AddressWidth::Bits16).unwrap();
     assert_eq!(&b[..n], &[0x30, 0x08, 0x82]);
     let (b, n) = e(0x380c, 2, 0x05b0, AddressWidth::Bits16).unwrap();
@@ -41,17 +41,16 @@ fn encodes_register_writes() {
     assert_eq!(&b[..n], &[0x35, 0x00, 0x00, 0x28, 0x20]);
     let (b, n) = e(0x10, 4, 0x1234_5678, AddressWidth::Bits8).unwrap();
     assert_eq!(&b[..n], &[0x10, 0x12, 0x34, 0x56, 0x78]);
-    let (b, n) =
-        encode_write::<Infallible>(0x10, 2, 0x1234, AddressWidth::Bits8, Endian::Little).unwrap();
+    let (b, n) = encode_write::<!>(0x10, 2, 0x1234, AddressWidth::Bits8, Endian::Little).unwrap();
     assert_eq!(&b[..n], &[0x10, 0x34, 0x12]);
     assert_eq!(
         e(0x100, 1, 0, AddressWidth::Bits8),
         Err(RegisterError::AddressTooWide(0x100))
     );
-    assert!(matches!(
+    assert_matches!(
         e(0x10, 1, 0x100, AddressWidth::Bits8),
         Err(RegisterError::ValueTooWide { .. })
-    ));
+    );
     assert_eq!(
         e(0x10, 0, 0, AddressWidth::Bits8),
         Err(RegisterError::InvalidWidth(0))

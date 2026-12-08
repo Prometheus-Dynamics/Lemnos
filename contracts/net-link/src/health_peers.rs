@@ -641,18 +641,9 @@ impl<'a> JsonBuf<'a> {
         }
     }
 
-    fn push_u32(&mut self, mut v: u32) -> Result<()> {
-        if v == 0 {
-            return self.push_byte(b'0');
-        }
-        let mut digits = [0u8; 10];
-        let mut i = digits.len();
-        while v > 0 {
-            i -= 1;
-            digits[i] = b'0' + (v % 10) as u8;
-            v /= 10;
-        }
-        self.push_bytes(&digits[i..])
+    fn push_u32(&mut self, v: u32) -> Result<()> {
+        let mut buf = core::fmt::NumBuffer::new();
+        self.push_bytes(v.format_into(&mut buf).as_bytes())
     }
 
     fn push_u64(&mut self, mut v: u64) -> Result<()> {

@@ -246,15 +246,6 @@ mod tests {
         String::from_utf8(out.stdout).unwrap().trim().to_string()
     }
 
-    /// Removes its directory when the test ends, whether it passed or not.
-    struct Cleanup(PathBuf);
-
-    impl Drop for Cleanup {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
     /// A copy of the crate inside another repository gets no commit; once the crate's
     /// `Cargo.toml` is committed in its own right, the commit is its own.
     #[test]
@@ -263,7 +254,9 @@ mod tests {
         let root =
             std::env::temp_dir().join(format!("lemnos-source-rev-{}-copy", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        let _cleanup = Cleanup(root.clone());
+        let root = core::mem::DropGuard::new(root, |dir| {
+            let _ = std::fs::remove_dir_all(dir);
+        });
         let copy = root.join("inner");
         std::fs::create_dir_all(&copy).unwrap();
 

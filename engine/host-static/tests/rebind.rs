@@ -293,7 +293,7 @@ fn a_driver_that_only_ticks_is_seen_to_be_gone_at_its_tick() {
     CLOCK.advance_ms(100);
     TABLE.poll(&mut buses);
     assert_eq!(case.ticks.load(Ordering::Relaxed), ticked + 1);
-    assert!(matches!(TABLE.state(0), Some(State::Backoff { .. })));
+    std::assert_matches!(TABLE.state(0), Some(State::Backoff { .. }));
     assert!(STALL.is_in());
 }
 

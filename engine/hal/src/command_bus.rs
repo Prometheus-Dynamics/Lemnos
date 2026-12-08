@@ -668,12 +668,12 @@ mod tests {
         log.borrow_mut().spi_fail = Some(ErrorKind::Overrun);
         let err = bus.write_command(0x01, &[]).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::Overrun);
-        assert!(matches!(err, SpiCommandError::Spi { .. }));
+        core::assert_matches!(err, SpiCommandError::Spi { .. });
 
         log.borrow_mut().dc_fail = Some(ErrorKind::Failed);
         let err = bus.write_data(&[1, 2]).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::Failed);
-        assert!(matches!(err, SpiCommandError::Pin { .. }));
+        core::assert_matches!(err, SpiCommandError::Pin { .. });
     }
 
     #[test]
@@ -845,18 +845,18 @@ mod tests {
 
         cap.borrow_mut().mosi_fail = Some(ErrorKind::Failed);
         let err = bus.write_command(0x29, &[]).unwrap_err();
-        assert!(matches!(err, Spi3WireError::Data { .. }));
+        core::assert_matches!(err, Spi3WireError::Data { .. });
         assert_eq!(err.kind(), ErrorKind::Failed);
         assert!(cap.borrow().cs_high);
 
         cap.borrow_mut().clk_fail = Some(ErrorKind::Failed);
         let err = bus.write_data(&[0x01]).unwrap_err();
-        assert!(matches!(err, Spi3WireError::Clock { .. }));
+        core::assert_matches!(err, Spi3WireError::Clock { .. });
         assert!(cap.borrow().cs_high);
 
         cap.borrow_mut().cs_fail = Some(ErrorKind::Failed);
         let err = bus.write_command(0x01, &[]).unwrap_err();
-        assert!(matches!(err, Spi3WireError::ChipSelect { .. }));
+        core::assert_matches!(err, Spi3WireError::ChipSelect { .. });
     }
 
     #[cfg(feature = "async")]

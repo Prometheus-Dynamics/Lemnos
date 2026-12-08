@@ -494,18 +494,16 @@ fn in_process_registry_and_cdylib_load_cleanly() {
     assert!(taken.library_closed);
 }
 
-struct SocketGuard(PathBuf);
-
-impl Drop for SocketGuard {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
+fn scratch_guard() -> core::mem::DropGuard<PathBuf, fn(PathBuf)> {
+    core::mem::DropGuard::new(scratch_dir().expect("scratch_dir"), |dir| {
+        let _ = std::fs::remove_dir_all(dir);
+    })
 }
 
 #[test]
 fn loaded_cdylib_streams_all_sensors_non_blocking_and_drives_lights_on_change() {
-    let dir = SocketGuard(scratch_dir().expect("scratch_dir"));
-    let sock = socket_path(&dir.0, "lemnosd.sock").expect("socket path");
+    let dir = scratch_guard();
+    let sock = socket_path(&dir, "lemnosd.sock").expect("socket path");
     let sock_str = sock.to_str().expect("utf8 path");
 
     let mut set = PluginSet::new();
@@ -709,8 +707,8 @@ fn feed_str(host: &mut LoadedHost, port: &str, value: &str) {
 
 #[test]
 fn loaded_cdylib_dynamic_catalog_read_and_write_nodes_work_end_to_end() {
-    let dir = SocketGuard(scratch_dir().expect("scratch_dir"));
-    let sock = socket_path(&dir.0, "lemnosd.sock").expect("socket path");
+    let dir = scratch_guard();
+    let sock = socket_path(&dir, "lemnosd.sock").expect("socket path");
     let sock_str = sock.to_str().expect("utf8 path");
 
     let mut set = PluginSet::new();

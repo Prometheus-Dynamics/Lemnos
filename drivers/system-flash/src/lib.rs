@@ -224,14 +224,10 @@ fn start_writer(writer: Writer, alive: &Arc<AtomicBool>) -> std::io::Result<Pipe
     let stop = Arc::new(AtomicBool::new(false));
     let (thread_written, thread_failed, thread_stop) =
         (Arc::clone(&written), Arc::clone(&failed), Arc::clone(&stop));
-    struct Alive(Arc<AtomicBool>);
-    impl Drop for Alive {
-        fn drop(&mut self) {
-            self.0.store(false, Ordering::Release);
-        }
-    }
     alive.store(true, Ordering::Release);
-    let guard = Alive(Arc::clone(alive));
+    let guard = core::mem::DropGuard::new(Arc::clone(alive), |a| {
+        a.store(false, Ordering::Release);
+    });
     let started = std::thread::Builder::new()
         .name("flash-writer".into())
         .spawn(move || {

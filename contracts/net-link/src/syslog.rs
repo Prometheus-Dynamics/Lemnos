@@ -142,19 +142,10 @@ const fn pri_decimal_len(pri: u8) -> usize {
 }
 
 fn write_pri_decimal(pri: u8, out: &mut [u8], pos: &mut usize) {
-    if pri >= 100 {
-        out[*pos] = b'0' + (pri / 100);
-        out[*pos + 1] = b'0' + ((pri / 10) % 10);
-        out[*pos + 2] = b'0' + (pri % 10);
-        *pos += 3;
-    } else if pri >= 10 {
-        out[*pos] = b'0' + (pri / 10);
-        out[*pos + 1] = b'0' + (pri % 10);
-        *pos += 2;
-    } else {
-        out[*pos] = b'0' + pri;
-        *pos += 1;
-    }
+    let mut buf = core::fmt::NumBuffer::new();
+    let bytes = pri.format_into(&mut buf).as_bytes();
+    out[*pos..*pos + bytes.len()].copy_from_slice(bytes);
+    *pos += bytes.len();
 }
 
 fn write_sanitized_token(token: &str, max_len: usize, out: &mut [u8], pos: &mut usize) {

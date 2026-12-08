@@ -208,13 +208,16 @@ impl SimBoard {
             }
             Ok((name, part, faults))
         })?;
-        let release = if part.exclusive() {
+        let release: Release = if part.exclusive() {
             let board = self.clone();
-            Release(Some(Box::new(move || {
-                board.with(|s| s.claimed.remove(&name));
-            })))
+            Some(core::mem::DropGuard::new(
+                (),
+                Box::new(move |()| {
+                    board.with(|s| s.claimed.remove(&name));
+                }),
+            ))
         } else {
-            Release(None)
+            None
         };
         Ok((part, faults, release))
     }

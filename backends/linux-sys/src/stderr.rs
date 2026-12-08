@@ -167,28 +167,17 @@ fn stderr_dev_ino() -> Option<(u64, u64)> {
 pub fn format_stamp(ns: u64, out: &mut [u8; STAMP_MAX]) -> usize {
     let secs = ns / 1_000_000_000;
     let micros = (ns % 1_000_000_000) / 1_000;
-    let mut digits = [0u8; 20];
-    let mut n = 0;
-    let mut rest = secs;
-    loop {
-        digits[n] = b'0' + (rest % 10) as u8;
-        n += 1;
-        rest /= 10;
-        if rest == 0 {
-            break;
-        }
-    }
+    let mut num = core::fmt::NumBuffer::new();
+    let secs_bytes = secs.format_into(&mut num).as_bytes();
     let mut len = 0;
     out[len] = b'[';
     len += 1;
-    for _ in n..5 {
+    for _ in secs_bytes.len()..5 {
         out[len] = b' ';
         len += 1;
     }
-    for i in (0..n).rev() {
-        out[len] = digits[i];
-        len += 1;
-    }
+    out[len..len + secs_bytes.len()].copy_from_slice(secs_bytes);
+    len += secs_bytes.len();
     out[len] = b'.';
     len += 1;
     let mut place = 100_000;

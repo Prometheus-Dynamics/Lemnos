@@ -153,14 +153,10 @@ thread_local! {
 /// when `f` panics. The offline writer (`lemnos-ctl data-partition`) names the switch it writes
 /// with, rather than reading the build host's view. The daemon never calls this.
 pub fn with_enforced<T>(on: bool, f: impl FnOnce() -> T) -> T {
-    struct Restore(Option<bool>);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            ENFORCED.with(|enforced| enforced.set(self.0));
-        }
-    }
     let previous = ENFORCED.with(|enforced| enforced.replace(Some(on)));
-    let _restore = Restore(previous);
+    let _restore = core::mem::DropGuard::new(previous, |prev| {
+        ENFORCED.with(|enforced| enforced.set(prev));
+    });
     f()
 }
 

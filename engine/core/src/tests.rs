@@ -580,10 +580,7 @@ mod package {
             assert_eq!(health_in(health_out(health)), health);
         }
         assert_eq!(health_out(Health::Gone("x")).kind, HEALTH_GONE);
-        assert!(matches!(
-            health_in(PackageHealth::new(77, "")),
-            Health::Failed(_)
-        ));
+        core::assert_matches!(health_in(PackageHealth::new(77, "")), Health::Failed(_));
 
         let config = Config::new(&[
             ("rate", ConfigValue::Int(-4)),

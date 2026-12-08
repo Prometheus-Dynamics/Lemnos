@@ -20,19 +20,12 @@ use lemnosd::{Config, Service};
 
 const REFERENCE_BOARD: &str = include_str!("../../../boards/reference.toml");
 
-fn scratch() -> PathBuf {
+fn scratch() -> core::mem::DropGuard<PathBuf, fn(PathBuf)> {
     let dir = lemnos_socket_dir::scratch_dir().unwrap();
     std::fs::create_dir_all(&dir).unwrap();
-    dir
-}
-
-/// Removes the test's scratch directory when the test ends, passed or panicked.
-struct RemoveOnDrop(std::path::PathBuf);
-
-impl Drop for RemoveOnDrop {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
+    core::mem::DropGuard::new(dir, |p| {
+        let _ = std::fs::remove_dir_all(p);
+    })
 }
 
 #[test]
@@ -43,12 +36,10 @@ fn a_stale_frame_start_fails_the_chain_proof_on_its_age_check() {
     *lemnos_camera_sim::WORLD.lock().unwrap() = Some(new_world(true, Model::B1));
     // The chain's clock is the sim's: frames move it, and the proof reads it from this file.
     let clock_dir = scratch();
-    let _remove_clock = RemoveOnDrop(clock_dir.clone());
     let clock = clock_dir.join("sim-clock");
     lemnos_camera_sim::time::install_file(&clock).unwrap();
     let board = chain_board(REFERENCE_BOARD).unwrap();
     let dir = scratch();
-    let _remove = RemoveOnDrop(dir.clone());
     let socket = lemnos_socket_dir::socket(&dir, "lemnosd.sock").unwrap();
     let buffers = SimBuffers::probe();
     let kind = buffers.kind();

@@ -456,15 +456,10 @@ thread_local! {
 /// trial and confirm under one fixed time, so its output does not depend on the host's clock. The
 /// daemon never calls this.
 pub fn with_clock<T>(time: &str, f: impl FnOnce() -> T) -> T {
-    struct Restore(Option<String>);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            let previous = self.0.take();
-            CLOCK.with(|clock| *clock.borrow_mut() = previous);
-        }
-    }
     let previous = CLOCK.with(|clock| clock.replace(Some(time.to_string())));
-    let _restore = Restore(previous);
+    let _restore = core::mem::DropGuard::new(previous, |prev| {
+        CLOCK.with(|clock| *clock.borrow_mut() = prev);
+    });
     f()
 }
 

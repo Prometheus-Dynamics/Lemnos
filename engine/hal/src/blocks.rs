@@ -231,7 +231,7 @@ extern crate std;
 
 /// Nothing: there is no value of this type, so no handle can be made here.
 #[cfg(not(all(feature = "std", unix)))]
-type HandleInner<'a> = (core::convert::Infallible, core::marker::PhantomData<&'a ()>);
+type HandleInner<'a> = (!, core::marker::PhantomData<&'a ()>);
 
 /// One buffer of a stream lent to a job of another stream: the buffer's handle, and the length of
 /// the entry it holds.

@@ -286,7 +286,7 @@ fn a_parent_waits_for_its_child_without_using_up_a_bus_then_binds() {
     table!(TABLE, CLOCK);
     static TRANSACTIONS: AtomicU32 = AtomicU32::new(0);
     TABLE.start(&mut Buses::new());
-    assert!(matches!(TABLE.state(FUSED), Some(State::Backoff { .. })));
+    std::assert_matches!(TABLE.state(FUSED), Some(State::Backoff { .. }));
     assert_eq!(TABLE.health(FUSED), Health::Failed("retrying"));
 
     let i2c = i2c0!(&TRANSACTIONS);

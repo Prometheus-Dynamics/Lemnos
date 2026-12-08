@@ -61,10 +61,10 @@ fn a_paused_consumer_loses_the_starts_it_queued_nothing_for_and_its_queued_frame
     lemnos_camera_sim::pisp::set_paced(true);
     *lemnos_camera_sim::WORLD.lock().unwrap() = Some(new_world(true, Model::B1));
     let board = chain_board(REFERENCE_BOARD).unwrap();
-    let dir = lemnos_socket_dir::scratch_dir().unwrap();
-    // Removed however the test ends, a panic included.
-    let _remove = RemoveOnDrop(dir.clone());
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = core::mem::DropGuard::new(lemnos_socket_dir::scratch_dir().unwrap(), |p| {
+        let _ = std::fs::remove_dir_all(p);
+    });
+    std::fs::create_dir_all(&*dir).unwrap();
     let socket = lemnos_socket_dir::socket(&dir, "lemnosd.sock").unwrap();
     let service = Service::start_with_buffers(
         Config {
@@ -201,13 +201,4 @@ fn a_paused_consumer_loses_the_starts_it_queued_nothing_for_and_its_queued_frame
         );
     }
     service.stop();
-}
-
-/// A directory removed when it goes, so a failing test leaves nothing behind.
-struct RemoveOnDrop(std::path::PathBuf);
-
-impl Drop for RemoveOnDrop {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
 }

@@ -12,18 +12,12 @@ use lemnos_camera_sim::{Memory, Pace, Sim, scene};
 
 const FRAMES: &str = "30";
 
-fn scratch() -> PathBuf {
+fn scratch() -> core::mem::DropGuard<PathBuf, fn(PathBuf)> {
     let dir = lemnos_socket_dir::scratch_dir().unwrap();
     std::fs::create_dir_all(&dir).unwrap();
-    dir
-}
-
-struct RemoveOnDrop(PathBuf);
-
-impl Drop for RemoveOnDrop {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
+    core::mem::DropGuard::new(dir, |p| {
+        let _ = std::fs::remove_dir_all(p);
+    })
 }
 
 fn proof(sim: &Sim, dir: &Path, reference: &Path, name: &str) -> (Child, PathBuf) {
@@ -84,7 +78,6 @@ fn two_instances_with_their_own_pisp_blocks_each_pass_the_chain_proof_at_once() 
     };
     let (a, b) = (start(), start());
     let dir = scratch();
-    let _remove = RemoveOnDrop(dir.clone());
     let reference = dir.join("reference.raw10");
     std::fs::write(&reference, scene::reference_raw10()).unwrap();
     let (child_a, out_a) = proof(&a, &dir, &reference, "a");
@@ -120,7 +113,6 @@ fn two_synthetic_cameras_on_one_board_each_run_through_their_own_front_end_at_on
         .start()
         .unwrap();
     let dir = scratch();
-    let _remove = RemoveOnDrop(dir.clone());
     let clock = dir.join("sim.clock");
     sim.install_clock_file(&clock).unwrap();
     let socket = sim.socket().to_str().unwrap().to_string();

@@ -79,19 +79,6 @@ pub struct SysfsPwm {
     _claim: Option<Claim>,
 }
 
-fn decimal(value: u64, buffer: &mut [u8; 20]) -> &[u8] {
-    let mut at = buffer.len();
-    let mut rest = value;
-    loop {
-        at -= 1;
-        buffer[at] = b'0' + (rest % 10) as u8;
-        rest /= 10;
-        if rest == 0 {
-            return &buffer[at..];
-        }
-    }
-}
-
 /// Whether this process may write the attribute `path`, as a write would be checked: it is opened for
 /// writing, and nothing is written. Any refusal is the kernel's `EACCES`, which the caller sees as
 /// `PermissionDenied`.
@@ -181,11 +168,14 @@ impl Channel for SysfsPwm {
     }
 
     fn write_period(&self, ns: u64) -> io::Result<()> {
-        fs::write(&self.period, decimal(ns, &mut [0; 20]))
+        fs::write(
+            &self.period,
+            ns.format_into(&mut core::fmt::NumBuffer::new()),
+        )
     }
 
     fn write_duty(&self, ns: u64) -> io::Result<()> {
-        fs::write(&self.duty, decimal(ns, &mut [0; 20]))
+        fs::write(&self.duty, ns.format_into(&mut core::fmt::NumBuffer::new()))
     }
 
     fn write_polarity(&self, polarity: Polarity) -> io::Result<()> {
@@ -432,13 +422,6 @@ mod tests {
         let chip = fake_chip("left", true);
         drop(SysfsPwm::open(&chip, 1).unwrap());
         assert!(!chip.join("unexport").exists());
-    }
-
-    #[test]
-    fn numbers_are_written_as_decimal() {
-        assert_eq!(decimal(0, &mut [0; 20]), b"0");
-        assert_eq!(decimal(1_000_000, &mut [0; 20]), b"1000000");
-        assert_eq!(decimal(u64::MAX, &mut [0; 20]), b"18446744073709551615");
     }
 
     #[test]

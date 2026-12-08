@@ -124,15 +124,7 @@ impl FaultScript {
 }
 
 /// Runs its closure when dropped; holds an exclusive resource.
-pub(crate) struct Release(pub Option<Box<dyn FnOnce() + Send>>);
-
-impl Drop for Release {
-    fn drop(&mut self) {
-        if let Some(release) = self.0.take() {
-            release();
-        }
-    }
-}
+pub(crate) type Release = Option<core::mem::DropGuard<(), Box<dyn FnOnce(()) + Send>>>;
 
 /// A resource that consults a [`FaultScript`] before each operation.
 pub struct Faulty<T> {
@@ -323,7 +315,7 @@ impl<T: UsbFunction<Error = ErrorKind>> UsbFunction for Faulty<T> {
     fn park(&mut self) -> bool {
         let parked = self.inner.park();
         if parked {
-            self._release = Release(None);
+            self._release = None;
         }
         parked
     }

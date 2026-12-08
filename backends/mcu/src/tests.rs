@@ -1,6 +1,5 @@
 //! Each adapter against a peripheral double.
 
-use core::convert::Infallible;
 use core::sync::atomic::{AtomicU64, Ordering};
 use core::time::Duration;
 use std::boxed::Box;
@@ -118,37 +117,37 @@ struct Pin {
 }
 
 impl digital::ErrorType for Pin {
-    type Error = Infallible;
+    type Error = !;
 }
 
 impl OutputPin for Pin {
-    fn set_low(&mut self) -> Result<(), Infallible> {
+    fn set_low(&mut self) -> Result<(), !> {
         self.high = false;
         Ok(())
     }
 
-    fn set_high(&mut self) -> Result<(), Infallible> {
+    fn set_high(&mut self) -> Result<(), !> {
         self.high = true;
         Ok(())
     }
 }
 
 impl StatefulOutputPin for Pin {
-    fn is_set_high(&mut self) -> Result<bool, Infallible> {
+    fn is_set_high(&mut self) -> Result<bool, !> {
         Ok(self.high)
     }
 
-    fn is_set_low(&mut self) -> Result<bool, Infallible> {
+    fn is_set_low(&mut self) -> Result<bool, !> {
         Ok(!self.high)
     }
 }
 
 impl InputPin for Pin {
-    fn is_high(&mut self) -> Result<bool, Infallible> {
+    fn is_high(&mut self) -> Result<bool, !> {
         Ok(self.high)
     }
 
-    fn is_low(&mut self) -> Result<bool, Infallible> {
+    fn is_low(&mut self) -> Result<bool, !> {
         Ok(!self.high)
     }
 }
@@ -191,7 +190,7 @@ struct Duty {
 }
 
 impl pwm::ErrorType for Duty {
-    type Error = Infallible;
+    type Error = !;
 }
 
 impl SetDutyCycle for Duty {
@@ -199,7 +198,7 @@ impl SetDutyCycle for Duty {
         1000
     }
 
-    fn set_duty_cycle(&mut self, duty: u16) -> Result<(), Infallible> {
+    fn set_duty_cycle(&mut self, duty: u16) -> Result<(), !> {
         self.value = duty;
         Ok(())
     }
