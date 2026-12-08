@@ -8,7 +8,7 @@ use shm_ring::{Mem, MemMut, ReadMap, RingError};
 use shm_ring_buffers::page::cut;
 use shm_ring_buffers::{BufferIndex, Holders, MAX_READERS, page};
 
-use crate::marks::{MARKS_AT, check_layout, count, marked, taken_at};
+use crate::marks::{MARKS_AT, check_layout, marked, snapshot, taken_at};
 
 /// What one reader is allowed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -58,6 +58,9 @@ const UNCOUNTED_FOR: Duration = Duration::from_secs(10);
 pub struct HoldTable<M: Mem = ReadMap> {
     buffers: u32,
     slots: Box<[Option<Slot<M>>]>,
+    /// One past the highest occupied slot index: avoids scanning all `MAX_READERS` empty slots on
+    /// every frame when only a few readers are attached.
+    active_end: usize,
 }
 
 impl HoldTable<ReadMap> {
@@ -95,6 +98,13 @@ impl<M: Mem> HoldTable<M> {
         Self {
             buffers,
             slots: (0..MAX_READERS).map(|_| None).collect(),
+            active_end: 0,
+        }
+    }
+
+    fn shrink_active_end(&mut self) {
+        while self.active_end > 0 && self.slots[self.active_end - 1].is_none() {
+            self.active_end -= 1;
         }
     }
 
@@ -140,6 +150,7 @@ impl<M: Mem> HoldTable<M> {
                     uncounted_since: None,
                     cut_off: false,
                 });
+                self.active_end = self.active_end.max(slot as usize + 1);
                 Ok(())
             }
             Some(Some(_)) => Err(RingError::Spec("the reader slot is taken")),
@@ -152,6 +163,7 @@ impl<M: Mem> HoldTable<M> {
     pub fn remove(&mut self, slot: u32, pool_page: &impl MemMut) {
         if let Some(place) = self.slots.get_mut(slot as usize) {
             *place = None;
+            self.shrink_active_end();
             page::clear_cut_off(pool_page, self.buffers, slot);
         }
     }
@@ -190,7 +202,8 @@ impl<M: Mem> HoldTable<M> {
     /// allocation.
     pub fn tick(&mut self, now_ns: u64, pool_page: &impl MemMut) -> u32 {
         let mut cut = self.enforce(now_ns, pool_page);
-        for slot in 1..self.slots.len() {
+        let mut removed_any = false;
+        for slot in 1..self.active_end {
             let gone = match self.slots[slot].as_ref().and_then(|r| r.liveness.as_ref()) {
                 Some(liveness) => shm_ring::hung_up(liveness.as_fd()).unwrap_or(false),
                 None => false,
@@ -204,7 +217,11 @@ impl<M: Mem> HoldTable<M> {
                 cut += 1;
             }
             self.slots[slot] = None;
+            removed_any = true;
             page::clear_cut_off(pool_page, self.buffers, slot as u32);
+        }
+        if removed_any {
+            self.shrink_active_end();
         }
         cut
     }
@@ -212,7 +229,7 @@ impl<M: Mem> HoldTable<M> {
     /// How many readers are in the table, cut off or not.
     #[must_use]
     pub fn readers(&self) -> usize {
-        self.slots.iter().flatten().count()
+        self.slots[..self.active_end].iter().flatten().count()
     }
 
     /// Whether the reader in `slot` has been cut off.
@@ -229,7 +246,7 @@ impl<M: Mem> HoldTable<M> {
         if buffer.0 >= self.buffers {
             return Vec::new();
         }
-        self.slots
+        self.slots[..self.active_end]
             .iter()
             .enumerate()
             .filter_map(|(slot, reader)| {
@@ -268,18 +285,19 @@ impl<M: Mem> HoldTable<M> {
     /// call. Memory reads only; call it before taking a buffer for each frame.
     pub fn enforce(&mut self, now_ns: u64, pool_page: &impl MemMut) -> u32 {
         let mut cut = 0;
-        for (slot, reader) in self.slots.iter_mut().enumerate() {
+        for (slot, reader) in self.slots[..self.active_end].iter_mut().enumerate() {
             let Some(reader) = reader else { continue };
             if reader.cut_off {
                 continue;
             }
-            // How many it holds has to be a count at one instant. Reading the marks one by one
-            // while the reader lets one buffer go and takes another can see both, and a reader
-            // must not be cut off for a count it never reached.
-            let over = match count(&reader.page, self.buffers) {
-                Some(held) => {
+            // How many it holds has to be a count at one instant. Reading the marks once into a
+            // stack bitset validates the count and feeds the hold-time pass below without a second
+            // sweep over shared memory.
+            let snap = snapshot(&reader.page, self.buffers);
+            let over = match &snap {
+                Some(snap) => {
                     reader.uncounted_since = None;
-                    (reader.limits.max_held != 0 && held > reader.limits.max_held)
+                    (reader.limits.max_held != 0 && snap.count() > reader.limits.max_held)
                         .then_some(cut::HELD)
                 }
                 None => {
@@ -295,20 +313,23 @@ impl<M: Mem> HoldTable<M> {
                 }
             };
             let mut stuck = false;
+            let max_hold_ns = reader.limits.max_hold.map(|max| max.as_nanos());
             for (index, seen) in reader.seen.iter_mut().enumerate() {
-                let buffer = BufferIndex(index as u32);
-                if !marked(&reader.page, buffer) {
+                let is_marked = match &snap {
+                    Some(snap) => snap.is_marked(index),
+                    None => marked(&reader.page, BufferIndex(index as u32)),
+                };
+                if !is_marked {
                     *seen = None;
                     continue;
                 }
                 // The same hold is one seen on the same use of the buffer: a buffer that has
                 // been freed and published again since is a new hold.
-                let ticket = page::use_of(pool_page, buffer);
+                let ticket = page::use_of(pool_page, BufferIndex(index as u32));
                 match *seen {
                     Some((seen_ticket, since)) if seen_ticket == ticket => {
-                        stuck |= reader.limits.max_hold.is_some_and(|max| {
-                            u128::from(now_ns.saturating_sub(since)) > max.as_nanos()
-                        });
+                        stuck |= max_hold_ns
+                            .is_some_and(|max| u128::from(now_ns.saturating_sub(since)) > max);
                     }
                     _ => *seen = Some((ticket, now_ns)),
                 }
@@ -328,8 +349,7 @@ impl<M: Mem> HoldTable<M> {
 impl<M: Mem> Holders for HoldTable<M> {
     fn held(&self, buffer: BufferIndex) -> bool {
         buffer.0 < self.buffers
-            && self
-                .slots
+            && self.slots[..self.active_end]
                 .iter()
                 .flatten()
                 .any(|reader| !reader.cut_off && marked(&reader.page, buffer))
@@ -340,13 +360,16 @@ impl<M: Mem> Holders for HoldTable<M> {
         // buffer come in sequence, and the publisher asks while `seq` is the one in it, so a stamp
         // past `seq` means this frame was taken.
         buffer.0 < self.buffers
-            && self.slots.iter().flatten().any(|reader| {
-                !reader.cut_off
-                    && reader
-                        .page
-                        .load(taken_at(self.buffers, buffer.0 as usize), Ordering::SeqCst)
-                        > seq
-            })
+            && self.slots[..self.active_end]
+                .iter()
+                .flatten()
+                .any(|reader| {
+                    !reader.cut_off
+                        && reader
+                            .page
+                            .load(taken_at(self.buffers, buffer.0 as usize), Ordering::Acquire)
+                            > seq
+                })
     }
 }
 

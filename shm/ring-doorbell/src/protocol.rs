@@ -23,7 +23,9 @@ pub const STATE_WORD: usize = 0;
 /// Subscriber: about to sleep, for the `sleeps`-th time. Look for samples after this, before
 /// sleeping.
 pub fn arm<M: MemMut>(page: &M, sleeps: u64) {
-    page.store(STATE_WORD, sleeps << 1 | 1, Ordering::SeqCst);
+    // The SeqCst fence immediately below provides the Dekker store-load ordering against the
+    // publisher's SeqCst fence; a Relaxed store avoids issuing two full barriers back-to-back.
+    page.store(STATE_WORD, sleeps << 1 | 1, Ordering::Relaxed);
     M::fence(Ordering::SeqCst);
 }
 
@@ -36,7 +38,7 @@ pub fn disarm<M: MemMut>(page: &M, sleeps: u64) {
 /// it last rang for, so one sleep gets one ring however many samples follow.
 pub fn wants_ring<M: Mem>(page: &M, rung: &mut u64) -> bool {
     M::fence(Ordering::SeqCst);
-    let state = page.load(STATE_WORD, Ordering::Acquire);
+    let state = page.load(STATE_WORD, Ordering::Relaxed);
     if state & 1 == 0 || state == *rung {
         return false;
     }

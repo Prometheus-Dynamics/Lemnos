@@ -143,8 +143,14 @@ impl Doorbell {
             return Ok(Wake::Ready);
         }
         let rung = eventfd::wait(self.eventfd.as_fd(), timeout);
-        self.disarm();
-        Ok(if rung? { Wake::Rung } else { Wake::TimedOut })
+        protocol::disarm(&self.page, self.sleeps);
+        let rung = rung?;
+        // Only drain the eventfd when poll reported POLLIN: on timeout nothing was rung, so skip
+        // a wasted read() syscall.
+        if rung {
+            eventfd::drain(self.eventfd.as_fd());
+        }
+        Ok(if rung { Wake::Rung } else { Wake::TimedOut })
     }
 }
 

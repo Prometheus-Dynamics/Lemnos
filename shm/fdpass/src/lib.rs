@@ -33,8 +33,14 @@ const CONTROL_LEN: usize = size_of::<libc::cmsghdr>() + MAX_FDS * size_of::<RawF
 struct Control([MaybeUninit<u8>; CONTROL_LEN]);
 
 impl Control {
-    const fn new() -> Self {
-        Self([MaybeUninit::zeroed(); CONTROL_LEN])
+    const fn uninit() -> Self {
+        Self([MaybeUninit::uninit(); CONTROL_LEN])
+    }
+
+    /// Zeroes only the first `len` bytes of the control buffer (capped to `CONTROL_LEN`).
+    fn zero_prefix(&mut self, len: usize) {
+        let n = len.min(CONTROL_LEN);
+        self.0[..n].fill(MaybeUninit::zeroed());
     }
 }
 
@@ -202,14 +208,16 @@ pub fn send(
         };
     }
 
-    let mut control = Control::new();
+    let mut control = Control::uninit();
     // SAFETY: an all-zero `msghdr` is valid: null pointers and zero lengths.
     let mut msg: libc::msghdr = unsafe { zeroed() };
     msg.msg_iov = iov.as_mut_ptr();
     msg.msg_iovlen = (parts.len() + 1) as _;
     if !fds.is_empty() {
+        let space = control_space(fds.len());
+        control.zero_prefix(space);
         msg.msg_control = control.0.as_mut_ptr().cast();
-        msg.msg_controllen = control_space(fds.len()) as _;
+        msg.msg_controllen = space as _;
         // SAFETY: `msg_control` points at `CONTROL_LEN` aligned bytes, at least `CMSG_SPACE` for
         // `MAX_FDS` descriptors, and `msg_controllen` says how many; the macro only reads them.
         let cmsg = unsafe { libc::CMSG_FIRSTHDR(&msg) };
@@ -393,7 +401,8 @@ pub fn recv(
         return Err(RecvError::TooLarge { len });
     }
     let total = HEADER_LEN + len;
-    if nonblocking && queued(fd)? < total {
+    // For a zero-length payload, `peek_len` already confirmed all `HEADER_LEN` bytes are queued.
+    if nonblocking && len > 0 && queued(fd)? < total {
         // Nothing more can arrive after a hang-up, so the second count is final.
         if hung_up(fd)? && queued(fd)? < total {
             return Err(RecvError::ShortRead);
@@ -416,21 +425,27 @@ pub fn recv(
             iov_len: len,
         },
     ];
-    let mut control = Control::new();
+    let mut control = Control::uninit();
     // SAFETY: an all-zero `msghdr` is valid: null pointers and zero lengths.
     let mut msg: libc::msghdr = unsafe { zeroed() };
     msg.msg_iov = iov.as_mut_ptr();
     msg.msg_iovlen = iov.len() as _;
     if max_fds > 0 {
+        let space = control_space(max_fds);
+        control.zero_prefix(space);
         msg.msg_control = control.0.as_mut_ptr().cast();
-        msg.msg_controllen = control_space(max_fds) as _;
+        msg.msg_controllen = space as _;
     }
     // SAFETY: `msg` points at buffers valid for the lengths it declares, for the whole call.
     let got = retry(|| unsafe { libc::recvmsg(fd, &mut msg, flags) }).map_err(RecvError::Io)?;
     let mut fds = FdSet::default();
-    // Collected first, so every path below closes them by dropping `fds`.
-    // SAFETY: the kernel just filled `msg` in, and `control` is still alive.
-    let collected = unsafe { collect(&msg, &mut fds) };
+    let collected = if msg.msg_controllen > 0 {
+        // Collected first, so every path below closes them by dropping `fds`.
+        // SAFETY: the kernel just filled `msg` in, and `control` is still alive.
+        unsafe { collect(&msg, &mut fds) }
+    } else {
+        Ok(())
+    };
     if msg.msg_flags & libc::MSG_CTRUNC != 0 {
         return Err(RecvError::TruncatedControl);
     }

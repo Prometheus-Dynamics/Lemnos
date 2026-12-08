@@ -79,17 +79,18 @@ impl Mapping {
         })
     }
 
+    #[inline]
+    fn slice(&self) -> &[AtomicU64] {
+        // SAFETY: `self.base` points to `self.words` valid, page-aligned `AtomicU64` words inside
+        // the sealed mapping, which lives as long as `self` and cannot shrink. Other processes
+        // access this memory atomically, which `AtomicU64` permits; a read-only mapping is only
+        // ever loaded from.
+        unsafe { std::slice::from_raw_parts(self.base.as_ptr(), self.words) }
+    }
+
+    #[inline]
     fn word(&self, index: usize) -> Option<&AtomicU64> {
-        if index >= self.words {
-            return None;
-        }
-        // SAFETY: `index < words`, so the result stays inside the mapping.
-        let word = unsafe { self.base.add(index) };
-        // SAFETY: the word lies inside the mapping, which lives as long as `self` and cannot
-        // shrink (the descriptor is sealed). A mapping is page-aligned, so every word is aligned
-        // for `AtomicU64`. Other processes change this memory, which is exactly what an atomic
-        // permits; a read-only mapping is only ever loaded from.
-        Some(unsafe { word.as_ref() })
+        self.slice().get(index)
     }
 }
 
@@ -117,12 +118,19 @@ impl ReadMap {
 }
 
 impl Mem for ReadMap {
+    #[inline]
     fn words(&self) -> usize {
         self.0.words
     }
 
+    #[inline]
     fn load(&self, index: usize, order: Ordering) -> u64 {
         self.0.word(index).map_or(0, |word| word.load(order))
+    }
+
+    #[inline]
+    fn load_bytes(&self, start: usize, dst: &mut [u8]) {
+        crate::mem::load_slice_bytes(self.0.slice(), start, dst);
     }
 }
 
@@ -149,20 +157,33 @@ impl WriteMap {
 }
 
 impl Mem for WriteMap {
+    #[inline]
     fn words(&self) -> usize {
         self.0.words
     }
 
+    #[inline]
     fn load(&self, index: usize, order: Ordering) -> u64 {
         self.0.word(index).map_or(0, |word| word.load(order))
+    }
+
+    #[inline]
+    fn load_bytes(&self, start: usize, dst: &mut [u8]) {
+        crate::mem::load_slice_bytes(self.0.slice(), start, dst);
     }
 }
 
 impl MemMut for WriteMap {
+    #[inline]
     fn store(&self, index: usize, value: u64, order: Ordering) {
         if let Some(word) = self.0.word(index) {
             word.store(value, order);
         }
+    }
+
+    #[inline]
+    fn store_bytes(&self, start: usize, src: &[u8]) {
+        crate::mem::store_slice_bytes(self.0.slice(), start, src);
     }
 }
 

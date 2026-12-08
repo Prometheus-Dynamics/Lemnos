@@ -58,6 +58,9 @@ pub struct Reader<M: Mem = DefaultRead> {
     mem: M,
     geometry: Geometry,
     cursor: u64,
+    /// Last `W_HEAD` observed from shared memory: while `cursor < cached_head`, draining a burst
+    /// avoids bouncing the writer's `W_HEAD` cache line on every sample.
+    cached_head: u64,
     missed: u64,
     scratch: Box<[u8]>,
 }
@@ -114,6 +117,7 @@ impl<M: Mem> Reader<M> {
             mem,
             geometry,
             cursor,
+            cached_head: cursor,
             missed: 0,
         })
     }
@@ -148,6 +152,7 @@ impl<M: Mem> Reader<M> {
     /// Moves back to the oldest sample whose place in the order is still known.
     pub fn rewind(&mut self) {
         let head = self.mem.load(W_HEAD, Ordering::Acquire);
+        self.cached_head = head;
         self.cursor = head.saturating_sub(self.geometry.window());
     }
 
@@ -155,7 +160,17 @@ impl<M: Mem> Reader<M> {
     // Not an iterator: a sample borrows the reader's copy of it.
     #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self) -> Next<'_> {
+        // Fast path during a burst drain: we already saw `W_HEAD >= cached_head` and verified
+        // the window, so read directly without bouncing `W_HEAD`. If the writer lapped us,
+        // `read_in_order` rejects the mismatched stamp and we fall through to refresh `W_HEAD`.
+        if self.cursor < self.cached_head
+            && let Some(found) = self.read_in_order(self.cursor)
+        {
+            self.cursor += 1;
+            return Next::Sample(self.sample(found));
+        }
         let head = self.mem.load(W_HEAD, Ordering::Acquire);
+        self.cached_head = head;
         if head < self.cursor {
             // The count went backwards, which no honest writer does. Start again from it.
             self.cursor = head;
@@ -319,16 +334,8 @@ impl<M: Mem> Reader<M> {
         if lane_seq.is_some_and(|wanted| wanted != self.mem.load(at + 3, Ordering::Relaxed)) {
             return None;
         }
-        let mut word_at = at + SLOT_HEADER_WORDS;
-        let (words, rest) = self.scratch[..len].as_chunks_mut::<8>();
-        for word in words {
-            *word = self.mem.load(word_at, Ordering::Relaxed).to_le_bytes();
-            word_at += 1;
-        }
-        if !rest.is_empty() {
-            let bytes = self.mem.load(word_at, Ordering::Relaxed).to_le_bytes();
-            rest.copy_from_slice(&bytes[..rest.len()]);
-        }
+        self.mem
+            .load_bytes(at + SLOT_HEADER_WORDS, &mut self.scratch[..len]);
         // If any word above came from a newer write, this fence makes the stamp below show it.
         M::fence(Ordering::Acquire);
         if self.mem.load(at, Ordering::Relaxed) != before {

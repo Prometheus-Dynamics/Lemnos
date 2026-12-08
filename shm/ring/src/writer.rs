@@ -16,6 +16,9 @@ pub struct Writer<M: MemMut = DefaultWrite> {
     mem: M,
     geometry: Geometry,
     head: u64,
+    /// Local shadow of each lane's head counter: there is only one writer, so keeping these in
+    /// private memory avoids reading the shared lane-head cache line on every publish.
+    lane_heads: Box<[u64]>,
 }
 
 #[cfg(target_os = "linux")]
@@ -39,10 +42,14 @@ impl<M: MemMut> Writer<M> {
     pub fn over(mem: M) -> Result<Self, RingError> {
         let geometry = Geometry::read(&mem)?;
         let head = mem.load(W_HEAD, Ordering::Relaxed);
+        let lane_heads = (0..geometry.fields as usize)
+            .map(|lane| mem.load(geometry.lane_heads_at + lane, Ordering::Relaxed))
+            .collect();
         Ok(Self {
             mem,
             geometry,
             head,
+            lane_heads,
         })
     }
 
@@ -89,7 +96,7 @@ impl<M: MemMut> Writer<M> {
         }
         let seq = self.head;
         let lane_head_at = geometry.lane_heads_at + lane;
-        let lane_head = self.mem.load(lane_head_at, Ordering::Relaxed);
+        let lane_head = self.lane_heads[lane];
         let lane_slot = (lane_head as usize) & (geometry.history as usize - 1);
         let at = geometry.slot_at(lane, lane_slot);
 
@@ -101,19 +108,7 @@ impl<M: MemMut> Writer<M> {
         let meta = payload.len() as u64 | u64::from(field.0) << 32 | u64::from(flags.0) << 48;
         self.mem.store(at + 2, meta, Ordering::Relaxed);
         self.mem.store(at + 3, lane_head, Ordering::Relaxed);
-        let mut word_at = at + SLOT_HEADER_WORDS;
-        let (words, rest) = payload.as_chunks::<8>();
-        for word in words {
-            self.mem
-                .store(word_at, u64::from_le_bytes(*word), Ordering::Relaxed);
-            word_at += 1;
-        }
-        if !rest.is_empty() {
-            let mut bytes = [0_u8; 8];
-            bytes[..rest.len()].copy_from_slice(rest);
-            self.mem
-                .store(word_at, u64::from_le_bytes(bytes), Ordering::Relaxed);
-        }
+        self.mem.store_bytes(at + SLOT_HEADER_WORDS, payload);
         self.mem.store(at, stamp(seq), Ordering::Release);
 
         // Where this sample is, for readers following the order of publication.
@@ -123,8 +118,10 @@ impl<M: MemMut> Writer<M> {
             u64::from(field.0) | (lane_slot as u64) << 16,
             Ordering::Relaxed,
         );
+        let next_lane_head = lane_head.wrapping_add(1);
+        self.lane_heads[lane] = next_lane_head;
         self.mem
-            .store(lane_head_at, lane_head.wrapping_add(1), Ordering::Release);
+            .store(lane_head_at, next_lane_head, Ordering::Release);
         self.head = seq.wrapping_add(1);
         self.mem.store(W_HEAD, self.head, Ordering::Release);
         Ok(seq)

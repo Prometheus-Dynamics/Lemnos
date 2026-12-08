@@ -170,15 +170,20 @@ impl<M: MemMut> Marks<M> {
 
     /// Writes one mark, with the version odd while it is being written and moved on after.
     /// Called with the lock held, so the version only ever has one writer.
+    ///
+    /// Uses seqlock Acquire/Release ordering instead of three SeqCst stores:
+    /// - on `mark(1)`, `page::still` immediately follows with the Dekker `SeqCst` fence;
+    /// - on `unmark(0)`, `Release` orders all prior frame reads before the mark clears.
     fn change(&self, counts: &mut Counts, buffer: BufferIndex, mark: u64) {
         counts.version = counts.version.wrapping_add(1) & VERSION_MASK;
         self.page
-            .store(VERSION_WORD, stamp(counts.version), Ordering::SeqCst);
+            .store(VERSION_WORD, stamp(counts.version), Ordering::Release);
+        M::fence(Ordering::Release);
         self.page
-            .store(MARKS_AT + buffer.0 as usize, mark, Ordering::SeqCst);
+            .store(MARKS_AT + buffer.0 as usize, mark, Ordering::Release);
         counts.version = counts.version.wrapping_add(1) & VERSION_MASK;
         self.page
-            .store(VERSION_WORD, stamp(counts.version), Ordering::SeqCst);
+            .store(VERSION_WORD, stamp(counts.version), Ordering::Release);
     }
 
     fn counts(&self) -> std::sync::MutexGuard<'_, Counts> {
@@ -233,31 +238,55 @@ impl<M: MemMut> Marker for Marks<M> {
             self.page.store(
                 taken_at(self.buffers, buffer.0 as usize),
                 seq.saturating_add(1),
-                Ordering::SeqCst,
+                Ordering::Release,
             );
         }
     }
 }
 
 /// Whether the reader whose page is `page` marks `buffer`. The publisher's read.
+#[inline]
 pub(crate) fn marked(page: &impl Mem, buffer: BufferIndex) -> bool {
-    page.load(MARKS_AT + buffer.0 as usize, Ordering::SeqCst) != 0
+    page.load(MARKS_AT + buffer.0 as usize, Ordering::Acquire) != 0
 }
 
-/// How many of `buffers` buffers the reader marks, counted at one instant. `None` if the reader
-/// kept changing its marks while they were being counted, so there is no such instant to speak
-/// of.
-pub(crate) fn count(page: &impl Mem, buffers: u32) -> Option<u32> {
+/// Bitset holding a consistent single-pass snapshot of up to `MAX_BUFFERS` (1024) buffer marks.
+pub(crate) struct MarkSnapshot {
+    bits: [u64; (MAX_BUFFERS as usize).div_ceil(64)],
+    count: u32,
+}
+
+impl MarkSnapshot {
+    #[inline]
+    pub(crate) const fn count(&self) -> u32 {
+        self.count
+    }
+
+    #[inline]
+    pub(crate) const fn is_marked(&self, index: usize) -> bool {
+        (self.bits[index / 64] >> (index % 64)) & 1 != 0
+    }
+}
+
+/// Snapshots which of `buffers` buffers the reader marks at one instant, in one shared-memory
+/// pass. `None` if the reader kept changing its marks while they were being read.
+pub(crate) fn snapshot<M: Mem>(page: &M, buffers: u32) -> Option<MarkSnapshot> {
     for _ in 0..SNAPSHOT_TRIES {
-        let before = page.load(VERSION_WORD, Ordering::SeqCst);
+        let before = page.load(VERSION_WORD, Ordering::Acquire);
         if before & 1 == 1 {
             continue;
         }
-        let marks = (0..buffers)
-            .filter(|buffer| marked(page, BufferIndex(*buffer)))
-            .count();
-        if page.load(VERSION_WORD, Ordering::SeqCst) == before {
-            return Some(marks as u32);
+        let mut bits = [0_u64; (MAX_BUFFERS as usize).div_ceil(64)];
+        let mut count = 0_u32;
+        for index in 0..buffers as usize {
+            if page.load(MARKS_AT + index, Ordering::Relaxed) != 0 {
+                bits[index / 64] |= 1_u64 << (index % 64);
+                count += 1;
+            }
+        }
+        M::fence(Ordering::Acquire);
+        if page.load(VERSION_WORD, Ordering::Relaxed) == before {
+            return Some(MarkSnapshot { bits, count });
         }
     }
     None

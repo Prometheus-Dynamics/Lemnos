@@ -99,9 +99,15 @@ pub fn ticket(mem: &impl Mem, buffer: BufferIndex) -> u64 {
 /// was in it; the caller then asks its [`Holders`](crate::Holders) whether someone already
 /// does, and calls [`release`] once nobody does. Doing it again before then changes nothing.
 pub fn retire<M: MemMut>(mem: &M, buffer: BufferIndex) {
-    let ticket = ticket(mem, buffer);
+    // Only the publisher writes tickets; Relaxed store + SeqCst fence gives the exact Dekker
+    // ordering with `still()` without two back-to-back full barriers.
+    let ticket = mem.load(TICKETS_AT + buffer.0 as usize, Ordering::Relaxed);
     if ticket & 1 == 0 {
-        mem.store(TICKETS_AT + buffer.0 as usize, ticket | 1, Ordering::SeqCst);
+        mem.store(
+            TICKETS_AT + buffer.0 as usize,
+            ticket | 1,
+            Ordering::Relaxed,
+        );
     }
     M::fence(Ordering::SeqCst);
 }
@@ -110,7 +116,7 @@ pub fn retire<M: MemMut>(mem: &M, buffer: BufferIndex) {
 /// the store orders it before whatever the caller writes into the buffer next: a reader that sees
 /// those bytes sees this use end (see [`same_use`]).
 pub fn release<M: MemMut>(mem: &M, buffer: BufferIndex) {
-    let ticket = ticket(mem, buffer);
+    let ticket = mem.load(TICKETS_AT + buffer.0 as usize, Ordering::Relaxed);
     if ticket & 1 == 1 {
         mem.store(
             TICKETS_AT + buffer.0 as usize,
@@ -133,7 +139,7 @@ pub fn use_of(mem: &impl Mem, buffer: BufferIndex) -> u64 {
 /// publisher sees the mark, or this sees the new ticket.
 pub fn still<M: Mem>(mem: &M, buffer: BufferIndex, ticket: u32) -> bool {
     M::fence(Ordering::SeqCst);
-    self::ticket(mem, buffer) as u32 == ticket
+    mem.load(TICKETS_AT + buffer.0 as usize, Ordering::Relaxed) as u32 == ticket
 }
 
 /// Reader, after using the bytes of `buffer` that the frame published with `ticket` named: whether
@@ -148,7 +154,8 @@ pub fn still<M: Mem>(mem: &M, buffer: BufferIndex, ticket: u32) -> bool {
 /// width in an entry: a use counter that wraps there is not a reuse this check can tell.
 pub fn same_use<M: Mem>(mem: &M, buffer: BufferIndex, ticket: u32) -> bool {
     M::fence(Ordering::SeqCst);
-    (use_of(mem, buffer) as u32) & (u32::MAX >> 1) == ticket >> 1
+    let current = mem.load(TICKETS_AT + buffer.0 as usize, Ordering::Relaxed) >> 1;
+    (current as u32) & (u32::MAX >> 1) == ticket >> 1
 }
 
 /// Why a reader was cut off: the nonzero value of its cut-off word.
