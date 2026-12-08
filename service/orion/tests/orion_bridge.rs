@@ -502,7 +502,9 @@ const SAMPLED_BOARD: &str = "format = \"lemnos.board\"\nschema_version = 1\n[boa
     [devices.config]\nrate_hz = 100\n\
     [[devices]]\nid = \"thing\"\ndriver = \"fake-counter\"\n[devices.config]\nstart = 41\n";
 
-/// The distinct values of `field` a subscriber is sent over `span`: one per message that changed it.
+/// The distinct finite values of `field` a subscriber is sent over `span`: one per message that
+/// changed it. Non-finite placeholder samples (e.g. initial `NaN` before the first real reading)
+/// are ignored so `NaN != NaN` is never counted as a new arrival.
 fn arrivals(subscriber: &mut Subscriber, field: u16, span: Duration) -> usize {
     let mut seen = Vec::new();
     let end = Instant::now() + span;
@@ -511,6 +513,7 @@ fn arrivals(subscriber: &mut Subscriber, field: u16, span: Duration) -> usize {
         if let Some(value) = subscriber
             .latest(FieldId(field))
             .and_then(|sample| float(sample.payload))
+            .filter(|v| v.is_finite())
             && seen.last() != Some(&value)
         {
             seen.push(value);
@@ -551,11 +554,15 @@ fn a_sample_series_is_published_at_the_devices_rate_and_a_polled_device_at_the_p
         .expect("subscribe");
     wait_for("the imu's first samples", || {
         let _ = imu.wait(Duration::from_millis(50));
-        latest(&mut imu, 0).and_then(|bytes| float(&bytes))
+        latest(&mut imu, 0)
+            .and_then(|bytes| float(&bytes))
+            .filter(|v| v.is_finite())
     });
     wait_for("the counter's first reads", || {
         let _ = thing.wait(Duration::from_millis(50));
-        latest(&mut thing, 0).and_then(|bytes| float(&bytes))
+        latest(&mut thing, 0)
+            .and_then(|bytes| float(&bytes))
+            .filter(|v| v.is_finite())
     });
 
     let span = Duration::from_secs(2);
@@ -603,11 +610,15 @@ fn a_sample_series_period_caps_sampled_devices_without_changing_polled_ones() {
         .expect("subscribe");
     wait_for("the imu's first samples", || {
         let _ = imu.wait(Duration::from_millis(50));
-        latest(&mut imu, 0).and_then(|bytes| float(&bytes))
+        latest(&mut imu, 0)
+            .and_then(|bytes| float(&bytes))
+            .filter(|v| v.is_finite())
     });
     wait_for("the counter's first reads", || {
         let _ = thing.wait(Duration::from_millis(50));
-        latest(&mut thing, 0).and_then(|bytes| float(&bytes))
+        latest(&mut thing, 0)
+            .and_then(|bytes| float(&bytes))
+            .filter(|v| v.is_finite())
     });
 
     let span = Duration::from_secs(2);
