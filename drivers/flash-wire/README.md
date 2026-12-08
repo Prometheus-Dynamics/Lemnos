@@ -424,7 +424,7 @@ the bench, and no test here closes it.
 
 ## How the PC side pins it
 
-**What a git pin brings.** A git pin of this crate reads the repository's workspace manifest (the root `Cargo.toml`) for the inherited package fields: version, edition, license, repository, and `rust-version` (the minimum Rust version, 1.100.1). The lint table is inherited the same way. The wire crate has no dependencies of its own; the stage crate depends only on the wire crate, by path in this repository. Edition 2024 and rust-version 1.100.1 are required, as the workspace states them.
+**What a git pin brings.** A git pin of this crate reads the repository's workspace manifest (the root `Cargo.toml`) for the inherited package fields: version, edition, license, repository, and `rust-version` (the minimum Rust version, 1.100). The lint table is inherited the same way. The wire crate has no dependencies of its own; the stage crate depends only on the wire crate, by path in this repository. Edition 2024 and rust-version 1.100 are required, as the workspace states them.
 
 Depend on this crate at a locked revision of the repository that holds it, never on a path into a checkout that
 moves. In the PC side's code, assert the wire hash at start:
