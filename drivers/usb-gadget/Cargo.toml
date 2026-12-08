@@ -22,7 +22,7 @@ lemnos-core = { path = "../../engine/core" }
 lemnos-hal = { path = "../../engine/hal" }
 lemnos-contract-usb-function = { path = "../../contracts/usb-function" }
 # The NCM addresses a board identity gives (`derive`): SHA-256, no_std, as the tree already uses it.
-sha2 = { version = "0.10", default-features = false }
+sha2 = { version = "0.11", default-features = false }
 
 [dev-dependencies]
 lemnos-scratch = { path = "../../testing/crates/scratch" }

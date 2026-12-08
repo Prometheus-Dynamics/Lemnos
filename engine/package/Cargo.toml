@@ -16,7 +16,7 @@ lemnos-core = { path = "../core", features = ["std"] }
 lemnos-hal = { path = "../hal", features = ["std"] }
 lemnos-host = { path = "../host" }
 # Signed mode only. Verification needs neither std nor zeroize.
-ed25519-dalek = { version = "2.2", default-features = false }
+ed25519-dalek = { version = "3.0", default-features = false }
 
 [dev-dependencies]
 lemnos-scratch = { path = "../../testing/crates/scratch" }

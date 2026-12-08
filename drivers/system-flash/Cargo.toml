@@ -17,8 +17,8 @@ lemnos-driver-system-flash-sys = { path = "../system-flash-sys" }
 # The manifest's JSON reader, shared with the slot files.
 lemnos-slot-store = { path = "../slot-store" }
 # Both already in the tree: the signature check and the hashes.
-ed25519-dalek = { version = "2.2", default-features = false }
-sha2 = { version = "0.10", default-features = false }
+ed25519-dalek = { version = "3.0", default-features = false }
+sha2 = { version = "0.11", default-features = false }
 
 [dev-dependencies]
 lemnos-scratch = { path = "../../testing/crates/scratch" }

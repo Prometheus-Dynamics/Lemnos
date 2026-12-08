@@ -18,4 +18,4 @@ workspace = true
 lemnos-slot-store = { path = "../../drivers/slot-store" }
 # Inflate, to find where a gzip stream really ends (its trailer is the only size the format has).
 # Decompress only: default features off, so no allocation inside it and no compressor.
-miniz_oxide = { version = "=0.8.9", default-features = false }
+miniz_oxide = { version = "=0.9.1", default-features = false }

@@ -14,7 +14,7 @@ lemnos-contract-security = { path = "../../contracts/security" }
 lemnos-contract-security-precondition = { path = "../../contracts/security-precondition" }
 lemnos-contract-system-identity = { path = "../../contracts/system-identity" }
 lemnos-slot-store = { path = "../slot-store" }
-ed25519-dalek = { version = "2.2", default-features = false }
+ed25519-dalek = { version = "3.0", default-features = false }
 
 [dev-dependencies]
 lemnos-scratch = { path = "../../testing/crates/scratch" }
