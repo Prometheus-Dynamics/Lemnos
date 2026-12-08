@@ -33,7 +33,7 @@ thiserror = { workspace = true, features = ["std"] }
 typenum = { version = "1.20", default-features = false, features = ["const-generics"] }
 subtle = { version = "2.6", default-features = false, features = ["const-generics"] }
 # Orion's client: lemnos-orion needs these features, and lemnosd (orion-precheck) uses the same crate.
-orion = { git = "https://github.com/Prometheus-Dynamics/Orion.git", rev = "2f7740c194c1b19dbec354b7da6fe1dc244cb6cd", default-features = false, features = ["actions", "files", "provider", "records", "topics"], optional = true }
+orion = { git = "https://github.com/Prometheus-Dynamics/Orion.git", rev = "e51e6dcdee8ae30292cc57dafad33f2937e3b805", default-features = false, features = ["actions", "files", "provider", "records", "topics"], optional = true }
 
 [features]
 # Every shipped program turns this on (lemnosd through orion-precheck, the others directly), so a
