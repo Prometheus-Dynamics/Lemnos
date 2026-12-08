@@ -12,7 +12,8 @@
 #![forbid(unsafe_code)]
 
 use std::fs::{self, File};
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io;
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
 use lemnos_contract_power_monitor::{PowerMonitor, PowerReading};
@@ -178,18 +179,16 @@ fn open_attr(cfg: &Config<'_>, dir: &Path, attr: &str) -> Result<File> {
     })
 }
 
-/// Reads a signed integer attribute from a pre-opened sysfs file with zero heap allocations.
-fn read_i64(file: &mut File, buf: &mut [u8; SMALL]) -> Result<i64> {
-    file.seek(SeekFrom::Start(0)).map_err(|_| Status::IO)?;
-    let mut total = 0usize;
-    while total < buf.len() {
-        match file.read(&mut buf[total..]) {
-            Ok(0) => break,
-            Ok(n) => total += n,
+/// Reads a signed integer attribute from a pre-opened sysfs file in a single `pread64` with zero
+/// heap allocations.
+fn read_i64(file: &File, buf: &mut [u8; SMALL]) -> Result<i64> {
+    let total = loop {
+        match file.read_at(buf, 0) {
+            Ok(n) => break n,
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
             Err(_) => return Err(Status::IO),
         }
-    }
+    };
     if total == 0 || total == buf.len() {
         return Err(Status::IO);
     }
@@ -247,13 +246,13 @@ impl HwmonPower {
     }
 
     fn read_inner(&mut self) -> Result<PowerReading> {
-        let mv = read_i64(&mut self.voltage, &mut self.buf)?;
+        let mv = read_i64(&self.voltage, &mut self.buf)?;
         let bus_v = (mv as f64 / 1_000.0) as f32;
-        let current_a = match self.current.as_mut() {
+        let current_a = match self.current.as_ref() {
             Some(file) => (read_i64(file, &mut self.buf)? as f64 / 1_000.0) as f32,
             None => 0.0,
         };
-        let power_w = match self.power.as_mut() {
+        let power_w = match self.power.as_ref() {
             Some(file) => (read_i64(file, &mut self.buf)? as f64 / 1_000_000.0) as f32,
             None => bus_v * current_a,
         };
@@ -438,7 +437,7 @@ impl Lifecycle for HwmonTemperature {
 
 impl Temperature for HwmonTemperature {
     fn read(&mut self) -> Result<f32> {
-        match read_i64(&mut self.temp, &mut self.buf) {
+        match read_i64(&self.temp, &mut self.buf) {
             Ok(milli_c) => {
                 self.read_failed = false;
                 Ok((milli_c as f64 / 1_000.0) as f32)
@@ -526,7 +525,7 @@ impl Lifecycle for HwmonVoltage {
 
 impl Voltage for HwmonVoltage {
     fn read(&mut self) -> Result<f32> {
-        match read_i64(&mut self.voltage, &mut self.buf) {
+        match read_i64(&self.voltage, &mut self.buf) {
             Ok(mv) => {
                 self.read_failed = false;
                 Ok((mv as f64 / 1_000.0) as f32)

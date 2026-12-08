@@ -57,3 +57,23 @@ fn steady_state_read_allocates_nothing() {
     assert!((a.z - 9.806643).abs() < 1e-3);
     assert!((g.z - 0.1).abs() < 1e-5);
 }
+
+#[test]
+#[ignore]
+#[allow(clippy::print_stdout)]
+fn bench_steady_state_reads() {
+    let dir = TempIio::new();
+    let mut imu = LinuxIioImu::open_dir(&dir.0).unwrap();
+    for _ in 0..500 {
+        let _ = std::hint::black_box(Accelerometer::read(&mut imu).unwrap());
+        let _ = std::hint::black_box(Gyroscope::read(&mut imu).unwrap());
+    }
+    const ROUNDS: u64 = 20_000;
+    let started = std::time::Instant::now();
+    for _ in 0..ROUNDS {
+        let _ = std::hint::black_box(Accelerometer::read(&mut imu).unwrap());
+        let _ = std::hint::black_box(Gyroscope::read(&mut imu).unwrap());
+    }
+    let ns = started.elapsed().as_nanos() as f64 / ROUNDS as f64;
+    println!("linux-iio-imu (accel+gyro, 6 attrs): {ns:.1} ns/poll");
+}

@@ -35,7 +35,8 @@
 #![forbid(unsafe_code)]
 
 use std::fs::File;
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io;
+use std::os::unix::fs::FileExt;
 use std::path::Path;
 
 use lemnos_linux_sys::rtnetlink::{
@@ -247,10 +248,10 @@ impl LinuxNetdev {
     ) -> Result<Self> {
         let dir = sys_net.join(interface);
         let operstate = File::open(dir.join("operstate")).map_err(|_| Status::NO_DEVICE)?;
-        let mut if_type_file = File::open(dir.join("type")).map_err(|_| Status::NO_DEVICE)?;
+        let if_type_file = File::open(dir.join("type")).map_err(|_| Status::NO_DEVICE)?;
         let stats = dir.join("statistics");
         let mut buf = [0; SMALL];
-        let is_can = read_u64(&mut if_type_file, &mut buf).ok() == Some(u64::from(ARPHRD_CAN));
+        let is_can = read_u64(&if_type_file, &mut buf).ok() == Some(u64::from(ARPHRD_CAN));
         let can = if is_can {
             let mut can = Can {
                 links: links()?,
@@ -292,8 +293,8 @@ impl LinuxNetdev {
     }
 
     fn read_inner(&mut self) -> Result<NetdevStats> {
-        let operstate = parse_operstate(read_str(&mut self.operstate, &mut self.buf)?);
-        let if_type = read_u64(&mut self.if_type_file, &mut self.buf)? as u16;
+        let operstate = parse_operstate(read_str(&self.operstate, &mut self.buf)?);
+        let if_type = read_u64(&self.if_type_file, &mut self.buf)? as u16;
         let is_can = if_type == ARPHRD_CAN;
 
         // Linux returns EINVAL for `carrier` while the interface is administratively down, and
@@ -458,17 +459,14 @@ impl SystemNetdev for LinuxNetdev {
     }
 }
 
-fn read_str<'a>(file: &mut File, buf: &'a mut [u8; SMALL]) -> Result<&'a str> {
-    file.seek(SeekFrom::Start(0)).map_err(|_| Status::IO)?;
-    let mut total = 0usize;
-    while total < buf.len() {
-        match file.read(&mut buf[total..]) {
-            Ok(0) => break,
-            Ok(n) => total += n,
+fn read_str<'a>(file: &File, buf: &'a mut [u8; SMALL]) -> Result<&'a str> {
+    let total = loop {
+        match file.read_at(buf, 0) {
+            Ok(n) => break n,
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
             Err(_) => return Err(Status::IO),
         }
-    }
+    };
     if total == 0 || total == buf.len() {
         return Err(Status::IO);
     }
@@ -477,11 +475,11 @@ fn read_str<'a>(file: &mut File, buf: &'a mut [u8; SMALL]) -> Result<&'a str> {
         .trim())
 }
 
-fn read_i64(file: &mut File, buf: &mut [u8; SMALL]) -> Result<i64> {
+fn read_i64(file: &File, buf: &mut [u8; SMALL]) -> Result<i64> {
     read_str(file, buf)?.parse::<i64>().map_err(|_| Status::IO)
 }
 
-fn read_u64(file: &mut File, buf: &mut [u8; SMALL]) -> Result<u64> {
+fn read_u64(file: &File, buf: &mut [u8; SMALL]) -> Result<u64> {
     read_str(file, buf)?.parse::<u64>().map_err(|_| Status::IO)
 }
 

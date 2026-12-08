@@ -54,3 +54,22 @@ fn steady_state_read_allocates_nothing() {
     assert_eq!(last.write_sectors, 2048);
     assert_eq!(last.life_time_a, 1);
 }
+
+#[test]
+#[ignore]
+#[allow(clippy::print_stdout)]
+fn bench_steady_state_reads() {
+    let dir = TempStorage::new();
+    let sys_block = dir.0.join("sys_block");
+    let mut drv = LinuxStorage::open(&dir.0, Some("mmcblk0"), &sys_block).unwrap();
+    for _ in 0..500 {
+        let _ = std::hint::black_box(drv.read().unwrap());
+    }
+    const ROUNDS: u64 = 20_000;
+    let started = std::time::Instant::now();
+    for _ in 0..ROUNDS {
+        let _ = std::hint::black_box(drv.read().unwrap());
+    }
+    let ns = started.elapsed().as_nanos() as f64 / ROUNDS as f64;
+    println!("linux-storage (statvfs + 3 sysfs attrs): {ns:.1} ns/poll");
+}

@@ -62,3 +62,27 @@ fn steady_state_reads_allocate_nothing() {
     assert!((t - 42.5).abs() < 1e-3);
     assert!((v - 3.3).abs() < 1e-3);
 }
+
+#[test]
+#[ignore]
+#[allow(clippy::print_stdout)]
+fn bench_steady_state_reads() {
+    let dir = TempHwmon::new();
+    let mut power = HwmonPower::open(&dir.0, 1, Some(1), Some(1)).unwrap();
+    let mut temp = HwmonTemperature::open(&dir.0, 1).unwrap();
+    let mut volt = HwmonVoltage::open(&dir.0, 0).unwrap();
+    for _ in 0..500 {
+        let _ = std::hint::black_box(power.read().unwrap());
+        let _ = std::hint::black_box(temp.read().unwrap());
+        let _ = std::hint::black_box(volt.read().unwrap());
+    }
+    const ROUNDS: u64 = 20_000;
+    let started = std::time::Instant::now();
+    for _ in 0..ROUNDS {
+        let _ = std::hint::black_box(power.read().unwrap());
+        let _ = std::hint::black_box(temp.read().unwrap());
+        let _ = std::hint::black_box(volt.read().unwrap());
+    }
+    let ns = started.elapsed().as_nanos() as f64 / ROUNDS as f64;
+    println!("hwmon-sensor (power+temp+volt, 5 attrs): {ns:.1} ns/poll");
+}

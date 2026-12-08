@@ -83,13 +83,28 @@ impl Slot {
             let attached = self.attachments.front().filter(|a| a.at == self.sent);
             let result = match attached {
                 Some(attachment) => {
-                    let borrowed: Vec<BorrowedFd<'_>> =
-                        attachment.fds.iter().map(AsFd::as_fd).collect();
-                    let sent = send_with_fds(
-                        self.conn.stream().as_fd(),
-                        &self.sending[self.sent..],
-                        &borrowed,
-                    );
+                    const STACK_FDS: usize = 16;
+                    let sent = if let Some(first) = attachment.fds.first()
+                        && attachment.fds.len() <= STACK_FDS
+                    {
+                        let mut stack = [first.as_fd(); STACK_FDS];
+                        for (dst, fd) in stack.iter_mut().zip(&attachment.fds) {
+                            *dst = fd.as_fd();
+                        }
+                        send_with_fds(
+                            self.conn.stream().as_fd(),
+                            &self.sending[self.sent..],
+                            &stack[..attachment.fds.len()],
+                        )
+                    } else {
+                        let borrowed: Vec<BorrowedFd<'_>> =
+                            attachment.fds.iter().map(AsFd::as_fd).collect();
+                        send_with_fds(
+                            self.conn.stream().as_fd(),
+                            &self.sending[self.sent..],
+                            &borrowed,
+                        )
+                    };
                     if sent.is_ok() {
                         // The kernel has its own references now.
                         self.attachments.pop_front();

@@ -145,6 +145,7 @@ impl Readers {
             .unwrap_or(u32::MAX)
             .to_le_bytes();
         let mut recipients = Vec::new();
+        let mut deliver_to: Vec<(u64, Arc<Conn>)> = Vec::new();
         let mut state = self.lock();
         loop {
             if state.stop {
@@ -181,16 +182,28 @@ impl Readers {
                     state.scheduler.finished(plan.device, started, ended);
                     let bytes = &scratch[..len];
                     state.scheduler.deliver(plan.device, bytes, &mut recipients);
-                    let stamp_ns = ended * 1000;
+                    deliver_to.clear();
                     for &subscription in &recipients {
                         if let Some(owner) = state.owners.get(&subscription) {
-                            owner.value(&Frame::Value {
-                                subscription,
-                                stamp_ns,
-                                bytes,
-                            });
+                            deliver_to.push((subscription, Arc::clone(owner)));
                         }
                     }
+                    if deliver_to.is_empty() {
+                        continue;
+                    }
+                    // Release the scheduler lock before locking client outboxes and issuing the
+                    // serving-thread wake syscall, so concurrent subscribe/unsubscribe calls do
+                    // not stall behind client delivery.
+                    drop(state);
+                    let stamp_ns = ended * 1000;
+                    for (subscription, owner) in deliver_to.drain(..) {
+                        owner.value(&Frame::Value {
+                            subscription,
+                            stamp_ns,
+                            bytes,
+                        });
+                    }
+                    state = self.lock();
                 }
             }
         }

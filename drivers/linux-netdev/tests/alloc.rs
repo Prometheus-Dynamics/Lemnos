@@ -99,3 +99,21 @@ fn steady_state_read_allocates_nothing() {
     assert_eq!(last.can_state, CAN_STATE_ERROR_WARNING, "the CAN path ran");
     assert_eq!(last.can_tx_errors, 96);
 }
+
+#[test]
+#[ignore]
+#[allow(clippy::print_stdout)]
+fn bench_steady_state_reads() {
+    let dir = TempNet::new();
+    let mut drv = LinuxNetdev::open_with(&dir.0, "can0", || Ok(Box::new(can_answer()))).unwrap();
+    for _ in 0..500 {
+        let _ = std::hint::black_box(drv.read().unwrap());
+    }
+    const ROUNDS: u64 = 20_000;
+    let started = std::time::Instant::now();
+    for _ in 0..ROUNDS {
+        let _ = std::hint::black_box(drv.read().unwrap());
+    }
+    let ns = started.elapsed().as_nanos() as f64 / ROUNDS as f64;
+    println!("linux-netdev (8 sysfs attrs + can): {ns:.1} ns/poll");
+}

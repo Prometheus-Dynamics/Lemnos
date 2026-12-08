@@ -132,7 +132,6 @@ impl NetWatch {
         let mut line = [0u8; LINE];
         let mut len = 0usize;
         let mut long = false;
-        let mut found = None;
         loop {
             let n = file.read(&mut chunk).ok()?;
             if n == 0 {
@@ -140,8 +139,8 @@ impl NetWatch {
             }
             for &byte in &chunk[..n] {
                 if byte == b'\n' {
-                    if !long && found.is_none() {
-                        found = count_of(&line[..len], &self.controller);
+                    if !long && let Some(count) = count_of(&line[..len], &self.controller) {
+                        return Some(count);
                     }
                     len = 0;
                     long = false;
@@ -153,10 +152,10 @@ impl NetWatch {
                 }
             }
         }
-        if !long && found.is_none() && len > 0 {
-            found = count_of(&line[..len], &self.controller);
+        if !long && len > 0 {
+            return count_of(&line[..len], &self.controller);
         }
-        found
+        None
     }
 }
 

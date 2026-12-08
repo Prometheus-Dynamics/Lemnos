@@ -19,7 +19,8 @@
 #![forbid(unsafe_code)]
 
 use std::fs::{self, File};
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io;
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
 use lemnos_contract_accelerometer::Accelerometer;
@@ -78,8 +79,8 @@ impl AxisChannel {
         })
     }
 
-    fn read_si(&mut self, buf: &mut [u8; BUF_LEN]) -> Result<f32> {
-        let raw = read_f64_from_file(&mut self.file, buf)?;
+    fn read_si(&self, buf: &mut [u8; BUF_LEN]) -> Result<f32> {
+        let raw = read_f64_from_file(&self.file, buf)?;
         let si = (raw + self.offset) * self.scale;
         if !si.is_finite() {
             return Err(Status::IO);
@@ -339,21 +340,16 @@ fn read_opt_f64(path: &Path) -> io::Result<Option<f64>> {
     Ok(Some(value))
 }
 
-fn read_f64_from_file(file: &mut File, buf: &mut [u8; BUF_LEN]) -> Result<f64> {
-    file.seek(SeekFrom::Start(0)).map_err(|e| io_status(&e))?;
-    let mut len = 0;
-    loop {
-        match file.read(&mut buf[len..]) {
-            Ok(0) => break,
-            Ok(n) => {
-                len += n;
-                if len == buf.len() {
-                    return Err(Status::IO);
-                }
-            }
+fn read_f64_from_file(file: &File, buf: &mut [u8; BUF_LEN]) -> Result<f64> {
+    let len = loop {
+        match file.read_at(buf, 0) {
+            Ok(n) => break n,
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(error) => return Err(io_status(&error)),
         }
+    };
+    if len == buf.len() {
+        return Err(Status::IO);
     }
     let text = core::str::from_utf8(&buf[..len]).map_err(|_| Status::IO)?;
     let value = text.trim().parse::<f64>().map_err(|_| Status::IO)?;

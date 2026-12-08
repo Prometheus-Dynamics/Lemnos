@@ -15,8 +15,9 @@
 #![forbid(unsafe_code)]
 
 use std::fs::File;
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io;
 use std::os::fd::AsFd;
+use std::os::unix::fs::FileExt;
 use std::path::Path;
 
 use lemnos_contract_system_storage::{StorageStats, SystemStorage};
@@ -278,17 +279,14 @@ impl SystemStorage for LinuxStorage {
     }
 }
 
-fn read_into<'a>(file: &mut File, buf: &'a mut [u8; BUF_LEN]) -> Result<&'a str> {
-    file.seek(SeekFrom::Start(0)).map_err(|_| Status::IO)?;
-    let mut total = 0usize;
-    while total < buf.len() {
-        match file.read(&mut buf[total..]) {
-            Ok(0) => break,
-            Ok(n) => total += n,
+fn read_into<'a>(file: &File, buf: &'a mut [u8; BUF_LEN]) -> Result<&'a str> {
+    let total = loop {
+        match file.read_at(buf, 0) {
+            Ok(n) => break n,
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
             Err(_) => return Err(Status::IO),
         }
-    }
+    };
     if total == 0 || total == buf.len() {
         return Err(Status::IO);
     }
