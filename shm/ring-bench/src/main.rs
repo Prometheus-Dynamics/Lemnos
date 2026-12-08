@@ -11,6 +11,8 @@
 #![allow(clippy::print_stdout)]
 
 use std::hint::black_box;
+use std::os::fd::AsFd;
+use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -152,6 +154,17 @@ fn memory_paths() {
         }
     });
     println!("publish and next: {pair:.1} ns ({read} bytes read)");
+    let mut burst_read = 0_u64;
+    let burst = per_call(ROUNDS / 16, |_| {
+        for _ in 0..16 {
+            time += 1;
+            publish(&mut writer, time);
+        }
+        while let Next::Sample(sample) = reader.next() {
+            burst_read += sample.payload.len() as u64;
+        }
+    }) / 16.0;
+    println!("burst 16 publish and drain (per sample): {burst:.1} ns ({burst_read} bytes read)");
     let latest = per_call(ROUNDS, |_| {
         black_box(reader.latest(FIELD).map(|sample| sample.seq));
     });
@@ -522,6 +535,36 @@ fn frames_awake() {
     println!();
 }
 
+fn fdpass_paths() {
+    const ROUNDS: u64 = 50_000;
+    println!("## Unix socket framing (shm-fdpass, 64-byte payload, nonblocking)");
+    println!();
+    let (tx, rx) = UnixStream::pair().expect("unix stream pair");
+    tx.set_nonblocking(true).expect("nonblocking tx");
+    rx.set_nonblocking(true).expect("nonblocking rx");
+    let mut buf = [0u8; 128];
+
+    let no_fd = per_call(ROUNDS, |_| {
+        shm_fdpass::send(tx.as_fd(), &[&PAYLOAD], &[], true).expect("send");
+        let got = shm_fdpass::recv(rx.as_fd(), &mut buf, 0, true)
+            .expect("recv")
+            .expect("frame");
+        black_box(got.len);
+    });
+    println!("send + recv (0 fds, max_fds=0): {no_fd:.1} ns");
+
+    let memfd = shm_ring::sealed_memfd(4096).expect("memfd");
+    let with_fd = per_call(ROUNDS / 5, |_| {
+        shm_fdpass::send(tx.as_fd(), &[&PAYLOAD], &[memfd.as_fd()], true).expect("send fd");
+        let got = shm_fdpass::recv(rx.as_fd(), &mut buf, 1, true)
+            .expect("recv fd")
+            .expect("frame");
+        black_box(got.fds.len());
+    });
+    println!("send + recv (1 fd, max_fds=1): {with_fd:.1} ns");
+    println!();
+}
+
 fn main() {
     let options = options();
     println!("# Ring costs");
@@ -533,6 +576,7 @@ fn main() {
     println!();
     pin_current_thread(options.cpus.0);
     memory_paths();
+    fdpass_paths();
     frames_awake();
     value_wake(&options);
     frames(&options);

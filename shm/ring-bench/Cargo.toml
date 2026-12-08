@@ -9,6 +9,7 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+shm-fdpass = { path = "../fdpass" }
 shm-measure = { path = "../measure" }
 shm-ring = { path = "../ring" }
 shm-ring-buffers = { path = "../ring-buffers" }
