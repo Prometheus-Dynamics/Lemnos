@@ -10,7 +10,8 @@
 //!
 //! The device first comes up as its boot ROM and takes its firmware from `coral-loader`.
 //!
-//! Untested on board until `testing/board-runs/CORAL-EDGETPU.md` says otherwise.
+//! Ran on a board on 2026-12-09: the firmware load, the bring-up and a MobileNet inference with
+//! its known answer (`testing/board-runs/CORAL-EDGETPU.md`).
 
 #![cfg(target_os = "linux")]
 #![forbid(unsafe_code)]

@@ -1,10 +1,9 @@
 # CORAL-EDGETPU: the USB Edge TPU accelerator through `coral-loader` and `coral-edgetpu`
 
-Status: untested on board. The register bring-up, the transfers of a run, read-ahead output,
-parameters kept on the chip, every failure (a poll past its deadline, a wrong event, the chip's
-fatal status, the device leaving) and the safe state on release are covered by unit tests over a
-stand-in for the device. The framing of a real Edge TPU model was run on the PC (below). No
-transfer has reached a real chip through this driver.
+Status: **ran on board 2026-12-09** (Raze #2), all four points shown. The register bring-up, the
+transfers of a run, read-ahead output, parameters kept on the chip, every failure (a poll past its
+deadline, a wrong event, the chip's fatal status, the device leaving) and the safe state on release
+are also covered by unit tests over a stand-in for the device.
 
 ## What the check runs
 
@@ -62,6 +61,66 @@ so the parameters go once, and every run after sends only its instructions and t
 
 Board steps that change nothing persistent: the firmware load is to the accelerator's RAM, and a
 replug returns it to its boot ROM.
+
+## Run on Raze #2, 2026-12-09
+
+The board: Raze #2 (serial `a317bcbee5226d57`), slot `helios-raze-2026.1.0-dev.1223-981e14b3`,
+`lemnosd` at Lemnos `6716ee04` (not used: the check drives the device itself). The check binary is
+`lemnos-coral-check` at Lemnos `bb15b4d3`, aarch64 musl, sha256 `5106ac6f…`. The accelerator is
+on USB port `1-1`. The board has no SSH server; the files went to `/tmp/coral` through the root
+shell of the board's Orion node, as `printf` pieces, and their sha256 matched the table above.
+Every step ran as root, holding `/run/lock/raze-gpu.lock` (`flock -n` on a descriptor; the board's
+BusyBox `flock` has no `-w`).
+
+Before the run the accelerator was in its boot ROM (`1a6e:089a`, 480 Mb/s), no kernel driver bound
+to `1-1:1.0`, and `lemnosd` did not list it. `lemnos-coral-check frame` on the board gave the same
+program as on the PC.
+
+First run, 10 jobs:
+
+```text
+boot ROM 1a6e:089a at UsbDeviceId { bus: 1, address: 2 }, High
+coral-loader: Ok after 1218 ms (ended in time: true)
+runtime device 18d1:9302 at UsbDeviceId { bus: 1, address: 3 }, High, 302 ms after the load
+coral-edgetpu: Ok after 21 ms
+loaded program 1: 4697392 bytes
+counters: Ok(Counters { jobs: 10, errors: 0 })
+   653 0.8867 military uniform
+   907 0.0391 Windsor tie
+   458 0.0156 bow tie, bow-tie, bowtie
+   668 0.0117 mortarboard
+   401 0.0039 academic gown, academic robe, judge's robe
+10 runs, every output the same: true
+run times (ms, post to completion; the first sends the parameters): 112.04 10.43 10.52 10.44 10.42 10.41 10.39 10.48 10.46 10.65
+```
+
+Second run, 100 jobs, straight after: the device was still `18d1:9302`, so the check skipped the
+firmware load, and the driver opened the chip its own release had halted and held in reset.
+
+```text
+No boot ROM on the bus: the firmware is loaded already
+runtime device 18d1:9302 at UsbDeviceId { bus: 1, address: 3 }, High, 0 ms after the load
+coral-edgetpu: Ok after 20 ms
+loaded program 1: 4697392 bytes
+counters: Ok(Counters { jobs: 100, errors: 0 })
+100 runs, every output the same: true
+```
+
+Its first run took 113.00 ms; the other 99 took 10.31 to 11.74 ms (most 10.3 to 10.6).
+
+What this shows, by point:
+1. The firmware load ends `Ok` in 1218 ms, and the runtime device is on the bus, at high speed,
+   302 ms later.
+2. The bring-up takes 20 to 21 ms.
+3. Every completion was read by its frame's length and decoded (110 of 110), every run is `Done`
+   with no error counted, the outputs are identical, and the top label is `military uniform`
+   (class 653) at 0.8867. The first run, which sends the 4 464 000 bytes of parameters, takes
+   112 to 113 ms; a run with them cached takes about 10.4 ms.
+A third check, run as the load in `MAG-FIELD.md`, did 9000 jobs: `Counters { jobs: 9000, errors: 0 }`,
+every output the same, the first in 112.59 ms and the rest about 10.4 ms each.
+
+4. After each check the device is still `18d1:9302` on `1-1`, and the next check opens it from
+   there: the release left the chip in a state the open sequence takes back.
 
 ## Footprint, for a host smaller than a Linux board
 
