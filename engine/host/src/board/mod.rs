@@ -11,6 +11,10 @@ use serde::Deserialize;
 
 use crate::contain::{MAX_RETRY_CAP, Options};
 
+mod unit;
+
+pub use unit::{UNIT_FORMAT, UNIT_SCHEMA_VERSION, UnitSettingsError};
+
 pub const FORMAT: &str = "lemnos.board";
 pub const SCHEMA_VERSION: u32 = 1;
 
@@ -123,6 +127,11 @@ pub struct HostSpec {
     /// The window restarts are counted in, in seconds: 1 to [`MAX_RESTART_WINDOW_S`].
     #[serde(default)]
     pub restart_window_s: Option<u64>,
+    /// This unit's own settings, by absolute path: values that belong to one board and not to its
+    /// kind (a sensor's calibration), put over its devices' `config` when the daemon starts. See
+    /// [`BoardFile::apply_unit_settings`]. Left out, there are none.
+    #[serde(default)]
+    pub unit_settings: Option<String>,
 }
 
 /// The most `restart_warn` a board file may set.
@@ -210,6 +219,14 @@ impl HostSpec {
             return out(
                 "retry_first_ms",
                 &format!("{first} is not from 1 to the cap, {cap}"),
+            );
+        }
+        if let Some(path) = &self.unit_settings
+            && !path.starts_with('/')
+        {
+            return out(
+                "unit_settings",
+                &format!("{path:?} must be an absolute path"),
             );
         }
         if let Some(heaps) = &self.dma_heaps

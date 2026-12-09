@@ -110,7 +110,40 @@ fn posed(roll: f32, pitch: f32) -> Vector3 {
 }
 
 /// A driver bound to `bench`, with a magnetometer when `mag` is set.
+/// No hard or soft iron: the fit of a perfect magnetometer.
+const IDENTITY_FIT: [(&str, ConfigValue<'static>); 9] = [
+    ("mag_bias_x_ut", ConfigValue::Float(0.0)),
+    ("mag_bias_y_ut", ConfigValue::Float(0.0)),
+    ("mag_bias_z_ut", ConfigValue::Float(0.0)),
+    ("mag_soft_iron_xx", ConfigValue::Float(1.0)),
+    ("mag_soft_iron_yy", ConfigValue::Float(1.0)),
+    ("mag_soft_iron_zz", ConfigValue::Float(1.0)),
+    ("mag_soft_iron_xy", ConfigValue::Float(0.0)),
+    ("mag_soft_iron_xz", ConfigValue::Float(0.0)),
+    ("mag_soft_iron_yz", ConfigValue::Float(0.0)),
+];
+
+/// The driver on a board with a magnetometer (`mag`) or without. A board with one is fitted: when
+/// `entries` set none of the fit's keys, the identity fit is added. [`start_as_given`] adds
+/// nothing.
 fn start(
+    bench: &'static Bench,
+    mag: bool,
+    entries: &[(&str, ConfigValue<'_>)],
+) -> Result<Orientation> {
+    let fitted = entries
+        .iter()
+        .any(|(k, _)| k.starts_with("mag_bias") || k.starts_with("mag_soft"));
+    if mag && !fitted {
+        let mut with_fit: Vec<(&str, ConfigValue<'_>)> = entries.to_vec();
+        with_fit.extend(IDENTITY_FIT);
+        return start_as_given(bench, mag, &with_fit);
+    }
+    start_as_given(bench, mag, entries)
+}
+
+/// [`start`] with exactly `entries`.
+fn start_as_given(
     bench: &'static Bench,
     mag: bool,
     entries: &[(&str, ConfigValue<'_>)],
@@ -586,6 +619,12 @@ fn check_config_accepts_a_full_valid_config() {
         ("mag_bias_x_ut", ConfigValue::Float(65.0)),
         ("mag_bias_y_ut", ConfigValue::Float(-4.0)),
         ("mag_bias_z_ut", ConfigValue::Float(-25.0)),
+        ("mag_soft_iron_xx", ConfigValue::Float(1.02)),
+        ("mag_soft_iron_yy", ConfigValue::Float(0.98)),
+        ("mag_soft_iron_zz", ConfigValue::Float(1.0)),
+        ("mag_soft_iron_xy", ConfigValue::Float(0.01)),
+        ("mag_soft_iron_xz", ConfigValue::Float(0.0)),
+        ("mag_soft_iron_yz", ConfigValue::Int(0)),
         ("gyro_bias_x", ConfigValue::Float(0.003)),
         ("gyro_bias_y", ConfigValue::Float(-0.004)),
         ("gyro_bias_z", ConfigValue::Float(0.001)),
@@ -890,10 +929,126 @@ fn driver_auto_gyro_bias_and_mag_calibration_keys_work() {
         &[
             ("mode", ConfigValue::Str("9axis")),
             ("mag_bias_x_ut", ConfigValue::Float(65.0)),
+            ("mag_bias_y_ut", ConfigValue::Float(0.0)),
+            ("mag_bias_z_ut", ConfigValue::Float(0.0)),
+            ("mag_soft_iron_xx", ConfigValue::Float(1.0)),
+            ("mag_soft_iron_yy", ConfigValue::Float(1.0)),
+            ("mag_soft_iron_zz", ConfigValue::Float(1.0)),
+            ("mag_soft_iron_xy", ConfigValue::Float(0.0)),
+            ("mag_soft_iron_xz", ConfigValue::Float(0.0)),
+            ("mag_soft_iron_yz", ConfigValue::Float(0.0)),
             ("mag_mount_yaw_deg", ConfigValue::Float(90.0)),
         ],
     );
     let r2 = o2.read().expect("reads");
     assert!((r2.z - psi).abs() < 0.02, "heading {} for {psi}", r2.z);
     assert_eq!(o2.health(), Health::Ok);
+}
+
+#[test]
+fn nine_axis_without_a_fit_is_refused_by_the_first_key_missing() {
+    let nine = [("mode", ConfigValue::Str("9axis"))];
+    let err = Orientation::check_config(&Config::new(&nine)).unwrap_err();
+    assert_eq!(err.key, "mag_bias_x_ut");
+    assert!(start_as_given(level_bench(), true, &nine).is_err());
+    // The offset alone is no fit.
+    let offset_only = [
+        ("mode", ConfigValue::Str("9axis")),
+        ("mag_bias_x_ut", ConfigValue::Float(1.0)),
+        ("mag_bias_y_ut", ConfigValue::Float(1.0)),
+        ("mag_bias_z_ut", ConfigValue::Float(1.0)),
+    ];
+    let err = Orientation::check_config(&Config::new(&offset_only)).unwrap_err();
+    assert_eq!(err.key, "mag_soft_iron_xx");
+    assert!(start_as_given(level_bench(), true, &offset_only).is_err());
+    // With the whole fit it binds.
+    let mut fitted = nine.to_vec();
+    fitted.extend(IDENTITY_FIT);
+    assert!(Orientation::check_config(&Config::new(&fitted)).is_ok());
+    assert!(start_as_given(level_bench(), true, &fitted).is_ok());
+}
+
+#[test]
+fn half_a_soft_iron_or_no_fits_matrix_is_refused_in_either_mode() {
+    for mode in ["6axis", "9axis"] {
+        let mut half: Vec<(&str, ConfigValue<'_>)> = vec![("mode", ConfigValue::Str(mode))];
+        half.extend(
+            IDENTITY_FIT
+                .iter()
+                .copied()
+                .filter(|(k, _)| *k != "mag_soft_iron_xz"),
+        );
+        let err = Orientation::check_config(&Config::new(&half)).unwrap_err();
+        assert_eq!(err.key, "mag_soft_iron_xz", "{mode}");
+        assert!(
+            start_as_given(level_bench(), true, &half).is_err(),
+            "{mode}"
+        );
+
+        let mut flat: Vec<(&str, ConfigValue<'_>)> = vec![("mode", ConfigValue::Str(mode))];
+        flat.extend(IDENTITY_FIT.iter().copied().map(|(k, v)| match k {
+            "mag_soft_iron_zz" => (k, ConfigValue::Float(0.1)),
+            _ => (k, v),
+        }));
+        let err = Orientation::check_config(&Config::new(&flat)).unwrap_err();
+        assert_eq!(err.key, "mag_soft_iron_xx", "{mode}");
+        assert!(
+            start_as_given(level_bench(), true, &flat).is_err(),
+            "{mode}"
+        );
+    }
+}
+
+#[test]
+fn a_wired_magnetometer_without_a_fit_runs_six_axis_and_is_not_read() {
+    let b = level_bench();
+    b.set(MAG, Some(vec3(2e-5, 0.0, -4e-5)));
+    let mut o = match start_as_given(b, true, &[]) {
+        Ok(o) => o,
+        Err(status) => panic!("refused: {status:?}"),
+    };
+    for _ in 0..5 {
+        o.read().expect("a level board reads");
+    }
+    assert_eq!(b.reads(MAG), 0);
+    assert_eq!(o.health(), Health::Ok);
+}
+
+#[test]
+fn the_soft_iron_takes_the_stretch_out_of_the_heading() {
+    let psi = 0.9_f32;
+    let clean = field_at(50.0, psi);
+    // The board stretches x by 1.25 and squeezes y by 0.8 (determinant 1), after a 10 µT offset
+    // on z.
+    let raw = vec3(clean.x * 1.25, clean.y * 0.8, clean.z + 10.0e-6);
+    let fit = |xx: f64, yy: f64| -> [(&'static str, ConfigValue<'static>); 10] {
+        [
+            ("mode", ConfigValue::Str("9axis")),
+            ("mag_bias_x_ut", ConfigValue::Float(0.0)),
+            ("mag_bias_y_ut", ConfigValue::Float(0.0)),
+            ("mag_bias_z_ut", ConfigValue::Float(10.0)),
+            ("mag_soft_iron_xx", ConfigValue::Float(xx)),
+            ("mag_soft_iron_yy", ConfigValue::Float(yy)),
+            ("mag_soft_iron_zz", ConfigValue::Float(1.0)),
+            ("mag_soft_iron_xy", ConfigValue::Float(0.0)),
+            ("mag_soft_iron_xz", ConfigValue::Float(0.0)),
+            ("mag_soft_iron_yz", ConfigValue::Float(0.0)),
+        ]
+    };
+    let heading = |entries: &[(&str, ConfigValue<'_>)]| {
+        let b = level_bench();
+        b.set(MAG, Some(raw));
+        let mut o = driver(b, true, entries);
+        o.read().expect("reads").z
+    };
+    let corrected = heading(&fit(0.8, 1.25));
+    assert!(
+        (corrected - psi).abs() < 0.02,
+        "heading {corrected} for {psi}"
+    );
+    let uncorrected = heading(&fit(1.0, 1.0));
+    assert!(
+        (uncorrected - psi).abs() > 0.05,
+        "the stretch moved the heading {uncorrected}"
+    );
 }

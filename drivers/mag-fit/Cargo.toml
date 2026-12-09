@@ -1,0 +1,20 @@
+[package]
+name = "lemnos-mag-fit"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "A magnetometer's hard- and soft-iron fit from a rotation capture: no_std, no allocation, no dependencies. The CLI (feature cli) reads a capture and prints the settings"
+
+[lints]
+workspace = true
+
+[features]
+default = []
+# The command-line tool around the library. It needs std.
+cli = []
+
+[[bin]]
+name = "lemnos-mag-fit"
+path = "src/main.rs"
+required-features = ["cli"]

@@ -59,22 +59,31 @@
 //! # Calibration
 //!
 //! By default this driver uses what the sensor drivers report as it is. Board files can pass
-//! static magnetometer hard-iron offsets (`mag_bias_*_ut`), a magnetometer-to-IMU axis rotation
-//! (`mag_mount_*_deg`), static gyroscope zero-rate bias (`gyro_bias_*`), or enable stillness
-//! gyroscope bias tracking (`auto_gyro_bias = true`) to hold 6-axis yaw steady while at rest.
+//! a magnetometer-to-IMU axis rotation (`mag_mount_*_deg`), static gyroscope zero-rate bias
+//! (`gyro_bias_*`), or enable stillness gyroscope bias tracking (`auto_gyro_bias = true`) to hold
+//! 6-axis yaw steady while at rest.
+//!
+//! 9-axis needs a magnetometer fit: the hard-iron offset (`mag_bias_*_ut`) and the soft-iron
+//! matrix (`mag_soft_iron_*`), all nine, as `lemnos-mag-fit` prints them from a capture taken
+//! while the board is turned through every orientation (`drivers/mag-fit`). They belong to one
+//! board, not to its kind, so they go in the board's settings file, not its board file
+//! (`docs/boards.md`, "Settings"). The field used is `W (m − bias)`, `W` the symmetric matrix the
+//! six give. With a magnetometer wired in and no `mode`, a board with a fit runs 9-axis and one
+//! without runs 6-axis; `mode = "9axis"` without a fit is refused, by the first key missing.
 //!
 //! # Configuration
 //!
 //! | Key | Default | Meaning |
 //! |---|---|---|
 //! | `sample_rate_hz` | not used | Checked (10 to 1000) and then ignored: the clock sets the time, not the rate. Kept so existing board files still bind. |
-//! | `mode` | by `uses` | `"9axis"` when a magnetometer is wired in, else `"6axis"`. `"9axis"` refuses to bind without one, and `"6axis"` ignores one. A 6-axis run's yaw is relative: it starts at 0 and drifts with the gyroscope's bias. That is the mode the board chose, so the health is `Ok`. The health is `Degraded` only when the chosen mode cannot run: in 9-axis, while the magnetometer's read fails or its field is ignored. |
+//! | `mode` | by `uses` | `"9axis"` when a magnetometer is wired in and a fit is set, else `"6axis"`. `"9axis"` refuses to bind without a magnetometer or without a fit, and `"6axis"` ignores both. A 6-axis run's yaw is relative: it starts at 0 and drifts with the gyroscope's bias. That is the mode the board chose, so the health is `Ok`. The health is `Degraded` only when the chosen mode cannot run: in 9-axis, while the magnetometer's read fails or its field is ignored. |
 //! | `algorithm` | `"mahony"` | or `"madgwick"`. |
 //! | `kp`, `ki` | 1.0, 0.05 | Mahony gains. |
 //! | `beta` | 0.1 | Madgwick gain. |
 //! | `mount_roll_deg`, `mount_pitch_deg`, `mount_yaw_deg` | 0 | Sensor to body rotation. |
 //! | `mag_mount_roll_deg`, `mag_mount_pitch_deg`, `mag_mount_yaw_deg` | 0 | Magnetometer to IMU sensor rotation (9-axis). |
-//! | `mag_bias_x_ut`, `mag_bias_y_ut`, `mag_bias_z_ut` | 0 | Magnetometer hard-iron offset in µT, subtracted before `mag_mount` (9-axis). |
+//! | `mag_bias_x_ut`, `mag_bias_y_ut`, `mag_bias_z_ut` | none | Magnetometer hard-iron offset in µT, subtracted before the soft iron and `mag_mount` (9-axis; part of the fit). |
+//! | `mag_soft_iron_xx`, `_yy`, `_zz`, `_xy`, `_xz`, `_yz` | none | The fit's soft-iron matrix, symmetric, applied after the offset. Set all six or none; its determinant must be from 0.5 to 2 (a fit's is 1). |
 //! | `gyro_bias_x`, `gyro_bias_y`, `gyro_bias_z` | 0 | Initial gyroscope zero-rate bias in rad/s (sensor frame). |
 //! | `auto_gyro_bias` | `false` | Track gyroscope zero-rate bias while still to cancel 6-axis yaw drift. |
 //! | `declination_deg` | 0 | Magnetic to true north (9-axis). |
@@ -98,7 +107,7 @@ pub mod fusion;
 #[cfg(test)]
 mod tests;
 
-use fusion::{Algorithm, Mode, Orientation as Filter, OrientationConfig, Quat};
+use fusion::{Algorithm, IDENTITY3, Mode, Orientation as Filter, OrientationConfig, Quat};
 use lemnos_contract_accelerometer::Accelerometer;
 use lemnos_contract_gyroscope::Gyroscope;
 use lemnos_contract_magnetometer::Magnetometer;
@@ -160,6 +169,12 @@ const KEYS: &[Key] = &[
     Key::optional("mag_bias_x_ut", Kind::Float),
     Key::optional("mag_bias_y_ut", Kind::Float),
     Key::optional("mag_bias_z_ut", Kind::Float),
+    Key::optional("mag_soft_iron_xx", Kind::Float),
+    Key::optional("mag_soft_iron_yy", Kind::Float),
+    Key::optional("mag_soft_iron_zz", Kind::Float),
+    Key::optional("mag_soft_iron_xy", Kind::Float),
+    Key::optional("mag_soft_iron_xz", Kind::Float),
+    Key::optional("mag_soft_iron_yz", Kind::Float),
     Key::optional("gyro_bias_x", Kind::Float),
     Key::optional("gyro_bias_y", Kind::Float),
     Key::optional("gyro_bias_z", Kind::Float),
@@ -183,6 +198,28 @@ impl Lifecycle for Orientation {
             None | Some("6axis" | "9axis") => {}
             Some(_) => return Err(ConfigError::new("mode", "must be 6axis or 9axis")),
         }
+        match fit_state(cfg) {
+            Fit::Partial(missing) => {
+                return Err(ConfigError::new(
+                    missing,
+                    "a magnetometer fit sets all nine, mag_bias_*_ut and mag_soft_iron_* (lemnos-mag-fit prints them)",
+                ));
+            }
+            Fit::Bad => {
+                return Err(ConfigError::new(
+                    "mag_soft_iron_xx",
+                    "the soft-iron matrix's determinant must be from 0.5 to 2 (a fit's is 1)",
+                ));
+            }
+            Fit::None(missing) if cfg.str("mode") == Some("9axis") => {
+                return Err(ConfigError::new(
+                    missing,
+                    "9-axis needs a magnetometer fit: mag_bias_*_ut and mag_soft_iron_*, from \
+                     lemnos-mag-fit, in the board's settings",
+                ));
+            }
+            Fit::None(_) | Fit::Set(_) => {}
+        }
         match cfg.str("algorithm") {
             None | Some("mahony" | "madgwick") => {}
             Some(_) => return Err(ConfigError::new("algorithm", "must be mahony or madgwick")),
@@ -191,17 +228,22 @@ impl Lifecycle for Orientation {
     }
 
     fn start(needs: OrientationNeeds, cfg: &Config<'_>) -> Result<Self> {
+        let fit = match fit_state(cfg) {
+            Fit::Set(fit) => Some(fit),
+            Fit::None(_) => None,
+            Fit::Partial(_) | Fit::Bad => return Err(Status::INVALID_ARGUMENT),
+        };
         let nine_axis = match setting_text(cfg, "mode")? {
-            None => needs.mag.is_some(),
+            None => needs.mag.is_some() && fit.is_some(),
             Some("6axis") => false,
             Some("9axis") => true,
             Some(_) => return Err(Status::INVALID_ARGUMENT),
         };
-        if nine_axis && needs.mag.is_none() {
-            // 9-axis needs the magnetometer the board names in `uses`.
+        if nine_axis && (needs.mag.is_none() || fit.is_none()) {
+            // 9-axis needs the magnetometer the board names in `uses`, and this board's fit.
             return Err(Status::INVALID_ARGUMENT);
         }
-        let filter = Filter::new(filter_config(cfg, nine_axis)?);
+        let filter = Filter::new(filter_config(cfg, nine_axis, fit)?);
 
         Ok(Self {
             accel: needs.accel,
@@ -334,8 +376,76 @@ fn flag(cfg: &Config<'_>, key: &str, default: bool) -> Result<bool> {
     }
 }
 
+/// The fit's keys: the offset, then the soft iron.
+const FIT_KEYS: [&str; 9] = [
+    "mag_bias_x_ut",
+    "mag_bias_y_ut",
+    "mag_bias_z_ut",
+    "mag_soft_iron_xx",
+    "mag_soft_iron_yy",
+    "mag_soft_iron_zz",
+    "mag_soft_iron_xy",
+    "mag_soft_iron_xz",
+    "mag_soft_iron_yz",
+];
+
+/// A magnetometer fit, as the filter takes it.
+#[derive(Clone, Copy)]
+struct MagFit {
+    bias_ut: [f32; 3],
+    soft_iron: [[f32; 3]; 3],
+}
+
+/// What the configuration holds of a fit.
+enum Fit {
+    /// All nine keys, and a matrix that can be one.
+    Set(MagFit),
+    /// None of the soft iron: the first of the nine missing.
+    None(&'static str),
+    /// Some of the soft iron but not all nine: the first missing.
+    Partial(&'static str),
+    /// All six, but no fit's matrix: its determinant is far from 1, or a value is not a number.
+    Bad,
+}
+
+fn fit_state(cfg: &Config<'_>) -> Fit {
+    let value = |key| cfg.float(key).map(|v| v as f32);
+    let soft = &FIT_KEYS[3..];
+    let set = soft.iter().filter(|k| cfg.get(k).is_some()).count();
+    if let Some(missing) = FIT_KEYS.iter().find(|k| cfg.get(k).is_none()) {
+        // With none of the soft iron it is no fit; with some, half of one.
+        return if set == 0 {
+            Fit::None(missing)
+        } else {
+            Fit::Partial(missing)
+        };
+    }
+    let mut v = [0.0f32; 9];
+    for (slot, key) in v.iter_mut().zip(FIT_KEYS) {
+        match value(key) {
+            Some(x) if x.is_finite() => *slot = x,
+            _ => return Fit::Bad,
+        }
+    }
+    let m = [[v[3], v[6], v[7]], [v[6], v[4], v[8]], [v[7], v[8], v[5]]];
+    let det = m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
+        - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
+        + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
+    if !(0.5..=2.0).contains(&det) {
+        return Fit::Bad;
+    }
+    Fit::Set(MagFit {
+        bias_ut: [v[0], v[1], v[2]],
+        soft_iron: m,
+    })
+}
+
 /// The filter's settings from the configuration.
-fn filter_config(cfg: &Config<'_>, nine_axis: bool) -> Result<OrientationConfig> {
+fn filter_config(
+    cfg: &Config<'_>,
+    nine_axis: bool,
+    fit: Option<MagFit>,
+) -> Result<OrientationConfig> {
     // The names are checked by `check_config`; this is the match over them.
     let algorithm = match setting_text(cfg, "algorithm")?.unwrap_or("mahony") {
         "mahony" => Algorithm::Mahony,
@@ -368,11 +478,8 @@ fn filter_config(cfg: &Config<'_>, nine_axis: bool) -> Result<OrientationConfig>
             number(cfg, "mag_mount_pitch_deg", 0.0)?,
             number(cfg, "mag_mount_yaw_deg", 0.0)?,
         ),
-        mag_bias_ut: [
-            number(cfg, "mag_bias_x_ut", 0.0)?,
-            number(cfg, "mag_bias_y_ut", 0.0)?,
-            number(cfg, "mag_bias_z_ut", 0.0)?,
-        ],
+        mag_bias_ut: fit.map_or([0.0; 3], |f| f.bias_ut),
+        mag_soft_iron: fit.map_or(IDENTITY3, |f| f.soft_iron),
         gyro_bias: [
             number(cfg, "gyro_bias_x", 0.0)?,
             number(cfg, "gyro_bias_y", 0.0)?,

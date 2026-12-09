@@ -4348,6 +4348,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "lemnos-mag-fit"
+version = "2.0.1-dev"
+
+[[package]]
 name = "lemnos-maskrom-rehearsal"
 version = "2.0.1-dev"
 dependencies = [

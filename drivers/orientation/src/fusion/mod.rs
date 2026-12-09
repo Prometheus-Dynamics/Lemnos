@@ -37,5 +37,8 @@ pub use quat::Quat;
 /// A 3-vector `[x, y, z]`.
 pub type Vec3 = [f32; 3];
 
+/// The 3×3 identity: no soft iron.
+pub const IDENTITY3: [Vec3; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+
 /// Standard gravity, m/s².
 pub const STANDARD_GRAVITY: f32 = 9.80665;

@@ -327,6 +327,24 @@ fn main() -> ExitCode {
         Ok(board_file) => board_file,
         Err(error) => return complain(&format!("{board}: {error}")),
     };
+    // This unit's own settings, over its devices' config, before the drivers check it. A file that
+    // is missing or wrong leaves the board file's values, and says so: the board runs either way.
+    if let Some(path) = board_file.host.unit_settings.clone() {
+        match std::fs::read_to_string(&path) {
+            Ok(text) => match board_file.apply_unit_settings(&text) {
+                Ok(notes) => {
+                    for note in notes {
+                        log_info(&format!("{path}: {note}"));
+                    }
+                }
+                Err(error) => log_warn(&format!("{path}: not used: {error}")),
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                log_info(&format!("{path}: no unit settings"));
+            }
+            Err(error) => log_warn(&format!("{path}: not used: {error}")),
+        }
+    }
     // Each gadget's board serial is read once, here, so the root phase and the daemon agree on it. A
     // gadget whose identity is wrong is refused here, with the reason.
     gadget::resolve(&mut board_file);

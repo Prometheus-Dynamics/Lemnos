@@ -36,9 +36,9 @@
 //! about 0.4° to 0.05° peak to peak.
 
 use crate::fusion::STANDARD_GRAVITY;
-use crate::fusion::Vec3;
 use crate::fusion::math::{self, abs, asin, atan2, clamp, cross, dot, norm, scale, sqrt, wrap_pi};
 use crate::fusion::quat::Quat;
+use crate::fusion::{IDENTITY3, Vec3};
 
 /// The correction algorithm.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -79,8 +79,10 @@ pub struct OrientationConfig {
     pub dip_rad: Option<f32>,
     /// Magnetometer frame to IMU sensor frame rotation.
     pub mag_mount: Quat,
-    /// Magnetometer hard-iron offset (µT, magnetometer frame), subtracted before `mag_mount`.
+    /// Magnetometer hard-iron offset (µT, magnetometer frame), subtracted before the soft iron.
     pub mag_bias_ut: Vec3,
+    /// Magnetometer soft-iron matrix, applied to the field less its offset, before `mag_mount`.
+    pub mag_soft_iron: [Vec3; 3],
     /// Initial gyroscope zero-rate bias (rad/s, sensor frame), subtracted before integration.
     pub gyro_bias: Vec3,
     /// When true, continuously tracks gyro zero-rate bias while still (cancels yaw drift in 6-axis mode).
@@ -100,6 +102,7 @@ impl Default for OrientationConfig {
             dip_rad: None,
             mag_mount: Quat::IDENTITY,
             mag_bias_ut: [0.0; 3],
+            mag_soft_iron: IDENTITY3,
             gyro_bias: [0.0; 3],
             auto_gyro_bias: false,
         }
@@ -480,10 +483,14 @@ impl Orientation {
     /// gravity of the last IMU sample; use `update_mag_with_imu` when the field and the IMU sample are
     /// taken together.
     pub fn update_mag(&mut self, t_us: u64, field_ut: Vec3, trusted: bool) {
-        let field_ut = self
-            .config
-            .mag_mount
-            .rotate(math::sub(field_ut, self.config.mag_bias_ut));
+        let less_offset = math::sub(field_ut, self.config.mag_bias_ut);
+        let w = &self.config.mag_soft_iron;
+        let soft = [
+            dot(w[0], less_offset),
+            dot(w[1], less_offset),
+            dot(w[2], less_offset),
+        ];
+        let field_ut = self.config.mag_mount.rotate(soft);
         self.mag_seen = true;
         self.mag_t = t_us;
         self.mag_pending = None;

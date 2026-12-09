@@ -128,6 +128,7 @@ In `[host]`, every key optional. Each one left out keeps the default:
 | `restart_warn` | 5 | 1 to 1000 | How many restarts of one running driver within `restart_window_s` are taken as a loop: one more degrades the device, naming the last cause, and says so once in the journal (see [Daemon](daemon.md#when-a-command-is-refused), "A device restarted again and again") |
 | `restart_window_s` | 60 | 1 to 3600 | The window restarts are counted in, in seconds. The warning clears once a whole window passes without a restart |
 | `dma_heaps` | `["linux,cma"]` | heap names | The dma-heaps the daemon's own drivers allocate from, by name under `/dev/dma_heap`: each is one file name. Each dma-buf stream's heap is added to them. Gives `lemnos-ctl tree --udev` and `--mdev` their lines, and the daemon's start check its nodes. `[]` names none |
+| `unit_settings` | none | an absolute path | This unit's own settings file, read when the daemon starts: see [Unit settings](#unit-settings). Missing, it means none |
 
 The cap can be shorter than 8 s but never longer: that is [the failure rule](concepts.md#the-failure-rule),
 and a longer value is refused. There is no host-wide auto-off: only a device's own
@@ -279,6 +280,44 @@ These keys are optional. [Slots](slots.md#the-good-boot-deadline) says what they
 |---|---|---|---|---|
 | `system-slots` | `good_boot_s` | `300` | integer, 30 up to 3600 | The seconds a boot has to be good (lemnosd ready and the booted marker set) before the unit restarts the board. The image's drop-in is written by `lemnos-ctl tree --good-boot-unit FILE` from this value. A value that is not an integer, or outside the range, is refused by name |
 | `system-slots` | `grow_data` | `true` | `true`, `false` | Grow the data partition (partition 2) to the end of the boot disk at each start until it is done, by the boot (slot-init), not the daemon. On by default: it acts only on a disk that validates as the Lemnos layout (partition 2 last, type `0x83`, labelled `lemnos-data`), and writes four bytes of the table. `false` opts out in the daemon's report only; the boot's grow reads no board file yet (see slots.md). [Slots](slots.md#growing-the-data-partition-at-first-start) lists the steps and what each refusal leaves |
+
+## Unit settings
+
+The board file describes every board of a kind, and comes with the image. A few values differ
+from one unit to the next, because they are measured on the unit: a magnetometer's hard- and
+soft-iron fit is one. They go in the unit's own settings file, on its data partition, which
+`[host] unit_settings` names. When the daemon starts, each `[devices.ID]` table's keys are put
+over that device's `config`; a key the board file also sets takes the unit's value. The drivers
+then check the result as they check any config, and refuse a bad value by name.
+
+```toml
+format = "lemnos.unit-settings"
+schema_version = 1
+
+[devices.orientation]
+mode = "9axis"
+mag_bias_x_ut = 59.42
+mag_bias_y_ut = -23.00
+mag_bias_z_ut = -26.31
+mag_soft_iron_xx = 0.9556
+mag_soft_iron_yy = 1.0323
+mag_soft_iron_zz = 1.0152
+mag_soft_iron_xy = -0.0316
+mag_soft_iron_xz = -0.0001
+mag_soft_iron_yz = -0.0208
+```
+
+The file holds values only: numbers, booleans and strings. It cannot add, remove or rewire a
+device. It is used whole or not at all:
+- a file that is not there means no unit settings;
+- one that cannot be read, is not TOML, has another `format` or a newer `schema_version`, has a key
+  outside these three, or holds another kind of value, is not used.
+Either way the board runs as its board file has it, and the daemon's log says which (`... no unit
+settings`, `... not used: <reason>`). A table for a device the board does not have is ignored, and
+logged. Each device the file changes is logged with the keys it set.
+
+A new file takes effect at the daemon's next start. `lemnos-mag-fit` (`drivers/mag-fit`) prints a
+magnetometer fit as such a table.
 
 ## The board overlay file
 
@@ -684,6 +723,7 @@ read_floor_ms = 10             # the fastest a subscribed reading is read: 1 to 
 restart_warn = 5               # restarts of a running driver in the window before it reads degraded
 restart_window_s = 60          # the window restarts are counted in: 1 to 3600
 dma_heaps = ["linux,cma"]       # the dma-heaps the drivers allocate from, by name: [] for none
+unit_settings = "/data/lemnos/unit.toml"   # this unit's own settings, if it has any
 
 # `[boot]`: the payload bays on the boot partition, for `lemnos-ctl boot-partition`. One size per role
 # in bytes, with no default: the largest stored file of that role plus 10 %, rounded up to a whole MiB
