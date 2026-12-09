@@ -317,7 +317,9 @@ settings`, `... not used: <reason>`). A table for a device the board does not ha
 logged. Each device the file changes is logged with the keys it set.
 
 A new file takes effect at the daemon's next start. `lemnos-mag-fit` (`drivers/mag-fit`) prints a
-magnetometer fit as such a table.
+magnetometer fit as such a file, with `mode = "9axis"` as in the example: a board file can run
+6-axis, name a fixed `unit_settings` path, and turn 9-axis on unit by unit as each is fitted. A
+missing file is an unfitted unit, and is logged as information, not as a warning.
 
 ## The board overlay file
 

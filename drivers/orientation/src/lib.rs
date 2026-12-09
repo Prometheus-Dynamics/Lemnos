@@ -66,8 +66,8 @@
 //! 9-axis needs a magnetometer fit: the hard-iron offset (`mag_bias_*_ut`) and the soft-iron
 //! matrix (`mag_soft_iron_*`), all nine, as `lemnos-mag-fit` prints them from a capture taken
 //! while the board is turned through every orientation (`drivers/mag-fit`). They belong to one
-//! board, not to its kind, so they go in the board's settings file, not its board file
-//! (`docs/boards.md`, "Settings"). The field used is `W (m − bias)`, `W` the symmetric matrix the
+//! unit, not to its kind, so they go in the unit's settings file, not its board file
+//! (`docs/boards.md`, "Unit settings"). The field used is `W (m − bias)`, `W` the symmetric matrix the
 //! six give. With a magnetometer wired in and no `mode`, a board with a fit runs 9-axis and one
 //! without runs 6-axis; `mode = "9axis"` without a fit is refused, by the first key missing.
 //!
@@ -215,7 +215,7 @@ impl Lifecycle for Orientation {
                 return Err(ConfigError::new(
                     missing,
                     "9-axis needs a magnetometer fit: mag_bias_*_ut and mag_soft_iron_*, from \
-                     lemnos-mag-fit, in the board's settings",
+                     lemnos-mag-fit, in the unit's settings ([host] unit_settings)",
                 ));
             }
             Fit::None(_) | Fit::Set(_) => {}

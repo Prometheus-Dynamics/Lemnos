@@ -8,7 +8,9 @@
 //! counted once.
 //!
 //! On a fit good enough to use it prints a unit settings file with a `[devices.ID]` table
-//! (`docs/boards.md`, "Unit settings") and exits 0. The fit's own lines start with `#`. On one that is not it says why and exits 1,
+//! (`docs/boards.md`, "Unit settings") and exits 0: `mode = "9axis"` and the nine fit keys, so
+//! the file turns 9-axis on for a board file that runs 6-axis until its unit is fitted. The
+//! fit's own lines start with `#`. On one that is not it says why and exits 1,
 //! printing the table only with `--force`; a capture no ellipsoid fits, or one from a board that
 //! was not turned, exits 1 too. Bad arguments or an unreadable file exit 2.
 
@@ -118,6 +120,13 @@ fn run(args: &[String]) -> Result<bool, String> {
     }
     println!("format = \"lemnos.unit-settings\"\nschema_version = 1\n");
     println!("[devices.{device}]");
+    // The fit is what 9-axis needs; a board file that runs 6-axis until a unit is fitted gets
+    // its 9-axis here. A refused fit printed with --force leaves the choice to the reader.
+    if verdict.is_ok() {
+        println!("mode = \"9axis\"");
+    } else {
+        println!("# mode = \"9axis\"   # a refused fit: set it only if you mean to use it");
+    }
     for (name, value) in fit.settings() {
         println!("{name} = {value:.6}");
     }
