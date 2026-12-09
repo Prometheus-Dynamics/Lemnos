@@ -234,8 +234,16 @@ pub fn infer(
                 npu.health()
             ));
         };
+        // The record is read by the frame's length, as a client reads it: a completion whose
+        // frame does not cover the record fails the check.
+        if (frame.bytes as usize) < RESULT_BYTES {
+            return Err(format!(
+                "run {n}: the completion's frame holds {} bytes, the record {RESULT_BYTES}",
+                frame.bytes
+            ));
+        }
         let record = stream.contents(frame.buffer);
-        let status = RunResult::decode(&mut Reader::new(&record[..RESULT_BYTES]))
+        let status = RunResult::decode(&mut Reader::new(&record[..frame.bytes as usize]))
             .map_err(|_| "an undecodable completion")?
             .status;
         stream

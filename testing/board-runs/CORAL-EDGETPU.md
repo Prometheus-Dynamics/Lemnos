@@ -53,7 +53,8 @@ so the parameters go once, and every run after sends only its instructions and t
 1. The firmware load: the boot ROM (`1a6e:089a`) is found, `coral-loader` ends `Ok`, and the
    runtime device (`18d1:9302`) is on the bus within 10 s. Record its speed.
 2. The bring-up: `coral-edgetpu` reaches `Ok`. Record how long it took.
-3. The round trip: every run completes `Done`, every output is the same, and the top label for
+3. The round trip: every completion's frame covers its record (the check reads the record by the
+   frame's length, as a client does), every run completes `Done`, every output is the same, and the top label for
    `grace_hopper.bmp` is `military uniform` (class 653). Record the scores and the times: the first
    run sends the parameters, the rest do not, so the first is expected to be the slowest.
 4. Afterwards the device is left on the bus in its runtime identity, the chip halted and held in
