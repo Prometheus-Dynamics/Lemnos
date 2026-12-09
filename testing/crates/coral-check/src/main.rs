@@ -12,17 +12,22 @@
 #![allow(clippy::print_stdout, clippy::print_stderr)] // a board tool: its output is the evidence
 
 mod board;
-mod flat;
-mod frame;
 mod image;
+
+use lemnos_coral_edgetpu_frame::{Framed, custom_options, frame};
 
 use std::process::ExitCode;
 
 use lemnos_driver_coral_edgetpu::program::{Program, Step};
 
+fn frame_model(model: &[u8]) -> Result<Framed, String> {
+    let options = custom_options(model).map_err(|e| e.to_string())?;
+    frame(options).map_err(|e| e.to_string())
+}
+
 fn frame_cmd(path: &str) -> Result<(), String> {
     let model = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
-    let framed = frame::frame(&model)?;
+    let framed = frame_model(&model)?;
     let program = Program::load(&framed.program).map_err(|e| format!("framing refused: {e:?}"))?;
     let h = program.header;
     println!(
@@ -37,21 +42,10 @@ fn frame_cmd(path: &str) -> Result<(), String> {
         h.scratch,
         h.cache_token
     );
-    for (i, t) in framed.inputs.iter().enumerate() {
+    for (i, t) in framed.slots.iter().enumerate() {
         println!(
-            "slot {i}: input {:?} {} bytes {:?} zero {} scale {}",
-            t.name, t.bytes, t.dims, t.zero_point, t.scale
-        );
-    }
-    for (i, t) in framed.outputs.iter().enumerate() {
-        println!(
-            "slot {}: output {:?} {} bytes {:?} zero {} scale {}",
-            framed.inputs.len() + i,
-            t.name,
-            t.bytes,
-            t.dims,
-            t.zero_point,
-            t.scale
+            "slot {i}: {:?} {:?} {} bytes {:?} zero {} scale {}",
+            t.direction, t.name, t.bytes, t.dims, t.zero_point, t.scale
         );
     }
     for (i, s) in program.steps.iter().enumerate() {
@@ -83,8 +77,8 @@ fn run_cmd(args: &[String]) -> Result<(), String> {
     };
     let start = std::time::Instant::now();
     let model = std::fs::read(model).map_err(|e| format!("{model}: {e}"))?;
-    let framed = frame::frame(&model)?;
-    let input_layer = &framed.inputs[0];
+    let framed = frame_model(&model)?;
+    let (_, input_layer) = framed.inputs().next().ok_or("the model has no input")?;
     let [h, w, c] = input_layer.dims;
     if c != 3 || input_layer.bytes as i32 != h * w * c {
         return Err(format!("input {:?} is not one RGB image", input_layer.dims));
@@ -98,7 +92,7 @@ fn run_cmd(args: &[String]) -> Result<(), String> {
     let info = board::load_firmware(&mut host, firmware, start)?;
     let runs = board::infer(&mut host, &info, &framed, &input, runs, start)?;
 
-    let out = &framed.outputs[0];
+    let (_, out) = framed.outputs().next().ok_or("the model has no output")?;
     let classes = out.dims.iter().product::<i32>().max(1) as usize;
     let first = &runs.outputs[0];
     let mut ranked: Vec<(usize, u8)> = first[..classes.min(first.len())]

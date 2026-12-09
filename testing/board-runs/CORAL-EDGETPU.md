@@ -12,7 +12,8 @@ transfer has reached a real chip through this driver.
 board, as a user that can open the device's usbfs node. It uses the drivers' own code over usbfs,
 with no daemon in between: `coral-loader` takes the boot ROM through its firmware load, then
 `coral-edgetpu` is bound to the runtime device, the model is framed for `npu/1` and loaded, its
-input and output slots are attached, and one job per run goes on the stream. Each run's
+input and output slots are attached (the framing is `drivers/coral-edgetpu-frame`, the library
+callers use), and one job per run goes on the stream. Each run's
 completion, output and time are printed, and the top five labels of the first.
 
 The files, and where each comes from:
@@ -60,3 +61,38 @@ so the parameters go once, and every run after sends only its instructions and t
 
 Board steps that change nothing persistent: the firmware load is to the accelerator's RAM, and a
 replug returns it to its boot ROM.
+
+## Footprint, for a host smaller than a Linux board
+
+Measured on the PC on 2026-12-09; nothing was built for a microcontroller beyond the framing
+library.
+
+- **Firmware** `coral-loader` sends: 10 783 bytes, once per power-up.
+- **Code**, release, section sizes of each crate's own objects before the link drops what is not
+  used:
+
+  | Crate | Target | `.text` | `.rodata` |
+  |---|---|---|---|
+  | `coral-edgetpu` | aarch64 | 20 280 | 2 047 |
+  | `coral-edgetpu-frame` | aarch64 | 22 708 | 1 036 |
+  | `coral-edgetpu-frame` | riscv32imafc, `no_std` | 18 686 | 1 017 |
+  | `coral-loader` | aarch64 | 7 684 | 1 415 |
+
+- **Memory beyond the program**: the driver is 5 480 bytes (its session 4 160, the output
+  read-ahead 1 040) and holds a 64 KiB staging buffer the stream's bytes pass through. A run
+  allocates nothing.
+- **A MobileNet v1 1.0 224 run** (`mobilenet_v1_1.0_224_quant_edgetpu.tflite`):
+  - the program is 4 697 392 bytes;
+  - the driver keeps its 4 697 072-byte body while it is loaded, and a load peaks at 4 697 648
+    bytes (one copy; 9 394 592 before this measurement, when it copied twice);
+  - the caller's slots are 150 528 bytes of input and 1 008 of output;
+  - the 4 464 000 bytes of parameters go to the chip only on a run that finds them not cached;
+    every other run sends 225 824 bytes of instructions and the input, and takes the output.
+
+  Total with the program, slots and staging: about 4.9 MB, plus the caller's copy of the program
+  until it is loaded.
+- **`no_std`**: the framing library is `no_std` with `alloc` now, and builds for
+  `riscv32imafc-unknown-none-elf`. The driver uses nothing of `std` in its code; what ties it to a
+  Linux host is its manifest (`lemnos-core` and `lemnos-hal` with `std`, not only `alloc`) and its
+  `target_os = "linux"` gate. A microcontroller host would also need its USB host stack behind
+  `UsbDevice` (control and bulk transfers with timeouts, high speed) and a job stream.

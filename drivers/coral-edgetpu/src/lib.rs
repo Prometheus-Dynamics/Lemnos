@@ -1,6 +1,7 @@
 //! The USB Edge TPU accelerator as `npu/1`.
 //!
-//! The caller frames its program ([`program`]); the driver checks every range in it and sends
+//! The caller frames its program ([`program`]; an Edge TPU model's custom-op options are framed
+//! by `lemnos-coral-edgetpu-frame`, `no_std`, which also holds the layout); the driver checks every range in it and sends
 //! the chip the transfers its steps name, over the device's bulk endpoints ([`chip`]). It never
 //! reads what the program means. No vendor library is linked or loaded: the register and
 //! transfer facts are transcribed from libedgetpu's open-source user-space driver

@@ -259,7 +259,7 @@ impl Session {
         if !matches!(stream.read(buffer, 0, &mut bytes_read), Ok(true)) {
             return Err(Status::INVALID_ARGUMENT);
         }
-        let program = Program::load(&bytes_read).map_err(|_| Status::INVALID_ARGUMENT)?;
+        let program = Program::from_vec(bytes_read).map_err(|_| Status::INVALID_ARGUMENT)?;
         let scratch = vec![0u8; program.header.scratch as usize];
         self.programs[index] = Some(Loaded {
             program,

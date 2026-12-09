@@ -542,3 +542,24 @@ fn runs_in_a_row_allocate_nothing() {
     }
     assert_eq!(count, 0, "allocations in 199 runs");
 }
+
+#[test]
+fn a_load_holds_one_copy_of_the_program() {
+    // A program whose body is 1 MiB of parameters.
+    let mut frame = model();
+    let extra = 1 << 20;
+    frame.body.extend(core::iter::repeat_n(5u8, extra));
+    let bytes = frame.bytes();
+    let mut s = MockStream::with_bytes(2, bytes.len());
+    s.fill(PROGRAM, &bytes);
+    let mut session = Session::new();
+    let (program, peak) = lemnos_measure::test_alloc::peak_bytes(|| {
+        session.load(&mut s, PROGRAM, bytes.len() as u32)
+    });
+    assert!(program.is_ok());
+    assert!(
+        peak < bytes.len() + bytes.len() / 8,
+        "a {} B program loaded at a peak of {peak} B",
+        bytes.len()
+    );
+}

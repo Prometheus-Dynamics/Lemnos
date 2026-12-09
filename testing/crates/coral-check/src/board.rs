@@ -15,7 +15,7 @@ use lemnos_hal::blocks::{UsbDeviceId, UsbDeviceInfo, UsbSpeed};
 use lemnos_hal::mock::MockStream;
 use lemnos_usb::UsbfsHost;
 
-use crate::frame::Framed;
+use lemnos_coral_edgetpu_frame::Framed;
 
 /// The boot ROM's identity, and the runtime device's after the firmware.
 pub const BOOT: (u16, u16) = (0x1a6e, 0x089a);
@@ -157,11 +157,14 @@ pub fn infer(
     runs: u32,
     start: Instant,
 ) -> Result<Runs, String> {
-    let largest = framed
-        .program
-        .len()
-        .max(input.len())
-        .max(framed.outputs.iter().map(|o| o.bytes as usize).sum());
+    let largest = framed.program.len().max(input.len()).max(
+        framed
+            .slots
+            .iter()
+            .map(|o| o.bytes as usize)
+            .max()
+            .unwrap_or(0),
+    );
     let stream = MockStream::with_bytes(BUFFERS, largest.next_multiple_of(4096));
     let usb = open(host, info)?;
     let jobs = Held::from(Box::new(stream.clone())
@@ -191,12 +194,20 @@ pub fn infer(
     let program = npu
         .load(PROGRAM, framed.program.len() as u32)
         .map_err(|s| format!("load: {s:?}"))?;
+    if framed.slots.len() != 2 {
+        return Err(format!(
+            "{} slots: this check runs one input and one output",
+            framed.slots.len()
+        ));
+    }
+    let (in_slot, input_slot) = framed.inputs().next().ok_or("no input")?;
+    let (out_slot, output_slot) = framed.outputs().next().ok_or("no output")?;
     stream.fill(INPUT, input);
-    let in_bytes = framed.inputs[0].bytes;
-    npu.attach(program, 0, INPUT, in_bytes)
+    let in_bytes = input_slot.bytes;
+    npu.attach(program, in_slot, INPUT, in_bytes)
         .map_err(|s| format!("attach input: {s:?}"))?;
-    let out_bytes = framed.outputs[0].bytes;
-    npu.attach(program, 1, OUTPUT, out_bytes)
+    let out_bytes = output_slot.bytes;
+    npu.attach(program, out_slot, OUTPUT, out_bytes)
         .map_err(|s| format!("attach output: {s:?}"))?;
     println!("loaded program {program}: {} bytes", framed.program.len());
 

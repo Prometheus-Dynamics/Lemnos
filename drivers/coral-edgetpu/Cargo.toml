@@ -13,6 +13,7 @@ workspace = true
 lemnos-core = { path = "../../engine/core", features = ["std"] }
 lemnos-hal = { path = "../../engine/hal", features = ["std"] }
 lemnos-contract-npu = { path = "../../contracts/npu" }
+lemnos-coral-edgetpu-frame = { path = "../coral-edgetpu-frame" }
 
 [dev-dependencies]
 lemnos-hal = { path = "../../engine/hal", features = ["std", "mock"] }

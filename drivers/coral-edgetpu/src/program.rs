@@ -17,128 +17,18 @@
 //!
 //! # Layout
 //!
-//! Little-endian throughout.
-//!
-//! | Offset | Size | Field |
-//! |---|---|---|
-//! | 0 | 4 | [`MAGIC`] |
-//! | 4 | 2 | version, [`VERSION`] |
-//! | 6 | 2 | flags, 0 |
-//! | 8 | 2 | slots: buffers the program runs on, numbered from 0; a run needs every one attached |
-//! | 10 | 2 | chunks: entries of the chunk table, at least 1 |
-//! | 12 | 4 | relocations: entries of the relocation table |
-//! | 16 | 4 | cache steps: the steps run first when the chip's cached parameters are not this program's |
-//! | 20 | 4 | steps: the steps of every run, at least 1 |
-//! | 24 | 4 | body bytes, at least 1 |
-//! | 28 | 4 | scratch bytes: a zeroed buffer the driver keeps for the program, or 0 |
-//! | 32 | 8 | cache token: what the chip holds once the cache steps have run, 0 for none |
-//! | 40 | 24 | reserved, 0 |
-//!
-//! Then `chunks` entries of [`CHUNK_BYTES`], the instruction chunks, each a range of the body:
-//!
-//! | Offset | Size | Field |
-//! |---|---|---|
-//! | 0 | 4 | at: the body offset the chunk starts at |
-//! | 4 | 4 | bytes, at least 1 |
-//!
-//! Then `relocations` entries of [`RELOCATION_BYTES`], each a place in a chunk where 32 bits of an
-//! address go:
-//!
-//! | Offset | Size | Field |
-//! |---|---|---|
-//! | 0 | 2 | chunk |
-//! | 2 | 2 | target: a slot, [`SCRATCH`] or [`BODY`] |
-//! | 4 | 4 | bit: the chunk's bit the value's lowest bit goes to (see [`write_bits`]) |
-//! | 8 | 4 | addend: bytes into the target |
-//! | 12 | 1 | half: 0 for the address's low 32 bits, 1 for its high 32 bits |
-//! | 13 | 3 | reserved, 0 |
-//!
-//! Then `cache steps` and then `steps` entries of [`STEP_BYTES`]:
-//!
-//! | Offset | Size | Field |
-//! |---|---|---|
-//! | 0 | 1 | op: [`op::SEND`], [`op::RECEIVE`] or [`op::WAIT`] |
-//! | 1 | 1 | tag: for a send, [`tag::INSTRUCTIONS`], [`tag::INPUT`] or [`tag::PARAMETERS`]; for a receive, [`tag::OUTPUT`]; for a wait, the scalar core's interrupt, 0 to 3 |
-//! | 2 | 2 | from or to: for instructions a chunk; otherwise a slot, [`SCRATCH`] or [`BODY`]; 0 for a wait |
-//! | 4 | 4 | offset into it |
-//! | 8 | 4 | bytes, at least 1; 0 for a wait |
-//! | 12 | 4 | reserved, 0 |
-//!
-//! Then the body. A program is exactly header, tables and body long.
+//! The layout, its sizes and its limits are [`lemnos_coral_edgetpu_frame::layout`], shared with
+//! the callers that write programs.
 //!
 //! Every range a step or relocation names is checked here against what the program holds; a
 //! slot's range is checked again at each run against the buffer attached there. A receive never
 //! writes the body.
 
-/// The framing's first four bytes.
-pub const MAGIC: [u8; 4] = *b"LTPU";
-
-/// The only version.
-pub const VERSION: u16 = 1;
-
-/// Header bytes.
-pub const HEADER_BYTES: usize = 64;
-
-/// Bytes of one chunk entry.
-pub const CHUNK_BYTES: usize = 8;
-
-/// Bytes of one relocation.
-pub const RELOCATION_BYTES: usize = 16;
-
-/// Bytes of one step.
-pub const STEP_BYTES: usize = 16;
-
-/// Slots a program may use: the contract's `max_attached`.
-pub const MAX_SLOTS: u16 = 32;
-
-/// Instruction chunks a program may have.
-pub const MAX_CHUNKS: u16 = 256;
-
-/// Relocations a program may have.
-pub const MAX_RELOCATIONS: u32 = 65_536;
-
-/// Steps a program may have, cache steps and run steps together.
-pub const MAX_STEPS: u32 = 65_536;
-
-/// The largest body. The chip's parameter memory is 8 MiB; a model whose parameters stream
-/// every run can be larger.
-pub const MAX_BODY_BYTES: u32 = 64 << 20;
-
-/// The largest scratch buffer.
-pub const MAX_SCRATCH_BYTES: u32 = 16 << 20;
-
-/// The largest program as loaded.
-pub const MAX_PROGRAM_BYTES: u32 = HEADER_BYTES as u32
-    + MAX_CHUNKS as u32 * CHUNK_BYTES as u32
-    + (MAX_RELOCATIONS * RELOCATION_BYTES as u32)
-    + (MAX_STEPS * STEP_BYTES as u32)
-    + MAX_BODY_BYTES;
-
-/// Target: the body itself.
-pub const BODY: u16 = 0xffff;
-
-/// Target: the scratch buffer.
-pub const SCRATCH: u16 = 0xfffe;
-
-/// Step operations.
-pub mod op {
-    /// Send bytes to the chip, after a header naming the tag and the length.
-    pub const SEND: u8 = 1;
-    /// Receive bytes from the chip.
-    pub const RECEIVE: u8 = 2;
-    /// Wait until the chip says a scalar core interrupt was raised.
-    pub const WAIT: u8 = 3;
-}
-
-/// The tags of the chip's streams (libedgetpu `usb_ml_commands.h`, `DescriptorTag`).
-pub mod tag {
-    pub const INSTRUCTIONS: u8 = 0;
-    pub const INPUT: u8 = 1;
-    pub const PARAMETERS: u8 = 2;
-    pub const OUTPUT: u8 = 3;
-    /// The first of the four scalar core interrupts; interrupt `n` is `INTERRUPT_0 + n`.
-    pub const INTERRUPT_0: u8 = 4;
-}
+pub use lemnos_coral_edgetpu_frame::layout::{
+    BODY, CHUNK_BYTES, HEADER_BYTES, MAGIC, MAX_BODY_BYTES, MAX_CHUNKS, MAX_PROGRAM_BYTES,
+    MAX_RELOCATIONS, MAX_SCRATCH_BYTES, MAX_SLOTS, MAX_STEPS, RELOCATION_BYTES, SCRATCH,
+    STEP_BYTES, VERSION, op, tag,
+};
 
 /// Why a program's framing was refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -557,8 +447,14 @@ pub struct Program {
 }
 
 impl Program {
-    /// Checks a whole program and makes it ready to run. Allocates.
+    /// Checks a whole program and makes it ready to run. Allocates a copy.
     pub fn load(bytes: &[u8]) -> Result<Self, FramingError> {
+        Self::from_vec(bytes.to_vec())
+    }
+
+    /// [`Self::load`] of a program the caller has copied already: its buffer becomes the body, in
+    /// place, so loading holds one copy of the program and not two.
+    pub fn from_vec(mut bytes: Vec<u8>) -> Result<Self, FramingError> {
         let total = u32::try_from(bytes.len()).map_err(|_| FramingError::Length)?;
         let head: &[u8; HEADER_BYTES] = bytes
             .get(..HEADER_BYTES)
@@ -574,14 +470,28 @@ impl Program {
             chunks.push(Chunk::parse(raw, &header)?);
         }
 
-        let mut body = entry(header.body_at(), header.body as usize)?.to_vec();
+        // The tables are read before the body takes the buffer.
+        let mut relocations = Vec::with_capacity(header.relocations as usize);
         for i in 0..header.relocations as usize {
             let raw = entry(
                 header.relocations_at() + i * RELOCATION_BYTES,
                 RELOCATION_BYTES,
             )?;
             let raw: &[u8; RELOCATION_BYTES] = raw.try_into().map_err(|_| FramingError::Length)?;
-            let relocation = Relocation::parse(raw, &header, &chunks)?;
+            relocations.push(Relocation::parse(raw, &header, &chunks)?);
+        }
+        let count = header.cache_steps as usize + header.steps as usize;
+        let mut steps = Vec::with_capacity(count);
+        for i in 0..count {
+            let raw = entry(header.steps_at() + i * STEP_BYTES, STEP_BYTES)?;
+            let raw: &[u8; STEP_BYTES] = raw.try_into().map_err(|_| FramingError::Length)?;
+            steps.push(Step::parse(raw, &header, &chunks)?);
+        }
+        entry(header.body_at(), header.body as usize)?;
+        bytes.drain(..header.body_at());
+        bytes.truncate(header.body as usize);
+        let mut body = bytes;
+        for relocation in relocations {
             let chunk = chunks[usize::from(relocation.chunk)];
             let place = body
                 .get_mut(chunk.at as usize..(chunk.at + chunk.bytes) as usize)
@@ -589,14 +499,6 @@ impl Program {
             if !write_bits(place, relocation.bit, relocation.value()) {
                 return Err(FramingError::Relocation);
             }
-        }
-
-        let count = header.cache_steps as usize + header.steps as usize;
-        let mut steps = Vec::with_capacity(count);
-        for i in 0..count {
-            let raw = entry(header.steps_at() + i * STEP_BYTES, STEP_BYTES)?;
-            let raw: &[u8; STEP_BYTES] = raw.try_into().map_err(|_| FramingError::Length)?;
-            steps.push(Step::parse(raw, &header, &chunks)?);
         }
         Ok(Self {
             header,

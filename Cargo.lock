@@ -1638,12 +1638,17 @@ name = "lemnos-coral-check"
 version = "2.0.1-dev"
 dependencies = [
  "lemnos-contract-npu",
+ "lemnos-coral-edgetpu-frame",
  "lemnos-core",
  "lemnos-driver-coral-edgetpu",
  "lemnos-driver-coral-loader",
  "lemnos-hal",
  "lemnos-usb",
 ]
+
+[[package]]
+name = "lemnos-coral-edgetpu-frame"
+version = "2.0.1-dev"
 
 [[package]]
 name = "lemnos-core"
@@ -2019,6 +2024,7 @@ name = "lemnos-driver-coral-edgetpu"
 version = "2.0.1-dev"
 dependencies = [
  "lemnos-contract-npu",
+ "lemnos-coral-edgetpu-frame",
  "lemnos-core",
  "lemnos-hal",
  "lemnos-measure",
