@@ -4,7 +4,9 @@ Status: steps 1 and 4 ran on the SystemCore on 2026-12-05 (package dev.1151, Lem
 the coordinator reported: all five SPI CAN buses read a real state, error-passive (3), TX errors
 128, RX 0, bus-off 0, tx/rx packets 0: on a bench with no other node, the no-acknowledge state. The
 `can_*` items were on the five CAN buses only. Health then said `ok` in error-passive; from the next
-rev it follows the state (step 2 below), untested on board. The parsing and the item rules are proved
+rev it follows the state (step 2 below). Step 2 ran on the SystemCore in round 11 (package aad1ad1b,
+Lemnos 67152c12), as the coordinator reported: health was degraded on all five buses with
+`error-passive: TX errors 128, no acknowledge seen`. The parsing and the item rules are proved
 by `drivers/linux-netdev`'s unit tests against kernel answers built byte for byte, and its allocation
 test. The routing socket is
 checked against the PC's own kernel (`backends/linux-sys`, `rtnetlink` tests: loopback answered,

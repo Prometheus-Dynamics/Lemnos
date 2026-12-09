@@ -22,8 +22,8 @@
 //! is the controller with no other node to acknowledge its frames: its transmit counter stops at
 //! 128 there, and the reason asks whether another node is on the bus.
 //!
-//! The state and counters ran on a board's CAN controllers on 2026-12-05
-//! (`testing/board-runs/NETDEV-CAN.md`); the health rule is untested on board. The routing socket
+//! The state and counters ran on a board's CAN controllers on 2026-12-05, and the health rule in
+//! round 11 (`testing/board-runs/NETDEV-CAN.md`). The routing socket
 //! itself is checked against this machine's kernel (`lemnos_linux_sys::rtnetlink`).
 //!
 //! Settings from the device's `config` in the board file:
