@@ -182,6 +182,7 @@ distributed. This note is the only place it is recorded, and it is not a gate.
 |---|---|---|---|
 | `rknpu` | `npu/1` | the vendor kernel's NPU render node (`node`, or found by its driver); `jobs` stream | Serves its contract. Each program runs in an IOMMU domain of its own that holds only its objects, checked before every run. A program belongs to the caller that loaded it and is unloaded when that caller goes. Confinement holds only while the daemon is the node's sole opener, and whether a program can reach the IOMMU's own registers is not known |
 | `vip9000` | `npu/1` | the block driven by `lemnos.ko` (`route = "lemnos"`, its `device` name and a dma-`heap`); `jobs` stream | Serves its contract through the module. While a job runs, the block's MMU maps the module's copy of its program (read-only) and its slots, and nothing else; every program is checked once in the kernel; a fault or a run out of time resets the block and fails the run. Buffers are copied to and from the slots. `route = "vipcore"`, the vendor's node, binds only to refuse every load. Untested on board |
+| `coral-edgetpu` | `npu/1` | `usb`: the USB accelerator after its firmware load; `jobs` stream | Serves its contract. The caller's program names every transfer the chip gets; the chip reaches no host memory over USB, so each send and receive is checked against the program's body, its scratch, or the buffer attached at a slot, before the run starts. Parameters kept on the chip are sent again only when another program's are there. A failed transfer fails the run and the chip is brought up again from reset. Untested on board |
 
 ## Library crates
 
@@ -355,7 +356,7 @@ One crate each under `contracts/`. The numbers are the method numbers on the wir
 | `image.convert/1` | 1 info, 2 conversion_count, 3 conversion, 4 job_stream, 5 counters | `rga`, `g2d`, `nonai2d`, `vglite` |
 | `image.blend/1` | 1 info, 2 format_count, 3 format, 4 job_stream, 5 counters | `rga` |
 | `codec.block/1` | 1 info, 2 block, 3 job_stream, 4 counters | `rk-mpp`, `rk-iep`, `v4l2-stateless`, `a733-di`, `k230-vpu`, `a733-video` |
-| `npu/1` | 1 info, 2 job_stream, 3 load, 4 unload, 5 attach, 6 detach, 7 counters | `rknpu` |
+| `npu/1` | 1 info, 2 job_stream, 3 load, 4 unload, 5 attach, 6 detach, 7 counters | `rknpu`, `vip9000`, `coral-edgetpu` |
 | `usb.function/1` | 1 info, 2 endpoint, 3 data_stream, 4 state, 5 control_in, 6 control_out, 7 control_stall, 8 set_halt, 9 cancel, 10 counters, 11 ifname, 12 pair_lent | `usb-gadget` |
 | `system.flash/1` | 1 info, 2 manifest, 3 write (a long job), 4 data, 5 verify (a long job) | `system-flash` |
 | `system.slots/1` | 1 list, 2 install (a long job), 3 write, 4 set_default, 5 trial, 6 confirm, 7 remove, 8 pin, 9 set_keep, 10 accept, 11 install_file (a long job), 12 boots (the boot history), 13 list_page, 14 info | `system-slots` |
@@ -482,7 +483,7 @@ The drivers whose items are only `start` and `stop` (actions) carry no figure: `
 `k230-capture`, `k230isp` (both items), `ov9782` (its actions), `pisp` (both blocks), `rkcif`,
 `rkisp`, `rp1-csi2`, `sunxi-vin`. The drivers that describe no item at all are the
 image and codec blocks (`a733-di`, `a733-video`, `g2d`, `m2m-decode`, `rga`, `rk-iep`, `rk-mpp-codec`,
-`rknpu`, `rkvpss`, `nonai2d`, `vglite`, `vip9000`, `k230-vpu`), `coral-loader`, `raw-bus`,
+`rknpu`, `rkvpss`, `nonai2d`, `vglite`, `vip9000`, `k230-vpu`, `coral-edgetpu`), `coral-loader`, `raw-bus`,
 `system-slots` (its two drivers) and `usb-gadget`. Their figures are the caller's, or the devices'
 configuration, not an item.
 

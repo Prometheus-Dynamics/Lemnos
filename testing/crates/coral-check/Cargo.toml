@@ -1,0 +1,18 @@
+[package]
+name = "lemnos-coral-check"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "The USB Edge TPU end to end on a board: firmware load, enumeration, and an inference round trip through the driver's claim, with an Edge TPU model framed for npu/1"
+
+[lints]
+workspace = true
+
+[dependencies]
+lemnos-core = { path = "../../../engine/core", features = ["std"] }
+lemnos-hal = { path = "../../../engine/hal", features = ["std", "mock"] }
+lemnos-usb = { path = "../../../backends/usb" }
+lemnos-contract-npu = { path = "../../../contracts/npu" }
+lemnos-driver-coral-edgetpu = { path = "../../../drivers/coral-edgetpu" }
+lemnos-driver-coral-loader = { path = "../../../drivers/coral-loader" }

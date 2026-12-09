@@ -1,0 +1,62 @@
+# CORAL-EDGETPU: the USB Edge TPU accelerator through `coral-loader` and `coral-edgetpu`
+
+Status: untested on board. The register bring-up, the transfers of a run, read-ahead output,
+parameters kept on the chip, every failure (a poll past its deadline, a wrong event, the chip's
+fatal status, the device leaving) and the safe state on release are covered by unit tests over a
+stand-in for the device. The framing of a real Edge TPU model was run on the PC (below). No
+transfer has reached a real chip through this driver.
+
+## What the check runs
+
+`lemnos-coral-check run FIRMWARE MODEL IMAGE LABELS [RUNS]` (`testing/crates/coral-check`), on the
+board, as a user that can open the device's usbfs node. It uses the drivers' own code over usbfs,
+with no daemon in between: `coral-loader` takes the boot ROM through its firmware load, then
+`coral-edgetpu` is bound to the runtime device, the model is framed for `npu/1` and loaded, its
+input and output slots are attached, and one job per run goes on the stream. Each run's
+completion, output and time are printed, and the top five labels of the first.
+
+The files, and where each comes from:
+
+| File | Source | sha256 |
+|---|---|---|
+| `apex_latest_single_ep.bin` (10 783 bytes) | google-coral/libedgetpu, `driver/usb/` | `3b07311b174b81fd14fd2c887f40d646c0ebf2f140cc5ee5cf8befa0f3e3dc7f` |
+| `mobilenet_v1_1.0_224_quant_edgetpu.tflite` | google-coral/test_data `104342d2` | `c1c8272e…` |
+| `grace_hopper.bmp` | google-coral/test_data `104342d2` | `c43444bf…` |
+| `imagenet_labels.txt` | google-coral/test_data `104342d2` | `b8aaeb56…` |
+
+None of them is in this repository. They go to the board's RAM-backed `/tmp` for the run and are
+removed after it.
+
+## The framing, on the PC
+
+`lemnos-coral-check frame mobilenet_v1_1.0_224_quant_edgetpu.tflite` (2026-12-09):
+
+```text
+program 4697392 bytes: slots 2, chunks 2, relocations 8, cache steps 3, steps 4, body 4697072, scratch 0, token 0x357d74bdc281a492
+slot 0: input "input" 150528 bytes [224, 224, 3] zero 128 scale 0.0078125
+slot 1: output "MobilenetV1/Predictions/Reshape_1" 1008 bytes [1, 1, 1001] zero 0 scale 0.00390625
+cache 0: instructions chunk 0 (7248 bytes)
+cache 1: Send { tag: 2, from: Body, offset: 0, bytes: 4464000 }
+cache 2: Wait { interrupt: 0 }
+run 3: instructions chunk 1 (225824 bytes)
+run 4: Send { tag: 1, from: Slot(0), offset: 0, bytes: 150528 }
+run 5: Receive { to: Slot(1), offset: 0, bytes: 1008 }
+run 6: Wait { interrupt: 0 }
+```
+
+The package holds a parameter-caching executable and an execution-only one with the same token,
+so the parameters go once, and every run after sends only its instructions and the input.
+
+## What a board has to show
+
+1. The firmware load: the boot ROM (`1a6e:089a`) is found, `coral-loader` ends `Ok`, and the
+   runtime device (`18d1:9302`) is on the bus within 10 s. Record its speed.
+2. The bring-up: `coral-edgetpu` reaches `Ok`. Record how long it took.
+3. The round trip: every run completes `Done`, every output is the same, and the top label for
+   `grace_hopper.bmp` is `military uniform` (class 653). Record the scores and the times: the first
+   run sends the parameters, the rest do not, so the first is expected to be the slowest.
+4. Afterwards the device is left on the bus in its runtime identity, the chip halted and held in
+   reset by the driver's release.
+
+Board steps that change nothing persistent: the firmware load is to the accelerator's RAM, and a
+replug returns it to its boot ROM.

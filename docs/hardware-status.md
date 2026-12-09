@@ -223,6 +223,7 @@ listed in [Drivers and contracts](drivers.md#library-crates) and in [`TODO.md`](
 | [`D12.md`](../testing/board-runs/D12.md) | `uvc`: descriptors, frames, drops, unplug and replug |
 | [`H4a.md`](../testing/board-runs/H4a.md) | `[[each]]` by USB class: two cameras alike, ids by port, replug, a pinned and a refused one |
 | [`D13.md`](../testing/board-runs/D13.md) | `coral-loader`: block size, end state, retries |
+| [`CORAL-EDGETPU.md`](../testing/board-runs/CORAL-EDGETPU.md) | `coral-edgetpu`: the firmware load, the accelerator's bring-up, an inference round trip with a known answer, parameters kept across runs, a failed transfer and the bring-up after it |
 | [`E25.md`](../testing/board-runs/E25.md) | The gadget backend: identity, control stalls, endpoint bytes, unplug |
 | [`E36.md`](../testing/board-runs/E36.md) | `usb-gadget` served by a caller: control replies, 64 MiB each way, cancel, unbind |
 | [`R1.md`](../testing/board-runs/R1.md) | The gadget's NCM and ACM functions, the root phase's configfs tree and FunctionFS mount, and the UDC attribute the daemon writes after the drop |

@@ -1,0 +1,22 @@
+[package]
+name = "lemnos-driver-coral-edgetpu"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "The USB Edge TPU accelerator serving npu/1: the caller's framed program sent as the chip's transfer steps, each range checked against what the program holds. No vendor library"
+
+[lints]
+workspace = true
+
+[dependencies]
+lemnos-core = { path = "../../engine/core", features = ["std"] }
+lemnos-hal = { path = "../../engine/hal", features = ["std"] }
+lemnos-contract-npu = { path = "../../contracts/npu" }
+
+[dev-dependencies]
+lemnos-hal = { path = "../../engine/hal", features = ["std", "mock"] }
+lemnos-measure = { path = "../../engine/measure", features = ["alloc-count"] }
+
+[package.metadata.lemnos]
+driver = "CoralEdgeTpu"

@@ -1634,6 +1634,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "lemnos-coral-check"
+version = "2.0.1-dev"
+dependencies = [
+ "lemnos-contract-npu",
+ "lemnos-core",
+ "lemnos-driver-coral-edgetpu",
+ "lemnos-driver-coral-loader",
+ "lemnos-hal",
+ "lemnos-usb",
+]
+
+[[package]]
 name = "lemnos-core"
 version = "2.0.1-dev"
 dependencies = [
@@ -2000,6 +2012,16 @@ dependencies = [
  "lemnos-sim",
  "lemnos-test-options",
  "lemnos-wire",
+]
+
+[[package]]
+name = "lemnos-driver-coral-edgetpu"
+version = "2.0.1-dev"
+dependencies = [
+ "lemnos-contract-npu",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
 ]
 
 [[package]]
@@ -4888,6 +4910,7 @@ dependencies = [
  "lemnos-driver-bmi088",
  "lemnos-driver-bmm150",
  "lemnos-driver-board-self-test",
+ "lemnos-driver-coral-edgetpu",
  "lemnos-driver-coral-loader",
  "lemnos-driver-fan-control",
  "lemnos-driver-g2d",
