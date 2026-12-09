@@ -63,11 +63,48 @@ tone fell as the board heated and rose again as it cooled. Plausible values, coo
 - 15.7 → 18.1 Hz;
 - 25.7 → 28.1 Hz.
 
-A fan whose speed follows the temperature fits. Which multiple it is needs one capture at a second
-data rate, for example `data_rate = 30` on the `bmm150`, for one window. That is a board setting,
-not done here.
+A fan whose speed follows the temperature fits. A capture at a second data rate says which
+multiple it is: see the next section. It is the first, 5.7 → 8.1 Hz.
+
+## Two chip settings
+
+Run 2026-12-09 on Raze #2 at Lemnos d91584d9, one window of 60 s each, the board idle. Each window
+ran lemnosd on a RAM copy of the image's board file with only the magnetometer's `config` changed,
+through a drop-in under `/run/systemd/system/lemnosd.service.d/`. Afterwards the drop-in and the copy
+were removed and lemnosd restarted on `/etc/lemnos/board.toml`: 3 restarts in all. Each axis was
+read with `lemnos-ctl watch` every 10 ms. "New samples" counts the chip's own samples, a reading
+that differs from the one before.
+
+| Window | `config` | New samples | sd x | sd y | sd z | Mean x, y, z |
+|---|---|---|---|---|---|---|
+| idle 1 (above) | `{ address = 0x10 }`: regular, 10 Hz | 10.1/s | 0.55 | 1.25 | 0.69 | 59.52, −22.87, −26.33 |
+| rate 30 | `{ address = 0x10, data_rate = 30 }` | 30.1/s | 0.60 | 1.21 | 0.71 | 58.97, −22.99, −26.95 |
+| enhanced | `{ address = 0x10, preset = "enhanced" }`, 10 Hz | 10.1/s | 0.49 | 1.03 | 0.55 | 58.94, −23.00, −27.01 |
+
+All values in µT. The chip's steps are 0.0625 µT on x and z and 0.375 µT on y.
+
+- `data_rate = 30` gives 30 samples a second with no more spread per sample: the regular
+  preset's repetitions hold at that rate.
+- The enhanced preset lowers the spread by 11 % on x, 17 % on y and 20 % on z at the same 10 Hz.
+  Its extra repetitions would give about 23–25 % on noise alone; the y tone and the board's
+  own field are part of the spread and do not average out.
+- Both new windows read about 0.6 µT lower on x and z than idle 1, taken hours earlier. They agree
+  with each other, so this is drift over that time, not the setting.
+
+The tone on y, with the spectrum as above:
+
+| Window | Strongest on y | Amplitude |
+|---|---|---|
+| rate 30 | 6.23 Hz | 0.64 µT |
+| enhanced, 10.1 Hz | 3.77 Hz | 0.59 µT |
+
+At 30 Hz nothing aliases below 15 Hz, so the tone is near 6.2 Hz. In the enhanced window, taken
+right after, 10.1 − 3.77 = 6.3 Hz: the same tone, aliased. The true frequency is in the first band
+above, 5.7 → 8.1 Hz. A fit's rotation capture at 10 Hz sees it as noise of about 0.6 µT on y. That
+is under 1 % of the field and inside the fit's 5 % spread rule.
 
 ## Not measured
 
 - The field while the board is turned slowly. This is the rotation capture a hard- and soft-iron
-  fit needs. No one could turn the board.
+  fit needs (`lemnos-mag-fit`, [boards](../../docs/boards.md#unit-settings)). No one could turn
+  the board yet.
