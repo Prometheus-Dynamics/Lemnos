@@ -42,8 +42,7 @@ and board runs.
 
 ## Landing a change
 
-- Work from `next` and push to `next` as a fast-forward: no pull requests, no force. `dev` is the
-  earlier version, kept as a reference: read it with `git show origin/dev:<path>`, and never change it.
+- Work from `dev` and push to `dev` as a fast-forward: no pull requests, no force.
 - A local pass is enough to land. Run only what the change touches; a change to documents or the
   licence costs no run. Nothing lands on a local red. GitHub CI is not waited on: it matters for a
   release only, and a red that exists only on its runners is left alone until then. Put the output
@@ -51,7 +50,7 @@ and board runs.
 - The lander ([`scripts/land/README.md`](scripts/land/README.md)) runs the full gate and both QEMU
   harnesses on one machine and pushes on green. It is the tool for a release, or for a change that
   wants every lane.
-- Never push tags or bump versions: releases are the user's. Never force-push `next` or `dev`.
+- Never push tags or bump versions: releases are the user's. Never force-push `dev`.
 - Workspace members are globs: add a crate by creating its directory under the right folder.
   Inherit shared dependencies with `workspace = true`. `Cargo.lock` is tracked: a change to a manifest
   updates it in the same change, and the gate fails until it does (docs/building.md).

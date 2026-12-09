@@ -9,7 +9,7 @@
 # Each case records the load average before and after, so the result says what the machine was doing.
 #
 # GATE_BOUNDS_LIB names another copy of the library to test (the fail-before runs use the wall-clock library
-# from origin/next through scripts/gate.sh's old bounded()).
+# from scripts/gate.sh's old bounded() at an earlier revision).
 set -euo pipefail
 # One CPU: the last one this shell may run on. The script re-runs itself pinned to it, so every child (the case,
 # its quota scope and cargo) inherits the pin.

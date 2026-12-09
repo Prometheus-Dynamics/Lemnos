@@ -1,8 +1,8 @@
 # Lander
 
-The lander is the local merge step for `next`. It stacks each PR branch onto the base in order, runs the
-full gate and both QEMU harnesses on this machine at the same time, and on green pushes the stack to `next`
-as a fast-forward. Nothing lands on red. GitHub CI does not gate a merge on `next`; the lander does.
+The lander is the local merge step for `dev`. It stacks each PR branch onto the base in order, runs the
+full gate and both QEMU harnesses on this machine at the same time, and on green pushes the stack to `dev`
+as a fast-forward. Nothing lands on red. GitHub CI does not gate a merge on `dev`; the lander does.
 
 ## Files
 
@@ -128,7 +128,7 @@ Verdict.
   `Consumer-break-announced: <text>`.
 - Fail when the candidate reaches fewer workspace members than the base, unless the same trailer covers it.
 - A base shortfall does not fail. If the base itself does not reach every member, the log says so loudly and
-  names the members. A break already on `next` would otherwise fail every later train.
+  names the members. A break already on `dev` would otherwise fail every later train.
 - Pass when there are no new errors and the candidate hides nothing.
 - Did not run (exit 2): a compile failed with no compiler error, a scratch edit or default field no longer
   applies, a fixes file is missing for the pinned rev, a Lemnos package still resolves to git, or the defaults
@@ -162,7 +162,7 @@ named, and a candidate that hides members from the compile fails unless it is an
 
 A rehearsal lands a throwaway commit through the same scripts without touching the real remote.
 
-1. Make a bare clone of the remote's `next` under a scratch directory, and push a `pr/<id>` branch to that bare
+1. Make a bare clone of the remote's `dev` under a scratch directory, and push a `pr/<id>` branch to that bare
    repository with the commit to land.
 2. Write an env file whose `LAND_REMOTE` is the bare repository, whose worktree, scratch, state, temp, lock and
    cache paths are all in the rehearsal's own scratch directory, whose `LAND_PR_REPO` is empty, and whose

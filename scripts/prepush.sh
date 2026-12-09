@@ -7,7 +7,7 @@
 #
 # The crates are chosen from the change, not by hand: every package the change touches and every package that
 # depends on one of those (scripts/prepush-crates.py, against the merge base with PREPUSH_BASE, default
-# origin/next). Crates named are added to them.
+# origin/dev). Crates named are added to them.
 #
 #   scripts/prepush.sh [CRATE...]
 #
@@ -24,7 +24,7 @@ export JOBS CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-$JOBS}"
 cd "$(dirname "${BASH_SOURCE[0]}")/.." || exit 2
 failed=()
 GATE_PART=cheap ./scripts/gate.sh || failed+=(gate-cheap)
-reached="$(python3 -I scripts/prepush-crates.py "${PREPUSH_BASE:-origin/next}")" || { echo "prepush: the change's crates could not be found"; exit 2; }
+reached="$(python3 -I scripts/prepush-crates.py "${PREPUSH_BASE:-origin/dev}")" || { echo "prepush: the change's crates could not be found"; exit 2; }
 crates=(); while read -r crate; do [ -n "$crate" ] && crates+=("$crate"); done < <(printf '%s\n' $reached "$@" | sort -u)
 echo "prepush: ${#crates[@]} crates (the change's, those that depend on them, and any named)"
 if [ "${#crates[@]}" -gt 0 ]; then

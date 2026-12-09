@@ -1,8 +1,8 @@
 #!/bin/bash
-# Local lander (user rule, 2026-11-17: GitHub CI never gates a merge on next).
-# Usage: l-train.sh <id>...   Stacks <remote>/pr/<id> onto <remote>/next in order (a PR that does not apply
+# Local lander (user rule, 2026-11-17: GitHub CI never gates a merge on dev).
+# Usage: l-train.sh <id>...   Stacks <remote>/pr/<id> onto <remote>/dev in order (a PR that does not apply
 # is left out and named), runs the full gate and both QEMU harnesses on this machine, side by side, and
-# on green pushes the stack to next (fast-forward only) and closes each PR with the landing rev.
+# on green pushes the stack to dev (fast-forward only) and closes each PR with the landing rev.
 # Machine settings come from the env file (LEMNOS_LAND_ENV, see env-load.sh and env.example).
 set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -10,9 +10,9 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 T=$LAND_STATE_DIR; REPO=$LAND_REPO; W=$LAND_WORKTREE; R=$LAND_PR_REPO
 # The remote (a name or a URL) is fetched into $RN/: its branches never share names with a local remote's.
 RMT=$LAND_REMOTE; RN=refs/land/remote
-# LTRAIN_BASE: stack on another train's head instead of next (a train behind a train); it pushes
-# only once next has reached that base. LTRAIN_AFTER: the unit of the train ahead, waited for before the push.
-BASE_REF=${LTRAIN_BASE:-$RN/next}
+# LTRAIN_BASE: stack on another train's head instead of dev (a train behind a train); it pushes
+# only once dev has reached that base. LTRAIN_AFTER: the unit of the train ahead, waited for before the push.
+BASE_REF=${LTRAIN_BASE:-$RN/dev}
 cred=(-c credential.helper= -c 'credential.helper=!gh auth git-credential')
 # The gate's backstop (seconds). It is 4 x the sum of the gate's step budgets (scripts/gate.sh, CPU-seconds, with
 # loop bodies counted per run): 21261 x 4 = 85044. A progressing gate never reaches it; a step that stops
@@ -29,10 +29,10 @@ git -C "$REPO" fetch -q "$RMT" "+refs/heads/*:$RN/*" || { echo "fetch failed"; e
 asis=""; [ "${1:-}" = --as-is ] && { asis=1; shift; }
 in=(); out=()
 if [ -n "$asis" ]; then
-  # --as-is <id>...: the stack already in the worktree (an earlier run's), unchanged; it must sit on next.
+  # --as-is <id>...: the stack already in the worktree (an earlier run's), unchanged; it must sit on dev.
   cd "$W" || exit 2
-  base=$(git rev-parse $RN/next)
-  git merge-base --is-ancestor "$base" HEAD || { echo "--as-is: the stack is not on $RMT next $base"; exit 2; }
+  base=$(git rev-parse $RN/dev)
+  git merge-base --is-ancestor "$base" HEAD || { echo "--as-is: the stack is not on $RMT dev $base"; exit 2; }
   [ -z "$(git status --porcelain --untracked-files=no)" ] || { echo "--as-is: the stack worktree has changes"; exit 2; }
   in=("$@"); echo "as-is: $(git rev-parse --short HEAD) on $base for ${in[*]}"
   set --
@@ -297,15 +297,15 @@ if [ $red = 1 ]; then
   echo "RED: nothing pushed. Stack: ${in[*]}"; exit 1
 fi
 if [ -n "${LTRAIN_AFTER:-}" ]; then while systemctl --user is-active --quiet "$LTRAIN_AFTER"; do sleep 20; done; fi
-git fetch -q "$RMT" "+refs/heads/next:$RN/next"
-[ "$(git rev-parse $RN/next)" = "$base" ] || { echo "next is $(git rev-parse --short $RN/next), not this stack's base $(git rev-parse --short "$base"): rerun on next"; exit 3; }
-GIT_TERMINAL_PROMPT=0 git "${cred[@]}" push -q "$RMT" "$head:refs/heads/next" || { echo "push failed"; exit 4; }
-echo "LANDED next=$head"
+git fetch -q "$RMT" "+refs/heads/dev:$RN/dev"
+[ "$(git rev-parse $RN/dev)" = "$base" ] || { echo "dev is $(git rev-parse --short $RN/dev), not this stack's base $(git rev-parse --short "$base"): rerun on dev"; exit 3; }
+GIT_TERMINAL_PROMPT=0 git "${cred[@]}" push -q "$RMT" "$head:refs/heads/dev" || { echo "push failed"; exit 4; }
+echo "LANDED dev=$head"
 for id in "${in[@]}"; do
   # LAND_PR_REPO empty: no PR is closed (a rehearsal against a local remote).
   [ -n "$R" ] || { echo "landed $id (LAND_PR_REPO empty: no PR closed)"; continue; }
   num=$(gh pr list -R $R --head "pr/$id" --state open --json number -q '.[0].number')
   sha=$(git log --format=%h -1 --grep="^$id" "$base..$head" 2>/dev/null)
-  [ -n "$num" ] && gh pr close "$num" -R $R -c "Landed on next at ${sha:-$head} (local gate, ltrain $n: gate, QEMU modules, QEMU modules-off all green)." >/dev/null 2>&1 && echo "closed $id #$num" || echo "landed $id (no open PR closed)"
+  [ -n "$num" ] && gh pr close "$num" -R $R -c "Landed on dev at ${sha:-$head} (local gate, ltrain $n: gate, QEMU modules, QEMU modules-off all green)." >/dev/null 2>&1 && echo "closed $id #$num" || echo "landed $id (no open PR closed)"
 done
 echo "out: ${out[*]:-none}"

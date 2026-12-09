@@ -21,7 +21,7 @@ Before a push, `scripts/prepush.sh [CRATE...]` runs the gate's cheap part (`GATE
 marks `cheap`, the ones that take seconds), then the lint and the tests of the change's crates with a temporary
 directory that must be empty afterwards. The change's crates are not chosen by hand: `scripts/prepush-crates.py`
 takes every package with a changed file (committed or not, against the merge base with `PREPUSH_BASE`, default
-`origin/next`) and every package that depends on one of those, by any kind of dependency, so a crate whose tests use
+`origin/dev`) and every package that depends on one of those, by any kind of dependency, so a crate whose tests use
 a changed one through a dev-dependency is in. A change to the workspace's build files (the root `Cargo.toml`,
 `Cargo.lock`, the toolchain file, `.cargo/`) takes every package. Crates named are added. A step the gate adds with `cheap` is in it. What it leaves is what needs the whole gate.
 `JOBS` caps every parallel build it starts (the BusyBox builds and cargo); unset, it is half the CPUs the script

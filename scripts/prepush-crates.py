@@ -10,7 +10,7 @@ A changed file in no package's directory reaches none, except the workspace's ow
 The change is the tree as it is (committed, staged, unstaged and untracked files) against the merge
 base of HEAD and BASE.
 
-    prepush-crates.py [BASE]   one package name per line, sorted (BASE: origin/next)
+    prepush-crates.py [BASE]   one package name per line, sorted (BASE: origin/dev)
     prepush-crates.py --self-test
 """
 
@@ -142,7 +142,7 @@ def main(argv):
     if len(argv) > 2:
         print(__doc__.strip())
         return 2
-    base = argv[1] if len(argv) == 2 else "origin/next"
+    base = argv[1] if len(argv) == 2 else "origin/dev"
     root = git("rev-parse", "--show-toplevel").strip()
     os.chdir(root)
     metadata = json.loads(
