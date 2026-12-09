@@ -26,6 +26,14 @@
 //! Internally the filter tracks `q_world_sensor`. It integrates the gyroscope,
 //! corrects the tilt with the accelerometer (weighted by how close `|a|` is to
 //! gravity) and the heading with the magnetometer (when it is usable).
+//!
+//! After motion, a tilt error over about 1.4° starts a recovery: while the board
+//! is still (or nearly), the tilt closes on gravity at 45 s⁻¹, settling 30° to
+//! under 0.5° in about 120 ms. The recovery ends once the error has stayed under
+//! 0.5° for 50 ms. At rest after that the tilt follows the accelerometer at the
+//! normal gain (`kp`), so its noise is averaged rather than followed. Tested with
+//! noise in `still_tests.rs`: at rest the Mahony roll and pitch swing drops from
+//! about 0.4° to 0.05° peak to peak.
 
 use crate::fusion::STANDARD_GRAVITY;
 use crate::fusion::Vec3;
@@ -146,10 +154,19 @@ const AUTO_GYRO_BIAS_TAU_S: f32 = 1.0;
 /// Sized above typical MEMS rest noise (~0.05–0.15 m/s² 3-axis delta) so stationary boards
 /// do not drop out of stillness tracking.
 const AUTO_GYRO_ACCEL_DELTA_MAX: f32 = 0.40;
-/// Discrete exponential gravity convergence rate when stationary or nearly still (s⁻¹).
-/// At 45 s⁻¹ (τ ≈ 22 ms), a 30°–45° post-motion tilt error settles to < 0.5° within < 120 ms
-/// across all sample rates (30 Hz to 1 kHz) without overshoot.
+/// Discrete exponential gravity convergence rate when stationary or nearly still after motion
+/// (s⁻¹). At 45 s⁻¹ (τ ≈ 22 ms), a 30°–45° post-motion tilt error settles to < 0.5° within
+/// < 120 ms across all sample rates (30 Hz to 1 kHz) without overshoot. It applies only while
+/// recovering (see `RECOVERY_ENTER_RAD`): at rest with the tilt settled it would follow the
+/// accelerometer's noise, so `kp` governs there.
 const STILL_TILT_RATE: f32 = 45.0;
+/// Tilt error (rad, ~1.4°) that starts a recovery: the still-tilt rate applies from here.
+const RECOVERY_ENTER_RAD: f32 = 0.025;
+/// Tilt error (rad, 0.5°) the recovery must stay under, for `RECOVERY_EXIT_HOLD_S`, to end.
+const RECOVERY_EXIT_RAD: f32 = 0.008_726_646;
+/// Time under `RECOVERY_EXIT_RAD` that ends a recovery (s). At the still-tilt rate it cuts what
+/// is left of the error about tenfold first.
+const RECOVERY_EXIT_HOLD_S: f32 = 0.05;
 /// Maximum per-step tilt correction fraction (0..1), guaranteeing monotonic zero-overshoot settle
 /// even at low sample rates.
 const STILL_STEP_FRAC_MAX: f32 = 0.85;
@@ -228,6 +245,11 @@ pub struct Orientation {
     still: bool,
     /// Confirmed still with low sample-to-sample accelerometer delta (on a surface, not a zero-crossing).
     still_steady: bool,
+    /// A tilt error over `RECOVERY_ENTER_RAD` was seen and has not yet settled: the still-tilt rate
+    /// applies.
+    recovering: bool,
+    /// Time the tilt error has stayed under `RECOVERY_EXIT_RAD` during a recovery (s).
+    recovery_quiet_s: f32,
     mag_seen: bool,
     mag_t: u64,
     mag_ok: bool,
@@ -264,6 +286,8 @@ impl Orientation {
             accel_dip_ok: false,
             still: false,
             still_steady: false,
+            recovering: false,
+            recovery_quiet_s: 0.0,
             mag_seen: false,
             mag_t: 0,
             mag_ok: false,
@@ -397,10 +421,30 @@ impl Orientation {
         self.still = gyro_mag < STILL_GYRO && w >= 0.99;
     }
 
-    /// Discrete exponential tilt convergence rate (s⁻¹) when stationary or held nearly still at
-    /// ~1 g, or `0.0` when normal dynamic gains govern.
+    /// Starts a recovery at a tilt error over `RECOVERY_ENTER_RAD`, and ends it once the error has
+    /// stayed under `RECOVERY_EXIT_RAD` for `RECOVERY_EXIT_HOLD_S`. Only a recovery takes the
+    /// still-tilt rate: once the tilt has settled, the accelerometer's noise is what is left of the
+    /// error, and following it at that rate is the jitter at rest.
+    fn track_recovery(&mut self, theta: f32, dt: f32) {
+        if theta > RECOVERY_ENTER_RAD {
+            self.recovering = true;
+            self.recovery_quiet_s = 0.0;
+        } else if self.recovering {
+            if theta < RECOVERY_EXIT_RAD {
+                self.recovery_quiet_s += dt;
+                if self.recovery_quiet_s >= RECOVERY_EXIT_HOLD_S {
+                    self.recovering = false;
+                }
+            } else {
+                self.recovery_quiet_s = 0.0;
+            }
+        }
+    }
+
+    /// Discrete exponential tilt convergence rate (s⁻¹) when recovering and stationary or held
+    /// nearly still at ~1 g, or `0.0` when normal dynamic gains govern.
     fn quiet_tilt_rate(&self, theta: f32, enabled: bool) -> f32 {
-        if !enabled || self.accel_w < 0.99 {
+        if !enabled || !self.recovering || self.accel_w < 0.99 {
             return 0.0;
         }
         if self.still {
@@ -555,6 +599,8 @@ impl Orientation {
         };
         self.q = Quat::from_euler_rad(roll, pitch, yaw);
         self.integral = [0.0; 3];
+        self.recovering = false;
+        self.recovery_quiet_s = 0.0;
         self.last_t = t_us;
     }
 
@@ -578,6 +624,8 @@ impl Orientation {
         }
         self.q = Quat::from_euler_rad(roll, pitch, yaw);
         self.integral = [0.0; 3];
+        self.recovering = false;
+        self.recovery_quiet_s = 0.0;
         self.last_t = t_us;
     }
 
@@ -603,8 +651,13 @@ impl Orientation {
             let cross_av = cross(self.accel_dir, v);
             let sin_err = norm(cross_av);
             e_accel = scale(cross_av, self.accel_w);
+            let theta = if sin_err > 1e-6 {
+                atan2(sin_err, dot(self.accel_dir, v))
+            } else {
+                0.0
+            };
+            self.track_recovery(theta, dt);
             if sin_err > 1e-6 {
-                let theta = atan2(sin_err, dot(self.accel_dir, v));
                 let rate = self.quiet_tilt_rate(theta, cfg.kp > 0.0);
                 if rate > cfg.kp {
                     // Exact discrete exponential tilt alignment around the shortest-arc gravity
@@ -741,8 +794,13 @@ impl Orientation {
             let v = self.q.conj().rotate([0.0, 0.0, 1.0]);
             let cross_av = cross(self.accel_dir, v);
             let sin_err = norm(cross_av);
+            let theta = if sin_err > 1e-6 {
+                atan2(sin_err, dot(self.accel_dir, v))
+            } else {
+                0.0
+            };
+            self.track_recovery(theta, dt);
             if sin_err > 1e-6 {
-                let theta = atan2(sin_err, dot(self.accel_dir, v));
                 let rate = self.quiet_tilt_rate(theta, true);
                 if rate > 0.0 {
                     let frac = math::min(1.0 - math::exp_neg(rate * dt), STILL_STEP_FRAC_MAX);
@@ -819,3 +877,6 @@ fn integrate(q: Quat, omega: Vec3, dt: f32) -> Quat {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod still_tests;

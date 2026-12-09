@@ -67,8 +67,15 @@ const NOMINAL_DT_US: u32 = 10_000;
 /// Maximum `dt_us` used to scale per-step filter weights (µs, 0.5 s).
 const MAX_WEIGHT_DT_US: u32 = 500_000;
 /// Stillness discrete exponential rate (s⁻¹): `exp(-45 * 0.12) ≈ 0.0045`, settling 30° to < 0.5°
-/// in < 120 ms across 20–400 Hz without overshoot.
+/// in < 120 ms across 20–400 Hz without overshoot. It applies only while recovering (see
+/// `RECOVERY_ENTER_MDEG`): at rest with the tilt settled it would follow the accelerometer's noise.
 const STILL_TILT_RATE_HZ: u32 = 45;
+/// Tilt error (millidegrees, 1.5°) that starts a recovery: the stillness rate applies from here.
+const RECOVERY_ENTER_MDEG: u32 = 1_500;
+/// Tilt error (millidegrees, 0.5°) the recovery must stay under, for `RECOVERY_EXIT_HOLD_US`, to end.
+const RECOVERY_EXIT_MDEG: u32 = 500;
+/// Time under `RECOVERY_EXIT_MDEG` that ends a recovery (µs).
+const RECOVERY_EXIT_HOLD_US: u32 = 50_000;
 /// Maximum per-step gravity correction weight in Q0.8 (`218 / 256 ≈ 0.85`, zero overshoot).
 const MAX_ACCEL_WEIGHT_Q8: i32 = 218;
 
@@ -97,6 +104,10 @@ pub struct ComplementaryFixed {
     still_us: u32,
     /// Cumulative confirmed-still time (µs), for fast initial bias capture.
     bias_captured_us: u32,
+    /// A tilt error over `RECOVERY_ENTER_MDEG` was seen and has not yet settled.
+    recovering: bool,
+    /// Time the tilt error has stayed under `RECOVERY_EXIT_MDEG` during a recovery (µs).
+    recovery_quiet_us: u32,
 }
 
 impl Default for ComplementaryFixed {
@@ -119,6 +130,8 @@ impl ComplementaryFixed {
             prev_accel_mg: [0; 3],
             still_us: 0,
             bias_captured_us: 0,
+            recovering: false,
+            recovery_quiet_us: 0,
         }
     }
 
@@ -157,6 +170,8 @@ impl ComplementaryFixed {
         self.prev_accel_mg = [0; 3];
         self.still_us = 0;
         self.bias_captured_us = 0;
+        self.recovering = false;
+        self.recovery_quiet_us = 0;
     }
 
     /// Sets the integrated yaw angle in tenths of a degree (wrapped to `-1800..=1800`).
@@ -301,7 +316,20 @@ impl ComplementaryFixed {
                         MAX_ACCEL_WEIGHT_Q8,
                     )
                 };
-                let accel_w = if nominal_w > 0 && near_1g {
+                if max_err > RECOVERY_ENTER_MDEG {
+                    self.recovering = true;
+                    self.recovery_quiet_us = 0;
+                } else if self.recovering {
+                    if max_err < RECOVERY_EXIT_MDEG {
+                        self.recovery_quiet_us = self.recovery_quiet_us.saturating_add(dt_us);
+                        if self.recovery_quiet_us >= RECOVERY_EXIT_HOLD_US {
+                            self.recovering = false;
+                        }
+                    } else {
+                        self.recovery_quiet_us = 0;
+                    }
+                }
+                let accel_w = if nominal_w > 0 && near_1g && self.recovering {
                     let rate_hz = if gyro_quiet {
                         STILL_TILT_RATE_HZ
                     } else if max_gyro < SETTLE_HAND_GYRO_MDPS
