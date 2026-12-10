@@ -30,7 +30,7 @@ closes the connection on a larger length, without reading it.
 
 | Kind | Name | Fields | Direction |
 |---|---|---|---|
-| 1 | Hello | core u64, lemnos name (32 bytes), version u16, name str, events bool, parts (tail), knows u64 (trailing) | to host |
+| 1 | Hello | core u64, lemnos name (32 bytes), version u16, name str, events bool, parts (tail) | to host |
 | 2 | Welcome | core u64, lemnos name (32 bytes), version u16, features u64, host str, parts (tail) | to client |
 | 3 | List | id u32 | to host |
 | 4 | Device | id u32, device u32, name str, driver str, tags str, state u8, health u8, reason str, link str, jobs str, refusal u8, stall u8, stall_since u64, stall_ended u64, stall_reason str | to client |
@@ -80,11 +80,9 @@ closes the connection on a larger length, without reading it.
 | 48 | HealthIs | id u32, alive bool, total u32, running u32, degraded u32, failed u32, retrying u32, off u32, held u32 (trailing) | to client |
 
 `state`: 0 running, 1 backing off, 2 off. `health`: 0 ok, 1 degraded, 2 failed, 4 held (stopped by its consumer's hold, nothing of its own).
-Held goes only to a client whose hello's `knows` has `knows::HELD` (bit 0): a client from before
-held would drop a device frame whose health it does not know, so it is sent 2 failed, with the
-same reason, and its `HealthIs` counts the device in `failed`, with `held` 0. 3 is not used: it is the package ABI's `GONE`, which
-the wire never carries, and held is 4 in both, so `LEMNOS_HEALTH_HELD` is one number in both C
-headers. `status` is a
+Held is in the core hash, so a peer built before it does not connect and is never sent a health it
+can't read. 3 is not used: it is the package ABI's `GONE`, which the wire never carries, and held
+is 4 in both, so `LEMNOS_HEALTH_HELD` is one number in both C headers. `status` is a
 `lemnos-abi` status: 0 is success, a negative Linux errno is that errno, and lower codes are Lemnos's.
 `tags` is comma-separated. An empty `device` in Open means any device with that tag.
 
@@ -186,7 +184,7 @@ so cannot move its hash: a frame kind marked `added` in the table, and a field w
 (a trailing value, one a peer from before it does not send). A structure whose field is appended
 therefore keeps its hash. The values this build computes are:
 
-`core hash: 0x40b5b5290df32c80`
+`core hash: 0xf80283e5b2e1835d`
 
 `stream-handles part hash: 0x5b32fb2ec8dfa5ed`
 
@@ -1004,20 +1002,20 @@ Each vector is one complete frame.
 
 ### hello
 
-`Hello { core: 0x40b5b5290df32c80, lemnos: "1.0.0", version: 1, name: "tool", events: true, parts: the eight part records, knows: 1 }`
+`Hello { core: 0xf80283e5b2e1835d, lemnos: "1.0.0", version: 1, name: "tool", events: true, parts: the eight part records }`
 
 <!-- vector: hello -->
 ```hex
-d9 00 00 00 01 00 80 2c f3 0d 29 b5 b5 40 31 2e 30 2e 30 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 01 00 04 00 00 00 74 6f 6f 6c 01 98 00 00 00 0e 73 74 72 65 61 6d 2d 68 61 6e 64 6c 65 73 ed a5 df c8 2e fb 32 5b 08 70 61 63 6b 61 67 65 73 68 f9 b4 04 c4 26 8f 81 04 6a 6f 62 73 f5 89 af 6f 86 35 30 35 0c 73 68 61 72 65 64 2d 72 69 6e 67 73 91 0a 33 e8 33 68 1c 98 09 65 6e 64 70 6f 69 6e 74 73 d9 f9 a7 62 23 34 60 03 0d 63 6f 6e 73 75 6d 65 72 2d 68 6f 6c 64 51 cd 10 65 f0 74 e0 cd 0c 66 72 61 6d 65 2d 73 74 61 72 74 73 26 ef 3b ad 06 a8 a7 2f 08 6a 6f 62 2d 62 65 6c 6c d5 62 7b 83 3f c2 06 d5 01 00 00 00 00 00 00 00
+d1 00 00 00 01 00 5d 83 e1 b2 e5 83 02 f8 31 2e 30 2e 30 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 01 00 04 00 00 00 74 6f 6f 6c 01 98 00 00 00 0e 73 74 72 65 61 6d 2d 68 61 6e 64 6c 65 73 ed a5 df c8 2e fb 32 5b 08 70 61 63 6b 61 67 65 73 68 f9 b4 04 c4 26 8f 81 04 6a 6f 62 73 f5 89 af 6f 86 35 30 35 0c 73 68 61 72 65 64 2d 72 69 6e 67 73 91 0a 33 e8 33 68 1c 98 09 65 6e 64 70 6f 69 6e 74 73 d9 f9 a7 62 23 34 60 03 0d 63 6f 6e 73 75 6d 65 72 2d 68 6f 6c 64 51 cd 10 65 f0 74 e0 cd 0c 66 72 61 6d 65 2d 73 74 61 72 74 73 26 ef 3b ad 06 a8 a7 2f 08 6a 6f 62 2d 62 65 6c 6c d5 62 7b 83 3f c2 06 d5
 ```
 
 ### welcome
 
-`Welcome { core: 0x40b5b5290df32c80, lemnos: "1.0.0", version: 1, features: 0, host: "h", parts: the eight part records }`
+`Welcome { core: 0xf80283e5b2e1835d, lemnos: "1.0.0", version: 1, features: 0, host: "h", parts: the eight part records }`
 
 <!-- vector: welcome -->
 ```hex
-d5 00 00 00 02 00 80 2c f3 0d 29 b5 b5 40 31 2e 30 2e 30 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 01 00 00 00 00 00 00 00 00 00 01 00 00 00 68 98 00 00 00 0e 73 74 72 65 61 6d 2d 68 61 6e 64 6c 65 73 ed a5 df c8 2e fb 32 5b 08 70 61 63 6b 61 67 65 73 68 f9 b4 04 c4 26 8f 81 04 6a 6f 62 73 f5 89 af 6f 86 35 30 35 0c 73 68 61 72 65 64 2d 72 69 6e 67 73 91 0a 33 e8 33 68 1c 98 09 65 6e 64 70 6f 69 6e 74 73 d9 f9 a7 62 23 34 60 03 0d 63 6f 6e 73 75 6d 65 72 2d 68 6f 6c 64 51 cd 10 65 f0 74 e0 cd 0c 66 72 61 6d 65 2d 73 74 61 72 74 73 26 ef 3b ad 06 a8 a7 2f 08 6a 6f 62 2d 62 65 6c 6c d5 62 7b 83 3f c2 06 d5
+d5 00 00 00 02 00 5d 83 e1 b2 e5 83 02 f8 31 2e 30 2e 30 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 01 00 00 00 00 00 00 00 00 00 01 00 00 00 68 98 00 00 00 0e 73 74 72 65 61 6d 2d 68 61 6e 64 6c 65 73 ed a5 df c8 2e fb 32 5b 08 70 61 63 6b 61 67 65 73 68 f9 b4 04 c4 26 8f 81 04 6a 6f 62 73 f5 89 af 6f 86 35 30 35 0c 73 68 61 72 65 64 2d 72 69 6e 67 73 91 0a 33 e8 33 68 1c 98 09 65 6e 64 70 6f 69 6e 74 73 d9 f9 a7 62 23 34 60 03 0d 63 6f 6e 73 75 6d 65 72 2d 68 6f 6c 64 51 cd 10 65 f0 74 e0 cd 0c 66 72 61 6d 65 2d 73 74 61 72 74 73 26 ef 3b ad 06 a8 a7 2f 08 6a 6f 62 2d 62 65 6c 6c d5 62 7b 83 3f c2 06 d5
 ```
 
 ### list

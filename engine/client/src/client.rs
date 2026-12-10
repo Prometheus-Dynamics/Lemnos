@@ -312,6 +312,13 @@ impl Client {
         self.lock().is_connected()
     }
 
+    /// Goes up every time a connection ends, as [`Session::generation`] does. A stream taken on
+    /// one connection ends with it ([`FrameStream::end`](crate::FrameStream::end)); this says the
+    /// same of anything else a caller keeps per connection.
+    pub fn generation(&self) -> u64 {
+        self.lock().generation()
+    }
+
     pub fn set_timeout(&self, timeout: Duration) {
         self.lock().set_timeout(timeout);
     }

@@ -307,3 +307,30 @@ fn fail_starts_refuse_with_io_and_a_gone_receiver_reaches_the_host() {
     let cam1 = list.iter().find(|d| d.name == "cam1-receiver").unwrap();
     assert!(cam1.reason.is_empty(), "{cam1:?}");
 }
+
+/// `hold` through the contract: the held camera's receiver lists held and makes no frames, the
+/// other camera goes on, and once let go the held one makes frames again.
+#[test]
+fn a_held_receiver_lists_held_stops_its_frames_and_is_one_cameras() {
+    let sim = two_cameras(Pace::Demand);
+    let (client, mut control) = control(&sim);
+    let mut cam0 = sim.consumer_of("cam0", 0).unwrap();
+    let mut cam1 = sim.consumer_of("cam1", 0).unwrap();
+    retry(|| cam0.start()).unwrap();
+    retry(|| cam1.start()).unwrap();
+    let before = frame(&mut cam0, WAIT).expect("a frame");
+    control.hold(0, true).unwrap();
+    wait_health(&client, "cam0-receiver", DeviceHealth::Held);
+    assert_eq!(health(&client, "cam1-receiver"), DeviceHealth::Ok);
+    // Frames made before the hold may still be read; then none while it holds.
+    while frame(&mut cam0, Duration::from_millis(100)).is_some() {}
+    assert!(frame(&mut cam1, WAIT).is_some(), "cam1 was held with cam0");
+    assert!(
+        control.stalled_from(0).unwrap().is_some(),
+        "a frame was left unmade"
+    );
+    control.hold(0, false).unwrap();
+    wait_health(&client, "cam0-receiver", DeviceHealth::Ok);
+    let after = frame(&mut cam0, WAIT).expect("frames go on once let go");
+    assert!(after > before, "{after} after {before}");
+}

@@ -27,6 +27,7 @@ fn the_tag_and_numbers_are_stable() {
             ("last_written", 14),
             ("writes", 15),
             ("take_log", 16),
+            ("hold", 17),
         ]
     );
     // Under the host's call deadline (2 s by default).

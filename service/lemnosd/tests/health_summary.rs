@@ -3,8 +3,6 @@
 
 mod common;
 
-use std::io::{Read, Write};
-use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
@@ -13,7 +11,6 @@ use lemnos_client::{Client, DaemonHealth};
 use lemnos_core::{Config as DriverConfig, Health, Lifecycle, Result, contract, driver};
 use lemnos_host::entry;
 use lemnos_sim::SimBoard;
-use lemnos_wire::{Frame, LemnosName, Tail, append, decode, health};
 
 static LEVEL: AtomicU8 = AtomicU8::new(0);
 
@@ -46,85 +43,6 @@ impl Lifecycle for Knob {
 impl SummaryKnob for Knob {
     fn ping(&mut self) -> Result<u32> {
         Ok(1)
-    }
-}
-
-/// A client from before `knows`: its hello carries none.
-struct Older {
-    stream: UnixStream,
-    buf: Vec<u8>,
-}
-
-impl Older {
-    fn connect(socket: &std::path::Path) -> Self {
-        let stream = UnixStream::connect(socket).unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(3)))
-            .unwrap();
-        let mut older = Self {
-            stream,
-            buf: Vec::new(),
-        };
-        older.send(&Frame::Hello {
-            core: lemnos_wire::CORE_HASH,
-            parts: Tail(&lemnos_wire::PART_BYTES[..]),
-            lemnos: LemnosName(lemnos_wire::LEMNOS),
-            version: lemnos_wire::VERSION,
-            name: "older",
-            events: false,
-            knows: Tail(0),
-        });
-        older.next(|frame| assert!(matches!(frame, Frame::Welcome { .. })));
-        older
-    }
-
-    fn send(&mut self, frame: &Frame<'_>) {
-        let mut out = Vec::new();
-        append(frame, &mut out).unwrap();
-        self.stream.write_all(&out).unwrap();
-    }
-
-    fn next<T>(&mut self, read: impl FnOnce(Frame<'_>) -> T) -> T {
-        loop {
-            if let Some((_, used)) = decode(&self.buf).unwrap() {
-                let out = read(decode(&self.buf).unwrap().unwrap().0);
-                self.buf.drain(..used);
-                return out;
-            }
-            let mut chunk = [0; 4096];
-            let n = self.stream.read(&mut chunk).expect("an answer");
-            assert!(n > 0, "the service closed the connection");
-            self.buf.extend_from_slice(&chunk[..n]);
-        }
-    }
-
-    /// The health code of the device named `name` in a list, and the failed and held counts.
-    fn health_of(&mut self, name: &str) -> (u8, u32, u32) {
-        self.send(&Frame::List { id: 1 });
-        let mut code = None;
-        loop {
-            let done = self.next(|frame| match frame {
-                Frame::Device {
-                    name: n, health, ..
-                } => {
-                    if n == name {
-                        code = Some(health);
-                    }
-                    false
-                }
-                Frame::ListDone { .. } => true,
-                other => panic!("in a list: {other:?}"),
-            });
-            if done {
-                break;
-            }
-        }
-        self.send(&Frame::Health { id: 2 });
-        let (failed, held) = self.next(|frame| match frame {
-            Frame::HealthIs { failed, held, .. } => (failed, held.0),
-            other => panic!("not a health answer: {other:?}"),
-        });
-        (code.expect("the device is listed"), failed, held)
     }
 }
 
@@ -199,20 +117,14 @@ fn daemon_health_reports_liveness_and_device_state_and_health_counts() {
     wait_health(&client, "1 held device", |h| {
         h.alive && h.off == 1 && h.held == 1 && h.degraded == 0 && h.failed == 1
     });
-    // A client from before held is never sent it: it reads the held device as failed, in its
-    // list and in its counts, so it keeps its connection and its list stays readable.
-    let held_device = client
-        .list()
-        .expect("list")
-        .into_iter()
-        .find(|d| d.health == lemnos_client::DeviceHealth::Held)
-        .expect("the held device is listed as held")
-        .name;
-    let mut older = Older::connect(&running.socket);
-    assert_eq!(
-        older.health_of(&held_device),
-        (health::FAILED, 2, 0),
-        "an older client reads held as failed"
+    // The client reads the held device as held in its list as well.
+    assert!(
+        client
+            .list()
+            .expect("list")
+            .iter()
+            .any(|d| d.health == lemnos_client::DeviceHealth::Held),
+        "the held device is listed as held"
     );
 
     // Fail the remaining running device: failed count rises to 2.

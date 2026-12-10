@@ -637,6 +637,7 @@ impl Lifecycle for SimReceiver {
                 faults.gone_reports += 1;
                 Health::Gone(why)
             }
+            None if faults.held => Health::Held(RECEIVER_HELD),
             None => Health::Ok,
         }
     }
@@ -644,6 +645,10 @@ impl Lifecycle for SimReceiver {
         profile::timed("sim-receiver", || self.step(now_ns))
     }
 }
+
+/// The held receiver's reason ([`Faults::held`](chain::Faults::held)): the words a receiver's driver
+/// uses when its consumer holds every buffer of the stream.
+pub const RECEIVER_HELD: &str = "the consumer holds every buffer of the stream (sim.camera hold)";
 
 impl SimReceiver {
     /// The receiver's own block: a synthetic camera's device, else the chain's one block.
@@ -875,7 +880,7 @@ impl SimReceiver {
         };
         {
             let mut faults = chain.faults_of(self.camera.as_deref());
-            if faults.silent {
+            if faults.silent || faults.held {
                 faults.first_unmade.get_or_insert(id);
                 drop(faults);
                 self.begin(chain, id);

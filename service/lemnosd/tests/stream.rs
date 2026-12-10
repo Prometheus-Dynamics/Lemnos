@@ -12,7 +12,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use common::{Running, start_with};
-use lemnos_client::{Error, FrameStream, Session, StreamPlatform};
+use lemnos_client::{Error, FrameStream, Next, ProducerState, Session, StreamEnd, StreamPlatform};
 use lemnos_core::Status;
 use lemnos_hal::StreamEndpoint;
 use lemnos_host::stream::ProducerEndpoint;
@@ -266,7 +266,6 @@ impl RawClient {
             version: VERSION,
             name: "raw",
             events: false,
-            knows: lemnos_wire::Tail(0),
         });
         client.next(|frame| matches!(frame, Frame::Welcome { .. }).then_some(()));
         client
@@ -444,4 +443,36 @@ fn a_client_refused_a_stream_can_carry_on() {
     });
     assert_eq!(raw.next_refusal_status(), Status::NOT_FOUND.0);
     assert!(raw.still_answers());
+}
+
+/// A clean stop records each stream's own end: a consumer that only reads its ring (no call, no
+/// look at the connection) is given every frame still in the ring and then the end, closed, and the
+/// producer is not left reading as retrying. A killed daemon writes nothing; the client's watch on
+/// the connection covers that (engine/client/tests).
+#[test]
+fn a_clean_stop_records_the_streams_end_for_a_consumer_that_only_reads_its_ring() {
+    let mut running = service();
+    let (session, mut stream) = open(&running);
+    let mut producing = producer(&running);
+    let mut source = SimFrameSource::new(FRAME_BYTES);
+    assert!(produce(&mut source, &mut producing));
+    drop(producing);
+
+    running.service.take().unwrap().stop();
+
+    match stream.next_or_end(Duration::from_secs(2)).unwrap() {
+        Next::Frame(frame) => stream.release(frame).unwrap(),
+        other => panic!("the frame published before the stop comes first, got {other:?}"),
+    }
+    match stream.next_or_end(Duration::from_secs(2)).unwrap() {
+        Next::Ended(StreamEnd::Closed) => {}
+        other => panic!("a clean stop ends the stream, closed; got {other:?}"),
+    }
+    assert_eq!(stream.end(), Some(StreamEnd::Closed));
+    assert_eq!(
+        stream.producer(),
+        ProducerState::Running,
+        "a stop is not a stall"
+    );
+    drop(session);
 }

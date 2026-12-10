@@ -79,7 +79,6 @@ fn no_path_leaks_a_descriptor() {
                 version: VERSION,
                 name: "x",
                 events: false,
-                knows: lemnos_wire::Tail(0),
             },
             Frame::StreamOpen {
                 id: 1,
@@ -145,7 +144,6 @@ fn no_path_leaks_a_descriptor() {
                 version: VERSION,
                 name: "x",
                 events: false,
-                knows: lemnos_wire::Tail(0),
             },
             Frame::StreamOpenHandles {
                 id: 1,

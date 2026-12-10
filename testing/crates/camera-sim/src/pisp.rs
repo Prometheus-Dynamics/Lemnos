@@ -367,7 +367,7 @@ impl FeState {
         }
         if let Some(camera) = self.camera() {
             let mut faults = self.chain().faults_of(Some(&camera));
-            if faults.silent {
+            if faults.silent || faults.held {
                 faults
                     .first_unmade
                     .get_or_insert(self.sequence + self.counters.dropped);

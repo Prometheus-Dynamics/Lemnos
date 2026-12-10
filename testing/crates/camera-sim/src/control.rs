@@ -185,6 +185,16 @@ impl SimCamera for SimControl {
         Ok(())
     }
 
+    fn hold(&mut self, camera: u8, on: bool) -> Result<()> {
+        let name = self.camera(camera)?;
+        let mut faults = self.chain().faults_of(Some(&name));
+        if on && !faults.held && !faults.silent {
+            faults.first_unmade = None;
+        }
+        faults.held = on;
+        Ok(())
+    }
+
     fn fault_consumer(&mut self, camera: u8) -> Result<()> {
         let name = self.camera(camera)?;
         self.chain().faults_of(Some(&name)).consumer = true;

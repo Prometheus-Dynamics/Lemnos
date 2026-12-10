@@ -1,6 +1,7 @@
 //! One socket and its two buffers.
 
 use std::io::{self, ErrorKind, Read, Write};
+use std::net::Shutdown;
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
@@ -38,6 +39,14 @@ pub(crate) struct Connection {
     pub(crate) sent: usize,
     wait: Option<Duration>,
     pub(crate) taker: Option<Taker>,
+}
+
+/// A connection the session lets go of is over for every copy of its socket: the streams taken on
+/// it hold one each, and their waits see it hang up, so none waits on as if it might be restored.
+impl Drop for Connection {
+    fn drop(&mut self) {
+        let _ = self.stream.shutdown(Shutdown::Both);
+    }
 }
 
 impl Connection {

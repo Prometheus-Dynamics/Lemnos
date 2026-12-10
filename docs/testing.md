@@ -263,6 +263,7 @@ switches and its own lock-step grants.
 | 14 | `last_written` | The last code written per lane |
 | 15 | `writes` | The sensor driver's write count |
 | 16 | `take_log` | The `camera.sensor/1` and `camera.receiver/1` calls in arrival order, as `(camN-sensor` or `camN-receiver, method)` records. The records answered are taken off the log |
+| 17 | `hold` | Held (`true`): the receiver makes no frames and reports health `Held`, as one whose consumer holds every buffer, so the host says the stall is the consumer's (`HeldByConsumer`). Let go (`false`): frames go on. `stalled_from` answers the first frame left unmade, as for a pause. In process: `Sim::receiver_held` |
 
 A value set before the stream starts is in force on frame 0, whatever its delay. The tests are in
 `testing/crates/camera-sim/tests/control.rs`.

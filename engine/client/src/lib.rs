@@ -39,5 +39,5 @@ pub use session::{
 };
 pub use stream::{
     Access, Carried, FrameStart, FrameStream, HeldFrame, JobReason, MemoryKind, Next,
-    ProducerState, Region, StartState, StreamEnd, StreamPlatform, Waited,
+    ProducerState, Region, StartState, StreamEnd, StreamPlatform, Waited, Woke,
 };

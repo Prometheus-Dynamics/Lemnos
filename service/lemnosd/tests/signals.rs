@@ -140,3 +140,71 @@ fn sigterm_during_start_up_is_a_clean_stop() {
     assert!(!Path::new(&socket).exists(), "the socket was left behind");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+const STREAM_BOARD: &str = "format = \"lemnos.board\"\nschema_version = 1\n[board]\nid = \"t\"\n\
+    [[devices]]\nid = \"s\"\ndriver = \"fake-counter\"\n\
+    [devices.streams.frames]\nbuffers = 4\nbuffer_bytes = 4096\n";
+
+/// The board's case, through the real binary: a stop signal while a consumer holds a stream. The
+/// daemon records the stream's end before it exits, so a consumer that reads only its ring (it
+/// makes no call and never looks at the connection) reads the end, closed.
+#[test]
+fn sigterm_records_each_streams_end_for_its_consumer() {
+    use lemnos_client::{Next, Session, StreamEnd};
+    let dir = lemnos_socket_dir::scratch_dir().unwrap();
+    std::fs::create_dir_all(&dir).unwrap();
+    let board = dir.join("board.toml");
+    std::fs::write(&board, STREAM_BOARD).unwrap();
+    let socket = lemnos_socket_dir::socket(&dir, "sock").unwrap();
+    let mut daemon = Reaped(
+        Command::new(env!("CARGO_BIN_EXE_lemnosd"))
+            .arg("--sim")
+            .arg("--board")
+            .arg(&board)
+            .arg("--socket")
+            .arg(&socket)
+            .stdin(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let mut session = None;
+    eventually(
+        || {
+            session = Session::connect(&socket, "consumer").ok();
+            session.is_some()
+        },
+        "the daemon never listened",
+    );
+    let mut session = session.unwrap();
+    let mut stream = session
+        .open_stream(
+            0,
+            "frames",
+            std::sync::Arc::new(lemnos_linux_stream::LinuxStreams),
+        )
+        .unwrap();
+    assert_eq!(stream.end(), None);
+
+    let sent = Command::new("kill")
+        .arg("-TERM")
+        .arg(daemon.0.id().to_string())
+        .status()
+        .unwrap();
+    assert!(sent.success());
+    eventually(
+        || daemon.0.try_wait().unwrap().is_some(),
+        "the daemon ignored the signal",
+    );
+
+    assert_eq!(
+        stream.end(),
+        Some(StreamEnd::Closed),
+        "the ring records the end the daemon wrote as it stopped"
+    );
+    match stream.next_or_end(Duration::from_millis(200)).unwrap() {
+        Next::Ended(StreamEnd::Closed) => {}
+        other => panic!("a stopped daemon's stream ends, closed; got {other:?}"),
+    }
+    drop(session);
+    let _ = std::fs::remove_dir_all(&dir);
+}

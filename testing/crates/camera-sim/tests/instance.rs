@@ -804,3 +804,134 @@ fn a_gone_receiver_with_auto_off_ends_its_stream_device_failed() {
         receiver.state
     );
 }
+
+// ---------------------------------------------------------------- the daemon stops
+
+/// The board's case: the daemon stops cleanly (a stop signal) while a consumer reads the receiver's
+/// frames of a linked chain. The consumer, reading only its ring, is given what the ring has and
+/// then the end; it is never left waiting on a stream whose daemon is gone.
+#[test]
+fn a_clean_daemon_stop_ends_the_receivers_stream_for_its_consumer() {
+    let mut sim = paced(lemnos_camera_sim::ClockSource::Injected);
+    let mut consumer = started(&sim);
+    sim.advance_to(sim.now_ns() + 2 * PERIOD_NS);
+    let first = recv_frame(&mut consumer);
+    consumer.release(first).unwrap();
+
+    sim.stop_daemon();
+
+    let mut seen = Vec::new();
+    for _ in 0..8 {
+        match consumer.recv(Duration::from_millis(500)).unwrap() {
+            Event::Ended => {
+                seen.push("ended");
+                break;
+            }
+            Event::Frame(frame) => {
+                seen.push("frame");
+                consumer.release(frame).unwrap();
+            }
+            Event::Stalled { .. } => seen.push("stalled"),
+            Event::Resumed => seen.push("resumed"),
+            Event::Idle => seen.push("idle"),
+        }
+    }
+    assert_eq!(
+        seen.last(),
+        Some(&"ended"),
+        "after a clean stop the stream ends; the consumer saw {seen:?}"
+    );
+    assert!(
+        !seen.contains(&"idle") && !seen.contains(&"stalled"),
+        "a stop is neither a wait nor a stall: {seen:?}"
+    );
+}
+
+// ---------------------------------------------------------------- held by the consumer
+
+/// The held switch: the receiver stops as one whose consumer holds every buffer past the driver's
+/// bound. Its device lists as held (not failed), the consumer is told of a stall, and once let go
+/// the frames go on, after a resume.
+#[test]
+fn a_held_receiver_lists_held_stalls_its_consumer_and_goes_on_when_let_go() {
+    let sim = paced(lemnos_camera_sim::ClockSource::Injected);
+    let mut consumer = started(&sim);
+    sim.advance_to(sim.now_ns() + 2 * PERIOD_NS);
+    let first = recv_frame(&mut consumer);
+    consumer.release(first).unwrap();
+
+    sim.receiver_held(true);
+    let until = Instant::now() + WAIT;
+    let mut stalled = false;
+    while !stalled {
+        assert!(
+            Instant::now() < until,
+            "no stall came for the held receiver"
+        );
+        sim.advance_to(sim.now_ns() + PERIOD_NS);
+        match consumer.recv(Duration::from_millis(50)).unwrap() {
+            Event::Stalled { .. } => stalled = true,
+            Event::Frame(frame) => consumer.release(frame).unwrap(),
+            Event::Idle | Event::Resumed => {}
+            Event::Ended => panic!("a hold is not an end"),
+        }
+    }
+    // The listing reads the driver's health when its lane is free: asked again until it is.
+    let until = Instant::now() + WAIT;
+    loop {
+        let receiver = consumer
+            .client()
+            .list()
+            .unwrap()
+            .into_iter()
+            .find(|d| d.name == "cam0-receiver")
+            .unwrap();
+        if receiver.health == lemnos_client::DeviceHealth::Held {
+            assert_eq!(receiver.reason, lemnos_camera_sim::RECEIVER_HELD);
+            break;
+        }
+        assert!(
+            Instant::now() < until,
+            "the held receiver lists as {:?}: {}",
+            receiver.health,
+            receiver.reason
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // Frames come due and none is made.
+    sim.advance_to(sim.now_ns() + 3 * PERIOD_NS);
+    let until = Instant::now() + WAIT;
+    while sim.first_unmade().is_none() {
+        assert!(
+            Instant::now() < until,
+            "a held receiver leaves frames unmade"
+        );
+        if let Event::Frame(frame) = consumer.recv(Duration::from_millis(5)).unwrap() {
+            panic!("a held receiver made frame {}", frame.id);
+        }
+    }
+
+    sim.receiver_held(false);
+    let until = Instant::now() + WAIT;
+    let mut resumed = false;
+    loop {
+        assert!(
+            Instant::now() < until,
+            "the receiver did not go on: resumed {resumed}"
+        );
+        sim.advance_to(sim.now_ns() + PERIOD_NS);
+        match consumer.recv(Duration::from_millis(50)).unwrap() {
+            Event::Resumed => resumed = true,
+            Event::Frame(frame) => {
+                assert!(
+                    resumed,
+                    "the resume comes before the first frame after the hold"
+                );
+                consumer.release(frame).unwrap();
+                break;
+            }
+            Event::Idle | Event::Stalled { .. } => {}
+            Event::Ended => panic!("a hold is not an end"),
+        }
+    }
+}

@@ -85,6 +85,10 @@ pub struct Faults {
     pub first_unmade: Option<u64>,
     /// The receiver reports [`lemnos_core::Health::Gone`] with this reason, for good.
     pub gone: Option<&'static str>,
+    /// The receiver is held up by its consumer: it makes no frames, as [`Faults::silent`], and
+    /// reports [`lemnos_core::Health::Held`], as a receiver does whose consumer holds every buffer
+    /// past the driver's bound. Off, it goes on.
+    pub held: bool,
     /// The next tick of the receiver ends its consumer.
     pub consumer: bool,
     /// How many times the receiver has reported itself gone (a health query while `gone` is set).

@@ -1067,7 +1067,6 @@ impl Session {
             name: &self.name,
             events: self.events_wanted,
             parts: Tail(&PART_BYTES),
-            knows: Tail(lemnos_wire::knows::EVERY),
         };
         if append(&hello, &mut connection.tx).is_err() {
             self.arm_retry();
@@ -2671,9 +2670,17 @@ impl Session {
         if built.is_err() {
             self.give_back(device, name);
         }
+        // A copy of the socket, for the stream's wait to watch: its hang-up ends the stream, a
+        // killed daemon's included, which writes no end word.
+        let connection = self
+            .connection
+            .as_ref()
+            .and_then(|connection| connection.stream.try_clone().ok())
+            .map(std::os::fd::OwnedFd::from);
         built.map(|stream| {
             let token = self.shared.holds.register(self.generation, device, name);
             stream
+                .with_connection(connection)
                 .with_starts(self.shared.features & feature::FRAME_STARTS != 0)
                 .with_job_bell(bell)
                 .with_hold(Hold::new(Arc::clone(&self.shared.holds), token))

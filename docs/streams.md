@@ -465,7 +465,8 @@ Which host event writes which code:
 | Event | Code |
 |---|---|
 | The consumer gives the stream back (`close_stream`, a drop, its connection going) | closed |
-| The host shuts down | closed |
+| The host stops cleanly (`SIGTERM`, `SIGINT`, a supervisor's stop) | closed, on every stream it serves, before it exits |
+| The daemon is killed or crashes | nothing: see [A daemon that dies](#a-daemon-that-dies) |
 | A consumer's rule break (stuck holds, too many jobs) | consumer fault |
 | The device is turned off for good by its board entry's `auto_off_after` | device failed |
 | A device switched off by `off` | no end: the consumer stays attached and nothing is published until the device is on again |
@@ -485,6 +486,31 @@ sentence for a person (`stream frames of device 3 ended: the device producing it
 `lemnos_stream_end(client, stream, &kind)` sets `kind` to `LEMNOS_STREAM_END_NONE` (0), `_CLOSED`
 (1), `_CONSUMER_FAULT` (2), `_DEVICE_FAILED` (3), or the number of a code it does not know, an end of
 unknown kind. A stream that ended does not run again: opening it again starts a new one.
+
+### A daemon that dies
+
+The end word is written only by the daemon, and a daemon that is killed or crashes writes nothing:
+the word stays 0, and the producer state stays what it was. Nobody may lean on the end word alone.
+The other sign is the connection the stream was opened on: the stream's descriptors came over it,
+and it closes when the daemon's process goes, however it goes.
+
+`lemnos-client` joins the two. A `FrameStream` keeps a copy of its connection's socket. While a
+consumer sleeps for a frame in `next_frame`, `next_or_end` or `next_or_start`, with the
+`LinuxStreams` platform, that sleep watches the doorbell and the socket together. When the socket
+hangs up, the stream ends: `end()` is `Some(StreamEnd::Closed)`, `next_or_end` gives
+`Ended(Closed)` once the frames still in the ring are read, and `next_frame` gives `None`. A
+consumer that only calls `try_next` and never sleeps there is not told; it can look at
+`Client::generation()`, which goes up each time a connection ends. In C, `lemnos_stream_next_frame`
+waits the same way.
+
+The client's own reconnect counts too. When the session lets go of a connection (the daemon
+restarted, or a call found it gone), the client shuts the old socket down, and every stream taken
+on it ends the same way. A stream never moves to the new connection: open it again there. Its
+memory descriptors close when the `FrameStream` is dropped.
+
+A platform that is not `LinuxStreams` waits on the doorbell alone unless it provides
+`StreamPlatform::wait_frame`. A program that reads with the shm crates alone keeps its own
+connection to the daemon, and should treat that connection's end as the stream's.
 
 ### Producer state
 
@@ -722,7 +748,8 @@ own descriptor, for handing the frame to something else that takes memory that w
 
 ### Waiting on the doorbell
 
-`next_frame(timeout)` sleeps on the stream's doorbell, and the whole call lasts at most `timeout`. A
+`next_frame(timeout)` sleeps on the stream's doorbell, and on its connection's socket (see
+[A daemon that dies](#a-daemon-that-dies)), and the whole call lasts at most `timeout`. A
 signal that interrupts the sleep does not end the wait: the ring is looked at again, and the sleep
 goes on for what is left of the time. An error from the wait itself (a doorbell that failed) is
 returned as one, never as no frame.
@@ -893,7 +920,8 @@ frame's metadata (sequence, identity, length, job-end reason and end time: 32 li
 bytes, see `lemnos_wire::ring::FrameInfo`). The frame's time is the batch's time (`CLOCK_MONOTONIC`). The
 ring's end word (`Reader::end`) is 0 while the stream runs, 1 once it closed, 2 once it faulted, 3 once the
 device producing it failed (see [Why a stream ended](#why-a-stream-ended)). Any other nonzero value is an
-end of unknown kind.
+end of unknown kind. A daemon that is killed writes no end: the program's own connection to the daemon
+closing is the stream's end too ([A daemon that dies](#a-daemon-that-dies)).
 
 The descriptors of a stream of planes name each plane as its own pool buffer: buffer `b`'s plane `p`
 is pool buffer `b × planes + p`, and a frame names all of them in its entry. `FrameInfo` and the

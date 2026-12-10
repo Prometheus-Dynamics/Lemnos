@@ -52,6 +52,28 @@ impl LinuxStreams {
         Ok(events & POLLIN != 0)
     }
 
+    /// Waits as [`wait_readable`](Self::wait_readable) on `doorbell`, in the same `ppoll` as a
+    /// watch on `connection` for its hang-up (nothing asked of it: a hang-up and an error are
+    /// always reported, and nothing is read). `None` when `connection` is hung up, which comes
+    /// first: the stream is over. Otherwise whether the doorbell is readable.
+    #[cfg(feature = "client")]
+    fn wait_doorbell_or_hang_up(
+        doorbell: BorrowedFd<'_>,
+        connection: BorrowedFd<'_>,
+        timeout: Duration,
+    ) -> io::Result<Option<bool>> {
+        let mut fds = [PollFd::new(doorbell, POLLIN), PollFd::new(connection, 0)];
+        poll_many(&mut fds, Some(timeout))?;
+        if fds[1].revents() & (POLLERR | POLLHUP | POLLNVAL) != 0 {
+            return Ok(None);
+        }
+        let events = fds[0].revents();
+        if events & (POLLERR | POLLHUP | POLLNVAL) != 0 {
+            return Err(io::Error::other("the descriptor failed or hung up"));
+        }
+        Ok(Some(events & POLLIN != 0))
+    }
+
     /// Whether a writable shared mapping of `fd` can succeed, from the descriptor alone (see
     /// `lemnos_linux_sys::descriptor::may_map_writable`). `false` if the kernel can't say.
     pub fn writable_descriptor(&self, fd: BorrowedFd<'_>) -> bool {
@@ -82,6 +104,21 @@ impl lemnos_client::StreamPlatform for LinuxStreams {
 
     fn wait_readable(&self, fd: BorrowedFd<'_>, timeout: Duration) -> io::Result<bool> {
         LinuxStreams::wait_readable(self, fd, timeout)
+    }
+
+    fn wait_frame(
+        &self,
+        doorbell: BorrowedFd<'_>,
+        connection: BorrowedFd<'_>,
+        timeout: Duration,
+    ) -> io::Result<lemnos_client::Woke> {
+        Ok(
+            match LinuxStreams::wait_doorbell_or_hang_up(doorbell, connection, timeout)? {
+                None => lemnos_client::Woke::ConnectionGone,
+                Some(true) => lemnos_client::Woke::Ready,
+                Some(false) => lemnos_client::Woke::TimedOut,
+            },
+        )
     }
 
     fn writable_descriptor(&self, fd: BorrowedFd<'_>) -> bool {

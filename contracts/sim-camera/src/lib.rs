@@ -275,4 +275,12 @@ pub trait SimCamera {
     /// that did not fit stay for the next call. `BUFFER_TOO_SMALL` when not even the first fits.
     #[method(16)]
     fn take_log(&mut self, #[out(bytes)] into: &mut [u8]) -> Result<usize>;
+    /// Holds up (`true`) or lets go on the camera's receiver, as its consumer would by holding
+    /// every buffer past the driver's bound: held, it makes no frames and reports health `Held`,
+    /// so the host says the stall is the consumer's (producer state held by consumer). Let go, it
+    /// makes frames again. The first frame it left unmade is answered by
+    /// [`SimCamera::stalled_from`], as for a pause.
+    #[method(17)]
+    #[added]
+    fn hold(&mut self, camera: u8, on: bool) -> Result<()>;
 }

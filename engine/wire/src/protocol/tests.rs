@@ -22,7 +22,6 @@ fn vectors() -> BTreeMap<&'static str, Frame<'static>> {
                 version: 1,
                 name: "tool",
                 events: true,
-                knows: Tail(knows::HELD),
             },
         ),
         (
@@ -1376,7 +1375,7 @@ mod layout {
     #[test]
     fn the_core_hash_is_the_recorded_one() {
         assert_eq!(
-            CORE_HASH, 0x40b5_b529_0df3_2c80,
+            CORE_HASH, 0xf802_83e5_b2e1_835d,
             "the core hash moved: {CORE_HASH:#018x}"
         );
     }
@@ -1639,9 +1638,7 @@ mod handshake {
                 name: "abcd",
                 events: true,
                 parts: Tail(&PART_BYTES),
-                knows: Tail(0),
             },
-            "a hello from before `knows` reads as knowing nothing"
         );
     }
 

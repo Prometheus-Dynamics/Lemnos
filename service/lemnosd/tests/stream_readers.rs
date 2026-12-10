@@ -90,7 +90,6 @@ impl Wire {
             name: "stream-readers",
             events: false,
             parts: lemnos_core::Tail(&lemnos_wire::PART_BYTES),
-            knows: lemnos_wire::Tail(0),
         });
         wire.next(|frame| matches!(frame, Frame::Welcome { .. }).then_some(()));
         wire

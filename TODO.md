@@ -148,6 +148,20 @@ one thing it needs is named), **parked** (in `PARKED.md`).
 - [x] `FE-RETURN-RACE` shipped images: closed by ship-ready `pv1513`, which ships Lemnos
   `e37e50c2` (past the `7b68d512` front-end return-race fix).
 
+## Stream ends and held (2026-12-10 rulings)
+
+- [x] `STREAM-END-DEAD-DAEMON`: a clean stop writes each stream's end (tests in `lemnosd`
+      `stream.rs`, `signals.rs` and the camera sim); a killed daemon writes nothing, and the
+      client's frame wait watches the stream's connection, so the stream ends with it
+      (`killed_daemon.rs`, client `stream.rs`). `Client::generation()` is public.
+- [x] `HELD-IN-CORE`: the Hello `knows` bit and the held-as-failed fallback are gone; held (4) is
+      in the core hash (`0xf80283e5b2e1835d`).
+- [x] `SIM-HOLD`: `sim.camera/1` method 17 `hold` and `Sim::receiver_held`: the receiver reports
+      `Held` and makes no frames.
+- [ ] `END-WORD-ON-BOARD` (**next**): the reference board's clean restarts left the end word 0 in
+      run (d); the PC does not show it. Read a consumer's end word after a daemon restart at the
+      next board touch.
+
 ## Flakes and their confirmation
 
 - [x] `FLAKE-K230-WATCHDOG` (`bf5b6d17`): verified 8/8 runs of `cargo test -p lemnos-k230-usbboot --test b2_card`

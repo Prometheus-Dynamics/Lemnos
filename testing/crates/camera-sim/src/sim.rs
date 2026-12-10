@@ -541,6 +541,15 @@ impl Sim {
         &self.socket
     }
 
+    /// Stops the daemon as a stop signal does (`Service::stop`), with every client still
+    /// connected: for a test of what a consumer sees when the daemon goes. The sim's own state
+    /// stays; nothing can connect again.
+    pub fn stop_daemon(&mut self) {
+        if let Some(service) = self.service.take() {
+            service.stop();
+        }
+    }
+
     /// The sensor's frame period, from its registers (ns).
     #[must_use]
     pub fn period_ns(&self) -> u64 {
@@ -606,6 +615,19 @@ impl Sim {
             faults.first_unmade = None;
         }
         faults.silent = on;
+    }
+
+    /// The receiver is held up by its consumer while this is on: it makes no frames and reports
+    /// [`lemnos_core::Health::Held`], so the host reads the stall as the consumer's
+    /// ([`lemnos_client::ProducerState::HeldByConsumer`]), as a receiver whose consumer holds every
+    /// buffer past the driver's bound. Off, frames go on. The first frame left unmade is kept as for
+    /// [`receiver_silent`](Self::receiver_silent).
+    pub fn receiver_held(&self, on: bool) {
+        let mut faults = self.switches();
+        if on && !faults.held && !faults.silent {
+            faults.first_unmade = None;
+        }
+        faults.held = on;
     }
 
     /// The first frame the receiver did not make while silent, if it has been silent.

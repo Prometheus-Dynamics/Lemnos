@@ -2194,3 +2194,36 @@ fn a_bell_answer_short_of_its_two_descriptors_is_refused() {
         "{error:?}"
     );
 }
+
+/// A stream is never restored on another connection, so it ends when the session lets go of the
+/// connection it was taken on, though the service is still there with its socket open (here: an
+/// open that timed out, after which the session drops the connection). A reader asleep in its wait
+/// is woken and given the end, closed.
+#[test]
+fn a_stream_ends_when_its_session_lets_go_of_the_connection_it_was_taken_on() {
+    let (_host, fds) = good();
+    let (fake, mut session) = host_with(layout(), 8, fds);
+    let mut stream = session.open_stream(7, "s", platform()).unwrap();
+    let generation = session.generation();
+
+    // The service stops answering but keeps its end of the socket.
+    fake.control.deaf.store(true, Ordering::SeqCst);
+    // Its reads wait 5 ms: past one, it has seen the flag and reads nothing more.
+    std::thread::sleep(Duration::from_millis(20));
+    session.set_timeout(Duration::from_millis(50));
+    let second = session.open_stream(7, "s", platform());
+    assert!(matches!(second, Err(Error::TimedOut)), "{second:?}");
+    assert_ne!(
+        session.generation(),
+        generation,
+        "the connection was let go"
+    );
+
+    let asleep = Instant::now();
+    match stream.next_or_end(Duration::from_secs(2)).unwrap() {
+        Next::Ended(StreamEnd::Closed) => {}
+        other => panic!("the stream ends with its connection; got {other:?}"),
+    }
+    assert!(asleep.elapsed() < Duration::from_secs(1));
+    assert!(!stream.is_open());
+}

@@ -130,6 +130,42 @@ pub trait StreamPlatform: Debug + Send + Sync {
     /// implementation returns early on `EINTR` and must not restart the full timeout. An error is
     /// one the wait can't recover from (a descriptor that failed or hung up).
     fn wait_readable(&self, fd: BorrowedFd<'_>, timeout: Duration) -> io::Result<bool>;
+
+    /// The stream's wait: as [`wait_readable`](Self::wait_readable) on `doorbell`, and watching
+    /// `connection` as well, a copy of the socket the stream was taken on, for its hang-up. Says
+    /// [`Woke::ConnectionGone`] when that socket is hung up (the daemon went, killed or stopped, or
+    /// the session ended the connection), so a reader asleep here, making no other call, learns
+    /// the stream is over. Nothing is read from `connection`: what the daemon sends on it is the
+    /// session's.
+    ///
+    /// The default waits on the doorbell alone, for a platform that can't wait on two
+    /// descriptors: its streams then learn of a lost connection only from the end word, which a
+    /// killed daemon never writes. The Linux platform watches both.
+    fn wait_frame(
+        &self,
+        doorbell: BorrowedFd<'_>,
+        connection: BorrowedFd<'_>,
+        timeout: Duration,
+    ) -> io::Result<Woke> {
+        let _ = connection;
+        Ok(if self.wait_readable(doorbell, timeout)? {
+            Woke::Ready
+        } else {
+            Woke::TimedOut
+        })
+    }
+}
+
+/// What [`StreamPlatform::wait_frame`] found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Woke {
+    /// The doorbell is readable: something is in the stream to look at.
+    Ready,
+    /// The time passed, or a signal cut the wait short.
+    TimedOut,
+    /// The socket the stream was taken on is hung up. The stream is over: it isn't restored on
+    /// another connection.
+    ConnectionGone,
 }
 
 /// What the ring held next: a frame, a job's end, or the reader's hold limit reached (a frame the
@@ -468,6 +504,11 @@ pub struct FrameStream {
     /// with its frame (frames are published in rising sequence), so it is not said.
     delivered: Option<u64>,
     platform: Arc<dyn StreamPlatform>,
+    /// A copy of the socket the stream was taken on, watched (never read) in the stream's wait:
+    /// its hang-up ends the stream. `None` for a stream built without one.
+    connection: Option<OwnedFd>,
+    /// The stream's wait found that socket hung up: the stream is over, closed.
+    connection_gone: bool,
     /// The session's record that this stream is open. Dropping the stream without closing it
     /// queues the close.
     hold: Option<Hold>,
@@ -595,8 +636,16 @@ impl FrameStream {
             planes,
             slots,
             platform,
+            connection: None,
+            connection_gone: false,
             hold: None,
         })
+    }
+
+    /// Watches `connection`, a copy of the socket the stream was taken on, in the stream's wait.
+    pub(crate) fn with_connection(mut self, connection: Option<OwnedFd>) -> Self {
+        self.connection = connection;
+        self
     }
 
     /// Reads the frame ring's start records: the session agreed the frame-starts part.
@@ -719,14 +768,20 @@ impl FrameStream {
     /// Whether the stream is still running: the opposite of [`end`](Self::end) being set.
     #[must_use]
     pub fn is_open(&self) -> bool {
-        self.consumer.state() == STATE_OPEN
+        self.end().is_none()
     }
 
     /// Why the stream ended, or `None` while it runs. One atomic load, no allocation. Frames the
     /// ring still holds when the stream ends can be read after this says it ended.
+    ///
+    /// The end word is the daemon's, and a daemon that is killed never writes it. So the stream
+    /// also ends, [`StreamEnd::Closed`], once its wait finds the socket it was taken on hung up
+    /// (see [`next_or_end`](Self::next_or_end)): the end word set says that the daemon ended it,
+    /// and its absence never says the daemon is there.
     #[must_use]
     pub fn end(&self) -> Option<StreamEnd> {
         StreamEnd::from_code(self.consumer.state())
+            .or(self.connection_gone.then_some(StreamEnd::Closed))
     }
 
     /// What the stream's producing device is doing now. Atomic loads, no allocation, and always
@@ -1085,12 +1140,23 @@ impl FrameStream {
             self.consumer.doorbell().disarm();
             return Ok(());
         }
-        let woke = self
-            .platform
-            .wait_readable(self.consumer.doorbell().as_fd(), timeout);
+        let doorbell = self.consumer.doorbell();
+        let woke = match &self.connection {
+            Some(connection) => {
+                self.platform
+                    .wait_frame(doorbell.as_fd(), connection.as_fd(), timeout)
+            }
+            None => self
+                .platform
+                .wait_readable(doorbell.as_fd(), timeout)
+                .map(|_| Woke::Ready),
+        };
         self.consumer.doorbell().disarm();
-        woke.map(|_| ())
-            .map_err(|error| Error::StreamWait(error.kind()))
+        match woke.map_err(|error| Error::StreamWait(error.kind()))? {
+            Woke::ConnectionGone => self.connection_gone = true,
+            Woke::Ready | Woke::TimedOut => {}
+        }
+        Ok(())
     }
 
     /// Whether the frame-starts field has a record the reader has not looked at yet (one

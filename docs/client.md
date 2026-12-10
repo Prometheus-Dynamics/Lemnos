@@ -262,7 +262,10 @@ and finds its handles again by name and tag. A call made while the daemon is awa
 connects whenever the daemon appears. A connect the system refuses (no socket, or nothing listening
 on it) fails with `Disconnected` as soon as it is refused: the session's backoff (1 s, doubling to
 8 s) spaces its own tries and is never added to a connect that has already failed, so a program
-that reconnects on a delay of its own waits that delay and no more.
+that reconnects on a delay of its own waits that delay and no more. `Client::generation()` goes up
+each time a connection ends, so a caller can tell what it kept per connection is gone. A frame
+stream is one such thing: it ends with the connection it was opened on, and is opened again on the
+new one ([A daemon that dies](streams.md#a-daemon-that-dies)).
 
 `Client::connect_within(path, name, bound)` is a first connect that waits. It tries on the same
 backoff as `connecting` (1 s, doubling, capped at 8 s), until the service answers or `bound` passes.

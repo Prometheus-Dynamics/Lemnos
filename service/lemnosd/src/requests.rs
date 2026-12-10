@@ -129,13 +129,12 @@ impl Client {
             name,
             events,
             parts,
-            knows,
             ..
         } = frame
         {
             self.name = name.to_string();
             self.core.host.name_caller(self.conn.id, name);
-            return self.hello(version, events, parts.0, knows.0);
+            return self.hello(version, events, parts.0);
         }
         if !self.greeted {
             return false;
@@ -229,7 +228,7 @@ impl Client {
         }
     }
 
-    fn hello(&mut self, version: u16, events: bool, parts: &[u8], knows: u64) -> Keep {
+    fn hello(&mut self, version: u16, events: bool, parts: &[u8]) -> Keep {
         if version != VERSION {
             self.refuse(0, Status::NOT_SUPPORTED, "another protocol version");
             return false;
@@ -241,9 +240,6 @@ impl Client {
         if !self.greeted {
             self.greeted = true;
             self.conn.events.store(events, Ordering::Relaxed);
-            self.conn
-                .reads_held
-                .store(knows & lemnos_wire::knows::HELD != 0, Ordering::Relaxed);
         }
         // A part the client and this build disagree on is refused by name in the client; here its
         // bit is cleared, so the client does not send its frames. The rest of the connection works.
@@ -278,7 +274,6 @@ impl Client {
     fn list(&self, id: u32) -> Keep {
         for info in self.core.host.devices() {
             let (state, health, reason) = wire_state(&info, self.core.clock.now_ns());
-            let health = self.conn.health_for(health);
             let (stall, since, ended, why) = match &info.last_stall {
                 None => (lemnos_wire::stall::NONE, 0, 0, ""),
                 Some(last) => (
@@ -563,14 +558,6 @@ impl Client {
                 lemnos_host::DeviceState::Off(_) => off += 1,
             }
         }
-        // A client that does not read held reads a held device as failed (see `Conn::health_for`),
-        // so its counts say the same as its device list.
-        let (failed, held) =
-            if self.conn.health_for(lemnos_wire::health::HELD) == lemnos_wire::health::HELD {
-                (failed, held)
-            } else {
-                (failed + held, 0)
-            };
         self.conn.answer(&Frame::HealthIs {
             id,
             alive: self.core.liveness.healthy(),
