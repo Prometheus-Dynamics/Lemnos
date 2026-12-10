@@ -10,8 +10,8 @@ use ed25519_dalek::{Signer, SigningKey};
 use lemnos_contract_indicator::{Indicator as IndicatorContract, NO_PROGRESS};
 use lemnos_contract_system_flash::{FORMAT_RAW, FORMAT_XZ, Flash};
 use lemnos_core::{
-    CallerId, Config, ConfigValue, Decode, Dev, Health, JobId, JobState, Lifecycle, LocalCaller,
-    MethodId, Reader, Reply, Result, Router, Status,
+    BoardDevice, BoardView, CallerId, Config, ConfigValue, Decode, Dev, Health, JobId, JobState,
+    Lifecycle, LocalCaller, MethodId, Origin, Reader, Reply, Result, Router, Status,
 };
 use lemnos_driver_system_flash::SystemFlash;
 use lemnos_driver_system_flash::manifest::{self, DISK};
@@ -75,6 +75,8 @@ struct Rig {
     max_dict_mb: Option<i64>,
     /// The NAND settings, when the target is a `mtd` partition (a temp file standing in for it).
     mtd: Option<MtdRig>,
+    /// The devices that prove the board, when its file names any.
+    proof: Option<&'static [&'static str]>,
 }
 
 /// The NAND settings of a test target: its geometry, bad blocks and image kind.
@@ -110,6 +112,7 @@ impl Rig {
             board: BOARD,
             max_dict_mb: None,
             mtd: None,
+            proof: None,
         }
     }
 
@@ -195,7 +198,10 @@ impl Rig {
                 entries.push(("sysfs", ConfigValue::Str(sysfs)));
             }
         }
-        let cfg = Config::new(&entries).on_board(self.board);
+        let lists: Vec<(&str, &[&str])> = self.proof.iter().map(|ids| ("proof", *ids)).collect();
+        let cfg = Config::new(&entries)
+            .with_lists(&lists)
+            .on_board(self.board);
         let needs = lemnos_driver_system_flash::SystemFlashNeeds { indicator };
         <SystemFlash as Lifecycle>::start(needs, &cfg)
     }
@@ -928,6 +934,87 @@ fn a_manifest_for_another_board_is_refused_before_any_signature_is_checked() {
         Err(Status::NOT_SUPPORTED)
     );
     assert!(info(&mut driver).contains("this image is for board another-board"));
+}
+
+/// The board as the host has it: each device's id, and whether its driver is bound.
+struct View(&'static [(&'static str, bool)]);
+
+impl BoardView for View {
+    fn each(&self, f: &mut dyn FnMut(BoardDevice<'_>)) {
+        for &(id, bound) in self.0 {
+            f(BoardDevice {
+                id,
+                origin: Origin::BuiltIn,
+                bound,
+                health: Health::Ok,
+            });
+        }
+    }
+}
+
+/// The flasher for one board, started on another with the same chip: its board file's id agrees with
+/// the manifest, and only the hardware itself says no.
+#[test]
+fn hardware_that_does_not_prove_its_board_is_never_written() {
+    let mut rig = Rig::new("proof", SMALL);
+    rig.proof = Some(&["power", "imu"]);
+    let mut driver = rig.start();
+    driver.caller(CallerId(1));
+    let manifest = manifest_json(BOARD, SMALL, SMALL_SHA, None);
+    for view in [
+        &[][..],
+        &[("power", false), ("imu", false)],
+        &[("power", false), ("imu", false), ("other", true)],
+    ] {
+        driver.board(&View(view));
+        assert!(
+            driver.tick(1).is_some(),
+            "the devices are looked at again by themselves"
+        );
+        assert_eq!(
+            driver.manifest(&manifest, &[]),
+            Err(Status::NOT_PERMITTED),
+            "{view:?}"
+        );
+        assert!(
+            info(&mut driver)
+                .contains("none of the devices that would prove it has answered (power, imu)"),
+            "{}",
+            info(&mut driver)
+        );
+        assert!(driver.write(SMALL, FORMAT_RAW).is_err());
+    }
+    assert_eq!(fs::read(&rig.target).unwrap(), vec![0; SMALL as usize]);
+}
+
+/// One of them is enough, so a board with a dead part can still be flashed; and once one has answered
+/// the board stays proven, for hardware does not change under a running daemon.
+#[test]
+fn any_one_device_that_proves_the_board_is_enough_from_then_on() {
+    let mut rig = Rig::new("proof-one", SMALL);
+    rig.proof = Some(&["power", "imu"]);
+    let mut driver = rig.start();
+    driver.caller(CallerId(1));
+    driver.board(&View(&[("power", false), ("imu", true)]));
+    driver.board(&View(&[("power", false), ("imu", false)]));
+    assert_eq!(driver.tick(1), None, "there is nothing more to look for");
+    driver
+        .manifest(&manifest_json(BOARD, SMALL, SMALL_SHA, None), &[])
+        .expect("the manifest is accepted");
+    let job = driver.write(SMALL, FORMAT_RAW).unwrap();
+    stream(&mut driver, &fixture("small.img"), 4096).unwrap();
+    assert_eq!(job_result(&mut driver, job).0, Status::OK);
+}
+
+#[test]
+fn a_proof_that_names_no_device_is_refused() {
+    for proof in [&[][..], &[""], &["power", ""]] {
+        let entries = [("path", ConfigValue::Str("/dev/null"))];
+        let lists = [("proof", proof)];
+        let cfg = Config::new(&entries).with_lists(&lists);
+        let refused = <SystemFlash as Lifecycle>::check_config(&cfg);
+        assert!(refused.is_err(), "{proof:?}");
+    }
 }
 
 #[test]

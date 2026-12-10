@@ -3347,6 +3347,13 @@ for a raw NAND partition: see "Raw NAND" below),
 check reads, `/proc/self/mountinfo` by default). A board's `[board] id` is given to the driver, and a
 manifest for another board is refused first.
 
+`proof` (none by default) names the devices, by id, of which any one proves that the hardware is that
+board. The id is the flasher's own: a flasher for one board, started on another with the same chip, gives
+the id it was built with, and its image would pass. So a flasher's board file names devices only its board
+has, whose drivers read their chip's id as they bind. Until one is bound every manifest and write is
+refused, `NOT_PERMITTED`, and `info` names the devices waited for. One is enough, and it need answer only
+once, so a board with a dead part can still be flashed.
+
 ### The target by its controller
 
 A board whose kernel may number its disks otherwise (an eMMC beside an SD card or a USB disk) names the target by

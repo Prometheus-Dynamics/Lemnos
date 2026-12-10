@@ -20,6 +20,12 @@
 //!   `bad_blocks` (a file of erase-block indices) and `mtd_index` are test overrides for a regular-file target.
 //! - `allow_first_flash`: `false` by default. A write is refused unless it is `true`. Only a
 //!   flasher's board file sets it.
+//! - `proof`: none by default. The ids of the devices of which any one, bound, proves that this
+//!   hardware is the board the images are for. `[board] id` says which board the flasher was built
+//!   for, and a flasher started on another board with the same chip says the same; a device whose
+//!   driver reads its chip's id when it binds does not answer there. Until one is bound, every
+//!   manifest and write is refused and says which were waited for. Name only devices whose drivers
+//!   check the chip's id as they bind.
 //! - `max_dict_mb`: 8 by default (1 to 8, the ceiling): the largest xz dictionary a stream may
 //!   declare. A board file may lower it, never raise it.
 //! - `keys`: given by the host from the board file's `[security] keys` (the board's one trust root,
@@ -53,7 +59,8 @@
 //! # Time
 //!
 //! The driver is ticked after each call. A verify reads one chunk per tick and asks for another
-//! tick while it has more to read; nothing else is timed.
+//! tick while it has more to read. While `proof` names devices and none is bound yet, the board is
+//! looked at again every 250 ms. Nothing else is timed.
 
 /// Where the bridge keeps what is pushed to a flash device that is not streamed: the image's
 /// transport manifest (`<name>.json`), pushed before the image. A tmpfs directory: a flasher runs
@@ -82,8 +89,8 @@ use lemnos_contract_indicator::{Indicator as IndicatorContract, NO_PROGRESS};
 use lemnos_contract_security_precondition::SecurityPrecondition;
 use lemnos_contract_system_flash::{FORMAT_RAW, FORMAT_XZ, Flash};
 use lemnos_core::{
-    CallerId, Config, ConfigError, Dev, Health, JobId, JobState, Key, Kind as SettingKind,
-    Lifecycle, Reply, Result, Status, driver,
+    BoardView, CallerId, Config, ConfigError, Dev, Health, JobId, JobState, Key,
+    Kind as SettingKind, Lifecycle, Reply, Result, Status, driver,
 };
 use lemnos_slot_store::json::quoted;
 use sha2::{Digest, Sha256};
@@ -435,6 +442,12 @@ pub struct SystemFlash {
     writer_alive: Arc<AtomicBool>,
     /// How many `data` calls of the last write found the writer behind (answered `BUSY`): a slow store.
     behind: u64,
+    /// The devices of which any one, running, proves that this hardware is the board the image names
+    /// (`proof`). None named: nothing is asked.
+    proof: Vec<String>,
+    /// One of them has run. The hardware does not change while the daemon runs, so it stays proven
+    /// when that device fails later.
+    proven: bool,
     /// The longest single `data` call of the last write, in microseconds, measured inside the driver: the call
     /// queues its piece or answers `BUSY`, so this does not depend on the store.
     longest_data_us: u64,
@@ -447,6 +460,17 @@ impl SystemFlash {
         status
     }
 
+    /// Why this hardware can't be taken for the board the image names, or `None` when it can.
+    fn unproven(&self) -> Option<String> {
+        (!self.proof.is_empty() && !self.proven).then(|| {
+            format!(
+                "this hardware is not proven to be board {}: none of the devices that would prove it has answered ({})",
+                self.board_id,
+                self.proof.join(", ")
+            )
+        })
+    }
+
     /// Why the target can't take a write now, or `None` when it can. The running-system check
     /// reads the mount table, for the target's device and, for NAND, its `mtdblock` device and the
     /// UBI volumes attached from it; a table that can't be read refuses the write.
@@ -455,6 +479,9 @@ impl SystemFlash {
             return Some(
                 "allow_first_flash is not set: only a flasher's board file sets it".into(),
             );
+        }
+        if let Some(reason) = self.unproven() {
+            return Some(reason);
         }
         let table = match fs::read_to_string(&self.mountinfo) {
             Ok(table) => table,
@@ -862,7 +889,11 @@ const KEYS: &[Key] = &[
     Key::optional("allow_first_flash", SettingKind::Bool),
     Key::optional("require_signed", SettingKind::Bool),
     Key::optional("mountinfo", SettingKind::Str),
+    Key::optional("proof", SettingKind::List),
 ];
+
+/// How long until the devices that prove the board are looked at again, while none has.
+const PROOF_LOOK_NS: u64 = 250_000_000;
 
 /// A target named by its storage controller: the device-tree path, and the sysfs and `/dev` it is found in.
 #[derive(Debug, Clone)]
@@ -1050,12 +1081,22 @@ impl Lifecycle for SystemFlash {
     const TRACKS_CALLERS: bool = true;
     const JOBS: bool = true;
     const TICKS: bool = true;
+    const WATCHES_BOARD: bool = true;
 
     fn check_config<'a>(cfg: &Config<'a>) -> core::result::Result<(), ConfigError<'a>> {
         cfg.check_keys(KEYS)?;
         controller_of(cfg)?;
         kind_and_mtd(cfg)?;
         max_dict_mb(cfg)?;
+        if cfg
+            .list("proof")
+            .is_some_and(|ids| ids.is_empty() || ids.contains(&""))
+        {
+            return Err(ConfigError::new(
+                "proof",
+                "must name at least one device, each by its id",
+            ));
+        }
         Ok(())
     }
 
@@ -1086,6 +1127,13 @@ impl Lifecycle for SystemFlash {
             allow_first_flash: cfg.bool("allow_first_flash").unwrap_or(false),
             max_dict: (max_mb as u64) << 20,
             board_id: cfg.board().to_string(),
+            proof: cfg
+                .list("proof")
+                .unwrap_or(&[])
+                .iter()
+                .map(ToString::to_string)
+                .collect(),
+            proven: false,
             keys,
             mountinfo: cfg
                 .str("mountinfo")
@@ -1118,13 +1166,29 @@ impl Lifecycle for SystemFlash {
         Health::Ok
     }
 
+    /// A driver of a named device binds when the chip it is for has answered with its own id, so a
+    /// device that is bound proves the board.
+    fn board(&mut self, view: &dyn BoardView) {
+        if self.proven || self.proof.is_empty() {
+            return;
+        }
+        let (proof, mut proven) = (&self.proof, false);
+        view.each(&mut |device| {
+            proven |= device.bound && proof.iter().any(|id| id == device.id);
+        });
+        self.proven = proven;
+    }
+
     fn tick(&mut self, now_ns: u64) -> Option<u64> {
         if self.collect_writer() {
             return Some(now_ns + WRITER_LOOK_NS);
         }
         let more = self.verify_step();
         self.show_verify_progress();
-        more.then_some(now_ns)
+        if more {
+            return Some(now_ns);
+        }
+        (!self.proof.is_empty() && !self.proven).then(|| now_ns.saturating_add(PROOF_LOOK_NS))
     }
 
     fn job(&mut self, job: JobId, result: &mut Reply<'_>) -> JobState {
@@ -1393,6 +1457,9 @@ impl Flash for SystemFlash {
             Ok(parsed) => parsed,
             Err((status, sentence)) => return Err(self.reject(status, sentence, "")),
         };
+        if let Some(reason) = self.unproven() {
+            return Err(self.reject(Status::NOT_PERMITTED, reason, ""));
+        }
         if let Some(field) = field
             && field != record
         {

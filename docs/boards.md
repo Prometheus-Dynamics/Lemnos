@@ -872,6 +872,8 @@ config = { brightness = 128, "state.failed" = "blink #ff0000 period=400" }
 # A first-flash target: a flasher's board names its block device here and sets
 # `allow_first_flash = true`. A board that is not a flasher leaves it false, and a write is refused.
 # `uses` names the indicator that shows the write's states (an optional need).
+# A flasher's board file also names, in `proof`, the devices that only its board has (`proof = ["power"]`):
+# unless one of them is bound, every write is refused.
 [[devices]]
 id = "first-flash"
 driver = "system-flash"
