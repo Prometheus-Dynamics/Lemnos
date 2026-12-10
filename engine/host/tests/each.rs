@@ -5,9 +5,10 @@
 mod test_options;
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
-use lemnos_core::{Config, ErrorKind, Health, Lifecycle, Result, UsbDeviceHandle, driver};
+use lemnos_core::{Config, ErrorKind, Health, Lifecycle, Result, Status, UsbDeviceHandle, driver};
 use lemnos_hal::usb_match::UsbCodes;
 use lemnos_host::board::parse;
 use lemnos_host::{DeviceState, Host, entry};
@@ -97,7 +98,7 @@ impl Rig {
         clock.advance(Duration::from_secs(100));
         let host = Host::start(
             &parse(&text).unwrap(),
-            &[entry::<Cam>()],
+            &[entry::<Cam>(), entry::<Fussy>()],
             Box::new(board.clone()),
             Arc::new(clock.clone()),
             test_options::options(),
@@ -277,4 +278,178 @@ fn an_entry_for_a_driver_there_is_not_leaves_its_devices_retrying_with_the_reaso
         };
         assert!(reason.contains("none"), "{reason}");
     }
+}
+
+/// A device that loads its firmware and resets says it is something else on the same port: a boot
+/// ROM's codes, then the running device's. One entry is for each.
+fn boot_rom() -> UsbCodes {
+    UsbCodes {
+        vendor: 0x1a6e,
+        product: 0x089a,
+        class: 0,
+        subclass: 0,
+        protocol: 0,
+    }
+}
+
+fn running_device() -> UsbCodes {
+    UsbCodes {
+        vendor: 0x18d1,
+        product: 0x9302,
+        class: 0,
+        subclass: 0,
+        protocol: 0,
+    }
+}
+
+/// The two entries, `first` before the other in the file.
+fn loader_and_device(first: &str) -> String {
+    let boot =
+        "[[each]]\nid = \"boot\"\ndriver = \"cam\"\nmatch = \"usb:1a6e:089a\"\nneed = \"usb\"\n";
+    let run =
+        "[[each]]\nid = \"run\"\ndriver = \"cam\"\nmatch = \"usb:18d1:9302\"\nneed = \"usb\"\n";
+    if first == "boot" {
+        format!("{boot}\n{run}")
+    } else {
+        format!("{run}\n{boot}")
+    }
+}
+
+/// What resets on its port: it leaves, and comes back as `codes`. The driver that held it is not
+/// told, as a loader whose work is done is not.
+fn resets_as(rig: &Rig, codes: UsbCodes) {
+    rig.board.remove("usb:1-1");
+    rig.board.add_usb_device_as("usb:1-1", codes, &DISK);
+    rig.clock.advance(Duration::from_secs(1));
+    rig.deliver();
+}
+
+fn waiting_reason(rig: &Rig, id: &str) -> String {
+    match rig.host.device(id).unwrap().state {
+        DeviceState::Backoff { reason, .. } => reason,
+        state => panic!("{id}: {state:?}"),
+    }
+}
+
+#[test]
+fn a_device_that_resets_as_another_on_its_port_moves_to_the_entry_it_fits_and_back() {
+    for first in ["boot", "run"] {
+        let board = SimBoard::new();
+        board.add_usb_device_as("usb:1-1", boot_rom(), &DISK);
+        let rig = Rig::start(board, &loader_and_device(first));
+        assert_eq!(rig.ids(), ["boot@usb:1-1"], "{first} first");
+        assert!(rig.running("boot@usb:1-1"));
+        let boot_index = rig.host.device("boot@usb:1-1").unwrap().index;
+
+        // The firmware is loaded and the device resets as the running device: the loader is let
+        // go and waits, and the running device's entry makes its device on the same port.
+        resets_as(&rig, running_device());
+        assert!(
+            rig.running("run@usb:1-1"),
+            "{first} first: {:?}",
+            rig.devices()
+        );
+        assert_eq!(
+            waiting_reason(&rig, "boot@usb:1-1"),
+            "nothing at usb:1-1 fits usb:1a6e:089a"
+        );
+        assert!(rig.board.is_claimed("usb:1-1"));
+
+        // A power cut brings the boot ROM back: the loader's device binds again, with its index,
+        // and the running device waits.
+        resets_as(&rig, boot_rom());
+        let boot = rig.host.device("boot@usb:1-1").unwrap();
+        assert_eq!(boot.state, DeviceState::Running, "{first} first");
+        assert_eq!(boot.index, boot_index);
+        assert_eq!(
+            waiting_reason(&rig, "run@usb:1-1"),
+            "nothing at usb:1-1 fits usb:18d1:9302"
+        );
+        assert_eq!(rig.ids().len(), 2, "each device stays listed");
+
+        // And once more, with no hint: the look a retry cap later finds it.
+        rig.board.remove("usb:1-1");
+        rig.board
+            .add_usb_device_as("usb:1-1", running_device(), &DISK);
+        assert!(rig.board.hints().lose() > 0);
+        rig.clock.advance(test_options::options().retry_cap);
+        rig.host.tick();
+        rig.clock.advance(test_options::options().retry_cap);
+        rig.host.tick();
+        assert!(
+            rig.running("run@usb:1-1"),
+            "{first} first: {:?}",
+            rig.devices()
+        );
+        assert!(!rig.running("boot@usb:1-1"));
+    }
+}
+
+/// How many starts of [`Fussy`] are refused, as a device node not yet open to the daemon is.
+static REFUSALS_LEFT: AtomicU32 = AtomicU32::new(0);
+
+/// A USB driver whose start is refused while [`REFUSALS_LEFT`] is above 0. Only one test uses it.
+#[driver("fussy", provides = [])]
+pub struct Fussy {
+    #[needs]
+    #[allow(dead_code, reason = "held so the device stays claimed while it runs")]
+    usb: UsbDeviceHandle,
+}
+
+impl Lifecycle for Fussy {
+    type Needs = FussyNeeds;
+
+    fn start(needs: FussyNeeds, _: &Config<'_>) -> Result<Self> {
+        let left = REFUSALS_LEFT.load(Ordering::SeqCst);
+        if left > 0 {
+            REFUSALS_LEFT.store(left - 1, Ordering::SeqCst);
+            return Err(Status::ACCESS);
+        }
+        Ok(Self { usb: needs.usb })
+    }
+}
+
+#[test]
+fn a_bind_refused_when_fitting_hardware_is_back_waits_as_a_first_try() {
+    let board = SimBoard::new();
+    board.add_usb_device_as("usb:1-1", boot_rom(), &DISK);
+    let entries =
+        "[[each]]\nid = \"boot\"\ndriver = \"fussy\"\nmatch = \"usb:1a6e:089a\"\nneed = \"usb\"\n";
+    let rig = Rig::start(board, entries);
+    assert!(rig.running("boot@usb:1-1"));
+
+    // The device runs as something else for a long while: the loader's device waits through
+    // retry after retry, each one finding nothing that fits.
+    resets_as(&rig, running_device());
+    for _ in 0..8 {
+        rig.clock.advance(test_options::options().retry_cap);
+        rig.host.tick();
+    }
+    assert_eq!(
+        waiting_reason(&rig, "boot@usb:1-1"),
+        "nothing at usb:1-1 fits usb:1a6e:089a"
+    );
+
+    // The boot ROM is back, and its first bind is refused: the next try is the first step of the
+    // backoff away, not the cap.
+    REFUSALS_LEFT.store(1, Ordering::SeqCst);
+    resets_as(&rig, boot_rom());
+    let now = rig.clock.now_ns();
+    let DeviceState::Backoff {
+        attempts,
+        next_retry_ns,
+        ..
+    } = rig.host.device("boot@usb:1-1").unwrap().state
+    else {
+        panic!("{:?}", rig.devices());
+    };
+    assert_eq!(attempts, 1);
+    assert!(
+        next_retry_ns - now <= test_options::options().retry_first.as_nanos() as u64,
+        "waits {} ns",
+        next_retry_ns - now
+    );
+    rig.clock.advance(test_options::options().retry_first);
+    rig.host.tick();
+    assert!(rig.running("boot@usb:1-1"), "{:?}", rig.devices());
 }

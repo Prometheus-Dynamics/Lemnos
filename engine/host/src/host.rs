@@ -2241,8 +2241,15 @@ impl Inner {
 
     /// Looks for what fits each `[[each]]` entry that is due, and makes and binds a device for
     /// each resource found that no device has yet.
+    ///
+    /// A device an entry made holds its resource only while what is there fits the entry. One
+    /// that changes what it says it is on the same port (a firmware load that resets it) no longer
+    /// does: its driver is let go, the device waits for hardware that fits again, and the
+    /// resource is free for the entry it fits now. Every entry's devices are let go before any
+    /// entry makes one, so a device made now does not find the resource still held.
     fn look(&'static self) {
         let now = self.clock.now_ns();
+        let mut looked: Vec<(usize, Vec<String>)> = Vec::new();
         for (at, rule) in self.rules.iter().enumerate() {
             if self.rule_due_ns(rule) > now {
                 continue;
@@ -2253,16 +2260,35 @@ impl Inner {
             rule.next_look_ns
                 .store(now.saturating_add(wait), Ordering::Release);
             let mut found = Vec::new();
-            {
-                let backend = lock(&self.backend);
-                let listed = backend.find(&rule.spec.pattern, &mut |name| {
-                    found.push(name.to_string());
-                });
-                if listed.is_err() {
+            let listed = lock(&self.backend).find(&rule.spec.pattern, &mut |name| {
+                found.push(name.to_string());
+            });
+            if listed.is_err() {
+                continue;
+            }
+            found.sort();
+            found.dedup();
+            looked.push((at, found));
+        }
+        for (at, found) in &looked {
+            for slot in self.all() {
+                let Some((made_by, taken)) = &slot.made else {
+                    continue;
+                };
+                if made_by != at {
                     continue;
                 }
-                found.sort();
-                found.dedup();
+                if slot.is_running() && found.binary_search(taken).is_err() {
+                    // The bind lets the driver go and leaves the device waiting, with the reason.
+                    // Its retries bind it again once what is there fits.
+                    self.bind(Arc::clone(&slot));
+                }
+            }
+        }
+        for (at, mut found) in looked {
+            let rule = &self.rules[at];
+            {
+                let backend = lock(&self.backend);
                 found.retain(|name| self.free_for(&**backend, rule, name));
             }
             for name in found {
@@ -2272,7 +2298,8 @@ impl Inner {
     }
 
     /// Whether `rule` may take the resource `found`: none of its exceptions reaches it, no
-    /// device has it yet, and no device of the board file's own names it.
+    /// device of the board file's own names it, and no device another entry made holds it. A
+    /// made device holds its resource only while what is there fits the entry that made it.
     fn free_for(&self, backend: &(dyn Provider + Send), rule: &Rule, found: &str) -> bool {
         if rule
             .spec
@@ -2283,7 +2310,9 @@ impl Inner {
             return false;
         }
         self.all().iter().all(|slot| match &slot.made {
-            Some((_, taken)) => taken != found,
+            Some((made_by, taken)) => {
+                taken != found || !backend.fits(&self.rules[*made_by].spec.pattern, found)
+            }
             None => !slot
                 .spec
                 .bus
@@ -3373,6 +3402,27 @@ impl Inner {
         slot.stop_wait();
         drop(catch_unwind(AssertUnwindSafe(move || drop(dead))));
         slot.hung.store(false, Ordering::Release);
+
+        // A device an `[[each]]` entry made binds only to hardware that fits the entry: what is
+        // at its resource now may be something else (the same port after a reset that changed
+        // what the device says it is). It waits, absent, and is tried again when that changes.
+        if let Some((made_by, found)) = &slot.made {
+            let pattern = &self.rules[*made_by].spec.pattern;
+            let unfit = format!("nothing at {found} fits {pattern}");
+            if !lock(&self.backend).fits(pattern, found) {
+                self.record_refusal(&slot, &unfit, Some(RefusalKind::Absent));
+                return;
+            }
+            // Hardware that fits is back after a wait for it: the waits counted no tries of it, so
+            // a bind that fails now waits as a first try does.
+            if let DeviceState::Backoff {
+                attempts, reason, ..
+            } = &mut *lock(&slot.state)
+                && *reason == unfit
+            {
+                *attempts = 0;
+            }
+        }
 
         let Ok(lane) = self.lane(&slot) else {
             self.record_failed_bind(&slot, "no thread for the driver");
