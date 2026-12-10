@@ -96,7 +96,7 @@ pub(crate) fn probe(core: &Arc<Core>, liveness: &DaemonLiveness, socket: &Path) 
             liveness.answered();
             drop(client);
         }
-        core.wait_stop(PROBE_EVERY);
+        core.sleep_unless_stopped(PROBE_EVERY);
     }
 }
 
@@ -108,7 +108,7 @@ pub(crate) fn mark_when_healthy(core: &Arc<Core>, liveness: &DaemonLiveness, mar
             mark();
             return;
         }
-        core.wait_stop(PROBE_EVERY);
+        core.sleep_unless_stopped(PROBE_EVERY);
     }
 }
 

@@ -284,7 +284,7 @@ pub(crate) fn run(core: &Arc<Core>, notifier: &Notifier) {
         } else {
             next_tick = core.host.next_tick_ns();
             if next_tick.is_some_and(|at| at <= now) {
-                core.host.run_ticks();
+                core.host.post_ticks();
                 true
             } else {
                 false

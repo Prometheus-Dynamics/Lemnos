@@ -712,6 +712,9 @@ struct Slot {
     wait_gen: AtomicU64,
     /// A wake of the wait descriptor came in: a tick that is running sets its next tick to now as well.
     kicked: AtomicBool,
+    /// A tick of this device was posted ([`Host::post_ticks`]) and has not finished: it is not
+    /// due again, nor ticked another way, until it has.
+    posted: AtomicBool,
     /// The `[[each]]` entry that made this device, by its place in the board file, and the name
     /// of the resource it was made for. `None` for a device of the board file's own.
     made: Option<(usize, String)>,
@@ -789,6 +792,9 @@ struct Kept {
 }
 
 const NO_TICK: u64 = u64::MAX;
+/// [`Inner::planned_ns`] while the loop works out its next wake, or before it has: no plan, so a
+/// finished tick wakes it. A plan is never this value (a tick due at 0 is planned as 1).
+const PLANNING: u64 = 0;
 const STATE_OFF: u8 = 0;
 const STATE_BACKOFF: u8 = 1;
 const STATE_RUNNING: u8 = 2;
@@ -1031,6 +1037,7 @@ impl Slot {
             revision: AtomicU64::new(0),
             hung: AtomicBool::new(false),
             in_tick: AtomicBool::new(false),
+            posted: AtomicBool::new(false),
             end: Mutex::new(None),
             keeper: OnceLock::new(),
             before: AtomicBool::new(false),
@@ -1374,6 +1381,12 @@ struct Inner {
     security: Vec<(String, OwnedValue)>,
     /// Called when a device's next tick moves earlier.
     waker: OnceLock<Box<dyn Fn() + Send + Sync>>,
+    /// The threads that run posted ticks. See [`Tickers`].
+    tickers: Tickers,
+    /// When the loop plans to wake for a tick, as [`Host::next_tick_ns`] last told it: a posted
+    /// tick that finishes wakes the loop only when its device is due before then. [`PLANNING`]
+    /// while that is being worked out, and before the loop has asked: every finished tick wakes it.
+    planned_ns: AtomicU64,
     /// The daemon's liveness, which gates the ticks of keep-alive devices. Unset, the gate is
     /// closed: nothing is kept alive until the daemon says it is healthy.
     liveness: OnceLock<Arc<dyn Liveness>>,
@@ -1580,6 +1593,42 @@ impl Router for Routes {
 /// boundary and a deadline around it.
 pub struct Host {
     inner: &'static Inner,
+}
+
+/// The threads that run the ticks [`Host::post_ticks`] posts. Each takes a device, hands its tick
+/// to the device's lane and waits for it there, so the loop that finds ticks due never waits for a
+/// driver. A thread is started only when every one there is runs a tick, so there are as many as
+/// ticks have run at once, and they stay for the ticks after.
+struct Tickers {
+    queue: Mutex<TickerQueue>,
+    /// Wakes an idle thread when a tick is posted, or every one at the end.
+    ready: Condvar,
+}
+
+struct TickerQueue {
+    /// Posted ticks no thread has taken yet.
+    due: VecDeque<Arc<Slot>>,
+    /// Threads not running a tick: waiting for one, or about to take the next.
+    idle: usize,
+    /// Threads there are.
+    threads: usize,
+    /// The host shuts down: each thread ends, and nothing more is posted.
+    stop: bool,
+}
+
+impl Tickers {
+    /// Room for a tick of each of `devices`, so posting one allocates nothing.
+    fn with_room(devices: usize) -> Self {
+        Self {
+            queue: Mutex::new(TickerQueue {
+                due: VecDeque::with_capacity(devices),
+                idle: 0,
+                threads: 0,
+                stop: false,
+            }),
+            ready: Condvar::new(),
+        }
+    }
 }
 
 /// One driver call, as handed to its lane.
@@ -2864,8 +2913,17 @@ impl Inner {
         self.tick_from(slot, false);
     }
 
-    /// [`Inner::tick`], as the start's feed when `from_start` (see [`Inner::feed_at_start`]).
+    /// [`Inner::tick`], as the start's feed when `from_start` (see [`Inner::feed_at_start`]). A
+    /// device whose posted tick has not finished is left to it.
     fn tick_from(&'static self, slot: Arc<Slot>, from_start: bool) {
+        if slot.posted.load(Ordering::Acquire) {
+            return;
+        }
+        self.tick_on_lane(slot, from_start);
+    }
+
+    /// Runs the tick on the device's lane and waits for it there, under the lane's deadline.
+    fn tick_on_lane(&'static self, slot: Arc<Slot>, from_start: bool) {
         let Ok(lane) = self.lane(&slot) else {
             return;
         };
@@ -2876,6 +2934,87 @@ impl Inner {
         });
         if let Err(LaneError::Deadline) = lane.run(&[], &mut [], self.options.call_deadline, work) {
             self.on_deadline(&slot, Ran::Tick);
+        }
+    }
+
+    /// When the device is due a tick: its driver's next tick, or sooner its oldest job's bound
+    /// (a job over its bound is due too, so a silent job ends on time whether or not its driver
+    /// ticks). [`NO_TICK`] for neither.
+    fn due_ns(&self, slot: &Slot) -> u64 {
+        slot.next_tick_ns
+            .load(Ordering::Acquire)
+            .min(self.job_due(slot).unwrap_or(NO_TICK))
+    }
+
+    /// Hands `slot`'s tick to a ticker thread and returns at once. Not again while one is posted.
+    fn post_tick(&'static self, slot: &Arc<Slot>) {
+        if slot.posted.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let mut queue = lock(&self.tickers.queue);
+        if queue.stop {
+            slot.posted.store(false, Ordering::Release);
+            return;
+        }
+        queue.due.push_back(Arc::clone(slot));
+        if queue.due.len() <= queue.idle {
+            self.tickers.ready.notify_one();
+            return;
+        }
+        let started = std::thread::Builder::new()
+            .name("lemnos-ticker".to_string())
+            .stack_size(self.options.lane_stack)
+            .spawn(move || self.ticker());
+        if started.is_err() && queue.threads == 0 {
+            // No thread at all to run it: run it here and wait for it, as `run_ticks` would.
+            queue.due.clear();
+            drop(queue);
+            slot.posted.store(false, Ordering::Release);
+            self.tick_on_lane(Arc::clone(slot), false);
+            return;
+        }
+        // A thread that could not start leaves the tick to the ones there are.
+        if started.is_ok() {
+            queue.threads += 1;
+        }
+    }
+
+    /// A ticker thread: runs each posted tick on its device's lane, waits for it there, and then
+    /// tells the loop, which leaves a posted device out of its next wake.
+    ///
+    /// A thread is idle from when its tick returns until it takes the next: it says so before its
+    /// device can be posted again, so a post that finds a thread about to be free starts none.
+    fn ticker(&'static self) {
+        let mut queue = lock(&self.tickers.queue);
+        queue.idle += 1;
+        loop {
+            if queue.stop {
+                queue.idle -= 1;
+                queue.threads -= 1;
+                return;
+            }
+            if let Some(slot) = queue.due.pop_front() {
+                queue.idle -= 1;
+                drop(queue);
+                self.tick_on_lane(Arc::clone(&slot), false);
+                queue = lock(&self.tickers.queue);
+                queue.idle += 1;
+                slot.posted.store(false, Ordering::SeqCst);
+                drop(queue);
+                // Read after the device is due again, as the loop clears its plan before it looks:
+                // a loop that missed this device is still planning, or planned past its due.
+                let planned = self.planned_ns.load(Ordering::SeqCst);
+                if planned == PLANNING || self.due_ns(&slot) < planned {
+                    self.wake();
+                }
+                queue = lock(&self.tickers.queue);
+                continue;
+            }
+            queue = self
+                .tickers
+                .ready
+                .wait(queue)
+                .unwrap_or_else(PoisonError::into_inner);
         }
     }
 
@@ -4352,6 +4491,8 @@ impl Host {
 
         // Lives as long as the process: drivers hold plain references to it.
         // `shutdown` lets every device go.
+        // Room for a posted tick of each device, and as many again for those `[[each]]` entries make.
+        let slot_count = slots.len().saturating_mul(2).max(8);
         let inner: &'static Inner = Box::leak(Box::new(Inner {
             board: board.board.id.clone(),
             keeper,
@@ -4366,6 +4507,8 @@ impl Host {
             drivers: table,
             security,
             waker: OnceLock::new(),
+            tickers: Tickers::with_room(slot_count),
+            planned_ns: AtomicU64::new(PLANNING),
             liveness: OnceLock::new(),
             streams,
             reading: OnceLock::new(),
@@ -5094,13 +5237,7 @@ impl Host {
                     if !slot.is_running() {
                         continue;
                     }
-                    // A job over its bound is due too, so a silent job ends on time whether or not
-                    // its driver ticks.
-                    let next = slot
-                        .next_tick_ns
-                        .load(Ordering::Acquire)
-                        .min(self.inner.job_due(slot).unwrap_or(NO_TICK));
-                    if next <= now {
+                    if self.inner.due_ns(slot) <= now {
                         due[count] = Some(Arc::clone(slot));
                         count += 1;
                         if count == due.len() {
@@ -5123,21 +5260,47 @@ impl Host {
         }
     }
 
-    /// When the next tick is due, if any running device wants one.
+    /// When the next tick is due, if any running device wants one. A device whose posted tick
+    /// has not finished is left out. What this says is taken as the caller's plan to wake: a
+    /// posted tick that finishes calls the waker only when its device is due before it.
     pub fn next_tick_ns(&self) -> Option<u64> {
-        self.inner
+        self.inner.planned_ns.store(PLANNING, Ordering::SeqCst);
+        let next = self
+            .inner
             .slots
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .iter()
-            .filter(|slot| slot.is_running())
-            .map(|slot| {
-                slot.next_tick_ns
-                    .load(Ordering::Acquire)
-                    .min(self.inner.job_due(slot).unwrap_or(NO_TICK))
-            })
+            .filter(|slot| slot.is_running() && !slot.posted.load(Ordering::SeqCst))
+            .map(|slot| self.inner.due_ns(slot))
             .filter(|next| *next != NO_TICK)
-            .min()
+            .min();
+        self.inner
+            .planned_ns
+            .store(next.unwrap_or(NO_TICK).max(PLANNING + 1), Ordering::SeqCst);
+        next
+    }
+
+    /// Starts the tick of every device whose time has come, each on its own lane, and returns
+    /// without waiting for any: one driver's slow tick (a whole job of USB transfers, say) delays
+    /// no other device's tick, nor the caller. Each tick is judged by its lane's deadline as a
+    /// tick [`Host::run_ticks`] runs is. A device whose tick has not finished is not started
+    /// again, and [`Host::next_tick_ns`] leaves it out until it has; the waker set by
+    /// [`Host::set_waker`] is called as each one finishes. The daemon's loop uses this.
+    /// Allocates nothing once its threads are started: a thread is started only when every one
+    /// there is runs a tick.
+    pub fn post_ticks(&self) {
+        let now = self.inner.clock.now_ns();
+        let slots = self
+            .inner
+            .slots
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        for slot in slots.iter() {
+            if slot.is_running() && self.inner.due_ns(slot) <= now {
+                self.inner.post_tick(slot);
+            }
+        }
     }
 
     /// Sets what to call when a device's next tick moves earlier than it was, so a caller
@@ -5379,6 +5542,14 @@ impl Host {
 
     /// Lets go of every device, parents first, so each releases its hardware.
     pub fn shutdown(&self) {
+        {
+            let mut queue = lock(&self.inner.tickers.queue);
+            queue.stop = true;
+            for slot in queue.due.drain(..) {
+                slot.posted.store(false, Ordering::Release);
+            }
+            self.inner.tickers.ready.notify_all();
+        }
         self.inner.streams.close_all();
         let slots = self.inner.all();
         for slot in slots.iter().rev() {

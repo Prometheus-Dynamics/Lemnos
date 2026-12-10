@@ -25,6 +25,7 @@ mod requests;
 mod serve;
 mod streams;
 pub mod supervisor;
+mod waits;
 
 /// The daemon's `--check` of a board file: the file as the daemon reads it (a device whose own
 /// entry is wrong is kept and refused), each gadget's board serial, then each driver's settings
@@ -51,7 +52,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -154,10 +155,7 @@ pub(crate) struct Core {
     pub(crate) clients: Mutex<Vec<Arc<Conn>>>,
     pub(crate) waker: Arc<Waker>,
     stop: AtomicBool,
-    stop_lock: Mutex<()>,
-    stop_wake: Condvar,
-    /// A wake arrived while the event loop wasn't waiting. Guarded by `stop_lock`.
-    woken: AtomicBool,
+    waits: waits::Waits,
 }
 
 pub use lemnos_linux_sys::stderr::LogLevel;
@@ -202,20 +200,18 @@ impl Core {
 
     /// Ends the event loop's current wait, or the next one if it isn't waiting.
     pub(crate) fn wake(&self) {
-        let _guard = lock(&self.stop_lock);
-        self.woken.store(true, Ordering::Relaxed);
-        self.stop_wake.notify_all();
+        self.waits.wake();
     }
 
+    /// The event loop's wait: until `wait` has passed, a wake, or the stop.
     pub(crate) fn wait_stop(&self, wait: Duration) {
-        let guard = lock(&self.stop_lock);
-        if !self.stopping() && !self.woken.swap(false, Ordering::Relaxed) {
-            drop(
-                self.stop_wake
-                    .wait_timeout(guard, wait)
-                    .unwrap_or_else(PoisonError::into_inner),
-            );
-        }
+        self.waits.wait_loop(wait, || self.stopping());
+    }
+
+    /// Any other thread's wait: until `wait` has passed or the stop. A wake is the event loop's,
+    /// and does not end it.
+    pub(crate) fn sleep_unless_stopped(&self, wait: Duration) {
+        self.waits.sleep(wait, || self.stopping());
     }
 }
 
@@ -346,9 +342,7 @@ impl Service {
             clients: Mutex::new(Vec::new()),
             waker: Arc::new(Waker::new(wake_tx)),
             stop: AtomicBool::new(false),
-            stop_lock: Mutex::new(()),
-            stop_wake: Condvar::new(),
-            woken: AtomicBool::new(false),
+            waits: waits::Waits::default(),
         });
         let weak = Arc::downgrade(&core);
         core.host.set_waker(move || {
@@ -459,10 +453,7 @@ impl Service {
         }
         self.notifier.stopping();
         self.core.stop.store(true, Ordering::Release);
-        {
-            let _guard = lock(&self.core.stop_lock);
-            self.core.stop_wake.notify_all();
-        }
+        self.core.waits.stopped();
         self.core.readers.stop();
         self.core.waker.wake();
         for client in lock(&self.core.clients).iter() {
