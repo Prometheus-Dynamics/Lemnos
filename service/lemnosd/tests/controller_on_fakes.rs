@@ -344,14 +344,15 @@ fn a_controller_bound_again_while_its_zone_is_off_binds_and_keeps_the_fan_at_ful
 
     // Bound again with the zone still off: it binds, its input failed, the fan at full duty.
     client.set_power(control_index, true).unwrap();
+    // The host lists it degraded from the bind, for the zone it uses; the controller's own state
+    // says so from its first tick. It is at full duty all along.
     wait_up_to(10, "the controller binds with its zone off", || {
-        health_of(&client, "fan-control") == DeviceHealth::Degraded
+        health_of(&client, "fan-control") == DeviceHealth::Degraded && {
+            let bound = state(&mut control);
+            assert_eq!(bound.duty, 1000, "bound with its zone off: {bound:?}");
+            bound.degraded
+        }
     });
-    let bound = state(&mut control);
-    assert!(
-        bound.degraded && bound.duty == 1000,
-        "bound with its zone off: degraded at full duty, got {bound:?}"
-    );
     assert_eq!(fan.duty().unwrap(), 1000);
 
     // The zone back: the curve again, slewing down from full.
