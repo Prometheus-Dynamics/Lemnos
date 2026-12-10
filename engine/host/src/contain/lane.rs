@@ -116,9 +116,11 @@ struct State {
     queue: VecDeque<Queued>,
     /// Finished works not yet collected by their callers.
     done: Vec<Done>,
-    /// Buffers collected and free for the next work's arguments and reply: no work allocates one
-    /// once the lane has had as many works in hand at once as it will.
-    spare: Vec<Vec<u8>>,
+    /// Buffers collected and free for the next work, its arguments' and its reply's: no work
+    /// allocates one once the lane has had as many works in hand at once as it will. Each stays what
+    /// it was, so a reply's only ever grows: one used for arguments is cut short, and would be
+    /// filled with zeros again for each reply after it.
+    spare: Vec<(Vec<u8>, Vec<u8>)>,
     /// The ticket the next work gets.
     next_ticket: u64,
     /// The work the lane thread is running: its ticket, its caller's thread, and when it began.
@@ -486,10 +488,9 @@ impl Lane {
         }
         let ticket = state.next_ticket;
         state.next_ticket = ticket.wrapping_add(1);
-        let mut kept_args = state.spare.pop().unwrap_or_default();
+        let (mut kept_args, mut kept_reply) = state.spare.pop().unwrap_or_default();
         kept_args.clear();
         kept_args.extend_from_slice(args);
-        let mut kept_reply = state.spare.pop().unwrap_or_default();
         if kept_reply.len() < reply.len() {
             kept_reply.resize(reply.len(), 0);
         }
@@ -522,8 +523,7 @@ impl Lane {
                 {
                     to.copy_from_slice(from);
                 }
-                state.spare.push(done.args);
-                state.spare.push(done.reply);
+                state.spare.push((done.args, done.reply));
                 return Ok(done.result);
             }
             let queued = state.queue.iter().position(|q| q.ticket == ticket);
@@ -586,8 +586,7 @@ impl Lane {
     /// Takes the queued work at `at` back: it never started. Its buffers go back to the spares.
     fn withdraw(state: &mut State, at: usize, start: Instant, times: &mut LaneTimes) -> LaneError {
         if let Some(queued) = state.queue.remove(at) {
-            state.spare.push(queued.args);
-            state.spare.push(queued.reply);
+            state.spare.push((queued.args, queued.reply));
         }
         times.waited = start.elapsed();
         LaneError::Busy(state.holder)
@@ -1215,7 +1214,7 @@ mod tests {
                 .lock()
                 .spare
                 .iter()
-                .any(|buffer| buffer.capacity() >= 4096),
+                .any(|(_, reply)| reply.len() >= 4096),
             "the large reply buffer is kept, with its capacity"
         );
 
@@ -1231,6 +1230,31 @@ mod tests {
             Ok(Ok(3))
         );
         assert_eq!(&small[..3], &[9, 8, 7]);
+    }
+
+    /// A read with a large reply buffer (lemnosd's readers ask with 64 KB for a reading of a few bytes)
+    /// costs no more than its own bytes: the lane's reply buffer is filled with zeros once, as it
+    /// grows, and never again. What a driver left past its answer is still there at the next call.
+    #[test]
+    fn a_reply_buffer_is_not_filled_again_for_each_call() {
+        let lane = Lane::spawn("lane-reply".into(), 256 * 1024).unwrap();
+        let mut reply = vec![0u8; 64 * 1024];
+        let mut seen = Vec::new();
+        for round in 0..4u8 {
+            let (tell, told) = mpsc::channel();
+            let work = Work::Once(Box::new(move |_: &[u8], out: &mut [u8]| {
+                let _ = tell.send(out[out.len() - 1]);
+                out[out.len() - 1] = round + 1;
+                Ok(4)
+            }));
+            let args = 65_536u32.to_le_bytes();
+            assert_eq!(
+                lane.run(&args, &mut reply, Duration::from_secs(2), work),
+                Ok(Ok(4))
+            );
+            seen.push(told.recv().unwrap());
+        }
+        assert_eq!(seen, [0, 1, 2, 3], "the buffer was filled again");
     }
 
     /// A thread that runs work on a lane back to back (a device's tick posted again as soon as it
