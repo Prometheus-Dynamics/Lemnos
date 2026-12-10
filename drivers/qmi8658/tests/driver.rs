@@ -417,3 +417,33 @@ fn read_fixed_6dof_matches_exact_64bit_rounding_across_all_ranges_without_alloc(
     });
     assert_eq!(allocs, 0);
 }
+
+/// A calibration a caller sets is what the SI reads and the contracts give; the raw counts are
+/// left as the chip holds them, and clearing it reads uncorrected again.
+#[test]
+fn a_set_calibration_corrects_si_reads_and_names_its_id() {
+    use lemnos_axis_cal::{Correction, Sensor};
+    let mut bytes = [0u8; 12];
+    bytes[4..6].copy_from_slice(&16_384_i16.to_le_bytes()); // 1 g on z at ±2 g
+    let bus = mock_chip(ADDR_HIGH).with_registers(ADDR_HIGH, u16::from(reg::AX_L), &bytes);
+    let cfg = ImuConfig::new(ADDR_HIGH).with_accel(AccelRange::G2, Odr::Hz250);
+    let mut imu = Qmi8658::new(bus, cfg).unwrap();
+    let cal = Correction::new(
+        Sensor::Accel,
+        [0.0, 0.0, 0.5],
+        [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 0.5]],
+    )
+    .unwrap();
+    assert_eq!(Accelerometer::calibration(&mut imu).unwrap(), 0);
+    imu.set_calibration(Sensor::Accel, Some(cal));
+    let want = 0.5 * (STANDARD_GRAVITY - 0.5);
+    assert_approx(imu.read_accel().unwrap().z, want, 1e-4);
+    assert_approx(Accelerometer::read(&mut imu).unwrap().z, want, 1e-4);
+    assert_approx(imu.read_sample().unwrap().accel.z, want, 1e-4);
+    assert_eq!(imu.read_raw_sample().unwrap().accel[2], 16_384);
+    assert_eq!(Accelerometer::calibration(&mut imu).unwrap(), cal.id());
+    assert_eq!(Gyroscope::calibration(&mut imu).unwrap(), 0);
+    imu.set_calibration(Sensor::Accel, None);
+    assert_approx(imu.read_accel().unwrap().z, STANDARD_GRAVITY, 1e-4);
+    assert_eq!(Accelerometer::calibration(&mut imu).unwrap(), 0);
+}

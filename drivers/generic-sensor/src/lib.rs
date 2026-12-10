@@ -73,6 +73,7 @@ mod tests;
 use core::time::Duration;
 
 use description::{Chip, Kind, MAX_CHANNELS, Step, Transport};
+use lemnos_axis_cal::{Correction, Sensor as AxisSensor};
 use lemnos_contract_accelerometer::Accelerometer;
 use lemnos_contract_gyroscope::Gyroscope;
 use lemnos_contract_magnetometer::Magnetometer;
@@ -193,6 +194,8 @@ pub struct Sensor {
     fault: &'static str,
     /// The operating system's driver runs the chip: read it, never start it.
     host_owned: bool,
+    /// The unit's calibration of a three-axis sensor, which every reading goes through.
+    calibration: Option<Correction>,
 }
 
 impl Sensor {
@@ -201,7 +204,24 @@ impl Sensor {
     fn open(cfg: &Config<'_>, kind: Kind, wire: Wire) -> Result<Self> {
         check(cfg, kind, wire).map_err(|_| Status::INVALID_ARGUMENT)?;
         let chip = load(cfg, kind).map_err(|_| Status::INVALID_ARGUMENT)?;
-        Self::new(cfg, chip)
+        let mut sensor = Self::new(cfg, chip)?;
+        sensor.calibration = match axis(kind) {
+            Some(axis) => calibration(cfg, axis).map_err(|_| Status::INVALID_ARGUMENT)?,
+            None => None,
+        };
+        Ok(sensor)
+    }
+
+    /// A three-axis reading through the unit's calibration.
+    fn corrected(&self, channels: [f32; MAX_CHANNELS]) -> Vector3 {
+        let [x, y, z, _] = channels;
+        let [x, y, z] = lemnos_axis_cal::apply(self.calibration.as_ref(), [x, y, z]);
+        Vector3 { x, y, z }
+    }
+
+    /// The id of the unit's calibration: 0 for none.
+    fn calibration_id(&self) -> u32 {
+        lemnos_axis_cal::id_of(self.calibration.as_ref())
     }
 
     /// The sensor for a chip the settings give, on the transport the description names. The
@@ -233,6 +253,7 @@ impl Sensor {
             due: None,
             fault: "not started",
             host_owned: cfg.host_owned(),
+            calibration: None,
         })
     }
 
@@ -704,19 +725,30 @@ description_driver!(
     None
 );
 
-fn vector([x, y, z, _]: [f32; MAX_CHANNELS]) -> Vector3 {
-    Vector3 { x, y, z }
-}
-
 impl Magnetometer for GenericMagnetometer {
     fn read(&mut self) -> Result<Vector3> {
-        self.channels().map(vector)
+        let channels = self.channels()?;
+        Ok(self.sensor.corrected(channels))
+    }
+
+    /// A description's reads are not stamped: the sensor has no clock of its own to stamp from.
+    fn read_stamped(&mut self) -> Result<lemnos_contract_magnetometer::Sample> {
+        Err(Status::NOT_SUPPORTED)
+    }
+
+    fn calibration(&mut self) -> Result<u32> {
+        Ok(self.sensor.calibration_id())
     }
 }
 
 impl Accelerometer for GenericAccelerometer {
     fn read(&mut self) -> Result<Vector3> {
-        self.channels().map(vector)
+        let channels = self.channels()?;
+        Ok(self.sensor.corrected(channels))
+    }
+
+    fn calibration(&mut self) -> Result<u32> {
+        Ok(self.sensor.calibration_id())
     }
 
     /// A description has no FIFO, so there are no batches.
@@ -732,7 +764,12 @@ impl Accelerometer for GenericAccelerometer {
 
 impl Gyroscope for GenericGyroscope {
     fn read(&mut self) -> Result<Vector3> {
-        self.channels().map(vector)
+        let channels = self.channels()?;
+        Ok(self.sensor.corrected(channels))
+    }
+
+    fn calibration(&mut self) -> Result<u32> {
+        Ok(self.sensor.calibration_id())
     }
 
     /// A description has no FIFO, so there are no batches.
@@ -766,13 +803,28 @@ impl PowerMonitor for GenericPowerMonitor {
 
 impl Magnetometer for ModbusMagnetometer {
     fn read(&mut self) -> Result<Vector3> {
-        self.channels().map(vector)
+        let channels = self.channels()?;
+        Ok(self.sensor.corrected(channels))
+    }
+
+    /// A description's reads are not stamped: the sensor has no clock of its own to stamp from.
+    fn read_stamped(&mut self) -> Result<lemnos_contract_magnetometer::Sample> {
+        Err(Status::NOT_SUPPORTED)
+    }
+
+    fn calibration(&mut self) -> Result<u32> {
+        Ok(self.sensor.calibration_id())
     }
 }
 
 impl Accelerometer for ModbusAccelerometer {
     fn read(&mut self) -> Result<Vector3> {
-        self.channels().map(vector)
+        let channels = self.channels()?;
+        Ok(self.sensor.corrected(channels))
+    }
+
+    fn calibration(&mut self) -> Result<u32> {
+        Ok(self.sensor.calibration_id())
     }
 
     /// A description has no FIFO, so there are no batches.
@@ -788,7 +840,12 @@ impl Accelerometer for ModbusAccelerometer {
 
 impl Gyroscope for ModbusGyroscope {
     fn read(&mut self) -> Result<Vector3> {
-        self.channels().map(vector)
+        let channels = self.channels()?;
+        Ok(self.sensor.corrected(channels))
+    }
+
+    fn calibration(&mut self) -> Result<u32> {
+        Ok(self.sensor.calibration_id())
     }
 
     /// A description has no FIFO, so there are no batches.
@@ -830,7 +887,85 @@ const KEYS: &[Key] = &[
     Key::optional("parity", KeyKind::Str),
     Key::optional("stop_bits", KeyKind::Int),
     Key::optional("response_ms", KeyKind::Int),
+    Key::optional("accel_cal_offset_x", KeyKind::Float),
+    Key::optional("accel_cal_offset_y", KeyKind::Float),
+    Key::optional("accel_cal_offset_z", KeyKind::Float),
+    Key::optional("accel_cal_matrix_xx", KeyKind::Float),
+    Key::optional("accel_cal_matrix_xy", KeyKind::Float),
+    Key::optional("accel_cal_matrix_xz", KeyKind::Float),
+    Key::optional("accel_cal_matrix_yx", KeyKind::Float),
+    Key::optional("accel_cal_matrix_yy", KeyKind::Float),
+    Key::optional("accel_cal_matrix_yz", KeyKind::Float),
+    Key::optional("accel_cal_matrix_zx", KeyKind::Float),
+    Key::optional("accel_cal_matrix_zy", KeyKind::Float),
+    Key::optional("accel_cal_matrix_zz", KeyKind::Float),
+    Key::optional("gyro_cal_offset_x", KeyKind::Float),
+    Key::optional("gyro_cal_offset_y", KeyKind::Float),
+    Key::optional("gyro_cal_offset_z", KeyKind::Float),
+    Key::optional("gyro_cal_matrix_xx", KeyKind::Float),
+    Key::optional("gyro_cal_matrix_xy", KeyKind::Float),
+    Key::optional("gyro_cal_matrix_xz", KeyKind::Float),
+    Key::optional("gyro_cal_matrix_yx", KeyKind::Float),
+    Key::optional("gyro_cal_matrix_yy", KeyKind::Float),
+    Key::optional("gyro_cal_matrix_yz", KeyKind::Float),
+    Key::optional("gyro_cal_matrix_zx", KeyKind::Float),
+    Key::optional("gyro_cal_matrix_zy", KeyKind::Float),
+    Key::optional("gyro_cal_matrix_zz", KeyKind::Float),
+    Key::optional("mag_cal_offset_x", KeyKind::Float),
+    Key::optional("mag_cal_offset_y", KeyKind::Float),
+    Key::optional("mag_cal_offset_z", KeyKind::Float),
+    Key::optional("mag_cal_matrix_xx", KeyKind::Float),
+    Key::optional("mag_cal_matrix_xy", KeyKind::Float),
+    Key::optional("mag_cal_matrix_xz", KeyKind::Float),
+    Key::optional("mag_cal_matrix_yx", KeyKind::Float),
+    Key::optional("mag_cal_matrix_yy", KeyKind::Float),
+    Key::optional("mag_cal_matrix_yz", KeyKind::Float),
+    Key::optional("mag_cal_matrix_zx", KeyKind::Float),
+    Key::optional("mag_cal_matrix_zy", KeyKind::Float),
+    Key::optional("mag_cal_matrix_zz", KeyKind::Float),
 ];
+
+/// The calibration a three-axis kind reads, by its settings' prefix; `None` for any other kind.
+fn axis(kind: Kind) -> Option<AxisSensor> {
+    match kind {
+        Kind::Accelerometer => Some(AxisSensor::Accel),
+        Kind::Gyroscope => Some(AxisSensor::Gyro),
+        Kind::Magnetometer => Some(AxisSensor::Mag),
+        Kind::Temperature | Kind::PowerMonitor => None,
+    }
+}
+
+/// The unit's calibration of `sensor` from its settings (`lemnos-axis-cal`): `None` when it has none.
+fn calibration<'a>(
+    cfg: &Config<'a>,
+    sensor: AxisSensor,
+) -> core::result::Result<Option<Correction>, ConfigError<'a>> {
+    Correction::from_settings(sensor, |key| cfg.float(key))
+        .map_err(|e| ConfigError::new(e.key(), e.words()))
+}
+
+/// The calibration settings `kind` reads, and none of another sensor's.
+fn check_calibration<'a>(
+    cfg: &Config<'a>,
+    kind: Kind,
+) -> core::result::Result<(), ConfigError<'a>> {
+    let own = axis(kind);
+    for other in [AxisSensor::Accel, AxisSensor::Gyro, AxisSensor::Mag] {
+        if Some(other) == own {
+            continue;
+        }
+        if let Some(key) = other.keys().iter().find(|key| cfg.get(key).is_some()) {
+            return Err(ConfigError::new(
+                key,
+                "is another sensor's calibration, not this one's",
+            ));
+        }
+    }
+    match own {
+        Some(sensor) => calibration(cfg, sensor).map(drop),
+        None => Ok(()),
+    }
+}
 
 /// The Modbus frame keys: an I2C chip takes none of them.
 const MODBUS_KEYS: &[&str] = &["baud", "parity", "stop_bits", "response_ms"];
@@ -851,6 +986,7 @@ fn check<'a>(
     wire: Wire,
 ) -> core::result::Result<(), ConfigError<'a>> {
     cfg.check_keys(KEYS)?;
+    check_calibration(cfg, kind)?;
     let chip = load(cfg, kind)?;
     match (chip.transport(), wire) {
         (Transport::I2c, Wire::I2c) => {

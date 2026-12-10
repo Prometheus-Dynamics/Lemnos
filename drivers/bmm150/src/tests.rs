@@ -559,3 +559,107 @@ fn a_chip_in_suspend_mode_after_power_on_is_bound_and_its_id_is_checked_after_th
     up(&mut mag);
     assert!(mag.read().is_ok());
 }
+
+/// A unit calibration in the board file's terms: offset in tesla, then the matrix row by row.
+fn calibration_entries(
+    offset_t: [f64; 3],
+    m: [[f64; 3]; 3],
+) -> Vec<(&'static str, ConfigValue<'static>)> {
+    let values = [
+        offset_t[0],
+        offset_t[1],
+        offset_t[2],
+        m[0][0],
+        m[0][1],
+        m[0][2],
+        m[1][0],
+        m[1][1],
+        m[1][2],
+        m[2][0],
+        m[2][1],
+        m[2][2],
+    ];
+    lemnos_axis_cal::MAG_KEYS
+        .iter()
+        .zip(values)
+        .map(|(k, v)| (*k, ConfigValue::Float(v)))
+        .collect()
+}
+
+#[test]
+fn a_calibrated_unit_reads_its_matrix_times_the_field_less_its_offset() {
+    let (mut board, sim) = chip();
+    sim.set_bytes(ADDRESS, reg(REG_DATA), &data(160, -320, 0, XYZ1));
+    // 50 µT and -100 µT raw on x and y (as `reads_tesla_after_start_up`); z read raw below.
+    let entries = calibration_entries(
+        [10.0e-6, -20.0e-6, 0.0],
+        [[1.0, 0.0, 0.0], [0.0, 0.5, 0.0], [0.0, 0.0, 2.0]],
+    );
+    let mut mag = bind(&mut board, &entries).unwrap();
+    up(&mut mag);
+    let field = mag.read().unwrap();
+    close_ut(field.x, 40.0);
+    close_ut(field.y, -40.0);
+    let raw = lemnos_axis_cal::Correction::from_settings(lemnos_axis_cal::Sensor::Mag, |k| {
+        entries
+            .iter()
+            .find(|(n, _)| *n == k)
+            .and_then(|(_, v)| match v {
+                ConfigValue::Float(f) => Some(*f),
+                _ => None,
+            })
+    })
+    .unwrap()
+    .unwrap();
+    assert_ne!(mag.calibration().unwrap(), 0);
+    assert_eq!(mag.calibration().unwrap(), raw.id());
+    let back = raw.raw_of([field.x, field.y, field.z]);
+    close_ut(back[0], 50.0);
+    close_ut(back[1], -100.0);
+}
+
+#[test]
+fn an_uncalibrated_unit_reads_raw_and_says_so() {
+    let (mut board, sim) = chip();
+    sim.set_bytes(ADDRESS, reg(REG_DATA), &data(160, -320, 0, XYZ1));
+    let mut mag = bind(&mut board, &[]).unwrap();
+    up(&mut mag);
+    let field = mag.read().unwrap();
+    close_ut(field.x, 50.0);
+    close_ut(field.y, -100.0);
+    assert_eq!(mag.calibration().unwrap(), 0);
+}
+
+#[test]
+fn a_stamped_read_is_the_reading_at_the_host_time() {
+    let (mut board, sim) = chip();
+    sim.set_bytes(ADDRESS, reg(REG_DATA), &data(160, -320, 0, XYZ1));
+    let mut mag = bind(&mut board, &[]).unwrap();
+    up(&mut mag);
+    board
+        .clock()
+        .advance(core::time::Duration::from_millis(250));
+    let now = board.clock().now_ns();
+    let sample = mag.read_stamped().unwrap();
+    assert_eq!(sample.at_ns, now);
+    close_ut(sample.value.x, 50.0);
+    close_ut(sample.value.y, -100.0);
+}
+
+#[test]
+fn half_a_calibration_is_refused_by_the_first_key_missing() {
+    let mut entries = calibration_entries(
+        [0.0; 3],
+        [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+    );
+    entries.retain(|(k, _)| *k != "mag_cal_matrix_yy");
+    let cfg = Config::new(&entries);
+    let err = <Bmm150 as Lifecycle>::check_config(&cfg).unwrap_err();
+    assert_eq!(err.key, "mag_cal_matrix_yy");
+    let flat = calibration_entries(
+        [0.0; 3],
+        [[0.1, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+    );
+    let err = <Bmm150 as Lifecycle>::check_config(&Config::new(&flat)).unwrap_err();
+    assert_eq!(err.key, "mag_cal_matrix_xx");
+}

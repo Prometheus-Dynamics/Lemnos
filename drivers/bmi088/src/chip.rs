@@ -736,6 +736,9 @@ pub fn read_temp_c_x10<B: I2c>(bus: &mut B, accel_address: u8) -> Step<i16> {
 pub struct Bmi088I2c<B> {
     bus: B,
     config: ImuConfig,
+    /// The unit's calibrations, which [`Accelerometer`] and [`Gyroscope`] readings go through.
+    accel_cal: Option<lemnos_axis_cal::Correction>,
+    gyro_cal: Option<lemnos_axis_cal::Correction>,
 }
 
 impl<B> Bmi088I2c<B> {
@@ -748,7 +751,12 @@ impl<B> Bmi088I2c<B> {
                 ErrorKind::InvalidInput,
             )));
         }
-        Ok(Self { bus, config })
+        Ok(Self {
+            bus,
+            config,
+            accel_cal: None,
+            gyro_cal: None,
+        })
     }
 
     /// Active IMU configuration.
@@ -869,9 +877,37 @@ impl<B: I2c> Bmi088I2c<B> {
     }
 }
 
+impl<B> Bmi088I2c<B> {
+    /// Sets the unit's calibration of one sensor (its [`Correction::sensor`]), which its contract's
+    /// readings go through from now on. `read_accel` and `read_gyro` stay raw.
+    ///
+    /// [`Correction::sensor`]: lemnos_axis_cal::Correction::sensor
+    pub fn set_calibration(
+        &mut self,
+        sensor: lemnos_axis_cal::Sensor,
+        calibration: Option<lemnos_axis_cal::Correction>,
+    ) {
+        match sensor {
+            lemnos_axis_cal::Sensor::Accel => self.accel_cal = calibration,
+            lemnos_axis_cal::Sensor::Gyro => self.gyro_cal = calibration,
+            lemnos_axis_cal::Sensor::Mag => {}
+        }
+    }
+}
+
+fn calibrated(cal: Option<&lemnos_axis_cal::Correction>, v: Vector3) -> Vector3 {
+    let [x, y, z] = lemnos_axis_cal::apply(cal, [v.x, v.y, v.z]);
+    Vector3 { x, y, z }
+}
+
 impl<B: I2c> Accelerometer for Bmi088I2c<B> {
     fn read(&mut self) -> lemnos_core::Result<Vector3> {
-        self.read_accel().map_err(|e| e.status())
+        let raw = self.read_accel().map_err(|e| e.status())?;
+        Ok(calibrated(self.accel_cal.as_ref(), raw))
+    }
+
+    fn calibration(&mut self) -> lemnos_core::Result<u32> {
+        Ok(lemnos_axis_cal::id_of(self.accel_cal.as_ref()))
     }
 
     fn read_batch(&mut self, _into: &mut [u8]) -> lemnos_core::Result<usize> {
@@ -885,7 +921,12 @@ impl<B: I2c> Accelerometer for Bmi088I2c<B> {
 
 impl<B: I2c> Gyroscope for Bmi088I2c<B> {
     fn read(&mut self) -> lemnos_core::Result<Vector3> {
-        self.read_gyro().map_err(|e| e.status())
+        let raw = self.read_gyro().map_err(|e| e.status())?;
+        Ok(calibrated(self.gyro_cal.as_ref(), raw))
+    }
+
+    fn calibration(&mut self) -> lemnos_core::Result<u32> {
+        Ok(lemnos_axis_cal::id_of(self.gyro_cal.as_ref()))
     }
 
     fn read_batch(&mut self, _into: &mut [u8]) -> lemnos_core::Result<usize> {

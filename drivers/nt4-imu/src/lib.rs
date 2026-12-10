@@ -87,6 +87,7 @@ mod msgpack;
 mod schema;
 mod ws;
 
+use lemnos_axis_cal::{Correction, Sensor};
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -149,7 +150,40 @@ const KEYS: &[Key] = &[
     Key::optional("gyro_field", Kind::Str),
     Key::optional("period_ms", Kind::Int),
     Key::optional("stale_ms", Kind::Int),
+    Key::optional("accel_cal_offset_x", Kind::Float),
+    Key::optional("accel_cal_offset_y", Kind::Float),
+    Key::optional("accel_cal_offset_z", Kind::Float),
+    Key::optional("accel_cal_matrix_xx", Kind::Float),
+    Key::optional("accel_cal_matrix_xy", Kind::Float),
+    Key::optional("accel_cal_matrix_xz", Kind::Float),
+    Key::optional("accel_cal_matrix_yx", Kind::Float),
+    Key::optional("accel_cal_matrix_yy", Kind::Float),
+    Key::optional("accel_cal_matrix_yz", Kind::Float),
+    Key::optional("accel_cal_matrix_zx", Kind::Float),
+    Key::optional("accel_cal_matrix_zy", Kind::Float),
+    Key::optional("accel_cal_matrix_zz", Kind::Float),
+    Key::optional("gyro_cal_offset_x", Kind::Float),
+    Key::optional("gyro_cal_offset_y", Kind::Float),
+    Key::optional("gyro_cal_offset_z", Kind::Float),
+    Key::optional("gyro_cal_matrix_xx", Kind::Float),
+    Key::optional("gyro_cal_matrix_xy", Kind::Float),
+    Key::optional("gyro_cal_matrix_xz", Kind::Float),
+    Key::optional("gyro_cal_matrix_yx", Kind::Float),
+    Key::optional("gyro_cal_matrix_yy", Kind::Float),
+    Key::optional("gyro_cal_matrix_yz", Kind::Float),
+    Key::optional("gyro_cal_matrix_zx", Kind::Float),
+    Key::optional("gyro_cal_matrix_zy", Kind::Float),
+    Key::optional("gyro_cal_matrix_zz", Kind::Float),
 ];
+
+/// The unit's calibration of `sensor` from its settings (`lemnos-axis-cal`): `None` when it has none.
+fn calibration<'a>(
+    cfg: &Config<'a>,
+    sensor: Sensor,
+) -> core::result::Result<Option<Correction>, ConfigError<'a>> {
+    Correction::from_settings(sensor, |key| cfg.float(key))
+        .map_err(|e| ConfigError::new(e.key(), e.words()))
+}
 
 /// The settings, checked.
 struct Settings {
@@ -161,6 +195,9 @@ struct Settings {
     gyro_scale: f64,
     period_ns: u64,
     stale_ns: u64,
+    /// The unit's calibrations, which every sample goes through as it is taken.
+    accel_cal: Option<Correction>,
+    gyro_cal: Option<Correction>,
 }
 
 fn accel_scale(unit: &str) -> Option<f64> {
@@ -198,6 +235,8 @@ impl Settings {
             gyro_scale: gyro_scale(cfg.str("gyro_unit")?)?,
             period_ns: u64::try_from(cfg.int("period_ms").unwrap_or(10)).ok()? * NS_PER_MS,
             stale_ns: u64::try_from(cfg.int("stale_ms").unwrap_or(500)).ok()? * NS_PER_MS,
+            accel_cal: calibration(cfg, Sensor::Accel).ok()?,
+            gyro_cal: calibration(cfg, Sensor::Gyro).ok()?,
         })
     }
 }
@@ -450,8 +489,8 @@ impl Readings {
             self.bad_sample = true;
             return;
         };
-        let convert = |axes: [f64; 3], scale: f64| {
-            let v = axes.map(|x| (x * scale) as f32);
+        let convert = |axes: [f64; 3], scale: f64, cal: Option<&Correction>| {
+            let v = lemnos_axis_cal::apply(cal, axes.map(|x| (x * scale) as f32));
             v.iter().all(|x| x.is_finite()).then_some(Vector3 {
                 x: v[0],
                 y: v[1],
@@ -459,8 +498,8 @@ impl Readings {
             })
         };
         match (
-            convert(a, settings.accel_scale),
-            convert(g, settings.gyro_scale),
+            convert(a, settings.accel_scale, settings.accel_cal.as_ref()),
+            convert(g, settings.gyro_scale, settings.gyro_cal.as_ref()),
         ) {
             (Some(a), Some(g)) => {
                 self.accel = a;
@@ -860,6 +899,8 @@ impl Lifecycle for Nt4Imu {
 
     fn check_config<'a>(cfg: &Config<'a>) -> core::result::Result<(), ConfigError<'a>> {
         cfg.check_keys(KEYS)?;
+        calibration(cfg, Sensor::Accel)?;
+        calibration(cfg, Sensor::Gyro)?;
         if let Some(server) = cfg.str("server")
             && server.parse::<SocketAddr>().is_err()
         {
@@ -1084,6 +1125,10 @@ impl Accelerometer for Nt4Imu {
     fn read_batch_stamped(&mut self, into: &mut [u8]) -> Result<usize> {
         self.batch(0, into, true)
     }
+
+    fn calibration(&mut self) -> Result<u32> {
+        Ok(lemnos_axis_cal::id_of(self.settings.accel_cal.as_ref()))
+    }
 }
 
 impl Gyroscope for Nt4Imu {
@@ -1097,6 +1142,10 @@ impl Gyroscope for Nt4Imu {
 
     fn read_batch_stamped(&mut self, into: &mut [u8]) -> Result<usize> {
         self.batch(1, into, true)
+    }
+
+    fn calibration(&mut self) -> Result<u32> {
+        Ok(lemnos_axis_cal::id_of(self.settings.gyro_cal.as_ref()))
     }
 }
 

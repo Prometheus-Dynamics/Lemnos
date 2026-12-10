@@ -16,10 +16,14 @@
 //! clock) is said by `read_batch_stamped`, which takes the same samples as `read_batch`: a batch is
 //! read with one of the two.
 //!
-//! Compatibility. `read_batch_stamped` is an addition (method 3, after every base method), so the
-//! base hash does not change, and `read_batch` and its records do not change. A consumer built
-//! before the addition never calls method 3 and reads what it read before. A device without the
-//! method answers `NOT_SUPPORTED`.
+//! Readings are calibrated. A device with a stored calibration (twelve settings, `lemnos-axis-cal`)
+//! answers `M (raw − offset)` in every `read` and batch; `calibration` says which calibration that
+//! was, 0 for none.
+//!
+//! Compatibility. `read_batch_stamped` (method 3) and `calibration` (method 4) are additions, after
+//! every base method, so the base hash does not change, and `read_batch` and its records do not
+//! change. A consumer built before them never calls them and reads what it read before. A device
+//! without one answers `NOT_SUPPORTED`.
 
 #![no_std]
 
@@ -93,4 +97,12 @@ pub trait Accelerometer {
     #[reads]
     #[added]
     fn read_batch_stamped(&mut self, #[out(bytes)] into: &mut [u8]) -> Result<usize>;
+    /// The id of the calibration every reading and batch goes through: `lemnos-axis-cal`'s
+    /// `Correction::id` of the device's stored `cal_offset_*` and `cal_matrix_*`, or 0 when it has
+    /// none and its readings are the raw ones. The raw sample is `Correction::raw_of` a reading,
+    /// with the calibration whose id this is.
+    #[method(4)]
+    #[reads]
+    #[added]
+    fn calibration(&mut self) -> Result<u32>;
 }

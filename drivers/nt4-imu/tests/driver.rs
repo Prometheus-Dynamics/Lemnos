@@ -429,3 +429,48 @@ fn the_settings_are_checked() {
     );
     assert_eq!(check(&with("period_ms", ConfigValue::Int(1000))), Ok(()));
 }
+
+/// Each sensor's calibration is applied as a sample is taken, so a read and a batch record carry
+/// the same corrected value, and each sensor names its own calibration.
+#[test]
+fn reads_and_batches_go_through_each_sensors_own_calibration() {
+    use lemnos_axis_cal::{Correction, Sensor};
+    use lemnos_contract_gyroscope::{STAMPED_RECORD_LEN, Stamped};
+    use lemnos_core::{Decode, Reader};
+    let fake = Fake::start();
+    let addr = fake.addr.to_string();
+    let gyro = Correction::new(
+        Sensor::Gyro,
+        [f64::from(0.5 * DEG), 0.0, 0.0],
+        [[1.0, 0.0, 0.0], [0.0, 2.0, 0.0], [0.0, 0.0, 1.0]],
+    )
+    .unwrap();
+    let extra: Vec<(&str, ConfigValue<'_>)> = gyro
+        .values()
+        .into_iter()
+        .map(|(k, v)| (k, ConfigValue::Float(v)))
+        .collect();
+    let mut imu = start(&config(&addr, &extra)).unwrap();
+    fake.sample([0.0, 0.0, 1.0], [1.5, 1.0, 0.0]);
+    tick_until(&mut imu, 1_000, |imu| Gyroscope::read(imu).is_ok());
+    let read = Gyroscope::read(&mut imu).unwrap();
+    assert!(near(read, [1.0 * DEG, 2.0 * DEG, 0.0]), "{read:?}");
+    assert!(near(Accelerometer::read(&mut imu).unwrap(), [0.0, 0.0, G]));
+    let mut into = vec![0u8; 4 * STAMPED_RECORD_LEN];
+    let n = Gyroscope::read_batch_stamped(&mut imu, &mut into).unwrap();
+    assert_eq!(n, STAMPED_RECORD_LEN);
+    let record = Stamped::decode(&mut Reader::new(&into[..n])).unwrap();
+    assert!(
+        near(record.sample.value, [1.0 * DEG, 2.0 * DEG, 0.0]),
+        "{record:?}"
+    );
+    assert_eq!(Gyroscope::calibration(&mut imu).unwrap(), gyro.id());
+    assert_eq!(Accelerometer::calibration(&mut imu).unwrap(), 0);
+
+    let mut half = extra.clone();
+    half.retain(|(k, _)| *k != "gyro_cal_matrix_yy");
+    assert_eq!(
+        <Nt4Imu as Lifecycle>::check_config(&Config::new(&config(&addr, &half))).map_err(|e| e.key),
+        Err("gyro_cal_matrix_yy")
+    );
+}

@@ -12,10 +12,12 @@ use lemnos_contract_accelerometer::Accelerometer;
 use lemnos_contract_gyroscope::Gyroscope;
 use lemnos_contract_magnetometer::Magnetometer;
 
+use lemnos_axis_cal::{Correction, Sensor as AxisSensor};
+
 pub mod probe;
 use lemnos_core::{
-    Config, ConfigError, Description, HostOwned, Item, Key, Kind, Lifecycle, MethodId, RefusalKind,
-    Result, Status, Unit, Vector3, contract, driver,
+    Config, ConfigError, Description, HostClockHandle, HostOwned, Item, Key, Kind, Lifecycle,
+    MethodId, RefusalKind, Result, Status, Unit, Vector3, contract, driver,
 };
 pub use probe::FakeProbe;
 
@@ -51,27 +53,62 @@ fn vector(cfg: &Config<'_>, scale: f32) -> Vector3 {
     }
 }
 
+/// The unit's calibration of `sensor` in a fake's settings (`lemnos-axis-cal`), as a sensor driver
+/// reads it.
+fn calibration<'a>(
+    cfg: &Config<'a>,
+    sensor: AxisSensor,
+) -> core::result::Result<Option<Correction>, ConfigError<'a>> {
+    Correction::from_settings(sensor, |key| cfg.float(key))
+        .map_err(|e| ConfigError::new(e.key(), e.words()))
+}
+
+/// The settings a vector fake takes: its value, its refusals, and its sensor's calibration.
+fn check_vector<'a>(
+    cfg: &Config<'a>,
+    sensor: AxisSensor,
+) -> core::result::Result<(), ConfigError<'a>> {
+    let mut keys = vec![
+        Key::optional("x", Kind::Float),
+        Key::optional("y", Kind::Float),
+        Key::optional("z", Kind::Float),
+        Key::optional("refuse", Kind::Bool),
+        Key::optional("refusal", Kind::Str),
+    ];
+    keys.extend(
+        sensor
+            .keys()
+            .iter()
+            .map(|key| Key::optional(key, Kind::Float)),
+    );
+    cfg.check_keys(&keys)?;
+    calibration(cfg, sensor).map(drop)
+}
+
 macro_rules! fake_vector {
-    ($name:ident, $needs:ident, $tag:literal, $contract:ident, $unit:ident, { $($extra:tt)* }) => {
+    ($name:ident, $needs:ident, $tag:literal, $contract:ident, $sensor:ident, $unit:ident $(, $clock:ident)?, { $($extra:tt)* }) => {
+        /// A fake whose value is its settings' `x`, `y` and `z`, through the unit's calibration
+        /// when the settings give one.
         #[driver($tag, provides = [$contract])]
         pub struct $name {
+            $(
+                /// The host clock a stamped read is stamped from.
+                #[needs]
+                $clock: HostClockHandle,
+            )?
             value: Vector3,
+            calibration: Option<Correction>,
         }
 
         impl Lifecycle for $name {
             type Needs = $needs;
 
             fn check_config<'a>(cfg: &Config<'a>) -> core::result::Result<(), ConfigError<'a>> {
-                cfg.check_keys(&[
-                    Key::optional("x", Kind::Float),
-                    Key::optional("y", Kind::Float),
-                    Key::optional("z", Kind::Float),
-                    Key::optional("refuse", Kind::Bool),
-                    Key::optional("refusal", Kind::Str),
-                ])
+                check_vector(cfg, AxisSensor::$sensor)
             }
 
-            fn start(_needs: $needs, cfg: &Config<'_>) -> Result<Self> {
+            #[allow(unused_variables, reason = "only a fake with a clock takes anything from its needs")]
+            fn start(needs: $needs, cfg: &Config<'_>) -> Result<Self> {
                 if cfg.bool("refuse").unwrap_or(false) {
                     return Err(Status::IO);
                 }
@@ -85,8 +122,14 @@ macro_rules! fake_vector {
                     };
                     return Err(cfg.refuse(status, kind, format_args!("fake refusal: {word}")));
                 }
+                let calibration = calibration(cfg, AxisSensor::$sensor)
+                    .map_err(|_| Status::INVALID_ARGUMENT)?;
+                let raw = vector(cfg, 1.0);
+                let [x, y, z] = lemnos_axis_cal::apply(calibration.as_ref(), [raw.x, raw.y, raw.z]);
                 Ok(Self {
-                    value: vector(cfg, 1.0),
+                    $($clock: needs.$clock,)?
+                    value: Vector3 { x, y, z },
+                    calibration,
                 })
             }
 
@@ -105,6 +148,10 @@ macro_rules! fake_vector {
             fn read(&mut self) -> Result<Vector3> {
                 Ok(self.value)
             }
+
+            fn calibration(&mut self) -> Result<u32> {
+                Ok(lemnos_axis_cal::id_of(self.calibration.as_ref()))
+            }
             $($extra)*
         }
     };
@@ -116,6 +163,7 @@ fake_vector!(
     FakeAccelerometerNeeds,
     "fake-accelerometer",
     Accelerometer,
+    Accel,
     MetrePerSecondSquared,
     {
         fn read_batch(&mut self, _into: &mut [u8]) -> Result<usize> {
@@ -131,6 +179,7 @@ fake_vector!(
     FakeGyroscopeNeeds,
     "fake-gyroscope",
     Gyroscope,
+    Gyro,
     RadianPerSecond,
     {
         fn read_batch(&mut self, _into: &mut [u8]) -> Result<usize> {
@@ -146,8 +195,17 @@ fake_vector!(
     FakeMagnetometerNeeds,
     "fake-magnetometer",
     Magnetometer,
+    Mag,
     Tesla,
-    {}
+    clock,
+    {
+        fn read_stamped(&mut self) -> Result<lemnos_contract_magnetometer::Sample> {
+            Ok(lemnos_contract_magnetometer::Sample {
+                at_ns: self.clock.now_ns(),
+                value: self.value,
+            })
+        }
+    }
 );
 
 /// A fake accelerometer that takes samples at its own rate, as a chip with its own clock does: `read`
@@ -208,6 +266,11 @@ impl Accelerometer for FakeSampledAccelerometer {
 
     fn read_batch_stamped(&mut self, _into: &mut [u8]) -> Result<usize> {
         Err(Status::NOT_SUPPORTED)
+    }
+
+    /// It takes no calibration.
+    fn calibration(&mut self) -> Result<u32> {
+        Ok(lemnos_axis_cal::UNCALIBRATED)
     }
 }
 
@@ -712,6 +775,11 @@ impl Accelerometer for FakeFifoAccelerometer {
     fn read_batch_stamped(&mut self, into: &mut [u8]) -> Result<usize> {
         self.fifo.batch(into, true)
     }
+
+    /// It takes no calibration.
+    fn calibration(&mut self) -> Result<u32> {
+        Ok(lemnos_axis_cal::UNCALIBRATED)
+    }
 }
 
 /// A fake gyroscope with a FIFO, the same shape as the accelerometer's, with the gyroscope's drain period
@@ -764,6 +832,11 @@ impl Gyroscope for FakeFifoGyroscope {
 
     fn read_batch_stamped(&mut self, into: &mut [u8]) -> Result<usize> {
         self.fifo.batch(into, true)
+    }
+
+    /// It takes no calibration.
+    fn calibration(&mut self) -> Result<u32> {
+        Ok(lemnos_axis_cal::UNCALIBRATED)
     }
 }
 

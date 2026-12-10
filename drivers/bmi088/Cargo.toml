@@ -15,6 +15,7 @@ async = ["lemnos-contract-imu/async", "lemnos-contract-temp-sensor/async"]
 
 [dependencies]
 lemnos-core = { path = "../../engine/core" }
+lemnos-axis-cal = { path = "../axis-cal" }
 lemnos-hal = { path = "../../engine/hal" }
 lemnos-contract-accelerometer = { path = "../../contracts/accelerometer" }
 lemnos-contract-gyroscope = { path = "../../contracts/gyroscope" }

@@ -12,7 +12,11 @@ workspace = true
 [features]
 default = []
 # The command-line tool around the library. It needs std.
-cli = []
+cli = ["dep:lemnos-linux-sys"]
+
+[dependencies]
+# The one writer of standard error (`stderr::line`), for the CLI only.
+lemnos-linux-sys = { path = "../../backends/linux-sys", optional = true }
 
 [[bin]]
 name = "lemnos-mag-fit"

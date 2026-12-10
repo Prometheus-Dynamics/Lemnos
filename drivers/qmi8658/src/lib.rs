@@ -16,6 +16,7 @@
 #![no_std]
 
 use core::f32::consts::PI;
+use lemnos_axis_cal::{Correction, Sensor};
 use lemnos_core::status_of;
 use lemnos_hal::ErrorKind;
 use lemnos_hal::delay::DelayNs;
@@ -371,6 +372,9 @@ pub struct FixedSample {
 pub struct Qmi8658<I> {
     bus: I,
     config: ImuConfig,
+    /// The unit's calibrations (`lemnos-axis-cal`), which the SI reads go through.
+    accel_cal: Option<Correction>,
+    gyro_cal: Option<Correction>,
 }
 
 impl<I> Qmi8658<I> {
@@ -382,7 +386,48 @@ impl<I> Qmi8658<I> {
         if !config.is_valid() {
             return Err(Status::INVALID_ARGUMENT);
         }
-        Ok(Self { bus, config })
+        Ok(Self {
+            bus,
+            config,
+            accel_cal: None,
+            gyro_cal: None,
+        })
+    }
+
+    /// Sets or clears the unit's calibration of `sensor`. The SI reads (`read_accel`, `read_gyro`,
+    /// `read_sample` and their async twins, and the contracts) go through it; the raw counts and
+    /// the fixed-point reads do not. A magnetometer's calibration has nothing to apply to here.
+    pub fn set_calibration(&mut self, sensor: Sensor, calibration: Option<Correction>) {
+        match sensor {
+            Sensor::Accel => self.accel_cal = calibration,
+            Sensor::Gyro => self.gyro_cal = calibration,
+            Sensor::Mag => {}
+        }
+    }
+
+    /// The id of the unit's calibration of `sensor`: 0 for none.
+    pub fn calibration_id(&self, sensor: Sensor) -> u32 {
+        match sensor {
+            Sensor::Accel => lemnos_axis_cal::id_of(self.accel_cal.as_ref()),
+            Sensor::Gyro => lemnos_axis_cal::id_of(self.gyro_cal.as_ref()),
+            Sensor::Mag => lemnos_axis_cal::UNCALIBRATED,
+        }
+    }
+
+    /// Accelerometer counts in m/s², through the unit's calibration.
+    fn accel_si(&self, raw: [i16; 3]) -> Vector3 {
+        calibrated(
+            self.accel_cal.as_ref(),
+            scale_axes(raw, self.config.accel_range.mps2_per_lsb()),
+        )
+    }
+
+    /// Gyroscope counts in rad/s, through the unit's calibration.
+    fn gyro_si(&self, raw: [i16; 3]) -> Vector3 {
+        calibrated(
+            self.gyro_cal.as_ref(),
+            scale_axes(raw, self.config.gyro_range.rads_per_lsb()),
+        )
     }
 
     /// The current IMU configuration.
@@ -455,20 +500,14 @@ impl<I: I2c> Qmi8658<I> {
     pub fn read_accel(&mut self) -> Result<Vector3> {
         let mut buf = [0u8; 6];
         self.read_burst(reg::AX_L, &mut buf)?;
-        Ok(scale_axes(
-            decode_axes(&buf),
-            self.config.accel_range.mps2_per_lsb(),
-        ))
+        Ok(self.accel_si(decode_axes(&buf)))
     }
 
     /// Reads the 3-axis gyroscope registers (`0x3B..=0x40`) and converts to rad/s.
     pub fn read_gyro(&mut self) -> Result<Vector3> {
         let mut buf = [0u8; 6];
         self.read_burst(reg::GX_L, &mut buf)?;
-        Ok(scale_axes(
-            decode_axes(&buf),
-            self.config.gyro_range.rads_per_lsb(),
-        ))
+        Ok(self.gyro_si(decode_axes(&buf)))
     }
 
     /// Reads all 6 axes in one 12-byte burst starting at `AX_L` (`0x35`) as raw signed counts.
@@ -484,8 +523,8 @@ impl<I: I2c> Qmi8658<I> {
     pub fn read_sample(&mut self) -> Result<ImuSample> {
         let raw = self.read_raw_sample()?;
         Ok(ImuSample {
-            accel: scale_axes(raw.accel, self.config.accel_range.mps2_per_lsb()),
-            gyro: scale_axes(raw.gyro, self.config.gyro_range.rads_per_lsb()),
+            accel: self.accel_si(raw.accel),
+            gyro: self.gyro_si(raw.gyro),
         })
     }
 
@@ -596,20 +635,14 @@ impl<I: lemnos_hal::asynch::i2c::I2c> Qmi8658<I> {
     pub async fn read_accel_async(&mut self) -> Result<Vector3> {
         let mut buf = [0u8; 6];
         self.read_burst_async(reg::AX_L, &mut buf).await?;
-        Ok(scale_axes(
-            decode_axes(&buf),
-            self.config.accel_range.mps2_per_lsb(),
-        ))
+        Ok(self.accel_si(decode_axes(&buf)))
     }
 
     /// Async twin of [`read_gyro`](Self::read_gyro).
     pub async fn read_gyro_async(&mut self) -> Result<Vector3> {
         let mut buf = [0u8; 6];
         self.read_burst_async(reg::GX_L, &mut buf).await?;
-        Ok(scale_axes(
-            decode_axes(&buf),
-            self.config.gyro_range.rads_per_lsb(),
-        ))
+        Ok(self.gyro_si(decode_axes(&buf)))
     }
 
     /// Async twin of [`read_raw_sample`](Self::read_raw_sample).
@@ -625,8 +658,8 @@ impl<I: lemnos_hal::asynch::i2c::I2c> Qmi8658<I> {
     pub async fn read_sample_async(&mut self) -> Result<ImuSample> {
         let raw = self.read_raw_sample_async().await?;
         Ok(ImuSample {
-            accel: scale_axes(raw.accel, self.config.accel_range.mps2_per_lsb()),
-            gyro: scale_axes(raw.gyro, self.config.gyro_range.rads_per_lsb()),
+            accel: self.accel_si(raw.accel),
+            gyro: self.gyro_si(raw.gyro),
         })
     }
 
@@ -693,6 +726,10 @@ impl<I: I2c> Accelerometer for Qmi8658<I> {
     fn read_batch_stamped(&mut self, _into: &mut [u8]) -> Result<usize> {
         Err(Status::NOT_SUPPORTED)
     }
+
+    fn calibration(&mut self) -> Result<u32> {
+        Ok(self.calibration_id(Sensor::Accel))
+    }
 }
 
 impl<I: I2c> Gyroscope for Qmi8658<I> {
@@ -707,6 +744,15 @@ impl<I: I2c> Gyroscope for Qmi8658<I> {
     fn read_batch_stamped(&mut self, _into: &mut [u8]) -> Result<usize> {
         Err(Status::NOT_SUPPORTED)
     }
+
+    fn calibration(&mut self) -> Result<u32> {
+        Ok(self.calibration_id(Sensor::Gyro))
+    }
+}
+
+fn calibrated(cal: Option<&Correction>, v: Vector3) -> Vector3 {
+    let [x, y, z] = lemnos_axis_cal::apply(cal, [v.x, v.y, v.z]);
+    Vector3 { x, y, z }
 }
 
 fn decode_axes(bytes: &[u8; 6]) -> [i16; 3] {

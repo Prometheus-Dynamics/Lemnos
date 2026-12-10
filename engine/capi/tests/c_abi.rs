@@ -1032,7 +1032,7 @@ fn the_c_smoke_program_runs_on_the_static_library() {
         .parent()
         .unwrap()
         .to_path_buf();
-    let lib = deps.join("liblemnos_capi.a");
+    let lib = built_library("liblemnos_capi.a");
     assert!(lib.exists(), "cargo builds {} for the tests", lib.display());
     let link = [lib.to_str().unwrap(), "-lpthread", "-ldl", "-lm"].map(String::from);
     let program = deps.join(format!("lemnos-capi-smoke-static-{}", std::process::id()));
@@ -1075,11 +1075,31 @@ fn the_c_smoke_program_runs_on_the_shared_library() {
 
 #[cfg(not(feature = "shared"))]
 fn shared_library() -> PathBuf {
-    std::env::current_exe()
+    built_library("liblemnos_capi.so")
+}
+
+/// The library cargo built for this test, `name`. In cargo's older layout it sits beside the test
+/// program, in `deps`. In the layout of each unit in its own folder (`build/<package>/<hash>/out`),
+/// it sits in the folder of the library's unit, a sibling of the test's: the newest one built no
+/// later than this test program, which links that unit's code.
+#[cfg(not(feature = "shared"))]
+fn built_library(name: &str) -> PathBuf {
+    let exe = std::env::current_exe().unwrap();
+    let beside = exe.parent().unwrap().join(name);
+    if beside.exists() {
+        return beside;
+    }
+    let built = |path: &Path| std::fs::metadata(path).and_then(|m| m.modified()).ok();
+    let exe_built = built(&exe).unwrap();
+    // `build/<package>/<hash>/out/<test>`: the units are the folders beside `<hash>`.
+    let units = exe.ancestors().nth(3).unwrap();
+    std::fs::read_dir(units)
         .unwrap()
-        .parent()
-        .unwrap()
-        .join("liblemnos_capi.so")
+        .filter_map(|unit| Some(unit.ok()?.path().join("out").join(name)))
+        .filter_map(|lib| Some((built(&lib)?, lib)))
+        .filter(|(at, _)| *at <= exe_built)
+        .max_by_key(|(at, _)| *at)
+        .map_or(beside, |(_, lib)| lib)
 }
 
 #[cfg(feature = "shared")]

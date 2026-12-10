@@ -398,6 +398,8 @@ pub struct Bmm150I2c<B> {
     address: u8,
     settings: Settings,
     trim: Option<Trim>,
+    /// The unit's calibration, which [`Magnetometer`] readings go through.
+    calibration: Option<lemnos_axis_cal::Correction>,
 }
 
 impl<B> Bmm150I2c<B> {
@@ -412,6 +414,7 @@ impl<B> Bmm150I2c<B> {
             address,
             settings,
             trim: None,
+            calibration: None,
         })
     }
 
@@ -481,9 +484,29 @@ impl<B: I2c> Bmm150I2c<B> {
     }
 }
 
+impl<B> Bmm150I2c<B> {
+    /// Sets the unit's calibration, which every [`Magnetometer`] reading goes through from now
+    /// on; `None` reads raw. [`read_tesla`](Self::read_tesla) and
+    /// [`read_fixed`](Self::read_fixed) stay raw.
+    pub fn set_calibration(&mut self, calibration: Option<lemnos_axis_cal::Correction>) {
+        self.calibration = calibration;
+    }
+}
+
 impl<B: I2c> Magnetometer for Bmm150I2c<B> {
     fn read(&mut self) -> lemnos_core::Result<Vector3> {
-        self.read_tesla().map_err(Fault::status)
+        let raw = self.read_tesla().map_err(Fault::status)?;
+        let [x, y, z] = lemnos_axis_cal::apply(self.calibration.as_ref(), [raw.x, raw.y, raw.z]);
+        Ok(Vector3 { x, y, z })
+    }
+
+    /// Not here: this type has no clock to stamp from.
+    fn read_stamped(&mut self) -> lemnos_core::Result<lemnos_contract_magnetometer::Sample> {
+        Err(lemnos_core::Status::NOT_SUPPORTED)
+    }
+
+    fn calibration(&mut self) -> lemnos_core::Result<u32> {
+        Ok(lemnos_axis_cal::id_of(self.calibration.as_ref()))
     }
 }
 

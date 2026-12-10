@@ -18,6 +18,7 @@
 
 #![forbid(unsafe_code)]
 
+use lemnos_axis_cal::{Correction, Sensor};
 use std::fs::{self, File};
 use std::io;
 use std::os::unix::fs::FileExt;
@@ -46,7 +47,46 @@ const KEYS: &[Key] = &[
     Key::optional("path", Kind::Str),
     Key::optional("sys_iio", Kind::Str),
     Key::optional("name", Kind::Str),
+    Key::optional("accel_cal_offset_x", Kind::Float),
+    Key::optional("accel_cal_offset_y", Kind::Float),
+    Key::optional("accel_cal_offset_z", Kind::Float),
+    Key::optional("accel_cal_matrix_xx", Kind::Float),
+    Key::optional("accel_cal_matrix_xy", Kind::Float),
+    Key::optional("accel_cal_matrix_xz", Kind::Float),
+    Key::optional("accel_cal_matrix_yx", Kind::Float),
+    Key::optional("accel_cal_matrix_yy", Kind::Float),
+    Key::optional("accel_cal_matrix_yz", Kind::Float),
+    Key::optional("accel_cal_matrix_zx", Kind::Float),
+    Key::optional("accel_cal_matrix_zy", Kind::Float),
+    Key::optional("accel_cal_matrix_zz", Kind::Float),
+    Key::optional("gyro_cal_offset_x", Kind::Float),
+    Key::optional("gyro_cal_offset_y", Kind::Float),
+    Key::optional("gyro_cal_offset_z", Kind::Float),
+    Key::optional("gyro_cal_matrix_xx", Kind::Float),
+    Key::optional("gyro_cal_matrix_xy", Kind::Float),
+    Key::optional("gyro_cal_matrix_xz", Kind::Float),
+    Key::optional("gyro_cal_matrix_yx", Kind::Float),
+    Key::optional("gyro_cal_matrix_yy", Kind::Float),
+    Key::optional("gyro_cal_matrix_yz", Kind::Float),
+    Key::optional("gyro_cal_matrix_zx", Kind::Float),
+    Key::optional("gyro_cal_matrix_zy", Kind::Float),
+    Key::optional("gyro_cal_matrix_zz", Kind::Float),
 ];
+
+/// The unit's calibration of `sensor` from its settings (`lemnos-axis-cal`): `None` when it has none.
+fn calibration<'a>(
+    cfg: &Config<'a>,
+    sensor: Sensor,
+) -> core::result::Result<Option<Correction>, ConfigError<'a>> {
+    Correction::from_settings(sensor, |key| cfg.float(key))
+        .map_err(|e| ConfigError::new(e.key(), e.words()))
+}
+
+/// A reading through an optional calibration.
+fn corrected(cal: Option<&Correction>, v: Vector3) -> Vector3 {
+    let [x, y, z] = lemnos_axis_cal::apply(cal, [v.x, v.y, v.z]);
+    Vector3 { x, y, z }
+}
 
 struct AxisChannel {
     file: File,
@@ -121,6 +161,9 @@ pub struct LinuxIioImu {
     buf: [u8; BUF_LEN],
     location: String,
     faulted: bool,
+    /// The unit's calibrations, which every reading goes through.
+    accel_cal: Option<Correction>,
+    gyro_cal: Option<Correction>,
 }
 
 impl LinuxIioImu {
@@ -134,6 +177,8 @@ impl LinuxIioImu {
             buf: [0; BUF_LEN],
             location: dir.display().to_string(),
             faulted: false,
+            accel_cal: None,
+            gyro_cal: None,
         })
     }
 }
@@ -144,6 +189,8 @@ impl Lifecycle for LinuxIioImu {
 
     fn check_config<'a>(cfg: &Config<'a>) -> core::result::Result<(), ConfigError<'a>> {
         cfg.check_keys(KEYS)?;
+        calibration(cfg, Sensor::Accel)?;
+        calibration(cfg, Sensor::Gyro)?;
         if let Some(path) = cfg.str("path")
             && path.is_empty()
         {
@@ -201,6 +248,8 @@ impl Lifecycle for LinuxIioImu {
             buf: [0; BUF_LEN],
             location: dir.display().to_string(),
             faulted: false,
+            accel_cal: calibration(cfg, Sensor::Accel).map_err(|_| Status::INVALID_ARGUMENT)?,
+            gyro_cal: calibration(cfg, Sensor::Gyro).map_err(|_| Status::INVALID_ARGUMENT)?,
         })
     }
 
@@ -240,7 +289,7 @@ impl Accelerometer for LinuxIioImu {
         match self.accel.read(&mut self.buf) {
             Ok(v) => {
                 self.faulted = false;
-                Ok(v)
+                Ok(corrected(self.accel_cal.as_ref(), v))
             }
             Err(status) => {
                 self.faulted = true;
@@ -255,6 +304,10 @@ impl Accelerometer for LinuxIioImu {
 
     fn read_batch_stamped(&mut self, _into: &mut [u8]) -> Result<usize> {
         Err(Status::NOT_SUPPORTED)
+    }
+
+    fn calibration(&mut self) -> Result<u32> {
+        Ok(lemnos_axis_cal::id_of(self.accel_cal.as_ref()))
     }
 }
 
@@ -263,7 +316,7 @@ impl Gyroscope for LinuxIioImu {
         match self.gyro.read(&mut self.buf) {
             Ok(v) => {
                 self.faulted = false;
-                Ok(v)
+                Ok(corrected(self.gyro_cal.as_ref(), v))
             }
             Err(status) => {
                 self.faulted = true;
@@ -278,6 +331,10 @@ impl Gyroscope for LinuxIioImu {
 
     fn read_batch_stamped(&mut self, _into: &mut [u8]) -> Result<usize> {
         Err(Status::NOT_SUPPORTED)
+    }
+
+    fn calibration(&mut self) -> Result<u32> {
+        Ok(lemnos_axis_cal::id_of(self.gyro_cal.as_ref()))
     }
 }
 
@@ -534,5 +591,45 @@ mod tests {
         root.write("iio:device0/in_accel_z_input", "9.81\n");
         assert!((Accelerometer::read(&mut imu).unwrap().z - 9.81).abs() < 1e-4);
         assert_eq!(imu.health(), Health::Ok);
+    }
+
+    #[test]
+    fn each_sensor_reads_through_its_own_calibration() {
+        let root = TempIio::new("cal");
+        root.write("iio:device0/name", "icm42688\n");
+        root.write("iio:device0/in_accel_x_raw", "1000\n");
+        root.write("iio:device0/in_accel_y_raw", "0\n");
+        root.write("iio:device0/in_accel_z_raw", "0\n");
+        root.write("iio:device0/in_accel_scale", "0.001\n");
+        root.write("iio:device0/in_anglvel_x_raw", "10\n");
+        root.write("iio:device0/in_anglvel_y_raw", "0\n");
+        root.write("iio:device0/in_anglvel_z_raw", "0\n");
+        root.write("iio:device0/in_anglvel_scale", "0.001\n");
+        let root_str = root.0.to_str().unwrap();
+        let accel = lemnos_axis_cal::Correction::new(
+            Sensor::Accel,
+            [0.25, 0.0, 0.0],
+            [[2.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        )
+        .unwrap();
+        let mut entries: Vec<(&str, ConfigValue<'_>)> = accel
+            .values()
+            .into_iter()
+            .map(|(k, v)| (k, ConfigValue::Float(v)))
+            .collect();
+        entries.push(("sys_iio", ConfigValue::Str(root_str)));
+        let cfg = Config::new(&entries).for_host_owned();
+        assert!(LinuxIioImu::check_config(&cfg).is_ok());
+        let mut imu = LinuxIioImu::start(LinuxIioImuNeeds {}, &cfg).unwrap();
+        let a = Accelerometer::read(&mut imu).unwrap();
+        assert!((a.x - 2.0 * (1.0 - 0.25)).abs() < 1e-5, "ax {}", a.x);
+        let g = Gyroscope::read(&mut imu).unwrap();
+        assert!((g.x - 0.01).abs() < 1e-6, "gx {}", g.x);
+        assert_eq!(Accelerometer::calibration(&mut imu).unwrap(), accel.id());
+        assert_eq!(Gyroscope::calibration(&mut imu).unwrap(), 0);
+
+        entries.retain(|(k, _)| *k != "accel_cal_offset_y");
+        let err = LinuxIioImu::check_config(&Config::new(&entries)).unwrap_err();
+        assert_eq!(err.key, "accel_cal_offset_y");
     }
 }

@@ -25,9 +25,9 @@ python3 scripts/generate-builtins.py --check
 
 | Driver | Provides | Needs | State |
 |---|---|---|---|
-| `bmi088` | `accelerometer/1`, `gyroscope/1` | `bus`: I2C; `clock`: host clock | Serves its contract. Batches only with `fifo = true`. Accelerometer batches are stamped from the chip's sensor time, and gyroscope batches from its FIFO's fill (`clock` reads the bracket around each); every sample is delivered from the first batch: tick-time stamps until the die's clock converges, then the clock's, and tick time again after a re-anchor or a wide bracket (`at_ns` is always a plain time; `read_batch_stamped` says each record's mode) |
-| `bmm150` | `magnetometer/1`, `self-test/1` | `bus`: I2C | Serves its contract. Reads only on a host-owned device |
-| `generic-magnetometer` | `magnetometer/1` | `bus`: I2C; `description`: the chip's text | Serves its contract. The [description form](writing-a-driver.md#the-description-form), as are the four below |
+| `bmi088` | `accelerometer/1`, `gyroscope/1` | `bus`: I2C; `clock`: host clock | Serves its contract. Takes each die's calibration, `accel_cal_*` and `gyro_cal_*` ([Sensor calibration](#sensor-calibration)), which reads and batch records both go through. Batches only with `fifo = true`. Accelerometer batches are stamped from the chip's sensor time, and gyroscope batches from its FIFO's fill (`clock` reads the bracket around each); every sample is delivered from the first batch: tick-time stamps until the die's clock converges, then the clock's, and tick time again after a re-anchor or a wide bracket (`at_ns` is always a plain time; `read_batch_stamped` says each record's mode) |
+| `bmm150` | `magnetometer/1`, `self-test/1` | `bus`: I2C; `clock`: host clock | Serves its contract. Reads only on a host-owned device. Takes the unit's calibration, `mag_cal_*` ([Sensor calibration](#sensor-calibration)); `read_stamped` is the reading at the host clock's time |
+| `generic-magnetometer` | `magnetometer/1` | `bus`: I2C; `description`: the chip's text | Serves its contract. The [description form](writing-a-driver.md#the-description-form), as are the four below. Each three-axis description driver takes its own sensor's calibration (`mag_cal_*`, `accel_cal_*`, `gyro_cal_*`, [Sensor calibration](#sensor-calibration)) and refuses another sensor's by name; `read_stamped` answers `NOT_SUPPORTED` |
 | `generic-accelerometer` | `accelerometer/1` | `bus`: I2C; `description`: the chip's text | Serves its contract. `read` only: no batches, a description has no FIFO |
 | `generic-gyroscope` | `gyroscope/1` | `bus`: I2C; `description`: the chip's text | Serves its contract. `read` only: no batches, a description has no FIFO |
 | `generic-temperature` | `temperature/1` | `bus`: I2C; `description`: the chip's text | Serves its contract |
@@ -79,8 +79,8 @@ python3 scripts/generate-builtins.py --check
 | `linux-storage` | `system.storage/1` | `path`: a mounted directory; optional `block_device`, `sys_block` (default `/sys/block`), `warn_used_permille` | Zero-allocation Linux `fstatvfs` and `/sys/block/<dev>/stat` reader serving capacity KiB, used permille, inode counts, read-only flag, sector counters, and optional eMMC wear estimates; works on host-owned boards |
 | `linux-netdev` | `system.netdev/1` | `interface`: a network or SocketCAN interface name; optional `sys_net` (default `/sys/class/net`) | Zero-allocation Linux `/sys/class/net/<interface>` reader serving `operstate`, `carrier`, `speed_mbps`, `mtu`, `statistics/*`, and, for a CAN controller (`type == 280`, `ARPHRD_CAN`, with CAN data in its link message), its state, error counters and bus-off count, read from the routing socket (`IFLA_LINKINFO` → `IFLA_INFO_DATA`: `IFLA_CAN_STATE`, `IFLA_CAN_BERR_COUNTER`; `IFLA_INFO_XSTATS`: `bus_off`). The `can_*` items are described only for such a controller, not for other interfaces or a virtual CAN interface. A CAN controller's health follows its state: error-active and sleeping are ok; error-warning, error-passive, bus-off and stopped are degraded with the reason in words (error-passive with TX errors at 128 and none received asks whether another node is on the bus). Works on host-owned boards; the CAN state, counters and health rule ran on a board (`testing/board-runs/NETDEV-CAN.md`) |
 | `linux-usb` | `system.usb/1` | nothing; optional `sys_usb` (default `/sys/bus/usb/devices`) | Zero-allocation Linux `/sys/bus/usb/devices` scanner (`getdents64` + `openat`) serving attached device/root-hub/speed/configured counts and total declared `bMaxPower` mA; works on host-owned boards |
-| `linux-iio-imu` | `accelerometer/1`, `gyroscope/1` | nothing; optional `path`, `name`, or `sys_iio` (default `/sys/bus/iio/devices`) in `config` | Zero-allocation Linux IIO sysfs 6-axis IMU reader (`in_accel_*` in m/s², `in_anglvel_*` in rad/s). Refuses `Absent` when no matching IIO IMU exists rather than reporting fake data; works on host-owned boards |
-| `nt4-imu` | `accelerometer/1`, `gyroscope/1` | `topic`, `accel_unit` (`g` or `m/s2`) and `gyro_unit` (`deg/s` or `rad/s`) in `config`; optional `server` (default `127.0.0.1:5810`), `accel_field`, `gyro_field`, `period_ms`, `stale_ms` | Subscribes to an IMU that a host daemon publishes as an NT4 struct topic, takes the field layout from the struct's schema, and serves the newest sample in m/s² and rad/s, and batches of every sample stamped with its own NT4 time (synced to the host clock with NT4's time sync). Publishes nothing and opens no device node; works on host-owned boards. Reconnects capped at 8 s. A systemd board installs the drop-in `lemnosd.service.d/nt4.conf` for its TCP connection |
+| `linux-iio-imu` | `accelerometer/1`, `gyroscope/1` | nothing; optional `path`, `name`, or `sys_iio` (default `/sys/bus/iio/devices`) in `config` | Zero-allocation Linux IIO sysfs 6-axis IMU reader (`in_accel_*` in m/s², `in_anglvel_*` in rad/s). Refuses `Absent` when no matching IIO IMU exists rather than reporting fake data; works on host-owned boards. Takes `accel_cal_*` and `gyro_cal_*` ([Sensor calibration](#sensor-calibration)) |
+| `nt4-imu` | `accelerometer/1`, `gyroscope/1` | `topic`, `accel_unit` (`g` or `m/s2`) and `gyro_unit` (`deg/s` or `rad/s`) in `config`; optional `server` (default `127.0.0.1:5810`), `accel_field`, `gyro_field`, `period_ms`, `stale_ms` | Subscribes to an IMU that a host daemon publishes as an NT4 struct topic, takes the field layout from the struct's schema, and serves the newest sample in m/s² and rad/s, and batches of every sample stamped with its own NT4 time (synced to the host clock with NT4's time sync). Publishes nothing and opens no device node; works on host-owned boards. Reconnects capped at 8 s. A systemd board installs the drop-in `lemnosd.service.d/nt4.conf` for its TCP connection. Takes `accel_cal_*` and `gyro_cal_*` ([Sensor calibration](#sensor-calibration)), applied as each sample is taken, so reads and batches agree |
 | `named-files` | `lemnos.files/1` | `data`, `boot`, `sys_block`, `usb_devices`, `module`, and the image's `tree_overlay`, `tree_boot`, `tree_modprobe` paths (all optional, with the defaults `docs/daemon.md` gives) | Serves the `lemnos/` names (`docs/daemon.md`, "Named files"): each is a snapshot taken when a reader opens it, read in pieces, and closed. Lists what it serves in `lemnos/index`; works on host-owned boards |
 
 ## USB
@@ -199,6 +199,7 @@ A board file cannot name these.
 | `codec-jobs` | The job server every `codec.block/1` driver shares | A building block |
 | `v4l2-capture` | A capture node that fills a stream's own buffers | Used by `rkcif` and `sunxi-vin` |
 | `soc` | Chip description tables | Data |
+| `axis-cal` | A three-axis sensor's calibration: its twelve keys, their checks, the correction, its inverse and its id ([Sensor calibration](#sensor-calibration)) | Used by the sensor drivers and by firmware |
 
 ## Chip libraries for microcontrollers
 
@@ -330,9 +331,9 @@ One crate each under `contracts/`. The numbers are the method numbers on the wir
 
 | Tag | Methods | Served by |
 |---|---|---|
-| `accelerometer/1` | 1 read, 2 read_batch, 3 read_batch_stamped (added) | `bmi088`, `generic-accelerometer`, `modbus-accelerometer`, `linux-iio-imu`, `nt4-imu` |
-| `gyroscope/1` | 1 read, 2 read_batch, 3 read_batch_stamped (added) | `bmi088`, `generic-gyroscope`, `modbus-gyroscope`, `linux-iio-imu`, `nt4-imu` |
-| `magnetometer/1` | 1 read | `bmm150`, `generic-magnetometer`, `modbus-magnetometer` |
+| `accelerometer/1` | 1 read, 2 read_batch, 3 read_batch_stamped (added), 4 calibration (added) | `bmi088`, `generic-accelerometer`, `modbus-accelerometer`, `linux-iio-imu`, `nt4-imu` |
+| `gyroscope/1` | 1 read, 2 read_batch, 3 read_batch_stamped (added), 4 calibration (added) | `bmi088`, `generic-gyroscope`, `modbus-gyroscope`, `linux-iio-imu`, `nt4-imu` |
+| `magnetometer/1` | 1 read, 2 read_stamped (added), 3 calibration (added) | `bmm150`, `generic-magnetometer`, `modbus-magnetometer` |
 | `orientation/1` | 1 read | `orientation` |
 | `temperature/1` | 1 read | `thermal-zone`, `generic-temperature`, `modbus-temperature`, `hwmon-temperature` |
 | `power-monitor/1` | 1 read | `ina2xx`, `generic-power-monitor`, `modbus-power-monitor` |
@@ -413,6 +414,32 @@ stated wiring.
 
 Exposure, white balance, tuning and the rest of a camera pipeline are the caller's. So is every
 codec's bitstream work and every model: the contracts carry the caller's bytes to the block.
+
+## Sensor calibration
+
+A three-axis sensor's readings are corrected on the device, so every client reads the same
+calibrated values. A unit's calibration of one sensor is twelve numbers: an offset `o` and a 3×3
+matrix `M`, and a reading is `M · (raw − o)`, in the contract's unit (m/s², rad/s, T). The keys carry
+the sensor's prefix, because one device can hold two sensors:
+
+- `accel_cal_offset_x`, `_y`, `_z`, then `accel_cal_matrix_xx`, `_xy`, `_xz`, `_yx`, … `_zz` (row by row);
+- `gyro_cal_…` and `mag_cal_…` the same way.
+
+All twelve or none: a device given some of them is refused by the first one missing. A value that is
+not finite is refused, and so is a matrix whose determinant is outside 0.5 to 2. The numbers are
+measured on the unit, so they belong in its [unit settings](boards.md#unit-settings), not in the
+board file.
+
+Each contract's `calibration()` method gives the id of the calibration in force: 0 when the sensor
+reads uncalibrated, otherwise an FNV-1a hash of the twelve values as stored (32-bit floats, offset
+then matrix, little-endian), never 0. A client that wants the raw reading back inverts the matrix
+with `Correction::raw_of`, after checking that the id it read with the batch is the id of the
+values it holds. The keys, the checks, the correction and the id are in `lemnos-axis-cal`
+(`drivers/axis-cal`), which is `no_std` and is used as it is on microcontrollers: the `qmi8658`
+chip library takes a calibration through `set_calibration`.
+
+On the reference board, reads through `lemnosd` took the same time with and without a calibration
+(imu read median 360–366 µs, magnetometer 1.18–1.19 ms; `testing/board-runs/IMU-CAL-READ.md`).
 
 ## Ranges, steps and limits of the built-in items
 

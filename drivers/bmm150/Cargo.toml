@@ -15,6 +15,7 @@ async = ["lemnos-contract-mag/async"]
 
 [dependencies]
 lemnos-core = { path = "../../engine/core" }
+lemnos-axis-cal = { path = "../axis-cal" }
 lemnos-hal = { path = "../../engine/hal" }
 lemnos-contract-mag = { path = "../../contracts/mag", default-features = false }
 lemnos-contract-magnetometer = { path = "../../contracts/magnetometer" }

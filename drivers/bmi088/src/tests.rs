@@ -1397,3 +1397,104 @@ fn one_g_displays_as_about_nine_point_eight_one_metres_per_second_squared() {
     assert!(shown.ends_with("m/s²"), "shown as {shown}");
     assert_eq!(item.exponent, 0, "a real value is in base units");
 }
+
+/// One sensor's calibration as board-file entries: the offset, then the matrix row by row.
+fn cal_entries(
+    sensor: lemnos_axis_cal::Sensor,
+    offset: [f64; 3],
+    m: [[f64; 3]; 3],
+) -> Vec<(&'static str, ConfigValue<'static>)> {
+    lemnos_axis_cal::Correction::new(sensor, offset, m)
+        .unwrap()
+        .values()
+        .into_iter()
+        .map(|(k, v)| (k, ConfigValue::Float(v)))
+        .collect()
+}
+
+const STRETCH_X: [[f64; 3]; 3] = [[2.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+
+#[test]
+fn a_calibrated_accelerometer_reads_its_matrix_times_the_sample_less_its_offset() {
+    let (mut board, sim) = chip();
+    let entries = cal_entries(lemnos_axis_cal::Sensor::Accel, [1.0, 0.0, 0.5], STRETCH_X);
+    let mut dev = bind(&mut board, &entries).unwrap();
+    accel_up(&mut dev);
+    gyro_up(&mut dev);
+    // 3 g raw on x (as `accelerometer_reads_si_units_for_the_configured_range`), -1.5 g on y.
+    sim.set_bytes(ACCEL, ACC_DATA, &axes_bytes(16384, -8192, 0));
+    let sample = Accelerometer::read(&mut dev).unwrap();
+    close(sample.x, 2.0 * (3.0 * G - 1.0), 1e-3);
+    close(sample.y, -1.5 * G, 1e-3);
+    close(sample.z, -0.5, 1e-3);
+    let id = Accelerometer::calibration(&mut dev).unwrap();
+    assert_ne!(id, 0);
+    let expected = lemnos_axis_cal::Correction::new(
+        lemnos_axis_cal::Sensor::Accel,
+        [1.0, 0.0, 0.5],
+        STRETCH_X,
+    )
+    .unwrap()
+    .id();
+    assert_eq!(id, expected);
+    // The gyroscope has none of its own: raw, and it says so.
+    assert_eq!(Gyroscope::calibration(&mut dev).unwrap(), 0);
+}
+
+#[test]
+fn a_calibrated_gyroscope_reads_through_its_own_calibration_only() {
+    let (mut board, _sim) = chip();
+    let entries = cal_entries(lemnos_axis_cal::Sensor::Gyro, [0.01, -0.02, 0.0], STRETCH_X);
+    let mut dev = bind(&mut board, &entries).unwrap();
+    let still = gyro_up(&mut dev);
+    // Zero counts raw: the reading is minus the offset, stretched.
+    close(still.x, -0.02, 1e-6);
+    close(still.y, 0.02, 1e-6);
+    assert_ne!(Gyroscope::calibration(&mut dev).unwrap(), 0);
+    assert_eq!(Accelerometer::calibration(&mut dev).unwrap(), 0);
+}
+
+#[test]
+fn batch_records_go_through_the_calibration_too() {
+    let (mut board, sim) = chip();
+    sim.add_fifo(
+        ACCEL,
+        ACC_FIFO_DATA,
+        FifoLevel::Bytes(ACC_FIFO_LENGTH),
+        1024,
+    );
+    sim.add_fifo(
+        GYRO,
+        GYR_FIFO_DATA,
+        FifoLevel::Frames {
+            register: GYR_FIFO_STATUS,
+            frame: 6,
+        },
+        600,
+    );
+    let mut entries = cal_entries(lemnos_axis_cal::Sensor::Accel, [1.0, 0.0, 0.0], STRETCH_X);
+    entries.push(("fifo", ConfigValue::Bool(true)));
+    let mut dev = bind(&mut board, &entries).unwrap();
+    powered(&mut dev);
+    push_numbered(&sim, 100, 4);
+    let mut got = Vec::new();
+    for step in 0..200u64 {
+        Driver::tick(&mut dev, 1_000_000_000 + step * 1_000_000);
+        let mut buf = [0u8; 8 * ACCEL_RECORD];
+        let len = Accelerometer::read_batch(&mut dev, &mut buf).unwrap();
+        for record in buf[..len].chunks(ACCEL_RECORD) {
+            got.push(AccelSample::decode(&mut Reader::new(record)).unwrap().value);
+        }
+        if got.len() >= 4 {
+            break;
+        }
+    }
+    assert!(!got.is_empty(), "no batch record came");
+    for v in &got {
+        let n = (v.x / 2.0 + 1.0) / ACC6;
+        assert!(
+            (n - n.round()).abs() < 1e-2 && (100.0..104.0).contains(&n.round()),
+            "{v:?}: frame {n}"
+        );
+    }
+}

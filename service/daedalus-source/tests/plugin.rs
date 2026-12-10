@@ -109,6 +109,9 @@ impl Accelerometer for FakeImu {
     fn read_batch_stamped(&mut self, _: &mut [u8]) -> LemnosResult<usize> {
         Err(Status::NOT_SUPPORTED)
     }
+    fn calibration(&mut self) -> LemnosResult<u32> {
+        Ok(0)
+    }
 }
 
 impl Gyroscope for FakeImu {
@@ -124,6 +127,9 @@ impl Gyroscope for FakeImu {
     }
     fn read_batch_stamped(&mut self, _: &mut [u8]) -> LemnosResult<usize> {
         Err(Status::NOT_SUPPORTED)
+    }
+    fn calibration(&mut self) -> LemnosResult<u32> {
+        Ok(0)
     }
 }
 
@@ -171,6 +177,12 @@ impl Magnetometer for FakeMag {
             y: -10e-6,
             z: 45e-6,
         })
+    }
+    fn read_stamped(&mut self) -> LemnosResult<lemnos_contract_magnetometer::Sample> {
+        Err(Status::NOT_SUPPORTED)
+    }
+    fn calibration(&mut self) -> LemnosResult<u32> {
+        Ok(0)
     }
 }
 

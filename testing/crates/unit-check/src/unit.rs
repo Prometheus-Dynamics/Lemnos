@@ -344,6 +344,7 @@ mod tests {
                 ("/sys/kernel/config/usb_gadget", true),
                 ("/data/board/slots", true),
                 ("/data/slots", true),
+                ("/data/.restore", true),
                 ("/var/lib/lemnos", true),
                 ("/run/board", false),
             ]

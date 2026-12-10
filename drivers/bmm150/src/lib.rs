@@ -30,14 +30,15 @@ mod tests;
 pub use chip::{Bmm150I2c, DataRate, MagneticFieldFixed, Preset};
 
 use chip::{Fault, Settings, Trim};
-use lemnos_contract_magnetometer::Magnetometer;
+use lemnos_axis_cal::{Correction, Sensor};
+use lemnos_contract_magnetometer::{Magnetometer, Sample};
 use lemnos_contract_self_test::{
     Bench, Flow, Measure, Record, Runner, Scratch, SelfTest, Spec, reason,
 };
 use lemnos_core::{
-    AddressWidth, CallerId, Config, ConfigError, ConfigValue, Description, ErrorKind, Health, I2c,
-    Item, JobId, JobState, Key, Kind, Lifecycle, MethodId, RefusalKind, Reply, Result, Status,
-    Unit, Vector3, driver,
+    AddressWidth, CallerId, Config, ConfigError, ConfigValue, Description, ErrorKind, Health,
+    HostClockHandle, I2c, Item, JobId, JobState, Key, Kind, Lifecycle, MethodId, RefusalKind,
+    Reply, Result, Status, Unit, Vector3, driver,
 };
 
 /// The 7-bit address with SDO and CSB2 low; 0x11-0x13 are the alternatives.
@@ -57,7 +58,25 @@ const KEYS: &[Key] = &[
     Key::optional("address", Kind::Int),
     Key::optional("preset", Kind::Str),
     Key::optional("data_rate", Kind::Int),
+    Key::optional("mag_cal_offset_x", Kind::Float),
+    Key::optional("mag_cal_offset_y", Kind::Float),
+    Key::optional("mag_cal_offset_z", Kind::Float),
+    Key::optional("mag_cal_matrix_xx", Kind::Float),
+    Key::optional("mag_cal_matrix_xy", Kind::Float),
+    Key::optional("mag_cal_matrix_xz", Kind::Float),
+    Key::optional("mag_cal_matrix_yx", Kind::Float),
+    Key::optional("mag_cal_matrix_yy", Kind::Float),
+    Key::optional("mag_cal_matrix_yz", Kind::Float),
+    Key::optional("mag_cal_matrix_zx", Kind::Float),
+    Key::optional("mag_cal_matrix_zy", Kind::Float),
+    Key::optional("mag_cal_matrix_zz", Kind::Float),
 ];
+
+/// The unit's calibration from its settings (`lemnos-axis-cal`): `None` when it has none.
+fn calibration<'a>(cfg: &Config<'a>) -> core::result::Result<Option<Correction>, ConfigError<'a>> {
+    Correction::from_settings(Sensor::Mag, |key| cfg.float(key))
+        .map_err(|e| ConfigError::new(e.key(), e.words()))
+}
 
 /// The checks this driver offers. Its names are stable.
 const SPECS: &[Spec] = &[Spec::read(
@@ -87,10 +106,15 @@ enum Phase {
 pub struct Bmm150 {
     #[needs]
     bus: I2c,
+    /// The host clock a stamped read is stamped from.
+    #[needs]
+    clock: HostClockHandle,
     address: u8,
+    /// The unit's calibration, applied to every reading: `None` reads raw.
+    calibration: Option<Correction>,
     settings: Settings,
     phase: Phase,
-    /// The last conversion, repeated by a read with no new one.
+    /// The last reading (calibrated), repeated by a read with no new conversion.
     last: Option<Vector3>,
     /// Why the chip is not measuring, while it is not.
     fault: &'static str,
@@ -121,6 +145,7 @@ impl Lifecycle for Bmm150 {
 
     fn check_config<'a>(cfg: &Config<'a>) -> core::result::Result<(), ConfigError<'a>> {
         cfg.check_keys(KEYS)?;
+        calibration(cfg)?;
         if let Some(ConfigValue::Int(address)) = cfg.get("address")
             && !(0x08..=0x77).contains(&address)
         {
@@ -154,7 +179,9 @@ impl Lifecycle for Bmm150 {
         identify_at_bind(&mut bus, address, cfg)?;
         Ok(Self {
             bus,
+            clock: needs.clock,
             address,
+            calibration: calibration(cfg).map_err(|_| Status::INVALID_ARGUMENT)?,
             settings: settings(cfg)?,
             phase: Phase::Off,
             last: None,
@@ -366,9 +393,23 @@ impl Magnetometer for Bmm150 {
         if !raw.data_ready && !self.host_owned {
             return self.last.ok_or(Status::AGAIN);
         }
-        let field = trim.compensate_fixed(raw).to_vector();
+        let raw = trim.compensate_fixed(raw).to_vector();
+        let [x, y, z] = lemnos_axis_cal::apply(self.calibration.as_ref(), [raw.x, raw.y, raw.z]);
+        let field = Vector3 { x, y, z };
         self.last = Some(field);
         Ok(field)
+    }
+
+    fn read_stamped(&mut self) -> Result<Sample> {
+        let value = self.read()?;
+        Ok(Sample {
+            at_ns: self.clock.now_ns(),
+            value,
+        })
+    }
+
+    fn calibration(&mut self) -> Result<u32> {
+        Ok(lemnos_axis_cal::id_of(self.calibration.as_ref()))
     }
 }
 

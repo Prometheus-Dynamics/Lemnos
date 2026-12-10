@@ -13,6 +13,7 @@ workspace = true
 lemnos-contract-accelerometer = { path = "../../contracts/accelerometer" }
 lemnos-contract-gyroscope = { path = "../../contracts/gyroscope" }
 lemnos-core = { path = "../../engine/core" }
+lemnos-axis-cal = { path = "../axis-cal" }
 libc = { workspace = true }
 
 [dev-dependencies]

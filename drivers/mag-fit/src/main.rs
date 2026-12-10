@@ -14,8 +14,9 @@
 //! printing the table only with `--force`; a capture no ellipsoid fits, or one from a board that
 //! was not turned, exits 1 too. Bad arguments or an unreadable file exit 2.
 
-#![allow(clippy::print_stdout, clippy::print_stderr)] // a command-line tool: its output is its answer
+#![allow(clippy::print_stdout)] // a command-line tool: its output is its answer
 
+use lemnos_linux_sys::stderr;
 use std::process::ExitCode;
 
 use lemnos_mag_fit::{Accumulator, Rules, Sample};
@@ -84,9 +85,9 @@ fn run(args: &[String]) -> Result<bool, String> {
         .map(|s| (0..3).map(|i| (s[i] - mean[i]).powi(2)).sum::<f64>().sqrt())
         .fold(0.0f64, f64::max);
     if reach < 10.0 {
-        eprintln!(
+        stderr::line(&format!(
             "refused: the field moved at most {reach:.1} µT from its mean: the board was not turned"
-        );
+        ));
         return Ok(false);
     }
     let mut acc = Accumulator::new(mean, 50.0);
@@ -96,7 +97,7 @@ fn run(args: &[String]) -> Result<bool, String> {
     let fit = match acc.fit() {
         Ok(fit) => fit,
         Err(e) => {
-            eprintln!("refused: {e}");
+            stderr::line(&format!("refused: {e}"));
             return Ok(false);
         }
     };
@@ -112,7 +113,7 @@ fn run(args: &[String]) -> Result<bool, String> {
         fit.axes_ut[2]
     );
     if let Err(why) = &verdict {
-        eprintln!("refused: {why}");
+        stderr::line(&format!("refused: {why}"));
         if !force {
             return Ok(false);
         }
@@ -139,7 +140,7 @@ fn main() -> ExitCode {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::from(1),
         Err(e) => {
-            eprintln!("lemnos-mag-fit: {e}");
+            stderr::line(&format!("lemnos-mag-fit: {e}"));
             ExitCode::from(2)
         }
     }

@@ -205,6 +205,10 @@ pub const NOT_WALKED: &[(&str, &str)] = &[
         "coral-loader",
         "the USB accelerator's firmware protocol is not faked yet",
     ),
+    (
+        "coral-edgetpu",
+        "the USB accelerator's runtime protocol is not faked on the simulated board: covered by its own fake chip tests and coral-check on a board",
+    ),
     ("gpu-lease", "the DRM node it opens is not faked yet"),
     (
         "modbus-accelerometer",

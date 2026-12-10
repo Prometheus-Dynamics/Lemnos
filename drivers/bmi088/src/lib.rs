@@ -128,6 +128,7 @@ mod tests;
 
 use chip::{Failure, Frame, Kind, Setting};
 use gyro_clock::GyroClock;
+use lemnos_axis_cal::{Correction, Sensor};
 use lemnos_contract_accelerometer::{Accelerometer, Sample as AccelSample};
 use lemnos_contract_gyroscope::{Gyroscope, Sample as GyroSample};
 use lemnos_core::{
@@ -151,7 +152,40 @@ const KEYS: &[Key] = &[
     Key::optional("gyro_range", lemnos_core::Kind::Int),
     Key::optional("gyro_rate", lemnos_core::Kind::Int),
     Key::optional("fifo", lemnos_core::Kind::Bool),
+    Key::optional("accel_cal_offset_x", lemnos_core::Kind::Float),
+    Key::optional("accel_cal_offset_y", lemnos_core::Kind::Float),
+    Key::optional("accel_cal_offset_z", lemnos_core::Kind::Float),
+    Key::optional("accel_cal_matrix_xx", lemnos_core::Kind::Float),
+    Key::optional("accel_cal_matrix_xy", lemnos_core::Kind::Float),
+    Key::optional("accel_cal_matrix_xz", lemnos_core::Kind::Float),
+    Key::optional("accel_cal_matrix_yx", lemnos_core::Kind::Float),
+    Key::optional("accel_cal_matrix_yy", lemnos_core::Kind::Float),
+    Key::optional("accel_cal_matrix_yz", lemnos_core::Kind::Float),
+    Key::optional("accel_cal_matrix_zx", lemnos_core::Kind::Float),
+    Key::optional("accel_cal_matrix_zy", lemnos_core::Kind::Float),
+    Key::optional("accel_cal_matrix_zz", lemnos_core::Kind::Float),
+    Key::optional("gyro_cal_offset_x", lemnos_core::Kind::Float),
+    Key::optional("gyro_cal_offset_y", lemnos_core::Kind::Float),
+    Key::optional("gyro_cal_offset_z", lemnos_core::Kind::Float),
+    Key::optional("gyro_cal_matrix_xx", lemnos_core::Kind::Float),
+    Key::optional("gyro_cal_matrix_xy", lemnos_core::Kind::Float),
+    Key::optional("gyro_cal_matrix_xz", lemnos_core::Kind::Float),
+    Key::optional("gyro_cal_matrix_yx", lemnos_core::Kind::Float),
+    Key::optional("gyro_cal_matrix_yy", lemnos_core::Kind::Float),
+    Key::optional("gyro_cal_matrix_yz", lemnos_core::Kind::Float),
+    Key::optional("gyro_cal_matrix_zx", lemnos_core::Kind::Float),
+    Key::optional("gyro_cal_matrix_zy", lemnos_core::Kind::Float),
+    Key::optional("gyro_cal_matrix_zz", lemnos_core::Kind::Float),
 ];
+
+/// The unit's calibration of `sensor` from its settings (`lemnos-axis-cal`): `None` when it has none.
+fn calibration<'a>(
+    cfg: &Config<'a>,
+    sensor: Sensor,
+) -> core::result::Result<Option<Correction>, ConfigError<'a>> {
+    Correction::from_settings(sensor, |key| cfg.float(key))
+        .map_err(|e| ConfigError::new(e.key(), e.words()))
+}
 
 /// Bytes of one batch record (see the contract crates).
 const RECORD_LEN: usize = 4 + 8 + (4 + 3 * 4);
@@ -283,6 +317,8 @@ struct Die<const RING: usize> {
     phase: Phase,
     /// The newest sample; a read with no new one repeats it.
     last: Option<[i16; 3]>,
+    /// The unit's calibration, which every reading and batch record goes through.
+    calibration: Option<Correction>,
     note: &'static str,
     /// Samples the FIFO has produced so far, the ones it dropped included. The
     /// newest is `seq - 1`.
@@ -324,6 +360,13 @@ struct Die<const RING: usize> {
 
 impl<const RING: usize> Die<RING> {
     #[inline(always)]
+    /// A sample in SI units, through the unit's calibration.
+    fn reading(&self, raw: [i16; 3]) -> Vector3 {
+        let v = chip::to_vector(raw, self.setting.scale);
+        let [x, y, z] = lemnos_axis_cal::apply(self.calibration.as_ref(), [v.x, v.y, v.z]);
+        Vector3 { x, y, z }
+    }
+
     fn new(kind: Kind, address: u8, fifo: bool, setting: Setting) -> Self {
         Self {
             kind,
@@ -332,6 +375,7 @@ impl<const RING: usize> Die<RING> {
             setting,
             phase: Phase::Off,
             last: None,
+            calibration: None,
             note: text(kind, Note::NotStarted),
             seq: 0,
             ring: [EMPTY; RING],
@@ -699,7 +743,7 @@ impl<const RING: usize> Die<RING> {
                     break;
                 }
                 let at = entry.at_ns.max(self.delivered);
-                let value = chip::to_vector(entry.raw, self.setting.scale);
+                let value = self.reading(entry.raw);
                 if stamped && writer.write(&[u8::from(entry.tick)]).is_err() {
                     break;
                 }
@@ -851,7 +895,7 @@ fn sense(
 /// the failure's status.
 fn read_die<const RING: usize>(die: &mut Die<RING>, bus: &mut I2c) -> Result<Vector3> {
     let out = match die.sample(bus) {
-        Ok(Some(raw)) => Ok(chip::to_vector(raw, die.setting.scale)),
+        Ok(Some(raw)) => Ok(die.reading(raw)),
         Ok(None) => Err(die.not_ready()),
         Err(failure) => Err(die.fail(&failure)),
     };
@@ -939,6 +983,8 @@ impl Lifecycle for Bmi088 {
 
     fn check_config<'a>(cfg: &Config<'a>) -> core::result::Result<(), ConfigError<'a>> {
         cfg.check_keys(KEYS)?;
+        calibration(cfg, Sensor::Accel)?;
+        calibration(cfg, Sensor::Gyro)?;
         // Each range is checked at a rate the other setting never refuses (100 Hz for the
         // accelerometer, 2000 Hz for the gyroscope), so a refusal names the setting that is wrong.
         if chip::accel_setting(cfg.int("accel_range").unwrap_or(6), 100.0).is_none() {
@@ -1021,15 +1067,19 @@ impl Lifecycle for Bmi088 {
             })?;
         let accel_address = address(cfg, "accel_address", DEFAULT_ACCEL_ADDRESS)?;
         let gyro_address = address(cfg, "gyro_address", DEFAULT_GYRO_ADDRESS)?;
+        let accel_cal = calibration(cfg, Sensor::Accel).map_err(|_| Status::INVALID_ARGUMENT)?;
+        let gyro_cal = calibration(cfg, Sensor::Gyro).map_err(|_| Status::INVALID_ARGUMENT)?;
         let mut bus = needs.bus;
         identify_at_bind(&mut bus, accel_address, cfg)?;
         // Nothing fallible is left, and nothing large has been made yet.
-        *place = Some(Self {
+        let driver = place.insert(Self {
             bus,
             clock: needs.clock,
             accel: Die::new(Kind::Accel, accel_address, fifo, accel),
             gyro: Die::new(Kind::Gyro, gyro_address, fifo, gyro),
         });
+        driver.accel.calibration = accel_cal;
+        driver.gyro.calibration = gyro_cal;
         Ok(())
     }
 
@@ -1099,6 +1149,10 @@ impl Accelerometer for Bmi088 {
     fn read_batch_stamped(&mut self, into: &mut [u8]) -> Result<usize> {
         batch_die(&mut self.accel, &mut self.bus, into, accel_record, true)
     }
+
+    fn calibration(&mut self) -> Result<u32> {
+        Ok(lemnos_axis_cal::id_of(self.accel.calibration.as_ref()))
+    }
 }
 
 impl Gyroscope for Bmi088 {
@@ -1112,6 +1166,10 @@ impl Gyroscope for Bmi088 {
 
     fn read_batch_stamped(&mut self, into: &mut [u8]) -> Result<usize> {
         batch_die(&mut self.gyro, &mut self.bus, into, gyro_record, true)
+    }
+
+    fn calibration(&mut self) -> Result<u32> {
+        Ok(lemnos_axis_cal::id_of(self.gyro.calibration.as_ref()))
     }
 }
 

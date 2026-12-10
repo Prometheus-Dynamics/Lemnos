@@ -316,6 +316,10 @@ Either way the board runs as its board file has it, and the daemon's log says wh
 settings`, `... not used: <reason>`). A table for a device the board does not have is ignored, and
 logged. Each device the file changes is logged with the keys it set.
 
+A sensor's calibration (`accel_cal_*`, `gyro_cal_*`, `mag_cal_*`: see
+[Sensor calibration](drivers.md#sensor-calibration)) goes in the sensor's own table here, as
+`[devices.imu]` or `[devices.magnetometer]`.
+
 A new file takes effect at the daemon's next start. `lemnos-mag-fit` (`drivers/mag-fit`) prints a
 magnetometer fit as such a file, with `mode = "9axis"` as in the example: a board file can run
 6-axis, name a fixed `unit_settings` path, and turn 9-axis on unit by unit as each is fitted. A
@@ -725,7 +729,7 @@ read_floor_ms = 10             # the fastest a subscribed reading is read: 1 to 
 restart_warn = 5               # restarts of a running driver in the window before it reads degraded
 restart_window_s = 60          # the window restarts are counted in: 1 to 3600
 dma_heaps = ["linux,cma"]       # the dma-heaps the drivers allocate from, by name: [] for none
-unit_settings = "/data/lemnos/unit.toml"   # this unit's own settings, if it has any
+unit_settings = "/data/board/unit-settings.toml"   # this unit's own settings, if it has any
 
 # `[boot]`: the payload bays on the boot partition, for `lemnos-ctl boot-partition`. One size per role
 # in bytes, with no default: the largest stored file of that role plus 10 %, rounded up to a whole MiB

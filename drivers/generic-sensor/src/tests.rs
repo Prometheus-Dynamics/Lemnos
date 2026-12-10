@@ -609,3 +609,55 @@ fn steady_state_reads_allocate_nothing() {
     });
     assert_eq!(allocated, 0, "reads of a started chip");
 }
+
+/// A calibration of `sensor` as settings, with the chip's address and description.
+fn calibrated_entries(
+    sensor: lemnos_axis_cal::Sensor,
+    offset: [f64; 3],
+) -> std::vec::Vec<(&'static str, ConfigValue<'static>)> {
+    let mut entries: std::vec::Vec<_> = lemnos_axis_cal::Correction::new(
+        sensor,
+        offset,
+        [[2.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+    )
+    .unwrap()
+    .values()
+    .into_iter()
+    .map(|(k, v)| (k, ConfigValue::Float(v)))
+    .collect();
+    entries.push(("address", ConfigValue::Int(i64::from(ADDRESS))));
+    entries.push(("description", ConfigValue::Str(DESCRIPTION)));
+    entries
+}
+
+#[test]
+fn a_calibrated_magnetometer_reads_through_its_calibration() {
+    let (mut board, sim) = bus();
+    chip(&sim, 0x48);
+    set_field(&sim, 10, 2, -3);
+    let entries = calibrated_entries(lemnos_axis_cal::Sensor::Mag, [4e-6, 0.0, 1e-6]);
+    let mut mag = bind_with(&mut board, &entries).unwrap();
+    let field = start(&mut mag);
+    close(field.x, 2.0 * (10e-6 - 4e-6));
+    close(field.y, 2e-6);
+    close(field.z, -4e-6);
+    assert_ne!(mag.calibration().unwrap(), 0);
+    assert_eq!(mag.read_stamped(), Err(Status::NOT_SUPPORTED));
+    let mut plain = bind(&mut board, i64::from(ADDRESS), DESCRIPTION).unwrap();
+    assert_eq!(plain.calibration().unwrap(), 0);
+}
+
+#[test]
+fn another_sensors_calibration_is_refused_by_name() {
+    let entries = calibrated_entries(lemnos_axis_cal::Sensor::Accel, [0.0; 3]);
+    assert_eq!(
+        checked(&entries),
+        Err((
+            "accel_cal_offset_x",
+            "is another sensor's calibration, not this one's"
+        ))
+    );
+    let mut half = calibrated_entries(lemnos_axis_cal::Sensor::Mag, [0.0; 3]);
+    half.retain(|(k, _)| *k != "mag_cal_matrix_zx");
+    assert_eq!(checked(&half).map_err(|(k, _)| k), Err("mag_cal_matrix_zx"));
+}
