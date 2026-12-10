@@ -63,10 +63,10 @@ pub fn send_all(to: &UnixStream, mut bytes: &[u8], fds: Vec<OwnedFd>) -> bool {
     let mut first = true;
     while !bytes.is_empty() {
         let mut sent_space =
-            [std::mem::MaybeUninit::<u8>::uninit(); rustix::cmsg_space!(ScmRights(FDS))];
+            [std::mem::MaybeUninit::<u8>::uninit(); rustix::cmsg_space!(ScmRights(FDS + 1))];
         let mut out = rustix::net::SendAncillaryBuffer::new(&mut sent_space);
         if first && !borrowed.is_empty() {
-            out.push(rustix::net::SendAncillaryMessage::ScmRights(&borrowed));
+            assert!(out.push(rustix::net::SendAncillaryMessage::ScmRights(&borrowed)));
         }
         match rustix::net::sendmsg(
             to,

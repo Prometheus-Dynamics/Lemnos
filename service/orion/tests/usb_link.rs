@@ -5,14 +5,17 @@
 //! directions through it.
 
 use std::io::{Read, Write};
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use lemnos_client::{Error as ClientError, Session};
+use lemnos_contract_usb_function::{Counters, EndpointInfo, FunctionInfo, State, UsbFunction};
+use lemnos_core::{BufferHandle, CallerId, Config as DriverConfig, Lifecycle, Status, driver};
 use lemnos_driver_usb_gadget::UsbGadget;
 use lemnos_hal::blocks::UsbFunctionEvent;
 use lemnos_hal::mock::MockUsbFunction;
@@ -453,6 +456,163 @@ fn a_hold_ends_when_the_device_is_switched_off_and_the_pair_is_offered_again() {
         again.try_recv().is_err(),
         "the pair is offered again, and the second hold stands"
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A gadget whose state and whose hold are the test's to say apart: a daemon that has just started
+/// reads as down until its gadget takes the link up, while the hold it took up goes on.
+#[driver("gadget-standin", provides = [UsbFunction])]
+struct Standin {
+    pair: [OwnedFd; 2],
+    holder: Option<CallerId>,
+}
+
+static STANDIN_PAIR: Mutex<Option<[OwnedFd; 2]>> = Mutex::new(None);
+static STANDIN_CONFIGURED: AtomicBool = AtomicBool::new(true);
+static STANDIN_ENDS: AtomicBool = AtomicBool::new(false);
+
+impl Lifecycle for Standin {
+    type Needs = StandinNeeds;
+    const TICKS: bool = true;
+    const TRACKS_CALLERS: bool = true;
+
+    fn start(_: StandinNeeds, _: &DriverConfig<'_>) -> lemnos_core::Result<Self> {
+        let pair = STANDIN_PAIR.lock().unwrap().take();
+        Ok(Self {
+            pair: pair.ok_or(Status::NOT_FOUND)?,
+            holder: None,
+        })
+    }
+
+    fn tick(&mut self, now_ns: u64) -> Option<u64> {
+        Some(now_ns + 5_000_000)
+    }
+
+    fn endpoints(&mut self, caller: CallerId) -> lemnos_core::Result<[BufferHandle<'_>; 2]> {
+        if self.holder.is_some_and(|holder| holder != caller) {
+            return Err(Status::BUSY);
+        }
+        self.holder = Some(caller);
+        Ok([
+            BufferHandle::from(self.pair[0].as_fd()),
+            BufferHandle::from(self.pair[1].as_fd()),
+        ])
+    }
+
+    fn release_endpoints(&mut self, caller: CallerId) -> lemnos_core::Result<()> {
+        if self.holder != Some(caller) {
+            return Err(Status::NOT_FOUND);
+        }
+        self.holder = None;
+        Ok(())
+    }
+
+    fn endpoints_ended(&mut self) -> bool {
+        let ended = STANDIN_ENDS.swap(false, Ordering::AcqRel);
+        if ended {
+            self.holder = None;
+        }
+        ended
+    }
+}
+
+impl UsbFunction for Standin {
+    fn info(&mut self) -> lemnos_core::Result<FunctionInfo> {
+        Err(Status::NOT_SUPPORTED)
+    }
+    fn endpoint(&mut self, _index: u8) -> lemnos_core::Result<EndpointInfo> {
+        Err(Status::NOT_SUPPORTED)
+    }
+    fn data_stream(&mut self, _into: &mut [u8]) -> lemnos_core::Result<usize> {
+        Err(Status::NOT_SUPPORTED)
+    }
+    fn state(&mut self) -> lemnos_core::Result<State> {
+        Ok(State {
+            up: true,
+            configured: STANDIN_CONFIGURED.load(Ordering::Acquire),
+            suspended: false,
+            request_pending: false,
+        })
+    }
+    fn control_in(&mut self, _data: &[u8]) -> lemnos_core::Result<u32> {
+        Err(Status::NOT_SUPPORTED)
+    }
+    fn control_out(&mut self, _into: &mut [u8]) -> lemnos_core::Result<usize> {
+        Err(Status::NOT_SUPPORTED)
+    }
+    fn control_stall(&mut self) -> lemnos_core::Result<()> {
+        Err(Status::NOT_SUPPORTED)
+    }
+    fn set_halt(&mut self, _endpoint: u8, _halted: bool) -> lemnos_core::Result<()> {
+        Err(Status::NOT_SUPPORTED)
+    }
+    fn cancel(&mut self, _endpoint: u8) -> lemnos_core::Result<u32> {
+        Err(Status::NOT_SUPPORTED)
+    }
+    fn counters(&mut self) -> lemnos_core::Result<Counters> {
+        Err(Status::NOT_SUPPORTED)
+    }
+    fn ifname(&mut self, _into: &mut [u8]) -> lemnos_core::Result<usize> {
+        Err(Status::NOT_SUPPORTED)
+    }
+    fn pair_lent(&mut self) -> lemnos_core::Result<bool> {
+        Ok(self.holder.is_some())
+    }
+}
+
+/// The board's refused endpoints: after a restart of lemnosd the gadget read as unconfigured for a
+/// moment, the bridge let its hold go, and the comm core, which END had told nothing, kept the pair.
+/// The pair was then refused as held, every 8 s, until the next boot. Only END ends the hold.
+#[test]
+fn a_gadget_that_reads_as_unconfigured_while_its_hold_goes_on_keeps_the_hold() {
+    let dir = dir("reads-down");
+    let (out_device, out_host) = UnixStream::pair().expect("pair");
+    let (in_device, in_host) = UnixStream::pair().expect("pair");
+    *STANDIN_PAIR.lock().unwrap() = Some([OwnedFd::from(out_device), OwnedFd::from(in_device)]);
+    let lemnosd = lemnos_socket_dir::socket(&dir, "lemnosd.sock").unwrap();
+    let _service = Service::start(LemnosdConfig {
+        socket: lemnosd.clone(),
+        name: "t".to_string(),
+        board: parse(
+            "format = \"lemnos.board\"\nschema_version = 1\n[board]\nid = \"t\"\n\
+             [[devices]]\nid = \"gadget\"\ndriver = \"gadget-standin\"\n",
+        )
+        .expect("board"),
+        drivers: vec![entry::<Standin>()],
+        backend: Box::new(SimBoard::new()),
+        options: lemnos_test_options::options(),
+    })
+    .expect("lemnosd");
+    let orion = lemnos_socket_dir::socket(&dir, "orion.sock").unwrap();
+    let _comm = start_comm(&orion, &["usb0"]);
+    let hold = spawn_hold(bridge_config(&lemnosd, &orion), "usb0");
+
+    let mut host = Host::new(out_host, in_host);
+    host.send(&Hello {
+        name: "sensor",
+        roles: Roles::DEVICE,
+        max_frame: 512,
+        revision: 1,
+        level: 0,
+    });
+    assert_eq!(host.next().0, kind::WELCOME);
+
+    // Read as unconfigured for five of the bridge's readings (one each 100 ms): the hold stands.
+    STANDIN_CONFIGURED.store(false, Ordering::Release);
+    assert_eq!(
+        hold.recv_timeout(Duration::from_millis(500)),
+        Err(mpsc::RecvTimeoutError::Timeout),
+        "the hold ended, and END never said so"
+    );
+    STANDIN_CONFIGURED.store(true, Ordering::Release);
+    host.send(&Ping { now_ms: 7 });
+    let (kind_seen, payload) = host.next();
+    assert_eq!(kind_seen, kind::PONG, "the link went on");
+    assert_eq!(Pong::decode(&payload).expect("pong").now_ms, 7);
+
+    // END still ends it.
+    STANDIN_ENDS.store(true, Ordering::Release);
+    assert_eq!(hold.recv_timeout(WAIT), Ok(Ok(())), "END ends the hold");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

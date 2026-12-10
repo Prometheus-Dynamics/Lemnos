@@ -5,11 +5,14 @@
 //! and keeps the hold while the gadget is up. The pair goes as `[read, write]`: the OUT endpoint's
 //! file first (the host's writes, which the comm core reads), then the IN endpoint's.
 //!
-//! END is the hold's own word. It reads EOF or hangs up when the hold is over: the device was switched
-//! off, reloaded or shut down, the gadget came down (a stall, a let-go, a failure), or the host let its
-//! configuration go. The gadget's state is watched too, and a gadget that is down or unconfigured ends the
-//! hold here at once. Either way this thread gives all three back, and the comm core, told by END, lets go
-//! of its copies at once instead of waiting to hit an error. Once the gadget is up and configured again,
+//! END is the hold's own word, and the only one that ends it. It reads EOF or hangs up when the hold is
+//! over: the device was switched off, reloaded or shut down, the gadget came down (a stall, a let-go, a
+//! failure), or the host let its configuration go. This thread gives all three back, and the comm core,
+//! told by the same END, lets go of its copies at once instead of waiting to hit an error. The gadget's
+//! state is watched for the first offer and said in the log, and never ends a hold: a daemon that has just
+//! started reads as down until its gadget takes the link up, while the hold goes on. Letting go here then
+//! would leave the comm core alone holding the pair, and every later ask refused as held.
+//! Once the gadget is up and configured again,
 //! the pair is taken afresh and offered with a new `LinkOffer` under the same link name: that is what the
 //! comm core waits for to start the link again. No file of the function is held while the gadget is down,
 //! so nothing stands in the way of its recovery. A restart of lemnosd does not end the hold: the daemon
@@ -205,9 +208,9 @@ enum Held {
     WatchFailed(String),
 }
 
-/// Holds the endpoints while END says the hold is not over and the gadget is up and configured.
-/// `Held::Over` when END says the hold is over, or the gadget is down or unconfigured: the caller gives
-/// the pair back and offers it afresh once the gadget is configured again (see the module's header).
+/// Holds the endpoints while END says the hold is not over. `Held::Over` when it says it is: the caller
+/// gives the pair back and offers it afresh once the gadget is configured again. What the gadget's state
+/// says is logged, and ends nothing (see the module's header).
 /// Each wait for the gadget's state is bounded by the pump period, so the comm session is pumped at
 /// least that often.
 fn wait_while_held(
@@ -230,16 +233,14 @@ fn wait_while_held(
                 let body = state.get(4..info.len).unwrap_or(&[]);
                 if let [up, configured, ..] = body {
                     let now = *up != 0 && *configured != 0;
-                    if !now {
-                        log(&format!(
-                            "link {}: the gadget is down or unconfigured: the hold ends, and the endpoints are offered again once it is configured",
-                            link.link
-                        ));
-                        return Ok(Held::Over);
-                    }
                     if ready != Some(now) {
                         ready = Some(now);
-                        log(&format!("link {}: the gadget is configured", link.link));
+                        let state = if now {
+                            "configured"
+                        } else {
+                            "down or unconfigured: the hold is kept unless END says it is over"
+                        };
+                        log(&format!("link {}: the gadget is {state}", link.link));
                     }
                 }
             }

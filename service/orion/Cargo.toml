@@ -22,11 +22,11 @@ lemnos-core = { path = "../../engine/core", features = ["std"] }
 lemnos-linux-sys = { path = "../../backends/linux-sys" }
 lemnos-wire = { path = "../../engine/wire" }
 # Orion is not published: its one client crate, pinned to a revision of its `next` branch.
-orion = { git = "https://github.com/Prometheus-Dynamics/Orion.git", rev = "e51e6dcdee8ae30292cc57dafad33f2937e3b805", default-features = false, features = ["provider", "files"] }
+orion = { git = "https://github.com/Prometheus-Dynamics/Orion.git", rev = "d0c292acc542ebbf258aa6989edacfd64ffd7cde", default-features = false, features = ["provider", "files"] }
 # Sends a `LinkOffer` with a gadget's endpoints to the comm core over the board's socket.
-orion-connect = { git = "https://github.com/Prometheus-Dynamics/Orion.git", rev = "e51e6dcdee8ae30292cc57dafad33f2937e3b805" }
-orion-msg-session = { git = "https://github.com/Prometheus-Dynamics/Orion.git", rev = "e51e6dcdee8ae30292cc57dafad33f2937e3b805" }
-orion-wire = { git = "https://github.com/Prometheus-Dynamics/Orion.git", rev = "e51e6dcdee8ae30292cc57dafad33f2937e3b805" }
+orion-connect = { git = "https://github.com/Prometheus-Dynamics/Orion.git", rev = "d0c292acc542ebbf258aa6989edacfd64ffd7cde" }
+orion-msg-session = { git = "https://github.com/Prometheus-Dynamics/Orion.git", rev = "d0c292acc542ebbf258aa6989edacfd64ffd7cde" }
+orion-wire = { git = "https://github.com/Prometheus-Dynamics/Orion.git", rev = "d0c292acc542ebbf258aa6989edacfd64ffd7cde" }
 lemnos-linux-stream = { path = "../../backends/linux-stream" }
 lemnos-slot-store = { path = "../../drivers/slot-store" }
 # The write job's result fields, read the one way its contract writes them.
@@ -42,13 +42,13 @@ lemnos-socket-dir = { path = "../../testing/crates/socket-dir" }
 lemnos-test-options = { path = "../../testing/crates/test-options" }
 rustix = { version = "1", default-features = false, features = ["std", "net"] }
 # A real comm core and real node logic, in-process, for the integration tests.
-orion-node-app = { git = "https://github.com/Prometheus-Dynamics/Orion.git", rev = "e51e6dcdee8ae30292cc57dafad33f2937e3b805", default-features = false }
-orion-config = { git = "https://github.com/Prometheus-Dynamics/Orion.git", rev = "e51e6dcdee8ae30292cc57dafad33f2937e3b805" }
-orion-stubs = { git = "https://github.com/Prometheus-Dynamics/Orion.git", rev = "e51e6dcdee8ae30292cc57dafad33f2937e3b805" }
+orion-node-app = { git = "https://github.com/Prometheus-Dynamics/Orion.git", rev = "d0c292acc542ebbf258aa6989edacfd64ffd7cde", default-features = false }
+orion-config = { git = "https://github.com/Prometheus-Dynamics/Orion.git", rev = "d0c292acc542ebbf258aa6989edacfd64ffd7cde" }
+orion-stubs = { git = "https://github.com/Prometheus-Dynamics/Orion.git", rev = "d0c292acc542ebbf258aa6989edacfd64ffd7cde" }
 # A device topic's declaration, read back by the tests: its `on_subscribe` mode.
-orion-msg-topics = { git = "https://github.com/Prometheus-Dynamics/Orion.git", rev = "e51e6dcdee8ae30292cc57dafad33f2937e3b805" }
+orion-msg-topics = { git = "https://github.com/Prometheus-Dynamics/Orion.git", rev = "d0c292acc542ebbf258aa6989edacfd64ffd7cde" }
 # The node's confirm window (`CONFIRM_MS`): the bridge's cancel wait must end inside it (calls.rs).
-orion-action-list = { git = "https://github.com/Prometheus-Dynamics/Orion.git", rev = "e51e6dcdee8ae30292cc57dafad33f2937e3b805" }
+orion-action-list = { git = "https://github.com/Prometheus-Dynamics/Orion.git", rev = "d0c292acc542ebbf258aa6989edacfd64ffd7cde" }
 lemnosd = { path = "../lemnosd" }
 lemnos-fake-devices = { path = "../../testing/crates/fake-devices" }
 lemnos-driver-board-self-test = { path = "../../drivers/board-self-test" }
@@ -57,18 +57,19 @@ lemnos-driver-system-slots = { path = "../../drivers/system-slots" }
 lemnos-driver-system-flash = { path = "../../drivers/system-flash" }
 lemnos-driver-system-identity = { path = "../../drivers/system-identity" }
 lemnos-driver-usb-gadget = { path = "../../drivers/usb-gadget" }
+lemnos-contract-usb-function = { path = "../../contracts/usb-function" }
 lemnos-driver-raw-bus = { path = "../../drivers/raw-bus" }
 lemnos-driver-ws2812 = { path = "../../drivers/ws2812" }
 lemnos-driver-indicator = { path = "../../drivers/indicator" }
 lemnos-driver-named-files = { path = "../../drivers/named-files" }
 lemnos-contract-indicator = { path = "../../contracts/indicator" }
 lemnos-hal = { path = "../../engine/hal", features = ["std"] }
-orion-server = { git = "https://github.com/Prometheus-Dynamics/Orion.git", rev = "e51e6dcdee8ae30292cc57dafad33f2937e3b805" }
-orion-link-usb = { git = "https://github.com/Prometheus-Dynamics/Orion.git", rev = "e51e6dcdee8ae30292cc57dafad33f2937e3b805" }
-orion-link-serial = { git = "https://github.com/Prometheus-Dynamics/Orion.git", rev = "e51e6dcdee8ae30292cc57dafad33f2937e3b805" }
-orion-unix = { git = "https://github.com/Prometheus-Dynamics/Orion.git", rev = "e51e6dcdee8ae30292cc57dafad33f2937e3b805" }
-orion-hello = { git = "https://github.com/Prometheus-Dynamics/Orion.git", rev = "e51e6dcdee8ae30292cc57dafad33f2937e3b805" }
-orion-keys = { git = "https://github.com/Prometheus-Dynamics/Orion.git", rev = "e51e6dcdee8ae30292cc57dafad33f2937e3b805" }
+orion-server = { git = "https://github.com/Prometheus-Dynamics/Orion.git", rev = "d0c292acc542ebbf258aa6989edacfd64ffd7cde" }
+orion-link-usb = { git = "https://github.com/Prometheus-Dynamics/Orion.git", rev = "d0c292acc542ebbf258aa6989edacfd64ffd7cde" }
+orion-link-serial = { git = "https://github.com/Prometheus-Dynamics/Orion.git", rev = "d0c292acc542ebbf258aa6989edacfd64ffd7cde" }
+orion-unix = { git = "https://github.com/Prometheus-Dynamics/Orion.git", rev = "d0c292acc542ebbf258aa6989edacfd64ffd7cde" }
+orion-hello = { git = "https://github.com/Prometheus-Dynamics/Orion.git", rev = "d0c292acc542ebbf258aa6989edacfd64ffd7cde" }
+orion-keys = { git = "https://github.com/Prometheus-Dynamics/Orion.git", rev = "d0c292acc542ebbf258aa6989edacfd64ffd7cde" }
 lemnos-host = { path = "../../engine/host" }
 lemnos-sim-walk = { path = "../../testing/crates/sim-walk" }
 lemnos-sim = { path = "../../backends/sim" }

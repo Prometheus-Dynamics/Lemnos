@@ -120,7 +120,7 @@ pub const EP_OUT: u8 = 0x02;
 const ROUNDS: u64 = 20;
 const LONG: Duration = Duration::from_secs(60);
 const OFFERED: &str = "link orion-link: offered the endpoints";
-const WENT_DOWN: &str = "link orion-link: the gadget is down or unconfigured: the hold ends, and the endpoints are offered again once it is configured";
+const WENT_DOWN: &str = "link orion-link: the endpoints' hold is over";
 const NO_LINK: &str = "no USB link is configured (LEMNOS_ORION_LINKS is unset): none is offered";
 /// The `pair_lent` method of `usb.function/1`.
 const PAIR_LENT: u16 = 12;

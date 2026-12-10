@@ -63,6 +63,36 @@ fn a_stalled_open_link_keeps_its_session_and_publishing_resumes_on_it() {
     assert_eq!(relay.accepted(), 1, "publishing resumed on a new session");
 }
 
+/// A connection that brings a frame nobody can read is over: what follows on it cannot be trusted
+/// either. The bridge connects again and publishes everything again. Left on it, each device it had
+/// still to publish was refused instead, and never published.
+#[test]
+fn a_damaged_frame_is_a_lost_session() {
+    let dir = dir("damaged");
+    let (board, _logic, _service, lemnosd) = start_relayed(&dir);
+    let board_socket = board.socket().to_path_buf();
+    let relay_socket = lemnos_socket_dir::socket(&dir, "relay.sock").unwrap();
+    let relay = Relay::start(&relay_socket, board_socket.clone());
+    let _bridge = start_bridge(&lemnosd, &relay_socket);
+    let dash = dashboard(&board_socket);
+    let mut count = wait_for("the counter's first value", || {
+        dash.subscribe("lemnos.thing.values").ok()
+    });
+    let before = wait_for("the counter has a value", || counter(&mut count));
+    assert_eq!(relay.accepted(), 1, "the first session");
+
+    relay.damage();
+    wait_for("the bridge connects again", || {
+        (relay.accepted() >= 2).then_some(())
+    });
+    wait_for("the counter moves again", || {
+        counter(&mut count).filter(|value| *value > before)
+    });
+    wait_for("the imu's resource is published again", || {
+        resource(&dash, "lemnos.imu").filter(|found| found.state == ResourceState::Ready)
+    });
+}
+
 /// A closed link is lost at once: the bridge's connection closes, and the bridge takes the session as
 /// lost and connects again. The session it had is published again on the new connection. The test
 /// waits for events, not for a time: the bridge connects again, then the resource and the description

@@ -1063,7 +1063,7 @@ impl Session {
                 })
                 .and_then(|()| self.retry_states());
             if let Err(error) = turned {
-                if error.is_lost() {
+                if is_over(&error) {
                     shared.clear_watched();
                     return End::Lost(format!("Orion lost ({error}); connecting again"));
                 }
@@ -1365,7 +1365,7 @@ impl Session {
             if device.wanted != device.written {
                 match device.resource.set_state(device.wanted) {
                     Ok(()) => device.written = device.wanted,
-                    Err(error) if error.is_lost() => return Err(error.into()),
+                    Err(error) if session_over(&error) => return Err(error.into()),
                     Err(error) => {
                         log(&format!(
                             "{}: state not written: {error}",
@@ -1519,7 +1519,7 @@ impl Session {
                 log(&format!("{name}: withdrawn from Orion"));
                 Ok(())
             }
-            Err(error) if error.error.is_lost() => Err(error.error.into()),
+            Err(error) if session_over(&error.error) => Err(error.error.into()),
             Err(error) => {
                 log(&format!("{name}: not withdrawn: {error}"));
                 Ok(())
@@ -1539,7 +1539,7 @@ impl Session {
             }
             match device.resource.set_state(device.wanted) {
                 Ok(()) => device.written = device.wanted,
-                Err(error) if error.is_lost() => return Err(error.into()),
+                Err(error) if session_over(&error) => return Err(error.into()),
                 Err(_) => {
                     self.retry_at = Some(Instant::now() + RETRY);
                 }
@@ -1563,7 +1563,7 @@ impl Session {
             if let Some(publisher) = fact.publisher {
                 match publisher.withdraw() {
                     Ok(()) => {}
-                    Err(error) if error.is_lost() => return Err(error.into()),
+                    Err(error) if session_over(&error) => return Err(error.into()),
                     Err(error) => log(&format!("hello.{}: not withdrawn: {error}", fact.name)),
                 }
             }
@@ -1861,6 +1861,25 @@ fn describe(
     Ok((published, verbs))
 }
 
+/// What the client says of an action's name Orion will not take: the one protocol error it finds
+/// before anything is sent, so the session is fine.
+const NOT_AN_ACTION: &str = "an action name that is not one";
+
+/// Whether the session is over: its connection is lost, or brought something that cannot be read.
+/// What follows on such a connection cannot be trusted either. A program out of descriptors reads its
+/// connection so, and the new session's fresh start gives them back.
+fn session_over(error: &ClientError) -> bool {
+    error.is_lost() || matches!(error, ClientError::Protocol(_))
+}
+
+/// As [`session_over`], for an error of anything the session does.
+fn is_over(error: &Error) -> bool {
+    match error {
+        Error::Client(error) | Error::Topic(TopicError::Client(error)) => session_over(error),
+        _ => error.is_lost(),
+    }
+}
+
 /// Whether Orion refused a session's declaration or registration because the name is held.
 /// Ends a run with the bridge's ending: Orion's outcome, and the status code a caller branches on.
 fn finish_run(
@@ -1918,7 +1937,7 @@ fn client_refused(error: ClientError) -> Refused {
             error: why @ (Refusal::InvalidName | Refusal::NameTooLong | Refusal::EmptyName),
             ..
         } => Refused::Device(why.as_str().to_owned()),
-        ClientError::Protocol(why) => Refused::Device(why.to_owned()),
+        ClientError::Protocol(why) if why == NOT_AN_ACTION => Refused::Device(why.to_owned()),
         // The comm core answered no session where a hello was due (C57): the session is over, and the
         // bridge opens a new one, as for a lost connection.
         reject @ ClientError::Rejected(RejectReason::NoSession) => {

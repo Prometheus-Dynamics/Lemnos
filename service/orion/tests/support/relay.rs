@@ -32,6 +32,8 @@ pub struct Relay {
     held: Mutex<Vec<Arc<Stall>>>,
     /// When each connection was accepted, in order.
     accepted: Arc<Mutex<Vec<Instant>>>,
+    /// The bridge's end of the newest connection.
+    newest: Arc<Mutex<Option<UnixStream>>>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -43,15 +45,18 @@ impl Relay {
         let stop = Arc::new(AtomicBool::new(false));
         let stall = Arc::new(Mutex::new(Arc::new(Stall::default())));
         let accepted: Arc<Mutex<Vec<Instant>>> = Arc::new(Mutex::new(Vec::new()));
+        let newest = Arc::new(Mutex::new(None));
         let thread = {
             let (stop, stall, accepted) =
                 (Arc::clone(&stop), Arc::clone(&stall), Arc::clone(&accepted));
+            let newest = Arc::clone(&newest);
             std::thread::spawn(move || {
                 while !stop.load(Ordering::Acquire) {
                     match listener.accept() {
                         Ok((client, _)) => {
                             let flag = Arc::clone(&lock(&stall));
                             lock(&accepted).push(Instant::now());
+                            *lock(&newest) = client.try_clone().ok();
                             let (to, stop) = (to.clone(), Arc::clone(&stop));
                             std::thread::spawn(move || relay(client, &to, &flag, &stop));
                         }
@@ -68,6 +73,7 @@ impl Relay {
             stall,
             held: Mutex::new(Vec::new()),
             accepted,
+            newest,
             thread: Some(thread),
         }
     }
@@ -89,6 +95,19 @@ impl Relay {
             stalled.down.store(false, Ordering::Release);
             stalled.up.store(false, Ordering::Release);
         }
+    }
+
+    /// Sends the bridge a frame with more descriptors than one can be received with. It is what the
+    /// bridge reads when it has no descriptor left to receive into: the frame's are cut off.
+    #[allow(dead_code)]
+    pub fn damage(&self) {
+        let file: std::os::fd::OwnedFd = std::fs::File::open("/dev/null").expect("open").into();
+        let fds = (0..=frames::FDS)
+            .map(|_| file.try_clone().expect("a descriptor"))
+            .collect();
+        let newest = lock(&self.newest);
+        let bridge = newest.as_ref().expect("a connection");
+        assert!(frames::send_all(bridge, b"\x01\x00\x00\x00x", fds));
     }
 
     /// How many connections have been accepted: a new one is a session connecting again.
@@ -126,11 +145,17 @@ fn relay(client: UnixStream, to: &Path, stall: &Stall, stop: &AtomicBool) {
     else {
         return;
     };
-    std::thread::scope(|scope| {
-        scope.spawn(|| pump(&client, &server, &stall.up, stop));
-        pump(&server, &client, &stall.down, stop);
+    let close = || {
         let _ = closer.0.shutdown(std::net::Shutdown::Both);
         let _ = closer.1.shutdown(std::net::Shutdown::Both);
+    };
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            pump(&client, &server, &stall.up, stop);
+            close();
+        });
+        pump(&server, &client, &stall.down, stop);
+        close();
     });
 }
 

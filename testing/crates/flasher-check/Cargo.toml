@@ -15,6 +15,6 @@ lemnos-contract-system-flash = { path = "../../../contracts/system-flash" }
 lemnos-core = { path = "../../../engine/core", features = ["std"] }
 lemnos-orion = { path = "../../../service/orion" }
 # The transfer states the bridge answers with: the Orion revision the bridge pins.
-orion = { git = "https://github.com/Prometheus-Dynamics/Orion.git", rev = "e51e6dcdee8ae30292cc57dafad33f2937e3b805", default-features = false, features = ["files"] }
+orion = { git = "https://github.com/Prometheus-Dynamics/Orion.git", rev = "d0c292acc542ebbf258aa6989edacfd64ffd7cde", default-features = false, features = ["files"] }
 rustix = { version = "1.1.6", features = ["fs", "mount", "process", "system"] }
 sha2 = { version = "0.11", default-features = false }
