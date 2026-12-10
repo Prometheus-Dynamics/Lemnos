@@ -2582,3 +2582,85 @@ fn every_mode_programs_clean_bayer_blc_soft_reset_and_vblank_min() {
         );
     }
 }
+
+/// The exposure written to the sensor's three exposure registers in `writes`, in sixteenths of a
+/// line, or `None` when none was written.
+fn written_exposure(writes: &[(u16, u8)]) -> Option<u32> {
+    let byte = |reg: u16| {
+        writes
+            .iter()
+            .rev()
+            .find(|(r, _)| *r == reg)
+            .map(|(_, v)| u32::from(*v))
+    };
+    Some((byte(0x3500)? << 16) | (byte(0x3501)? << 8) | byte(0x3502)?)
+}
+
+/// The reference-board hang began with an exposure of 157,709 us asked at 120 frames a second: about
+/// 17,240 lines against a frame of 915. In every mode, an exposure past the frame's ceiling is
+/// clamped to it before anything is written, and `in_force` says so.
+#[test]
+fn an_exposure_past_the_frame_is_clamped_to_its_ceiling_in_every_mode() {
+    for mode in 0..MODES.len() {
+        let (mut s, bus) = sensor();
+        s.select_mode(u16::try_from(mode).unwrap()).unwrap();
+        let frame = s.in_force().unwrap().frame_length.unwrap();
+        let ceiling = frame - chip::EXPOSURE_MARGIN;
+        for asked in [ceiling + 1, 17_240, u32::MAX >> EXPOSURE_FRACTION_BITS] {
+            clear(&bus);
+            s.set_controls(Controls {
+                exposure: Some(asked << EXPOSURE_FRACTION_BITS),
+                ..Controls::default()
+            })
+            .unwrap();
+            assert_eq!(
+                written_exposure(&writes(&bus)),
+                Some(ceiling << EXPOSURE_FRACTION_BITS),
+                "mode {mode}: {asked} lines asked, the ceiling written"
+            );
+            let in_force = s.in_force().unwrap();
+            assert_eq!(in_force.exposure_lines, Some(ceiling), "mode {mode}");
+            assert_eq!(in_force.clamped, CLAMP_EXPOSURE, "mode {mode}");
+        }
+    }
+}
+
+/// The board's exact case, the way the camera service asked it: streaming at a frame of 915 lines,
+/// one `post_values_at` with 17,240 lines. It lands, the ceiling of 890 lines is what is written and
+/// in force, and the clamp is reported.
+#[test]
+fn the_boards_oversized_exposure_post_lands_clamped_at_the_frames_ceiling() {
+    let (mut s, bus) = streaming_sensor(Some(counting_receiver(vec![
+        starts(5),
+        starts(5),
+        starts(6),
+        starts(6),
+    ])));
+    s.post_values_at(FrameValues {
+        identity: 1,
+        controls: Controls {
+            frame_length: Some(915),
+            ..Controls::default()
+        },
+    })
+    .unwrap();
+    clear(&bus);
+    let landing = s
+        .post_values_at(FrameValues {
+            identity: 2,
+            controls: Controls {
+                exposure: Some(17_240 << EXPOSURE_FRACTION_BITS),
+                ..Controls::default()
+            },
+        })
+        .unwrap();
+    assert_eq!(landing.exposure, Some(7));
+    assert_eq!(
+        written_exposure(&writes(&bus)),
+        Some(890 << EXPOSURE_FRACTION_BITS)
+    );
+    let in_force = s.in_force().unwrap();
+    assert_eq!(in_force.exposure_lines, Some(890));
+    assert_eq!(in_force.frame_length, Some(915));
+    assert_eq!(in_force.clamped, CLAMP_EXPOSURE);
+}
