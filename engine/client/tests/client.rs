@@ -1207,3 +1207,28 @@ fn the_session_open_runs_the_same_check() {
     let other = session.open_typed::<dyn OldCounter>("").unwrap();
     assert!(other.refused().is_empty());
 }
+
+/// A call to a service that is alive but no longer reads, bigger than the socket holds, ends at its
+/// deadline with `TimedOut`, and the client is not stuck. Fails before the write timeout: the
+/// call's write blocked on the full socket for good, so it never came back.
+#[test]
+fn a_call_to_a_service_that_stopped_reading_times_out_at_its_deadline() {
+    let host = FakeHost::start();
+    let client = std::sync::Arc::new(Client::connect(&host.path, "t").unwrap());
+    let mut handle = client.open_tag("", TAG).unwrap();
+    client.set_timeout(Duration::from_millis(500));
+    host.control.deaf.store(true, Ordering::SeqCst);
+    let (told, answer) = std::sync::mpsc::channel();
+    let caller = std::sync::Arc::clone(&client);
+    std::thread::spawn(move || {
+        let args = vec![7u8; 900 * 1024];
+        let started = Instant::now();
+        let result = caller.call(&mut handle, 1, &args, &mut [0u8; 4]);
+        let _ = told.send((result, started.elapsed()));
+    });
+    let (result, took) = answer
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the call never came back: its write blocked on a full socket");
+    assert_eq!(result, Err(Error::TimedOut));
+    assert!(took < Duration::from_secs(3), "it took {took:?}");
+}

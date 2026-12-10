@@ -54,18 +54,20 @@ impl Connection {
         }
     }
 
-    /// Sets how long a blocking read waits. Costs a system call only when it
-    /// changes.
+    /// Sets how long a blocking read, and a blocking write, waits. Costs two system calls only
+    /// when it changes.
     pub(crate) fn set_wait(&mut self, wait: Duration) -> io::Result<()> {
         let wait = wait.max(Duration::from_millis(1));
         if self.wait != Some(wait) {
             self.stream.set_read_timeout(Some(wait))?;
+            self.stream.set_write_timeout(Some(wait))?;
             self.wait = Some(wait);
         }
         Ok(())
     }
 
-    /// Writes what it can. What's left goes on the next call.
+    /// Writes what it can. What's left goes on the next call: a write that waited its timeout (see
+    /// [`set_wait`](Self::set_wait)) or would block ends this one.
     pub(crate) fn flush(&mut self) -> io::Result<()> {
         while self.sent < self.tx.len() {
             match self.stream.write(&self.tx[self.sent..]) {

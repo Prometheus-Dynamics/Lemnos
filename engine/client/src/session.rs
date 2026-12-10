@@ -1157,6 +1157,16 @@ impl Session {
             }
             return 0;
         };
+        // A blocking socket's write waits as long as its read may: a service that is alive but not
+        // reading (its side of the socket full) holds the turn no longer than its wait, and what is
+        // not written goes on the next turn, so the caller's deadline is seen.
+        if self.mode == Mode::Blocking
+            && let Some(wait) = wait
+            && connection.set_wait(wait).is_err()
+        {
+            self.lost();
+            return 0;
+        }
         if connection.flush().is_err() {
             self.lost();
             return 0;

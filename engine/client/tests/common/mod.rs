@@ -39,6 +39,9 @@ pub struct Control {
     pub version: AtomicU16,
     pub kick: AtomicBool,
     pub stop: AtomicBool,
+    /// Stop reading every connection, and keep it open: a service alive but not reading, whose
+    /// side of the socket fills.
+    pub deaf: AtomicBool,
     pub refuse_subscribe: AtomicBool,
     /// How long a Subscribe waits before it is answered (refused or not), in milliseconds.
     pub subscribe_delay_ms: AtomicU64,
@@ -177,6 +180,10 @@ fn serve_connection(mut stream: UnixStream, control: Arc<Control>, session: u32)
     loop {
         if control.stop.load(Ordering::SeqCst) || control.kick.swap(false, Ordering::SeqCst) {
             return;
+        }
+        if control.deaf.load(Ordering::SeqCst) {
+            thread::sleep(Duration::from_millis(5));
+            continue;
         }
         match stream.read(&mut buf[have..]) {
             Ok(0) => return,

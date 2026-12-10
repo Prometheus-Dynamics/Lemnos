@@ -271,6 +271,12 @@ passes first it fails with `TimedOut` (its text is "no answer in time"), at the 
 time one sleep takes over it. A zero bound is `connect`: it makes one try and fails with
 `Disconnected`.
 
+A call's deadline (`set_timeout`, 5 s by default) bounds its writing as well as its answer: a
+service that is alive but not reading, its side of the socket full, holds a write no longer than
+the call's wait, and the call fails with `TimedOut` at its deadline. What was not written stays
+queued for the connection and goes on a later turn; while too much is queued, a new request
+fails with `Full`.
+
 A call answers `BUSY` when the device's driver is in another call or a tick right then. The host
 never waits on a driver, because a driver may be stuck. Ask again.
 
