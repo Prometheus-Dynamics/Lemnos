@@ -30,7 +30,7 @@ closes the connection on a larger length, without reading it.
 
 | Kind | Name | Fields | Direction |
 |---|---|---|---|
-| 1 | Hello | core u64, lemnos name (32 bytes), version u16, name str, events bool, parts (tail) | to host |
+| 1 | Hello | core u64, lemnos name (32 bytes), version u16, name str, events bool, parts (tail), knows u64 (trailing) | to host |
 | 2 | Welcome | core u64, lemnos name (32 bytes), version u16, features u64, host str, parts (tail) | to client |
 | 3 | List | id u32 | to host |
 | 4 | Device | id u32, device u32, name str, driver str, tags str, state u8, health u8, reason str, link str, jobs str, refusal u8, stall u8, stall_since u64, stall_ended u64, stall_reason str | to client |
@@ -77,9 +77,14 @@ closes the connection on a larger length, without reading it.
 | 45 | OutcomeIs | id u32, state u8, status i32 | to client |
 | 46 | StreamOpenBell | id u32, device u32, name str, hold u32, handles bool | to host |
 | 47 | Health | id u32 | to host |
-| 48 | HealthIs | id u32, alive bool, total u32, running u32, degraded u32, failed u32, retrying u32, off u32 | to client |
+| 48 | HealthIs | id u32, alive bool, total u32, running u32, degraded u32, failed u32, retrying u32, off u32, held u32 (trailing) | to client |
 
-`state`: 0 running, 1 backing off, 2 off. `health`: 0 ok, 1 degraded, 2 failed. `status` is a
+`state`: 0 running, 1 backing off, 2 off. `health`: 0 ok, 1 degraded, 2 failed, 4 held (stopped by its consumer's hold, nothing of its own).
+Held goes only to a client whose hello's `knows` has `knows::HELD` (bit 0): a client from before
+held would drop a device frame whose health it does not know, so it is sent 2 failed, with the
+same reason, and its `HealthIs` counts the device in `failed`, with `held` 0. 3 is not used: it is the package ABI's `GONE`, which
+the wire never carries, and held is 4 in both, so `LEMNOS_HEALTH_HELD` is one number in both C
+headers. `status` is a
 `lemnos-abi` status: 0 is success, a negative Linux errno is that errno, and lower codes are Lemnos's.
 `tags` is comma-separated. An empty `device` in Open means any device with that tag.
 
@@ -95,7 +100,7 @@ appended to Device (rule 8): a host from before it sends Device without it, whic
 
 `CALL_OUTCOME` (256) in `features` says the service keeps the outcome of each call made with a token. It is not a part: it has no hash, and its three frames are `added` kinds of the core (43 to 45), so they move no hash either. A client sends CallToken and CallOutcome only to a host that set the bit, and a host without it refuses those kinds by name. `CallToken` is Call with a `token` the client chose, a `u64`, that the service keeps with the call's outcome under the client's Hello `name` (the first 32 bytes of it), so the outcome outlives the connection that made the call. `CallOutcome` asks about one token, and `OutcomeIs` answers with `state`: `0` unknown (never seen, aged out or evicted), `1` applied (the driver's method ran and returned `status`), `2` not applied (refused before the driver's method ran; `status` says why), `3` pending (started, not finished; `status` is 0). A call the host refused without dispatching (no device, a bad method, the lane never ran it) is `2`. A call whose driver is still running at the client's deadline is `3` until it finishes, and then `1`.
 
-`DAEMON_HEALTH` (2048, bit 11) in `features` says the service answers `Health` (47) with `HealthIs` (48). It is not a part: it has no hash, and its two frames are `added` kinds of the core, so they move no hash either. A client sends `Health` only to a host that set the bit. `HealthIs` reports `alive` (whether the daemon's main loop finished a pass within 10 s and its control socket answered within 5 s), `total` (number of devices), state counts (`running`, `retrying`, `off`, summing to `total`), and unhealthy device counts (`degraded`, `failed`).
+`DAEMON_HEALTH` (2048, bit 11) in `features` says the service answers `Health` (47) with `HealthIs` (48). It is not a part: it has no hash, and its two frames are `added` kinds of the core, so they move no hash either. A client sends `Health` only to a host that set the bit. `HealthIs` reports `alive` (whether the daemon's main loop finished a pass within 10 s and its control socket answered within 5 s), `total` (number of devices), state counts (`running`, `retrying`, `off`, summing to `total`), and unhealthy device counts (`degraded`, `failed`), then `held`, the devices held by their consumer (in neither; trailing, so 0 from a service before it).
 
 `host` in Welcome is the service's name. When bit 7 (`BOARD_ID`, value 128) is set in `features`, it is instead the board file's `[board] id`, the board the service serves. Without the bit a client does not read a board id from `host` and reports `NOT_SUPPORTED` for it. The bit is not a part: it has no hash, and it adds no frame, so it moves no hash. It was added to version 1 after its first form, so a host from before it sends none, and a client from before it ignores it.
 
@@ -999,11 +1004,11 @@ Each vector is one complete frame.
 
 ### hello
 
-`Hello { core: 0x40b5b5290df32c80, lemnos: "1.0.0", version: 1, name: "tool", events: true, parts: the eight part records }`
+`Hello { core: 0x40b5b5290df32c80, lemnos: "1.0.0", version: 1, name: "tool", events: true, parts: the eight part records, knows: 1 }`
 
 <!-- vector: hello -->
 ```hex
-d1 00 00 00 01 00 80 2c f3 0d 29 b5 b5 40 31 2e 30 2e 30 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 01 00 04 00 00 00 74 6f 6f 6c 01 98 00 00 00 0e 73 74 72 65 61 6d 2d 68 61 6e 64 6c 65 73 ed a5 df c8 2e fb 32 5b 08 70 61 63 6b 61 67 65 73 68 f9 b4 04 c4 26 8f 81 04 6a 6f 62 73 f5 89 af 6f 86 35 30 35 0c 73 68 61 72 65 64 2d 72 69 6e 67 73 91 0a 33 e8 33 68 1c 98 09 65 6e 64 70 6f 69 6e 74 73 d9 f9 a7 62 23 34 60 03 0d 63 6f 6e 73 75 6d 65 72 2d 68 6f 6c 64 51 cd 10 65 f0 74 e0 cd 0c 66 72 61 6d 65 2d 73 74 61 72 74 73 26 ef 3b ad 06 a8 a7 2f 08 6a 6f 62 2d 62 65 6c 6c d5 62 7b 83 3f c2 06 d5
+d9 00 00 00 01 00 80 2c f3 0d 29 b5 b5 40 31 2e 30 2e 30 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 01 00 04 00 00 00 74 6f 6f 6c 01 98 00 00 00 0e 73 74 72 65 61 6d 2d 68 61 6e 64 6c 65 73 ed a5 df c8 2e fb 32 5b 08 70 61 63 6b 61 67 65 73 68 f9 b4 04 c4 26 8f 81 04 6a 6f 62 73 f5 89 af 6f 86 35 30 35 0c 73 68 61 72 65 64 2d 72 69 6e 67 73 91 0a 33 e8 33 68 1c 98 09 65 6e 64 70 6f 69 6e 74 73 d9 f9 a7 62 23 34 60 03 0d 63 6f 6e 73 75 6d 65 72 2d 68 6f 6c 64 51 cd 10 65 f0 74 e0 cd 0c 66 72 61 6d 65 2d 73 74 61 72 74 73 26 ef 3b ad 06 a8 a7 2f 08 6a 6f 62 2d 62 65 6c 6c d5 62 7b 83 3f c2 06 d5 01 00 00 00 00 00 00 00
 ```
 
 ### welcome
@@ -1385,9 +1390,9 @@ reader takes that as `refusal` `0` (none).
 
 ### health-is
 
-`HealthIs { id: 23, alive: true, total: 5, running: 3, degraded: 1, failed: 1, retrying: 1, off: 1 }`
+`HealthIs { id: 23, alive: true, total: 5, running: 3, degraded: 1, failed: 1, retrying: 1, off: 1, held: 2 }`
 
 <!-- vector: health-is -->
 ```hex
-1f 00 00 00 30 00 17 00 00 00 01 05 00 00 00 03 00 00 00 01 00 00 00 01 00 00 00 01 00 00 00 01 00 00 00
+23 00 00 00 30 00 17 00 00 00 01 05 00 00 00 03 00 00 00 01 00 00 00 01 00 00 00 01 00 00 00 01 00 00 00 02 00 00 00
 ```

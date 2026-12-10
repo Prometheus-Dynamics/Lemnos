@@ -23,9 +23,9 @@ use lemnos_abi::package::{
     BUFFERS_HANDLES, BUFFERS_PLAIN, DRIVER_JOBS, DRIVER_TICKS, DRIVER_TRACKS_CALLERS,
     EXTRA_CONTRACT, EXTRA_HAS_GROUP, EXTRA_HAS_READING, EXTRA_HAS_STEP, EXTRA_HAS_UNIT_STATE,
     EXTRA_HAS_WARN_HIGH, EXTRA_HAS_WARN_LOW, EXTRA_ITEM, EXTRA_METHOD, EXTRA_UNIT_DIMENSIONLESS,
-    EXTRA_UNIT_UNKNOWN, Fd, HEALTH_DEGRADED, HEALTH_FAILED, HEALTH_GONE, HEALTH_OK, HostTable,
-    ITEM_HAS_FIELD, ITEM_HAS_MAX, ITEM_HAS_MIN, MAX_ISO_PACKETS, MAX_TRANSFER_STEPS, METHOD_JOB,
-    METHOD_READS, METHOD_STALL_SHIFT, NEED_DEVICE, NO_BUFFER, NO_JOB, NO_TIMEOUT, Out,
+    EXTRA_UNIT_UNKNOWN, Fd, HEALTH_DEGRADED, HEALTH_FAILED, HEALTH_GONE, HEALTH_HELD, HEALTH_OK,
+    HostTable, ITEM_HAS_FIELD, ITEM_HAS_MAX, ITEM_HAS_MIN, MAX_ISO_PACKETS, MAX_TRANSFER_STEPS,
+    METHOD_JOB, METHOD_READS, METHOD_STALL_SHIFT, NEED_DEVICE, NO_BUFFER, NO_JOB, NO_TIMEOUT, Out,
     PackageContract, PackageControlSetup, PackageDmaBuffer, PackageDriver, PackageEdge,
     PackageExtra, PackageField, PackageFrame, PackageHealth, PackageInstance,
     PackageInterruptEvent, PackageIsoPacket, PackageItem, PackageJobState, PackageLineConfig,
@@ -517,6 +517,7 @@ pub fn health_out(health: Health) -> PackageHealth {
         Health::Degraded(why) => PackageHealth::new(HEALTH_DEGRADED, why),
         Health::Failed(why) => PackageHealth::new(HEALTH_FAILED, why),
         Health::Gone(why) => PackageHealth::new(HEALTH_GONE, why),
+        Health::Held(why) => PackageHealth::new(HEALTH_HELD, why),
     }
 }
 
@@ -800,6 +801,7 @@ pub fn health_in(health: PackageHealth) -> Health {
         HEALTH_DEGRADED => Health::Degraded(reason),
         HEALTH_GONE => Health::Gone(reason),
         HEALTH_FAILED => Health::Failed(reason),
+        HEALTH_HELD => Health::Held(reason),
         _ => Health::Failed("the package reported a health this host does not know"),
     }
 }

@@ -189,12 +189,14 @@ driver can recover from itself. That includes a driver in its own
 recovery or backoff state (a sensor restarting after a bus error): it reports `Failed` with its
 reason until it is back, so a stream it feeds reads as stalled (`docs/streams.md`, "Producer state").
 `Degraded` is for working with something missing, and for powering up: it is never read as a stall.
-A `Failed` that is the consumer's doing, not the driver's (a producer with no buffer left because its
-consumer holds them all, past a bound of the driver's), also answers `held_by_consumer` with `true`:
-the stream then reads held, not retrying, so the consumer knows the move is its own. `diagnostics`
-gives figures that say what the driver is doing now, whatever its health (a state, counts, times
-it already holds), for lemnosd's stall record; it reads no hardware and is asked from outside any
-call or tick. Both default to nothing. A driver that holds something that can be unplugged should set
+A stop that is the consumer's doing, not the driver's (a producer with no buffer left because its
+consumer holds them all, past a bound of the driver's), is `Health::Held`, with a reason that names
+what is held: the stream then reads held, not retrying, so the consumer knows the move is its own,
+and the device counts as held, never as failed or degraded, so "failed" keeps meaning something of
+the driver's is broken. Nothing is retried or restarted for it. `diagnostics` gives figures that
+say what the driver is doing now, whatever its health (a state, counts, times it already holds),
+for lemnosd's stall record; it reads no hardware and is asked from outside any call or tick. It
+defaults to nothing. A driver that holds something that can be unplugged should set
 `TICKS` and look at it in `tick`: the host ticks it when the backend hints that its hardware may
 have changed, so it finds out without waiting for a caller.
 

@@ -90,6 +90,13 @@ pub enum Health {
     /// ask too. Asking again straight after each bind is answered more and more slowly, up to the
     /// retry cap.
     Gone(&'static str),
+    /// Stopped by its consumer, not by anything of its own: the driver cannot go on because a
+    /// consumer holds what it needs (every buffer of a stream) and has held it past the driver's
+    /// bound. Nothing is wrong on the device's side, and nothing is retried or restarted for it:
+    /// the device works again when the consumer gives back. Its streams read held by the consumer
+    /// (`docs/streams.md`), and it is counted apart from degraded and failed. The reason names what
+    /// is held.
+    Held(&'static str),
 }
 
 /// What a driver does on a device the board file gives to the host (`owner = "host"`): one the
@@ -255,10 +262,6 @@ pub trait Driver: Sized {
     fn retrying(&self) -> Option<Retry> {
         None
     }
-    /// See [`Lifecycle::held_by_consumer`].
-    fn held_by_consumer(&self) -> bool {
-        false
-    }
     /// See [`Lifecycle::diagnostics`].
     fn diagnostics(&self) -> Figures {
         Figures::NONE
@@ -378,8 +381,8 @@ pub trait Lifecycle: Sized {
         Ok(())
     }
     fn describe(&self, _out: &mut Description) {}
-    /// How the device is, as the driver last found it. A producer's streams stall on `Failed` or
-    /// `Gone` and resume on anything else, but the host reads this for that only after a
+    /// How the device is, as the driver last found it. A producer's streams stall on `Failed`,
+    /// `Gone` or `Held` (read held by the consumer) and resume on anything else, but the host reads this for that only after a
     /// [`tick`](Self::tick): after the driver starts, at the time a tick returned, and after each
     /// method call, all only with [`TICKS`](Self::TICKS) set. A producer that finds its hardware
     /// failed between calls must therefore tick while it streams, at the interval it should be
@@ -400,14 +403,6 @@ pub trait Lifecycle: Sized {
     /// hardware. [`Figures::NONE`] by default.
     fn diagnostics(&self) -> Figures {
         Figures::NONE
-    }
-    /// Whether a [`Health::Failed`] this driver reports is its consumer's doing: the driver has
-    /// stopped because a consumer holds what it needs (every buffer of a stream) and has held it
-    /// past the driver's bound. Its streams then read held by the consumer, not retrying, so the
-    /// consumer knows the move is its own (`docs/streams.md`). Read only with a `Failed` health.
-    /// `false` by default.
-    fn held_by_consumer(&self) -> bool {
-        false
     }
     /// Whether the driver is retrying a failed step itself, and how far it has got. See [`Retry`].
     /// `None` by default: a driver the host retries (a failed bind) says nothing here.

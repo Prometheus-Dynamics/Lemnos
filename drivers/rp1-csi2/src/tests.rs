@@ -16,7 +16,7 @@ use lemnos_measure::test_alloc::allocations;
 
 use crate::hw::{Channel, Finished, Hardware, StartParams};
 use crate::relay::Set;
-use crate::{Rp1Csi2, backoff_ns};
+use crate::{HELD_BOUND_NS, HELD_PERIODS, Rp1Csi2, backoff_ns, held_bound_ns, nominal_period_ns};
 use lemnos_driver_rp1_csi2_sys as sys;
 
 #[global_allocator]
@@ -1576,28 +1576,28 @@ fn a_consumer_holding_every_buffer_past_the_bound_is_no_stop_and_health_names_th
     }
 }
 
-/// A consumer that has held every buffer for longer than `HELD_BOUND_NS` stalls the stream, and
-/// the stall is the consumer's: health failed with the count, `held_by_consumer`, figures with the
-/// count and how long, and no restart (a restart cannot take back what the consumer holds). A
-/// buffer given back ends it. Fails before the held stall: health stayed degraded, so the stream
-/// never stalled and its consumer was never told.
+/// A consumer that has held every buffer for longer than `HELD_BOUND_NS` (the frames are far
+/// shorter than a quarter of it) stalls the stream, and the stall is the consumer's: health held
+/// with the count, figures with the count and how long, and no restart (a restart cannot take back
+/// what the consumer holds). A buffer given back ends it. Fails before the held stall: health
+/// stayed degraded, so the stream never stalled and its consumer was never told.
 #[test]
 fn a_consumer_holding_every_buffer_past_one_second_stalls_the_stream_as_its_own() {
     let (mut d, hw, frames, now) = started_with_every_buffer_held();
     let now = tick_to(&mut d, now, 1_000_000_000);
     assert!(
-        !lemnos_core::Lifecycle::held_by_consumer(&d),
-        "inside the bound the holds are no stall"
+        matches!(d.health(), Health::Degraded(_)),
+        "inside the bound the holds are no stall: {:?}",
+        d.health()
     );
     let now = tick_to(&mut d, now, 1_100_000_000);
     match d.health() {
-        Health::Failed(reason) => assert!(
-            reason.contains("consumer has held every buffer") && reason.contains("(4 held)"),
+        Health::Held(reason) => assert!(
+            reason.contains("consumer holds every buffer") && reason.contains("(4 held)"),
             "the reason names the consumer and the count: {reason}"
         ),
         other => panic!("past the bound the holds stall the stream: {other:?}"),
     }
-    assert!(lemnos_core::Lifecycle::held_by_consumer(&d));
     let figures = lemnos_core::Lifecycle::figures(&d);
     let figure = |name: &str| figures.iter().find(|(n, _)| *n == name).map(|(_, v)| v);
     assert_eq!(figure("consumer_held"), Some(4), "{figures:?}");
@@ -1613,8 +1613,70 @@ fn a_consumer_holding_every_buffer_past_one_second_stalls_the_stream_as_its_own(
     );
     frames.return_buffer(0).unwrap();
     d.tick(now + 1_000_000).unwrap();
-    assert!(!lemnos_core::Lifecycle::held_by_consumer(&d));
     assert_eq!(d.health(), Health::Ok, "a buffer back ends the stall");
+}
+
+/// As [`started_with_every_buffer_held`], with the block's frames `period_ns` apart, so the
+/// receiver measures that period.
+fn every_buffer_held_at(period_ns: u64) -> (Rp1Csi2, MockStream, u64) {
+    let frames = stream(4);
+    let (mut d, hw) = driver_on(&frames);
+    d.configure(raw10(), Packing::Packed).unwrap();
+    d.start().unwrap();
+    d.tick(0).unwrap();
+    let mut now = 0;
+    for sequence in 0..4u64 {
+        now += period_ns;
+        hw.with(|m| {
+            m.finished.push(Finished {
+                timestamp_ns: 1_000 + sequence * period_ns,
+                ..frame(sequence as u32, sequence, sequence as u32)
+            });
+        });
+        d.tick(now).unwrap();
+        assert_eq!(frames.take_frame().map(|f| f.sequence), Some(sequence));
+    }
+    (d, frames, now)
+}
+
+/// A slow mode (or a long exposure) is not taken for a hold: with frames 400 ms apart the bound is
+/// four of them, 1.6 s, not 1 s. Held 1.2 s, the device is not held; held 1.7 s, it is. Fails with
+/// a fixed 1 s bound: held at 1.2 s.
+#[test]
+fn the_held_bound_is_four_measured_frame_periods_when_that_is_longer_than_one_second() {
+    let (mut d, _frames, now) = every_buffer_held_at(400_000_000);
+    let then = tick_to(&mut d, now, now + 1_200_000_000);
+    assert!(
+        matches!(d.health(), Health::Degraded(_)),
+        "1.2 s inside four 400 ms frames is no hold: {:?}",
+        d.health()
+    );
+    tick_to(&mut d, then, now + 1_700_000_000);
+    assert!(
+        matches!(d.health(), Health::Held(_)),
+        "past 1.6 s it is: {:?}",
+        d.health()
+    );
+}
+
+/// The bound: the larger of 1 s and four frame periods, measured, or the mode's nominal one before
+/// two frames; 1 s with neither.
+#[test]
+fn the_held_bound_takes_the_measured_period_then_the_nominal_then_one_second() {
+    assert_eq!(held_bound_ns(None, None), HELD_BOUND_NS);
+    assert_eq!(held_bound_ns(None, Some(8_333_333)), HELD_BOUND_NS);
+    assert_eq!(held_bound_ns(None, Some(400_000_000)), 1_600_000_000);
+    let link = raw10();
+    let nominal = nominal_period_ns(&link).unwrap();
+    assert_eq!(
+        held_bound_ns(Some(&link), None),
+        (nominal * HELD_PERIODS).max(HELD_BOUND_NS)
+    );
+    assert_eq!(
+        held_bound_ns(Some(&link), Some(400_000_000)),
+        1_600_000_000,
+        "a measured period comes before the nominal"
+    );
 }
 
 /// A stall that begins while buffers are held is judged one bound after a buffer comes back, not at

@@ -59,6 +59,10 @@ pub enum DeviceHealth {
     Ok,
     Degraded,
     Failed,
+    /// Stopped by its consumer's hold, nothing of the device's own: a producer whose consumer holds
+    /// every buffer of its stream past the driver's bound. Not a failure; the device works again
+    /// when the consumer gives back. A service before it reports such a device failed.
+    Held,
 }
 
 /// The daemon's own liveness and device health summary, as [`Session::health`] reports it.
@@ -78,6 +82,9 @@ pub struct DaemonHealth {
     pub retrying: u32,
     /// Devices in [`DeviceState::Off`].
     pub off: u32,
+    /// Devices reporting [`DeviceHealth::Held`]: in neither `degraded` nor `failed`. 0 from a
+    /// service before it.
+    pub held: u32,
 }
 
 const fn device_state(code: u8) -> Option<DeviceState> {
@@ -94,6 +101,7 @@ const fn device_health(code: u8) -> Option<DeviceHealth> {
         health::OK => Some(DeviceHealth::Ok),
         health::DEGRADED => Some(DeviceHealth::Degraded),
         health::FAILED => Some(DeviceHealth::Failed),
+        health::HELD => Some(DeviceHealth::Held),
         _ => None,
     }
 }
@@ -1059,6 +1067,7 @@ impl Session {
             name: &self.name,
             events: self.events_wanted,
             parts: Tail(&PART_BYTES),
+            knows: Tail(lemnos_wire::knows::EVERY),
         };
         if append(&hello, &mut connection.tx).is_err() {
             self.arm_retry();
@@ -1946,6 +1955,7 @@ impl Session {
                 failed,
                 retrying,
                 off,
+                held,
                 ..
             } => Some(Ok(DaemonHealth {
                 alive,
@@ -1955,6 +1965,7 @@ impl Session {
                 failed,
                 retrying,
                 off,
+                held: held.0,
             })),
             _ => None,
         })

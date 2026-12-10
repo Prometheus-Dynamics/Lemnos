@@ -102,6 +102,12 @@ fn wire_of(
             }
             health::FAILED
         }
+        Health::Held(text) => {
+            if reason.is_empty() {
+                reason = with_figures(text, figures);
+            }
+            health::HELD
+        }
     };
     (state, health, reason)
 }
@@ -216,9 +222,21 @@ fn send_changes(core: &Core, told: &mut Vec<Option<Told>>, announced: &mut Vec<O
             reason: &reason,
             refusal: Tail(wire_refusal(&info.state).code()),
         };
+        // A client that does not read held is sent failed in its place (see `Conn::health_for`).
+        let older = Frame::Event {
+            device: info.index,
+            state,
+            health: lemnos_wire::health::FAILED,
+            reason: &reason,
+            refusal: Tail(wire_refusal(&info.state).code()),
+        };
         for client in crate::lock(&core.clients).iter() {
             if client.wants_events() {
-                client.event(&event);
+                if client.health_for(health) == health {
+                    client.event(&event);
+                } else {
+                    client.event(&older);
+                }
             }
         }
         *told = Some(Told {

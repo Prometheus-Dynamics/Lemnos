@@ -272,6 +272,7 @@ impl Example for Fixture {
                 Health::Degraded(_) => 1,
                 Health::Failed(_) => 2,
                 Health::Gone(_) => 3,
+                Health::Held(_) => 4,
             },
         )
     }

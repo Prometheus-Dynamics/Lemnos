@@ -73,6 +73,18 @@ pub const CALL_OUTCOME: u64 = 256;
 /// frames are `added` kinds of the core, which moves no hash. A host without it refuses those
 /// kinds by name (`UnknownKind`), and a client sends [`Health`] only to a host that set it.
 pub const DAEMON_HEALTH: u64 = 1 << 11;
+/// What a client reads that a client before it did not, sent in its [`Hello`]'s `knows`. A client
+/// from before the field sends none, which reads as 0: it is sent nothing it cannot read. Plain
+/// bits, in no hash.
+pub mod knows {
+    /// Health [`HELD`](super::health::HELD). A client without it is sent
+    /// [`FAILED`](super::health::FAILED) in its place, with the same reason, since a client before
+    /// held drops a device frame whose health it does not know.
+    pub const HELD: u64 = 1 << 0;
+    /// Every bit this build reads.
+    pub const EVERY: u64 = HELD;
+}
+
 /// The feature bits that are not parts: no part may take one.
 pub(crate) const NOT_PART_BITS: u64 = ENDPOINTS_END | BOARD_ID | CALL_OUTCOME | DAEMON_HEALTH;
 
@@ -256,6 +268,14 @@ pub mod health {
         pub const DEGRADED: u8 = 1;
         pub const FAILED: u8 = 2;
     }
+    // A plain constant, not `constants!`: added after the core frames, so it is left out of the
+    // core hash (see docs/wire.md, "added"), and a peer built before it still connects. Such a
+    // peer is never sent it (see `knows::HELD`): it is sent FAILED in its place. It is 4, as in the
+    // package ABI
+    // (`HEALTH_HELD`), so one C name has one number in both headers; 3 is the package ABI's
+    // `GONE`, which the wire never carries.
+    /// Stopped by its consumer's hold, nothing of the device's own.
+    pub const HELD: u8 = 4;
 }
 
 /// A device's last stall in a [`Frame::Device`]: whether there is one, and whether it stands.
@@ -500,6 +520,9 @@ frames! {
             name: &'a str,
             events: bool,
             parts: Tail<&'a [u8]>,
+            /// What the client reads that a client before it did not ([`knows`]). Trailing: a
+            /// client from before it sends none, which reads as 0.
+            knows: Tail<u64>,
         }
         /// The host's answer to Hello, with the same prefix. A host that refuses a Hello for its
         /// core still answers with this, so the client can say which revisions differ, and closes.
@@ -629,6 +652,9 @@ frames! {
             failed: u32,
             retrying: u32,
             off: u32,
+            /// Devices held by their consumer (`health::HELD`), in neither `degraded` nor `failed`.
+            /// Trailing: 0 from a service before it.
+            held: Tail<u32>,
         }
     }
     // The stream-handles part: a stream whose buffers are one descriptor each. Its constants are

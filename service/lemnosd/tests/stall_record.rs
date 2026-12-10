@@ -44,14 +44,10 @@ impl Lifecycle for Knob {
 
     fn health(&self) -> Health {
         if HELD.load(Ordering::Relaxed) {
-            Health::Failed("the consumer holds every buffer")
+            Health::Held("the consumer holds every buffer")
         } else {
             Health::Ok
         }
-    }
-
-    fn held_by_consumer(&self) -> bool {
-        HELD.load(Ordering::Relaxed)
     }
 
     fn diagnostics(&self) -> Figures {

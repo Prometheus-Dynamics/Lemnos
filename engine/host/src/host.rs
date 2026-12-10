@@ -43,10 +43,6 @@ pub trait Instance: Send {
     fn retrying(&self) -> Option<Retry> {
         None
     }
-    /// See [`Driver::held_by_consumer`].
-    fn held_by_consumer(&self) -> bool {
-        false
-    }
     /// See [`Driver::diagnostics`].
     fn diagnostics(&self) -> Figures {
         Figures::NONE
@@ -130,10 +126,6 @@ impl<D: Driver + Send> Instance for D {
 
     fn retrying(&self) -> Option<Retry> {
         Driver::retrying(self)
-    }
-
-    fn held_by_consumer(&self) -> bool {
-        Driver::held_by_consumer(self)
     }
 
     fn diagnostics(&self) -> Figures {
@@ -718,7 +710,7 @@ struct Slot {
     /// The driver's own health last said failed (its streams read retrying for that reason), so a
     /// tick only tells the streams when it changes.
     stalled: AtomicBool,
-    /// The stall that stands is its consumer's doing (see [`Driver::held_by_consumer`]).
+    /// The stall that stands is its consumer's doing (`Health::Held`).
     stall_held: AtomicBool,
     /// The last stall of this device's streams, kept after it ends (see [`Stall`]).
     last_stall: Mutex<Option<Stall>>,
@@ -1924,7 +1916,7 @@ static LANE_LOG: OnceLock<Arc<dyn LaneLog>> = OnceLock::new();
 
 /// A stream's stall as it begins, or as a standing one changes between the driver's own failure and
 /// its consumer's hold: the device whose failure it is (by index), when the stall began, and whether
-/// the consumer holds the device in it (see [`Driver::held_by_consumer`]), and the stall's reason as
+/// the consumer holds the device in it (`Health::Held`), and the stall's reason as
 /// the edge took it: a record written later may find the device's status not yet updated.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StallEvent {
@@ -2059,7 +2051,7 @@ impl Inner {
     }
 
     /// [`Inner::stall`], saying whether the stall is the consumer's doing (`held`, see
-    /// [`Driver::held_by_consumer`]). A stall that stands and changes between the two keeps its
+    /// `Health::Held`). A stall that stands and changes between the two keeps its
     /// start and takes the new reason.
     fn stall_as(
         &self,
@@ -4025,12 +4017,12 @@ impl Inner {
             slot.end_close();
         }
         // The same instance's own report: failed or gone is a stall that this driver recovers from
-        // itself (what it was given is kept); anything else, including degraded, is not one. A
-        // failure the driver says its consumer holds it in is a stall of the consumer's: it may
-        // turn into one of the driver's own, or back, while it stands.
+        // itself (what it was given is kept); held is a stall of its consumer's; anything else,
+        // including degraded, is not one. A stall may turn between the driver's own and the
+        // consumer's, or back, while it stands.
         let (failed, held) = match instance.health() {
-            Health::Failed(why) => (Some(why), instance.held_by_consumer()),
-            Health::Gone(why) => (Some(why), false),
+            Health::Failed(why) | Health::Gone(why) => (Some(why), false),
+            Health::Held(why) => (Some(why), true),
             _ => (None, false),
         };
         let was = slot.stalled.swap(failed.is_some(), Ordering::AcqRel);
@@ -4167,7 +4159,9 @@ impl Inner {
             }
             (own, _) => own,
         };
-        if depth == 0 || matches!(own, Health::Failed(_) | Health::Gone(_)) {
+        // Held by its consumer, the device is as its consumer left it: what it uses does not change
+        // that.
+        if depth == 0 || matches!(own, Health::Failed(_) | Health::Gone(_) | Health::Held(_)) {
             return (own, settled);
         }
         let Some(entry) = slot.entry else {
@@ -4208,6 +4202,11 @@ impl Inner {
                 }
                 (Health::Degraded(why), _) if combined == Health::Ok => {
                     combined = Health::Degraded(why);
+                }
+                // A device it uses is held by that device's consumer: so is this one, unless
+                // something of its own is wrong.
+                (Health::Held(why), _) if matches!(combined, Health::Ok | Health::Degraded(_)) => {
+                    combined = Health::Held(why);
                 }
                 _ => {}
             }

@@ -22,6 +22,7 @@ fn vectors() -> BTreeMap<&'static str, Frame<'static>> {
                 version: 1,
                 name: "tool",
                 events: true,
+                knows: Tail(knows::HELD),
             },
         ),
         (
@@ -333,6 +334,7 @@ fn vectors() -> BTreeMap<&'static str, Frame<'static>> {
                 failed: 1,
                 retrying: 1,
                 off: 1,
+                held: Tail(2),
             },
         ),
     ])
@@ -1637,7 +1639,9 @@ mod handshake {
                 name: "abcd",
                 events: true,
                 parts: Tail(&PART_BYTES),
-            }
+                knows: Tail(0),
+            },
+            "a hello from before `knows` reads as knowing nothing"
         );
     }
 

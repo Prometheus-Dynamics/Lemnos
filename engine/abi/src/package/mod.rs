@@ -328,6 +328,8 @@ pub const HEALTH_DEGRADED: u32 = 1;
 pub const HEALTH_FAILED: u32 = 2;
 /// What the driver was bound with is dead: the host drops it and binds it again.
 pub const HEALTH_GONE: u32 = 3;
+/// Stopped by its consumer's hold, nothing of its own (`Health::Held`).
+pub const HEALTH_HELD: u32 = 4;
 
 impl PackageHealth {
     pub const OK: Self = Self::new(HEALTH_OK, "");

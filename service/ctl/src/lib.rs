@@ -245,6 +245,7 @@ const fn health_name(health: DeviceHealth) -> &'static str {
         DeviceHealth::Ok => "ok",
         DeviceHealth::Degraded => "degraded",
         DeviceHealth::Failed => "failed",
+        DeviceHealth::Held => "held",
     }
 }
 

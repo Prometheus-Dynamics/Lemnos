@@ -522,12 +522,17 @@ instance reports `Health::Failed` or `Health::Gone`. The rule:
 
 - The stream reads `Retrying` while any covered device is failing. `since_ns` is when the stall
   began: the earliest failure of it, fixed at the edge.
-- It reads `HeldByConsumer` (state 2) instead when every failure standing is the consumer's doing:
-  the driver says its `Failed` health is a hold of its consumer's (`Lifecycle::held_by_consumer`,
-  a receiver whose consumer has held every buffer for over 1 s). Nothing is wrong on the device's
-  side, and the stall ends when the consumer gives buffers back: the move is the consumer's. A
-  failure of a driver's own while it stands, on the device or upstream, turns it to `Retrying`,
-  and its end turns it back; each change is an edge and keeps `since_ns`.
+- It reads `HeldByConsumer` (state 2) instead when every stall standing is the consumer's doing:
+  the driver's health is `Held` (a receiver whose consumer has held every buffer past its bound).
+  Nothing is wrong on the device's side, and the stall ends when the consumer gives buffers back:
+  the move is the consumer's. A failure of a driver's own while it stands, on the device or
+  upstream, turns it to `Retrying`, and its end turns it back; each change is an edge and keeps
+  `since_ns`. The device's health reads `held` (wire code 4), counted apart from degraded and
+  failed.
+- A consumer that stops reading on purpose and keeps the stream open is allowed: past the bound
+  the stream reads `HeldByConsumer`, which is true, the device reads `held`, one stall record is
+  written, and nothing is restarted or taken back. Its first buffer back ends it. To pause without
+  that, close the stream.
 - There is one edge per transition. A second covered device failing during a stall is not a new
   edge, and one device coming back while another is still failing is not an edge either.
 - It reads `Running` again only when every covered device is back. The recovery is `Kept` only if
@@ -636,10 +641,11 @@ and not yet returned): the producer is starved by its consumer, not stalled by t
 held at now until a buffer comes back, so a real stall that begins while the consumer holds buffers is
 judged one bound after one is released, and a stall with a buffer free is judged one bound after the last
 frame, as before. While starved, health is degraded and names the count the consumer holds: `the producer
-is waiting for buffers the consumer holds (N held)`. Starved for longer than 1 s
-(`HELD_BOUND_NS`), it is a stall, the consumer's: health is failed, `the consumer has held every
-buffer of the stream (N held) for over 1 s: no frame can be made until it gives one back`, with the
-figures `consumer_held`, `buffers`, `held_ms` and `frames`, and the stream reads `HeldByConsumer`.
+is waiting for buffers the consumer holds (N held)`. Starved for longer than its bound, the larger
+of 1 s (`HELD_BOUND_NS`) and four frame periods (`HELD_PERIODS`, measured, so a slow mode or a long
+exposure is no hold), it is a stall, the consumer's: health is held, `the consumer holds every
+buffer of the stream (N held): no frame can be made until it gives one back`, with the figures
+`consumer_held`, `buffers`, `held_ms` and `frames`, and the stream reads `HeldByConsumer`.
 The receiver is not restarted for it (a restart cannot take back what the consumer holds); the
 first buffer given back ends it. `k230-capture` counts frame ends whether or not a
 consumer holds a buffer, so a consumer holding every buffer is never a stop there; its frames are dropped,

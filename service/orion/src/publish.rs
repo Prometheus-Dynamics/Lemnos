@@ -278,7 +278,7 @@ const fn int_field(name: &'static str) -> Field<'static> {
 }
 
 /// The `lemnos.health` topic's fields.
-const HEALTH_FIELDS: [Field<'static>; 7] = [
+const HEALTH_FIELDS: [Field<'static>; 8] = [
     Field {
         name: "alive",
         ty: FieldType::Bool,
@@ -291,6 +291,8 @@ const HEALTH_FIELDS: [Field<'static>; 7] = [
     int_field("failed"),
     int_field("retrying"),
     int_field("off"),
+    // Devices held by their consumer: in neither `degraded` nor `failed`.
+    int_field("held"),
 ];
 
 /// Publishes every field of `lemnos.health` at `time`.
@@ -307,6 +309,7 @@ fn say_health(
         health.failed,
         health.retrying,
         health.off,
+        health.held,
     ];
     for (offset, count) in counts.into_iter().enumerate() {
         sample(publisher, offset + 1, time, &i64::from(count).to_le_bytes())?;
@@ -1952,7 +1955,8 @@ fn sample(
     }
 }
 
-/// What a device's state makes its resource.
+/// What a device's state makes its resource. A device held by its consumer is `Ready`: nothing of
+/// its own is wrong.
 pub const fn resource_state(status: &Status) -> ResourceState {
     match (status.state, status.health) {
         (DeviceState::Running, DeviceHealth::Failed) | (DeviceState::BackingOff, _) => {

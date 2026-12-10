@@ -236,6 +236,8 @@ pub enum Hs {
     Degraded(String),
     Failed(String),
     Gone(String),
+    /// Stopped by its consumer's hold, nothing of its own (`Health::Held`).
+    Held(String),
 }
 
 /// One device as the board showed it at the last look.
@@ -259,6 +261,7 @@ impl From<BoardDevice<'_>> for Dev {
                 Health::Degraded(why) => Hs::Degraded(why.to_string()),
                 Health::Failed(why) => Hs::Failed(why.to_string()),
                 Health::Gone(why) => Hs::Gone(why.to_string()),
+                Health::Held(why) => Hs::Held(why.to_string()),
             },
         }
     }
@@ -327,7 +330,8 @@ pub fn regression(baseline: &[(String, bool)], now: &[Dev]) -> Option<String> {
                             "device {id} was running in the last good slot and is gone here: {why}"
                         ));
                     }
-                    Hs::Ok | Hs::Degraded(_) => {}
+                    // Held by its consumer, the device itself works: not a regression of it.
+                    Hs::Ok | Hs::Degraded(_) | Hs::Held(_) => {}
                 }
             }
         }
@@ -349,6 +353,9 @@ fn device_unmet(sources: &[Source], now: &[Dev]) -> Option<String> {
             }
             Some(Hs::Failed(why)) => Some(format!("health source device:{id} is failed: {why}")),
             Some(Hs::Gone(why)) => Some(format!("health source device:{id} is gone: {why}")),
+            Some(Hs::Held(why)) => Some(format!(
+                "health source device:{id} is held by its consumer: {why}"
+            )),
         }
     })
 }

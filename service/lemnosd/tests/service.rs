@@ -68,6 +68,7 @@ impl Raw {
             version: VERSION,
             name: "raw",
             events: false,
+            knows: lemnos_wire::Tail(0),
         });
         self.with_next(|frame| assert!(matches!(frame, Some(Frame::Welcome { .. }))));
     }
@@ -406,6 +407,7 @@ fn another_protocol_version_is_refused_and_closed() {
         version: VERSION + 1,
         name: "future",
         events: false,
+        knows: lemnos_wire::Tail(0),
     });
     raw.with_next(|frame| {
         assert!(matches!(frame, Some(Frame::Refusal { status, .. }) if status == Status::NOT_SUPPORTED.0));
@@ -657,6 +659,7 @@ fn a_client_from_another_lemnos_revision_is_answered_with_the_hosts_layout_and_c
         version: VERSION,
         name: "old",
         events: false,
+        knows: lemnos_wire::Tail(0),
     });
     raw.with_next(|frame| {
         assert!(matches!(
@@ -690,6 +693,7 @@ fn a_client_whose_part_differs_is_refused_by_name_and_the_rest_works() {
         version: VERSION,
         name: "old-packages",
         events: false,
+        knows: lemnos_wire::Tail(0),
     });
     // The Welcome clears only the refused part's bit; the connection is not closed.
     raw.with_next(|frame| {

@@ -366,6 +366,7 @@ impl RawClient {
             version: VERSION,
             name: "raw",
             events: false,
+            knows: lemnos_wire::Tail(0),
         });
         client.features = client.next(|frame| match frame {
             Frame::Welcome { features, .. } => Some(features),

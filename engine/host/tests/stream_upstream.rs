@@ -72,15 +72,13 @@ impl Lifecycle for Holder {
     }
 
     fn health(&self) -> Health {
-        if self.failed {
+        if self.failed && self.held {
+            Health::Held("the consumer holds every buffer")
+        } else if self.failed {
             Health::Failed("recovering")
         } else {
             Health::Ok
         }
-    }
-
-    fn held_by_consumer(&self) -> bool {
-        self.held
     }
 
     fn tick(&mut self, now_ns: u64) -> Option<u64> {
@@ -102,15 +100,13 @@ impl Lifecycle for Feeder {
     }
 
     fn health(&self) -> Health {
-        if self.failed {
+        if self.failed && self.held {
+            Health::Held("the consumer holds every buffer")
+        } else if self.failed {
             Health::Failed("recovering")
         } else {
             Health::Ok
         }
-    }
-
-    fn held_by_consumer(&self) -> bool {
-        self.held
     }
 
     fn tick(&mut self, now_ns: u64) -> Option<u64> {
@@ -636,5 +632,8 @@ fn a_stall_held_by_the_consumer_reads_held_and_turns_retrying_while_one_of_the_d
     let back = words(&consumer);
     assert_eq!(back.state, producer::RUNNING);
     assert_eq!(back.recovery, producer::KEPT);
-    assert_eq!(reason, "recovering");
+    assert_eq!(
+        reason, "the consumer holds every buffer",
+        "the stall names the hold"
+    );
 }

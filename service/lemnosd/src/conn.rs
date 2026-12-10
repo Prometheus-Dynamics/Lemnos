@@ -75,6 +75,9 @@ pub(crate) struct Conn {
     /// The client agreed to frame starts (`FRAME_STARTS` in the hello's answer): its streams get
     /// start records. Off until the hello.
     pub(crate) starts: AtomicBool,
+    /// The client reads health `HELD` (`knows::HELD` in its hello). Off until the hello, and for a
+    /// client from before the field: such a client is sent `FAILED` in its place.
+    pub(crate) reads_held: AtomicBool,
 }
 
 /// The next client's number. Starts above [`CallerId::LOCAL`] and is never reused.
@@ -97,6 +100,7 @@ impl Conn {
             id: CallerId(NEXT_CALLER.fetch_add(1, Ordering::Relaxed)),
             gone: AtomicBool::new(false),
             starts: AtomicBool::new(false),
+            reads_held: AtomicBool::new(false),
         }
     }
 
@@ -199,5 +203,15 @@ impl Conn {
 
     pub(crate) fn wants_events(&self) -> bool {
         self.events.load(Ordering::Relaxed)
+    }
+
+    /// A wire health as this client can read it: `HELD` becomes `FAILED` for a client that does
+    /// not read it (a client before it drops a device frame whose health it does not know).
+    pub(crate) fn health_for(&self, health: u8) -> u8 {
+        if health == lemnos_wire::health::HELD && !self.reads_held.load(Ordering::Relaxed) {
+            lemnos_wire::health::FAILED
+        } else {
+            health
+        }
     }
 }

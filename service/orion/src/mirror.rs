@@ -694,6 +694,7 @@ impl Mirror {
                         DeviceHealth::Ok => {}
                         DeviceHealth::Degraded => out.degraded += 1,
                         DeviceHealth::Failed => out.failed += 1,
+                        DeviceHealth::Held => out.held += 1,
                     }
                 }
                 DeviceState::BackingOff => {
@@ -702,6 +703,7 @@ impl Mirror {
                         DeviceHealth::Ok => {}
                         DeviceHealth::Degraded => out.degraded += 1,
                         DeviceHealth::Failed => out.failed += 1,
+                        DeviceHealth::Held => out.held += 1,
                     }
                 }
                 DeviceState::Off => out.off += 1,
@@ -726,6 +728,7 @@ pub const fn health_name(health: DeviceHealth) -> &'static str {
         DeviceHealth::Ok => "ok",
         DeviceHealth::Degraded => "degraded",
         DeviceHealth::Failed => "failed",
+        DeviceHealth::Held => "held",
     }
 }
 

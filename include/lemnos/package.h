@@ -170,6 +170,10 @@ typedef struct LemnosPackageManifest {
 #define LEMNOS_HEALTH_FAILED 2
 /* What the driver was bound with is dead: the host drops it and binds again. */
 #define LEMNOS_HEALTH_GONE 3
+/* Stopped by its consumer's hold (every buffer of its stream held past the
+ * driver's bound), nothing of the driver's own: not a failure. The same number
+ * as in lemnos.h. */
+#define LEMNOS_HEALTH_HELD 4
 typedef struct LemnosPackageHealth {
     uint32_t kind;
     uint32_t reserved;

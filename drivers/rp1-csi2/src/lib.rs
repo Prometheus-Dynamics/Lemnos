@@ -120,10 +120,11 @@
 //! driver gets a buffer back, so a stall that begins while buffers are held is judged one bound
 //! after one is released, and a stall with a buffer free is judged one bound after the last frame,
 //! as before. While starved, health is degraded and names the count of buffers the consumer holds.
-//! Starved for longer than [`HELD_BOUND_NS`] (1 s), it is a stall of the consumer's: health is
-//! failed with the count, `held_by_consumer` answers `true` so the stream reads held by its
-//! consumer (not retrying), and the figures say how many buffers of how many, for how long, and the
-//! frames moved. The receiver is not restarted for it, since a restart cannot take back what the
+//! Starved for longer than [`held_bound_ns`] (the larger of [`HELD_BOUND_NS`], 1 s, and
+//! [`HELD_PERIODS`] frame periods, measured, so a slow mode or a long exposure is no hold), it is a
+//! stall of the consumer's: health is `Held` with the count, so the stream reads held by its
+//! consumer (not retrying) and the device counts as held, not failed, and the figures say how many
+//! buffers of how many, for how long, and the frames moved. The receiver is not restarted for it, since a restart cannot take back what the
 //! consumer holds; the first buffer given back ends it. Unmeasured on a board.
 //!
 //! A stop restarts the receiver under the failure rule above, and health is failed with a reason
@@ -187,9 +188,13 @@ const FRAME_STOP_PERIODS: u64 = 4;
 /// sensor's exposure and readout, which the driver has not measured yet (the same allowance the
 /// `ov9782` driver gives the first frame after a restart).
 const FIRST_FRAME_NS: u64 = 3_000_000_000;
-/// How long the consumer may hold every buffer of the stream before the stream reads held by it
-/// (`Lifecycle::held_by_consumer`): a stall, the consumer's to end.
+/// The least the consumer may hold every buffer of the stream before the device reads held
+/// (`Health::Held`): a stall, the consumer's to end. The bound is the larger of this and
+/// [`HELD_PERIODS`] frame periods ([`held_bound_ns`]).
 pub const HELD_BOUND_NS: u64 = 1_000_000_000;
+/// Frame periods the consumer may hold every buffer for before the device reads held, when that
+/// is longer than [`HELD_BOUND_NS`]: a slow mode or a long exposure is not taken for a hold.
+pub const HELD_PERIODS: u64 = 4;
 /// The stream the board declares on the device, and the name its consumer opens it by.
 const STREAM: &str = "frames";
 /// The stream of the embedded data, when the board declares one on the device.
@@ -210,12 +215,12 @@ const STARVED: [&str; relay::MAX_BUFFERS + 1] = starved_reasons!(
     34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60 61 62 63 64
 );
 
-/// Health reasons once the consumer has held every buffer for longer than [`HELD_BOUND_NS`], one
-/// per count it holds, as [`STARVED`].
+/// Health reasons once the consumer has held every buffer past [`held_bound_ns`], one per count
+/// it holds, as [`STARVED`].
 macro_rules! held_reasons {
     ($($count:literal)*) => {
         [$(concat!(
-            "the consumer has held every buffer of the stream (", $count, " held) for over 1 s: ",
+            "the consumer holds every buffer of the stream (", $count, " held): ",
             "no frame can be made until it gives one back"
         ),)*]
     };
@@ -471,6 +476,19 @@ fn frame_stop_bound_ns(link: &LinkConfig, period: Option<u64>) -> Option<u64> {
     }
 }
 
+/// How long the consumer may hold every buffer before the device reads held: the larger of
+/// [`HELD_BOUND_NS`] and [`HELD_PERIODS`] frame periods, measured ([`FrameClock::period`], the
+/// longest of the last intervals, so a long exposure counts) or, before two frames, the mode's
+/// nominal one.
+#[must_use]
+fn held_bound_ns(link: Option<&LinkConfig>, period: Option<u64>) -> u64 {
+    period
+        .or_else(|| link.and_then(nominal_period_ns))
+        .map_or(HELD_BOUND_NS, |period| {
+            period.saturating_mul(HELD_PERIODS).max(HELD_BOUND_NS)
+        })
+}
+
 /// The smallest ring holding `buffers` frames, a power of two.
 const fn frame_slots_for(buffers: u32) -> u32 {
     buffers.next_power_of_two()
@@ -577,10 +595,6 @@ impl Lifecycle for Rp1Csi2 {
 
     fn caller(&mut self, caller: CallerId) {
         self.caller = Some(caller);
-    }
-
-    fn held_by_consumer(&self) -> bool {
-        self.held_up && matches!(self.state, State::Streaming { .. }) && self.wedge.is_none()
     }
 
     /// While the consumer holds every buffer: how many it holds of how many, for how long, and
@@ -766,7 +780,7 @@ impl Lifecycle for Rp1Csi2 {
                 "the frames stream's buffers are not memory the block can take \
                  (smaller than a frame?): no frame can reach its consumer",
             ),
-            State::Streaming { .. } if self.held_up => Health::Failed(
+            State::Streaming { .. } if self.held_up => Health::Held(
                 HELD[self.relay.consumer_held().min(relay::MAX_BUFFERS as u32) as usize],
             ),
             State::Streaming { .. } if self.starved() => Health::Degraded(
@@ -905,7 +919,7 @@ impl Rp1Csi2 {
         Some(at)
     }
 
-    /// Times how long the consumer has held every buffer: past [`HELD_BOUND_NS`] the stream is
+    /// Times how long the consumer has held every buffer: past [`held_bound_ns`] the stream is
     /// stalled by its consumer (`held_up`), until a buffer comes back. Reads no hardware.
     fn watch_holds(&mut self, now_ns: u64) {
         self.holds_seen_ns = now_ns;
@@ -915,7 +929,8 @@ impl Rp1Csi2 {
             return;
         }
         let since = *self.starved_since.get_or_insert(now_ns);
-        self.held_up = now_ns.saturating_sub(since) > HELD_BOUND_NS;
+        let bound = held_bound_ns(self.link.as_ref(), self.clock.period());
+        self.held_up = now_ns.saturating_sub(since) > bound;
     }
 
     /// Whether the driver is waiting on the consumer: the stream has buffers and holds none of

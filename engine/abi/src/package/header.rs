@@ -108,6 +108,7 @@ fn the_package_header_matches_the_crate() {
         ("LEMNOS_HEALTH_DEGRADED", HEALTH_DEGRADED.to_string()),
         ("LEMNOS_HEALTH_FAILED", HEALTH_FAILED.to_string()),
         ("LEMNOS_HEALTH_GONE", HEALTH_GONE.to_string()),
+        ("LEMNOS_HEALTH_HELD", HEALTH_HELD.to_string()),
         ("LEMNOS_ITEM_HAS_MIN", ITEM_HAS_MIN.to_string()),
         ("LEMNOS_ITEM_HAS_MAX", ITEM_HAS_MAX.to_string()),
         ("LEMNOS_ITEM_HAS_FIELD", ITEM_HAS_FIELD.to_string()),

@@ -398,6 +398,7 @@ pub unsafe extern "C" fn lemnos_device_info(
                 DeviceHealth::Ok => 0,
                 DeviceHealth::Degraded => 1,
                 DeviceHealth::Failed => 2,
+                DeviceHealth::Held => 4,
             };
             Status::OK
         })

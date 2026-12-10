@@ -40,6 +40,9 @@ extern "C" {
 #define LEMNOS_HEALTH_OK 0
 #define LEMNOS_HEALTH_DEGRADED 1
 #define LEMNOS_HEALTH_FAILED 2
+/* Stopped by its consumer's hold (every buffer of its stream held past the
+ * driver's bound), nothing of the device's own: not a failure. */
+#define LEMNOS_HEALTH_HELD 4
 
 /* lemnos_device_text fields. */
 #define LEMNOS_DEVICE_NAME 0

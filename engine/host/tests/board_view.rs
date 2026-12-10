@@ -39,6 +39,7 @@ fn health_word(health: Health) -> String {
         Health::Degraded(why) => format!("Degraded({why})"),
         Health::Failed(why) => format!("Failed({why})"),
         Health::Gone(why) => format!("Gone({why})"),
+        Health::Held(why) => format!("Held({why})"),
     }
 }
 

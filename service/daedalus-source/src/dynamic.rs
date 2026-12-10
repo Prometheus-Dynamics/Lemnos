@@ -557,6 +557,7 @@ pub(crate) fn format_catalog_json(entries: &[(DeviceEntry, Option<DeviceDescript
             DeviceHealth::Ok => "ok",
             DeviceHealth::Degraded => "degraded",
             DeviceHealth::Failed => "failed",
+            DeviceHealth::Held => "held",
         };
         out.push_str("{\"index\":");
         let _ = write!(out, "{}", entry.index);

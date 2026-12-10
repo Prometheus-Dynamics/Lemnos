@@ -269,6 +269,7 @@ fn health_text(health: Health) -> String {
         Health::Degraded(why) => format!("degraded: {why}"),
         Health::Failed(why) => format!("failed: {why}"),
         Health::Gone(why) => format!("gone: {why}"),
+        Health::Held(why) => format!("held: {why}"),
     }
 }
 
