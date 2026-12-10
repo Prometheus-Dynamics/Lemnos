@@ -146,6 +146,13 @@ fn frame_after(
                     .recv(until.saturating_duration_since(Instant::now()))
                     .unwrap();
             }
+            // No frame in the whole wait: say what the sim and the daemon had then, so a failure
+            // that does not come back on demand names its cause (lock-step frames are made on the
+            // stand-in receiver's tick).
+            Event::Idle => panic!(
+                "expected a frame, got idle (no frame in the wait)\n{}",
+                consumer.diagnose()
+            ),
             event => return frame(event),
         }
     }

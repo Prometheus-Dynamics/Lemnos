@@ -157,6 +157,11 @@ one thing it needs is named), **parked** (in `PARKED.md`).
 - [x] `FLAKE-FE-START` (`62c90277`, `bf91db74`): verified 10/10 KVM QEMU runs of
       `testing/qemu/run.sh --only csi2,pisp-fe` (2,000 back-to-back START/STOP pairs, 0 failed; also fixed
       3 `rp1-csi2-check` unarmed-`ADDR0` races exposed by the 20 ms idle-stop window).
+- [ ] `FLAKE-SIM-IDLE`: `lemnos-camera-sim --test instance` lock-step tests saw "expected a frame, got
+      idle" in 2 of 61 whole runs on the queue lane (0 of 32 on the old lane, 0 of 20 single runs). Not
+      reproduced on demand. A missed frame now prints the sim clock, grants, the step queue, the receiver's
+      counters, each device's state, health and reason, and the last stalls. Open: read that text on the
+      next recurrence; not chased until then.
 
 ## Drivers and checks
 

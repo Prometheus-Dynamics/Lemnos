@@ -472,6 +472,20 @@ impl Chain {
         }
     }
 
+    /// The step queue as it stands, for a test's failure message: the starts waiting (the first
+    /// few), the steps asked for and made, and the receivers running on the chain.
+    pub fn steps_text(&self) -> String {
+        let steps = self.steps();
+        let waiting: Vec<u64> = steps.pending.iter().take(4).copied().collect();
+        format!(
+            "steps: {} waiting {waiting:?}, issued {}, done {}, receivers {}",
+            steps.pending.len(),
+            steps.issued,
+            steps.done,
+            steps.receivers
+        )
+    }
+
     /// Whether a grant is queued and not yet taken by the receiver.
     pub fn grant_waiting(&self) -> bool {
         !self.steps().pending.is_empty()

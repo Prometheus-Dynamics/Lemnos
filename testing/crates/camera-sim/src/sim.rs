@@ -1086,6 +1086,46 @@ pub struct Consumer {
 }
 
 impl Consumer {
+    /// What the sim and the daemon say now, for a test whose wait for a frame ran out (the
+    /// stand-in receiver's tick path is where a lock-step frame is made): the chain's clock, the
+    /// grants issued and the step queue, the receiver's counters, and each device's state, health
+    /// and reason with its last stall. Each part that cannot be read says why.
+    pub fn diagnose(&mut self) -> String {
+        let mut text = format!(
+            "sim clock {} ns, granted {}, {}\n",
+            self.chain.clock.now(),
+            self.chain.lock().granted,
+            self.chain.steps_text()
+        );
+        match self.counters() {
+            Ok(c) => text.push_str(&format!(
+                "receiver counters: frames {} dropped {} errors {}\n",
+                c.frames, c.dropped, c.errors
+            )),
+            Err(status) => text.push_str(&format!("receiver counters: not read ({status:?})\n")),
+        }
+        match self.client.list() {
+            Ok(devices) => {
+                for d in devices {
+                    text.push_str(&format!(
+                        "device {} [{}]: {:?} {:?} {}\n",
+                        d.name, d.driver, d.state, d.health, d.reason
+                    ));
+                }
+            }
+            Err(error) => text.push_str(&format!("devices: not listed ({error:?})\n")),
+        }
+        match self.client.last_stalls() {
+            Ok(stalls) => {
+                for s in stalls {
+                    text.push_str(&format!("last stall: {s:?}\n"));
+                }
+            }
+            Err(error) => text.push_str(&format!("last stalls: not read ({error:?})\n")),
+        }
+        text
+    }
+
     /// Starts the receiver, then the sensor, as the chain proof does.
     ///
     /// # Errors
