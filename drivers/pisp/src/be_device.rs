@@ -54,6 +54,9 @@
 //! would refuse it. Every address the block uses comes from the driver: the client's tiles carry
 //! offsets, which the module proves against the images.
 //!
+//! The client that started the block owns it: when that client goes away, however it ended, the
+//! driver stops the block, as `stop` does, and the next client may set it up again.
+//!
 //! The module's pool is one page per job: a pool buffer holds no image, it is only how the
 //! module counts a job and publishes its end. The two temporal denoise averages are the only
 //! image-sized memory the driver makes, because they are the block's own state between frames.
@@ -74,8 +77,8 @@ use lemnos_contract_isp_pisp::{
     IspPisp, LAYOUT_BACK_END, OUTPUT_FRONT_END_0, OUTPUT_FRONT_END_1, PispInfo,
 };
 use lemnos_core::{
-    Config, ConfigError, Decode, Description, Health, Item, Key, Kind, LendHandle, Lifecycle,
-    MethodId, Reader, RefusalKind, Result, Status, StreamHandle, driver,
+    CallerId, Config, ConfigError, Decode, Description, Health, Item, Key, Kind, LendHandle,
+    Lifecycle, MethodId, Reader, RefusalKind, Result, Status, StreamHandle, driver,
 };
 use lemnos_driver_pisp_sys::CONFIG_BYTES;
 use lemnos_hal::blocks::{BufferKind, StreamFrame};
@@ -311,6 +314,10 @@ pub struct PispBe {
     /// Bytes of each temporal denoise average, while it's on.
     tdn_bytes: Option<u32>,
     state: State,
+    /// The caller of the call in progress, told by the host (`Lifecycle::caller`).
+    caller: Option<CallerId>,
+    /// The caller whose START started the back end: its going away stops it (`caller_gone`).
+    owner: Option<CallerId>,
     placed: Placed,
     counters: Counters,
     /// The average that TDN wrote last, once there is one.
@@ -354,6 +361,19 @@ const KEYS: &[Key] = &[
 impl Lifecycle for PispBe {
     type Needs = PispBeNeeds;
     const TICKS: bool = true;
+    // The host says who is calling, so a caller that goes away can stop the back end it started.
+    const TRACKS_CALLERS: bool = true;
+
+    fn caller(&mut self, caller: CallerId) {
+        self.caller = Some(caller);
+    }
+
+    fn caller_gone(&mut self, caller: CallerId) {
+        if self.owner == Some(caller) {
+            self.owner = None;
+            let _ = CameraIsp::stop(self);
+        }
+    }
 
     fn check_config<'a>(cfg: &Config<'a>) -> core::result::Result<(), ConfigError<'a>> {
         cfg.check_keys(KEYS)?;
@@ -503,6 +523,8 @@ impl PispBe {
             tdn_compressed: None,
             tdn_bytes: None,
             state: State::Stopped,
+            caller: None,
+            owner: None,
             placed: Placed::default(),
             counters: Counters::default(),
             tdn_valid: false,
@@ -1240,6 +1262,8 @@ impl CameraIsp for PispBe {
             return Err(Status::INVALID_ARGUMENT);
         }
         self.stopped()?;
+        // Whoever starts the back end owns it until it stops, even if the start then fails.
+        self.owner = self.caller;
         self.counters = Counters::default();
         self.begin()?;
         self.state = State::Running { next_check: None };
@@ -1248,6 +1272,7 @@ impl CameraIsp for PispBe {
 
     fn stop(&mut self) -> Result<()> {
         // Stop means stop, whatever the driver was doing. Recovery is over either way.
+        self.owner = None;
         self.state = State::Stopped;
         self.stop_block();
         Ok(())

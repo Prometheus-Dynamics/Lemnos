@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 
 use lemnos_contract_camera_isp::{BayerOrder, CameraIsp, IspInput, IspJob, IspOutput, NO_BUFFER};
 use lemnos_contract_isp_pisp::{IspPisp, LAYOUT_BACK_END};
-use lemnos_core::{Encode, Health, Lifecycle, Result, Status, StreamHandle, Writer};
+use lemnos_core::{CallerId, Encode, Health, Lifecycle, Result, Status, StreamHandle, Writer};
 use lemnos_hal::mock::MockStream;
 use lemnos_linux_sys::dma_buf::sealed_memfd;
 use lemnos_measure::test_alloc::allocations;
@@ -735,6 +735,45 @@ fn a_stream_that_ended_is_found_at_the_next_check() {
     now = run_once(&mut be, 1_000_000_001 + now).unwrap();
     assert!(matches!(be.health(), Health::Failed(_)));
     assert!(now > 1_000_000_001);
+}
+
+/// A client that starts the back end and goes away leaves nothing running: what it had set can be set
+/// again by the next. Another caller's going away leaves it running.
+#[test]
+fn a_caller_going_away_stops_the_back_end_it_started() {
+    const { assert!(<PispBe as Lifecycle>::TRACKS_CALLERS) };
+    let streams = Streams::new();
+    let (mut be, hw) = setup(&streams);
+    Lifecycle::caller(&mut be, CallerId(7));
+    CameraIsp::start(&mut be).unwrap();
+    let before = hw.with(|m| m.stopped);
+    let input = IspInput {
+        width: 1280,
+        height: 800,
+        bit_depth: 10,
+        bayer: BayerOrder::default(),
+    };
+
+    Lifecycle::caller_gone(&mut be, CallerId(8));
+    assert_eq!(
+        hw.with(|m| m.stopped),
+        before,
+        "another caller's going away leaves it running"
+    );
+    assert_eq!(CameraIsp::set_input(&mut be, input), Err(Status::BUSY));
+    Lifecycle::caller_gone(&mut be, CallerId(7));
+    assert_eq!(
+        hw.with(|m| m.stopped),
+        before + 1,
+        "the owner's going away stops the block"
+    );
+    assert_eq!(CameraIsp::set_input(&mut be, input), Ok(()));
+
+    // Started again by another, it is that one's.
+    Lifecycle::caller(&mut be, CallerId(9));
+    CameraIsp::start(&mut be).unwrap();
+    Lifecycle::caller_gone(&mut be, CallerId(7));
+    assert_eq!(CameraIsp::set_input(&mut be, input), Err(Status::BUSY));
 }
 
 #[test]
