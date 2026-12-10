@@ -42,18 +42,39 @@ use lemnos_socket_dir::{scratch_dir, socket as socket_path};
 use lemnos_test_options::options as test_options;
 use lemnosd::{Config as ServiceConfig, Service};
 
+/// The plugin library this test run built. `cargo test` writes it only under
+/// `build/lemnos-daedalus-source/*/out/` beside an ancestor of the test program; `cargo build` also
+/// copies it up beside that ancestor, and a test run does not refresh that copy, so an old one can
+/// sit nearer than the one just built. So the newest under `build/` wins, and the copy is used
+/// only when there is none.
 fn plugin_cdylib() -> PathBuf {
+    const NAME: &str = "liblemnos_daedalus_source.so";
     let exe = std::env::current_exe().expect("current_exe");
-    for ancestor in exe.ancestors() {
-        let candidate = ancestor.join("liblemnos_daedalus_source.so");
-        if candidate.exists() {
-            return candidate;
-        }
-    }
-    panic!(
-        "liblemnos_daedalus_source.so not found in any ancestor of {}",
-        exe.display()
-    );
+    let newest = |paths: Vec<PathBuf>| {
+        paths
+            .into_iter()
+            .filter_map(|path| {
+                let modified = std::fs::metadata(&path).ok()?.modified().ok()?;
+                Some((modified, path))
+            })
+            .max()
+            .map(|(_, path)| path)
+    };
+    let built: Vec<PathBuf> = exe
+        .ancestors()
+        .filter_map(|ancestor| {
+            std::fs::read_dir(ancestor.join("build/lemnos-daedalus-source")).ok()
+        })
+        .flat_map(|units| {
+            units
+                .flatten()
+                .map(|unit| unit.path().join("out").join(NAME))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    newest(built)
+        .or_else(|| newest(exe.ancestors().map(|a| a.join(NAME)).collect()))
+        .unwrap_or_else(|| panic!("{NAME} not found near {}", exe.display()))
 }
 
 fn config_consts(socket: &str, device: &str) -> String {
