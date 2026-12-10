@@ -754,6 +754,9 @@ fn flag_sample(field: usize, value: bool) -> Sample {
 struct Published {
     /// `lemnosd`'s device index, used to report watched `values` topics back to `source`.
     device_index: u32,
+    /// The device's name in `lemnosd`, which calls name. Its resource's may differ: see
+    /// [`resource_name`].
+    device: String,
     resource: Resource,
     values: Option<Publisher>,
     /// Where each value item's samples go, by the item's index in the mirror.
@@ -978,9 +981,7 @@ impl Session {
             match session.adopt(*slot, spec) {
                 Ok(()) => {}
                 Err(Refused::Taken(why))
-                    if held.is_some_and(|held| {
-                        held.covers(&format!("{RESOURCE_PREFIX}{}", spec.name))
-                    }) =>
+                    if held.is_some_and(|held| held.covers(&resource_name(&spec.name))) =>
                 {
                     return Err(Opening::StillHeld(format!(
                         "{}: still held by the lost session: {why}",
@@ -1634,15 +1635,21 @@ impl Session {
     }
 }
 
-/// The device's name, from its resource's: `lemnos.<device>` without the prefix.
+/// The device's name in `lemnosd`.
 fn device_name(device: &Published) -> String {
-    device
-        .resource
-        .name()
-        .as_str()
-        .strip_prefix(RESOURCE_PREFIX)
-        .unwrap_or_else(|| device.resource.name().as_str())
-        .to_owned()
+    device.device.clone()
+}
+
+/// The device's resource name on Orion: `lemnos.<device>`, with the `@` of a device an `[[each]]`
+/// entry made (`<id>@<port>`) written as `:`, which Orion takes. A board id holds no `:`, so the
+/// name is still the only one: `npu@usb:4-1` is published as `lemnos.npu:usb:4-1`. Any other
+/// character Orion does not take is left for Orion to refuse, and the device is logged as not
+/// published.
+pub(crate) fn resource_name(device: &str) -> String {
+    let mut name = String::with_capacity(RESOURCE_PREFIX.len() + device.len());
+    name.push_str(RESOURCE_PREFIX);
+    name.extend(device.chars().map(|c| if c == '@' { ':' } else { c }));
+    name
 }
 
 /// Declares the `hello.<fact>` topic and says its value. A fact another program already
@@ -1717,7 +1724,7 @@ fn describe(
     spec: &DeviceSpec,
     keep: bool,
 ) -> Result<(Published, Vec<Verb>), Refused> {
-    let name = format!("{RESOURCE_PREFIX}{}", spec.name);
+    let name = resource_name(&spec.name);
     let mut describing = provider
         .resource(&name, RESOURCE_KIND)
         .map_err(topic_refused)?
@@ -1830,6 +1837,7 @@ fn describe(
     let last_readings = vec![None; layout.len()];
     let written_at = vec![None; layout.len()];
     let mut published = Published {
+        device: spec.name.clone(),
         device_index: spec.index,
         resource,
         values,

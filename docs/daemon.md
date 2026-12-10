@@ -952,6 +952,13 @@ keep the reason.
 | its events | the topic `lemnos.<device>.status`: `state`, `health`, `reason` and `refusal` as text, as `lemnos-ctl list` names them, and the bridge's own `pushes` |
 | `lemnos-ctl set`, `call`, `on`/`off` | the actions `lemnos.<device>.set` (`ITEM VALUE...`), `.call` (`METHOD ARG...`, the reply is the output, as text) and `.power` (`on` or `off`), with the arguments as text, the words `lemnos-ctl` takes. `.call describe` with no arguments gives the device's description (below). Programs on the board and operators granted them may run them |
 
+`<device>` is the device's name in lemnosd, except that the `@` of a device an `[[each]]` entry made
+is written `:`, since Orion takes no `@` in a name: `npu@usb:4-1` is the resource `lemnos.npu:usb:4-1`,
+with the topics `lemnos.npu:usb:4-1.values` and the rest. A board id holds no `:`, so no two devices
+share a resource name. A run on the resource reaches the device by its lemnosd name. A device whose name
+holds any other character Orion refuses (a board id may hold `,`) is not published, and the bridge logs
+why.
+
 **Topics and how each is read.** Every topic the bridge publishes is a state: its newest sample is what
 matters, and it is current until the bridge publishes a change or withdraws the topic. Each is declared
 `OnSubscribe::Latest` (the mode `publish::on_subscribe_for` gives a state), so a subscriber sent samples

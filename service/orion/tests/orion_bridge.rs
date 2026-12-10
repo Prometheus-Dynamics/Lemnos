@@ -14,11 +14,15 @@ use std::time::{Duration, Instant};
 use lemnos_contract_self_test::{
     Outcome as SelfOutcome, RECORD_BYTES, Record, read_last, read_tests,
 };
-use lemnos_core::{Reader, RefusalKind};
+use lemnos_core::{
+    Config as DriverConfig, Lifecycle, Reader, RefusalKind, Result as DriverResult,
+    UsbDeviceHandle, driver,
+};
 use lemnos_driver_board_self_test::BoardSelfTest;
 use lemnos_driver_system_identity::Identity;
 use lemnos_driver_system_slots::SystemSlots;
 use lemnos_fake_devices::{FakeAccelerometer, FakeCounter, FakeFifoGyroscope, FakeProbe};
+use lemnos_hal::usb_match::UsbCodes;
 use lemnos_host::board::parse;
 use lemnos_host::entry;
 use lemnos_orion::config::Config;
@@ -3269,4 +3273,77 @@ fn a_late_subscriber_gets_every_item_and_live_while_one_item_keeps_changing() {
         Some(1),
         "live had expired when the late subscriber joined"
     );
+}
+
+/// Takes a USB device and does nothing with it: a device an `[[each]]` entry makes.
+#[driver("usb-thing", provides = [])]
+pub struct UsbThing {
+    #[needs]
+    #[allow(dead_code, reason = "held so the device stays claimed")]
+    usb: UsbDeviceHandle,
+}
+
+impl Lifecycle for UsbThing {
+    type Needs = UsbThingNeeds;
+
+    fn start(needs: UsbThingNeeds, _: &DriverConfig<'_>) -> DriverResult<Self> {
+        Ok(Self { usb: needs.usb })
+    }
+}
+
+/// A device an `[[each]]` entry made is named `<id>@<port>` in lemnosd. Orion takes no `@`, so its
+/// resource is `lemnos.<id>:<port>`, and a run there reaches the device by its lemnosd name.
+#[test]
+fn a_device_an_each_entry_made_is_published_under_a_name_orion_takes() {
+    const EACH: &str = "format = \"lemnos.board\"\nschema_version = 1\n[board]\nid = \"t\"\n\
+        [[each]]\nid = \"npu\"\ndriver = \"usb-thing\"\nmatch = \"usb:1a2b:0001\"\nneed = \"usb\"\n";
+    /// One configuration with one vendor-specific interface.
+    const VENDOR: [u8; 18] = [
+        9, 2, 18, 0, 1, 1, 0, 0x80, 50, // configuration
+        9, 4, 0, 0, 0, 0xff, 0, 0, 0, // vendor specific
+    ];
+    let dir = dir("each-name");
+    let lemnosd = lemnos_socket_dir::socket(&dir, "lemnosd.sock").unwrap();
+    let board = Board::start_for_node(&dir);
+    let _logic = Logic::start(&dir);
+    let sim = SimBoard::new();
+    let codes = UsbCodes {
+        vendor: 0x1a2b,
+        product: 0x0001,
+        class: 0,
+        subclass: 0,
+        protocol: 0,
+    };
+    sim.add_usb_device_as("usb:1-1", codes, &VENDOR);
+    let _service = Service::start(LemnosdConfig {
+        socket: lemnosd.clone(),
+        name: "t".to_string(),
+        board: parse(EACH).expect("board"),
+        drivers: vec![entry::<UsbThing>()],
+        backend: Box::new(sim),
+        options: lemnos_test_options::options(),
+    })
+    .expect("lemnosd");
+    let _bridge = start_bridge(&lemnosd, board.socket(), None);
+    let dashboard = dashboard(board.socket());
+
+    let npu = wait_for("the made device's resource", || {
+        resource(&dashboard, "lemnos.npu:usb:1-1")
+            .filter(|found| found.state == ResourceState::Ready)
+    });
+    assert_eq!(npu.kind, "lemnos.device");
+    assert!(
+        npu.labels
+            .contains(&("lemnos.driver".to_owned(), "usb-thing".to_owned())),
+        "{npu:?}"
+    );
+    let described = run(
+        &dashboard,
+        "lemnos.npu:usb:1-1.call",
+        "lemnos.npu:usb:1-1",
+        "describe",
+    );
+    assert_eq!(described.outcome, Outcome::Succeeded, "{described:?}");
+    let text = String::from_utf8(described.output).unwrap();
+    assert!(text.contains("label=\"npu@usb:1-1\""), "{text}");
 }
