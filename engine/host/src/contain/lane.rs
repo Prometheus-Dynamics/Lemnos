@@ -83,7 +83,16 @@ impl Work {
 #[derive(Default)]
 struct State {
     work: Option<Work>,
-    done: Option<Result<usize>>,
+    /// Finished work not yet collected by its caller: its ticket, its result, and the buffer its
+    /// reply is in. The lane thread frees the lane as it stores one, so the next caller's work can
+    /// start before this caller has woken to collect it.
+    done: Vec<(u64, Result<usize>, Vec<u8>)>,
+    /// Reply buffers collected and free for the next work: no work allocates one once the lane has
+    /// run as many works at once as it will (at most one running and one being collected).
+    spare: Vec<Vec<u8>>,
+    /// The ticket the next work gets, and the running work's.
+    next_ticket: u64,
+    running: u64,
     busy: bool,
     stop: bool,
     /// Callers waiting on `free_ready` for `busy` to clear.
@@ -105,8 +114,10 @@ struct State {
 /// the lane wait with it (`a_holder_of_the_lanes_mutex_stops_the_callers_deadline_with_it`).
 ///
 /// Separate condvars keep each wake targeted: `work_ready` wakes the lane thread when work arrives
-/// (never on `busy = false`), `done_ready` wakes the active caller when work finishes, and
-/// `free_ready` wakes a queued caller only when one is waiting.
+/// (never on `busy = false`), `done_ready` wakes the callers collecting results when work finishes (each takes its own by
+/// ticket), and `free_ready` wakes a queued caller only when one is waiting. The lane thread frees
+/// the lane and wakes the next queued caller itself as work ends, in parallel with waking the caller
+/// whose work it was, so handing the lane over in turn costs no more than a newcomer taking it.
 #[derive(Default)]
 struct Shared {
     state: Mutex<State>,
@@ -318,12 +329,18 @@ fn serve(shared: &Shared) {
 
         state = shared.lock();
         state.args = args;
-        state.reply = reply;
-        state.done = Some(result);
-        shared.done_ready.notify_one();
+        let ticket = state.running;
+        state.done.push((ticket, result, reply));
+        state.reply = state.spare.pop().unwrap_or_default();
+        shared.done_ready.notify_all();
         if state.stop {
             return;
         }
+        // The lane is free now, not when its caller wakes: a queued caller is woken at once, so
+        // handing the lane over costs one wake, as taking a free lane does.
+        state.busy = false;
+        state.holder = None;
+        Lane::pass_on(shared, &state);
     }
 }
 
@@ -422,7 +439,7 @@ impl Lane {
         // not waited yet must not take the lane from the one just woken. Without it, a device whose
         // tick is posted again at once can keep a waiting call off its lane until the call's deadline.
         let mut waited_busy = false;
-        while state.busy || (!waited_busy && state.queued > 0) {
+        while state.stop || state.busy || (!waited_busy && state.queued > 0) {
             waited_busy = true;
             if state.stop {
                 return Err(LaneError::Busy(state.holder));
@@ -462,7 +479,9 @@ impl Lane {
 
         state.busy = true;
         state.holder = Some(work.holder());
-        state.done = None;
+        let ticket = state.next_ticket;
+        state.next_ticket = ticket.wrapping_add(1);
+        state.running = ticket;
         state.args.clear();
         state.args.extend_from_slice(args);
         if state.reply.len() < reply.len() {
@@ -473,7 +492,8 @@ impl Lane {
         shared.work_ready.notify_one();
 
         let mut first_wait = !waited_busy && !deadline.is_zero();
-        while state.done.is_none() {
+        let finished = |state: &State| state.done.iter().any(|(t, _, _)| *t == ticket);
+        while !finished(&state) {
             let left = if first_wait {
                 first_wait = false;
                 deadline
@@ -485,7 +505,7 @@ impl Lane {
                     drop(state);
                     let past = self.past(&mut sample, now, until, cap, deadline);
                     state = shared.lock();
-                    if state.done.is_some() {
+                    if finished(&state) {
                         break;
                     }
                     match past {
@@ -517,16 +537,17 @@ impl Lane {
                 .0;
         }
 
-        let result = state.done.take().unwrap_or(Err(lemnos_core::Status::IO));
+        let Some(at) = state.done.iter().position(|(t, _, _)| *t == ticket) else {
+            return Ok(Err(lemnos_core::Status::IO));
+        };
+        let (_, result, kept) = state.done.swap_remove(at);
         if let Ok(n) = result
-            && let Some(from) = state.reply.get(..n)
+            && let Some(from) = kept.get(..n)
             && let Some(to) = reply.get_mut(..n)
         {
             to.copy_from_slice(from);
         }
-        state.busy = false;
-        state.holder = None;
-        Self::pass_on(shared, &state);
+        state.spare.push(kept);
         Ok(result)
     }
 
@@ -1221,5 +1242,37 @@ mod tests {
             ["first tick", "call", "second tick"],
             "the waiting call goes before the work asked again"
         );
+    }
+
+    /// Callers racing for one lane each get their own reply. The lane is freed as each work ends,
+    /// before its caller has copied the reply out, so each reply is kept in its own buffer until
+    /// its caller takes it.
+    #[test]
+    fn callers_racing_for_a_lane_each_get_their_own_reply() {
+        let lane = Arc::new(Lane::spawn("lane-test".into(), 256 * 1024).unwrap());
+        let callers: Vec<_> = (0u8..4)
+            .map(|who| {
+                let lane = Arc::clone(&lane);
+                thread::spawn(move || {
+                    for round in 0u8..200 {
+                        let mark = who.wrapping_mul(64).wrapping_add(round);
+                        let work = Work::Once(Box::new(move |_: &[u8], reply: &mut [u8]| {
+                            reply.fill(mark);
+                            Ok(reply.len())
+                        }));
+                        let mut reply = [0u8; 32];
+                        let n = lane.run(&[], &mut reply, DEADLINE, work).unwrap().unwrap();
+                        assert_eq!(n, 32);
+                        assert!(
+                            reply.iter().all(|b| *b == mark),
+                            "caller {who} round {round}: {reply:?}"
+                        );
+                    }
+                })
+            })
+            .collect();
+        for caller in callers {
+            caller.join().unwrap();
+        }
     }
 }
