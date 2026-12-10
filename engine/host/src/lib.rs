@@ -13,9 +13,9 @@ pub mod stream;
 pub use contain::{MAX_RETRY_CAP, MIN_READ_FLOOR, Options};
 pub use host::{
     Binder, CallSink, CallTrace, DeviceInfo, DeviceState, DriverEntry, EndKeeper, Host, HostError,
-    Instance, JOB_RESULT_MAX, JobEvent, JobUpdate, Liveness, MAX_JOBS, OffReason, REFUSAL_WORDS,
-    Stall, check_settings, entry, set_start_trace, set_warning_sink, settings_refusals,
-    with_device_config,
+    Instance, JOB_RESULT_MAX, JobEvent, JobUpdate, LaneLog, LaneRecord, Liveness, MAX_JOBS,
+    OffReason, REFUSAL_WORDS, Stall, check_settings, entry, set_lane_log, set_start_trace,
+    set_warning_sink, settings_refusals, with_device_config,
 };
 /// The most upstreams one device's lend reads; a board linking more to one is refused.
 pub use lemnos_hal::MAX_LEND_SOURCES;

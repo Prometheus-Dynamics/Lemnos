@@ -55,6 +55,13 @@ pub(crate) enum LaneError {
     Spawn,
 }
 
+/// How long a work waited for its lane and ran on it (see [`Lane::run_timed`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct LaneTimes {
+    pub(crate) waited: Duration,
+    pub(crate) ran: Duration,
+}
+
 /// What a lane is running, so a caller refused for a busy lane can be told what held it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Holder {
@@ -86,7 +93,7 @@ struct State {
     /// Finished work not yet collected by its caller: its ticket, its result, and the buffer its
     /// reply is in. The lane thread frees the lane as it stores one, so the next caller's work can
     /// start before this caller has woken to collect it.
-    done: Vec<(u64, Result<usize>, Vec<u8>)>,
+    done: Vec<(u64, Result<usize>, Vec<u8>, Duration)>,
     /// Reply buffers collected and free for the next work: no work allocates one once the lane has
     /// run as many works at once as it will (at most one running and one being collected).
     spare: Vec<Vec<u8>>,
@@ -321,16 +328,18 @@ fn serve(shared: &Shared) {
         let reply_len = state.reply_len;
         drop(state);
 
+        let began = Instant::now();
         let result = match work {
             Work::Call(call) => call.run(&args, &mut reply[..reply_len]),
             Work::Tick(tick) => tick.run(),
             Work::Once(once) => once(&args, &mut reply[..reply_len]),
         };
+        let ran = began.elapsed();
 
         state = shared.lock();
         state.args = args;
         let ticket = state.running;
-        state.done.push((ticket, result, reply));
+        state.done.push((ticket, result, reply, ran));
         state.reply = state.spare.pop().unwrap_or_default();
         shared.done_ready.notify_all();
         if state.stop {
@@ -422,6 +431,20 @@ impl Lane {
         deadline: Duration,
         work: Work,
     ) -> core::result::Result<Result<usize>, LaneError> {
+        self.run_timed(args, reply, deadline, work, &mut LaneTimes::default())
+    }
+
+    /// [`Lane::run`], saying in `times` how long the work waited for the lane and how long it ran.
+    /// A work refused for a busy lane waited its whole time and ran none; a work past its deadline
+    /// ran from when it took the lane.
+    pub(crate) fn run_timed(
+        &self,
+        args: &[u8],
+        reply: &mut [u8],
+        deadline: Duration,
+        work: Work,
+        times: &mut LaneTimes,
+    ) -> core::result::Result<Result<usize>, LaneError> {
         let _within = Within::enter(&self.shared);
         let start = Instant::now();
         let mut until = start + deadline;
@@ -442,6 +465,7 @@ impl Lane {
         while state.stop || state.busy || (!waited_busy && state.queued > 0) {
             waited_busy = true;
             if state.stop {
+                times.waited = start.elapsed();
                 return Err(LaneError::Busy(state.holder));
             }
             let now = Instant::now();
@@ -461,6 +485,7 @@ impl Lane {
                     Past::Hung => {
                         let holder = state.holder;
                         Self::pass_on(shared, &state);
+                        times.waited = start.elapsed();
                         return Err(LaneError::Busy(holder));
                     }
                 }
@@ -477,6 +502,8 @@ impl Lane {
             state.queued -= 1;
         }
 
+        let taken = Instant::now();
+        times.waited = taken.duration_since(start);
         state.busy = true;
         state.holder = Some(work.holder());
         let ticket = state.next_ticket;
@@ -492,7 +519,7 @@ impl Lane {
         shared.work_ready.notify_one();
 
         let mut first_wait = !waited_busy && !deadline.is_zero();
-        let finished = |state: &State| state.done.iter().any(|(t, _, _)| *t == ticket);
+        let finished = |state: &State| state.done.iter().any(|(t, ..)| *t == ticket);
         while !finished(&state) {
             let left = if first_wait {
                 first_wait = false;
@@ -523,6 +550,7 @@ impl Lane {
                             state.stop = true;
                             shared.work_ready.notify_one();
                             shared.free_ready.notify_all();
+                            times.ran = taken.elapsed();
                             return Err(LaneError::Deadline);
                         }
                     }
@@ -537,10 +565,11 @@ impl Lane {
                 .0;
         }
 
-        let Some(at) = state.done.iter().position(|(t, _, _)| *t == ticket) else {
+        let Some(at) = state.done.iter().position(|(t, ..)| *t == ticket) else {
             return Ok(Err(lemnos_core::Status::IO));
         };
-        let (_, result, kept) = state.done.swap_remove(at);
+        let (_, result, kept, ran) = state.done.swap_remove(at);
+        times.ran = ran;
         if let Ok(n) = result
             && let Some(from) = kept.get(..n)
             && let Some(to) = reply.get_mut(..n)

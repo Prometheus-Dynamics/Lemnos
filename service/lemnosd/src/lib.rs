@@ -15,6 +15,7 @@ pub mod ends;
 mod events;
 pub mod gadget;
 pub mod helper;
+pub mod lane_log;
 mod liveness;
 mod notify;
 mod outcomes;

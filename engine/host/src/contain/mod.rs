@@ -3,7 +3,7 @@
 
 mod lane;
 
-pub(crate) use lane::{Holder, Lane, LaneError, Work};
+pub(crate) use lane::{Holder, Lane, LaneError, LaneTimes, Work};
 
 use std::time::Duration;
 

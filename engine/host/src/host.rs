@@ -22,7 +22,7 @@ use crate::board::{
     BoardError, BoardFile, Callers, DeviceSpec, EACH_SEPARATOR, EachSpec, OwnedValue, Owner,
     resolve_kinds,
 };
-use crate::contain::{Holder, Lane, LaneError, Work};
+use crate::contain::{Holder, Lane, LaneError, LaneTimes, Work};
 use crate::stream::{
     Lease, MemfdAllocator, ProducerEndpoint, ReaderTicket, StreamAllocator, StreamMemory,
     StreamStats, Streams, TicketRefused, TicketState,
@@ -1871,6 +1871,44 @@ fn counts_as_gone(status: Status) -> bool {
 /// Where the start trace goes: set once by the daemon when asked for (see [`set_start_trace`]).
 static START_TRACE: OnceLock<fn(&str)> = OnceLock::new();
 
+/// One call or tick a device's lane ran or refused, as a lane log is told it (see [`set_lane_log`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LaneRecord {
+    /// The device, by its index.
+    pub device: u32,
+    /// The method and caller of a call; `None` for the device's tick.
+    pub call: Option<(MethodId, CallerId)>,
+    /// When the work asked for the lane, on the host's clock.
+    pub asked_ns: u64,
+    /// For a tick, when it was due, on the host's clock; 0 for a call.
+    pub due_ns: u64,
+    /// How long it waited for the lane: all of its time when it never got it.
+    pub waited_ns: u64,
+    /// How long it ran on the lane: none when it never got it.
+    pub ran_ns: u64,
+    /// How it ended: `Status::OK`, the driver's error, `BUSY` for a lane that stayed busy,
+    /// `TIMED_OUT` for a work past its deadline.
+    pub status: Status,
+}
+
+fn duration_ns(duration: std::time::Duration) -> u64 {
+    u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
+}
+
+/// Where a lane log goes: each call and tick a device's lane runs or refuses, with its wait and run
+/// time. Off unless set. It is told from the lane's caller, after the work, so it must not block.
+pub trait LaneLog: Send + Sync {
+    fn record(&self, record: &LaneRecord);
+}
+
+static LANE_LOG: OnceLock<Arc<dyn LaneLog>> = OnceLock::new();
+
+/// Sends every call's and tick's lane record to `log` (lemnosd's `LEMNOSD_LANE_LOG`). Set once,
+/// before the host starts; a second setting is ignored.
+pub fn set_lane_log(log: Arc<dyn LaneLog>) {
+    let _ = LANE_LOG.set(log);
+}
+
 /// Where the host's warnings go: a call past its deadline, a job that ends interrupted, a rebind
 /// refused because the old instance is still in a call, and that instance released. Off unless set.
 static WARNING_SINK: OnceLock<fn(&str)> = OnceLock::new();
@@ -2954,7 +2992,33 @@ impl Inner {
             slot: Arc::clone(&slot),
             from_start,
         });
-        if let Err(LaneError::Deadline) = lane.run(&[], &mut [], self.options.call_deadline, work) {
+        let log = LANE_LOG.get();
+        let (asked_ns, due_ns) = if log.is_some() {
+            (self.clock.now_ns(), self.due_ns(&slot))
+        } else {
+            (0, 0)
+        };
+        let mut times = LaneTimes::default();
+        let ran = lane.run_timed(&[], &mut [], self.options.call_deadline, work, &mut times);
+        if let Some(log) = log {
+            let status = match &ran {
+                Ok(Ok(_)) => Status::OK,
+                Ok(Err(status)) => *status,
+                Err(LaneError::Deadline) => Status::TIMED_OUT,
+                Err(LaneError::Busy(_)) => Status::BUSY,
+                Err(LaneError::Spawn) => Status::NO_MEMORY,
+            };
+            log.record(&LaneRecord {
+                device: slot.index,
+                call: None,
+                asked_ns,
+                due_ns,
+                waited_ns: duration_ns(times.waited),
+                ran_ns: duration_ns(times.ran),
+                status,
+            });
+        }
+        if let Err(LaneError::Deadline) = ran {
             self.on_deadline(&slot, Ran::Tick);
         }
     }
@@ -3539,7 +3603,33 @@ impl Inner {
             as_job,
             trace,
         });
-        match lane.run(args, reply, self.options.call_deadline, work) {
+        let log = LANE_LOG.get();
+        let asked_ns = if log.is_some() {
+            self.clock.now_ns()
+        } else {
+            0
+        };
+        let mut times = LaneTimes::default();
+        let ran = lane.run_timed(args, reply, self.options.call_deadline, work, &mut times);
+        if let Some(log) = log {
+            let status = match &ran {
+                Ok(Ok(_)) => Status::OK,
+                Ok(Err(status)) => *status,
+                Err(LaneError::Deadline) => Status::TIMED_OUT,
+                Err(LaneError::Busy(_)) => Status::BUSY,
+                Err(LaneError::Spawn) => Status::NO_MEMORY,
+            };
+            log.record(&LaneRecord {
+                device: slot.index,
+                call: Some((method, caller)),
+                asked_ns,
+                due_ns: 0,
+                waited_ns: duration_ns(times.waited),
+                ran_ns: duration_ns(times.ran),
+                status,
+            });
+        }
+        match ran {
             Ok(result) => result,
             Err(LaneError::Deadline) => {
                 // The work may already be running on the lane: it reports its own end when it ends.
