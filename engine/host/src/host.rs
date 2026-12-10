@@ -43,6 +43,14 @@ pub trait Instance: Send {
     fn retrying(&self) -> Option<Retry> {
         None
     }
+    /// See [`Driver::held_by_consumer`].
+    fn held_by_consumer(&self) -> bool {
+        false
+    }
+    /// See [`Driver::diagnostics`].
+    fn diagnostics(&self) -> Figures {
+        Figures::NONE
+    }
     /// See [`Driver::resume_record`].
     fn resume_record(&self) -> Option<ResumeRecord> {
         None
@@ -122,6 +130,14 @@ impl<D: Driver + Send> Instance for D {
 
     fn retrying(&self) -> Option<Retry> {
         Driver::retrying(self)
+    }
+
+    fn held_by_consumer(&self) -> bool {
+        Driver::held_by_consumer(self)
+    }
+
+    fn diagnostics(&self) -> Figures {
+        Driver::diagnostics(self)
     }
 
     fn resume_record(&self) -> Option<ResumeRecord> {
@@ -702,6 +718,8 @@ struct Slot {
     /// The driver's own health last said failed (its streams read retrying for that reason), so a
     /// tick only tells the streams when it changes.
     stalled: AtomicBool,
+    /// The stall that stands is its consumer's doing (see [`Driver::held_by_consumer`]).
+    stall_held: AtomicBool,
     /// The last stall of this device's streams, kept after it ends (see [`Stall`]).
     last_stall: Mutex<Option<Stall>>,
     /// A hint has named this running device and its driver has not been ticked since.
@@ -1066,6 +1084,7 @@ impl Slot {
             short_runs: AtomicU32::new(0),
             restarts: Mutex::new(Restarts::default()),
             stalled: AtomicBool::new(false),
+            stall_held: AtomicBool::new(false),
             last_stall: Mutex::new(None),
             hinted: AtomicBool::new(false),
             wait: Mutex::new(None),
@@ -1903,6 +1922,50 @@ pub trait LaneLog: Send + Sync {
 
 static LANE_LOG: OnceLock<Arc<dyn LaneLog>> = OnceLock::new();
 
+/// A stream's stall as it begins, or as a standing one changes between the driver's own failure and
+/// its consumer's hold: the device whose failure it is (by index), when the stall began, and whether
+/// the consumer holds the device in it (see [`Driver::held_by_consumer`]), and the stall's reason as
+/// the edge took it: a record written later may find the device's status not yet updated.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StallEvent {
+    pub device: u32,
+    pub since_ns: u64,
+    pub held: bool,
+    pub reason: Cow<'static, str>,
+}
+
+/// Where the host tells of each stall of a stream, as it makes the edge (lemnosd's stall record).
+/// Called on the thread that made the edge, with the device's driver in hand: an implementation
+/// only hands the event on (it must not call into the host). The event's reason is the stall's, a
+/// copy only when the driver made its reason at run time; a stall is not a steady state.
+pub trait StallLog: Send + Sync {
+    fn stalled(&self, event: StallEvent);
+}
+
+static STALL_LOG: OnceLock<Arc<dyn StallLog>> = OnceLock::new();
+
+/// Sends each stream stall to `log`. Set once, before the host starts; a second setting is ignored.
+pub fn set_stall_log(log: Arc<dyn StallLog>) {
+    let _ = STALL_LOG.set(log);
+}
+
+/// What the host knows of a device's driver at one moment, for a stall record: where its tick
+/// stands and the driver's own figures ([`Driver::diagnostics`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Diagnosis {
+    /// A tick of the driver is running now.
+    pub in_tick: bool,
+    /// A tick or call of the driver ran past its deadline and has not returned.
+    pub hung: bool,
+    /// A tick is handed to a ticker thread and not yet run.
+    pub posted: bool,
+    /// When the next tick is due, on the host's clock; `u64::MAX` for none.
+    pub next_tick_ns: u64,
+    /// The driver's figures; `None` when the driver is in a call or tick (it is not waited for)
+    /// or not bound.
+    pub figures: Option<Figures>,
+}
+
 /// Sends every call's and tick's lane record to `log` (lemnosd's `LEMNOSD_LANE_LOG`). Set once,
 /// before the host starts; a second setting is ignored.
 pub fn set_lane_log(log: Arc<dyn LaneLog>) {
@@ -1992,18 +2055,53 @@ impl Inner {
     /// stall that already stands keeps its start and its reason, as the streams keep theirs.
     /// `why` is only asked for a new stall. `lost` is as `Streams::producer_failed` takes it.
     fn stall(&self, slot: &Slot, lost: bool, why: impl FnOnce() -> Cow<'static, str>) {
+        self.stall_as(slot, lost, false, why);
+    }
+
+    /// [`Inner::stall`], saying whether the stall is the consumer's doing (`held`, see
+    /// [`Driver::held_by_consumer`]). A stall that stands and changes between the two keeps its
+    /// start and takes the new reason.
+    fn stall_as(
+        &self,
+        slot: &Slot,
+        lost: bool,
+        held: bool,
+        why: impl FnOnce() -> Cow<'static, str>,
+    ) {
         let now = self.clock.now_ns();
+        let changed = slot.stall_held.swap(held, Ordering::AcqRel) != held;
         {
             let mut last = lock(&slot.last_stall);
-            if !last.as_ref().is_some_and(|stall| stall.ended_ns.is_none()) {
-                *last = Some(Stall {
-                    since_ns: now,
-                    ended_ns: None,
-                    reason: why(),
-                });
+            match last.as_mut() {
+                Some(stall) if stall.ended_ns.is_none() => {
+                    if changed {
+                        stall.reason = why();
+                    }
+                }
+                _ => {
+                    *last = Some(Stall {
+                        since_ns: now,
+                        ended_ns: None,
+                        reason: why(),
+                    });
+                }
             }
         }
-        self.streams.producer_failed(slot.index, now, lost);
+        if self.streams.producer_failed(slot.index, now, lost, held)
+            && let Some(log) = STALL_LOG.get()
+        {
+            let (since_ns, reason) = lock(&slot.last_stall)
+                .as_ref()
+                .map_or((now, Cow::Borrowed("")), |stall| {
+                    (stall.since_ns, stall.reason.clone())
+                });
+            log.stalled(StallEvent {
+                device: slot.index,
+                since_ns,
+                held,
+                reason,
+            });
+        }
     }
 
     /// `slot`'s device works again: its stall, if one stands, ends now and is kept.
@@ -2013,6 +2111,7 @@ impl Inner {
         {
             stall.ended_ns = Some(self.clock.now_ns());
         }
+        slot.stall_held.store(false, Ordering::Release);
         self.streams.producer_back(slot.index);
     }
 
@@ -3926,16 +4025,21 @@ impl Inner {
             slot.end_close();
         }
         // The same instance's own report: failed or gone is a stall that this driver recovers from
-        // itself (what it was given is kept); anything else, including degraded, is not one.
-        let failed = match instance.health() {
-            Health::Failed(why) | Health::Gone(why) => Some(why),
-            _ => None,
+        // itself (what it was given is kept); anything else, including degraded, is not one. A
+        // failure the driver says its consumer holds it in is a stall of the consumer's: it may
+        // turn into one of the driver's own, or back, while it stands.
+        let (failed, held) = match instance.health() {
+            Health::Failed(why) => (Some(why), instance.held_by_consumer()),
+            Health::Gone(why) => (Some(why), false),
+            _ => (None, false),
         };
-        if slot.stalled.swap(failed.is_some(), Ordering::AcqRel) != failed.is_some() {
-            match failed {
-                Some(why) => self.stall(slot, false, || Cow::Borrowed(why)),
-                None => self.unstall(slot),
+        let was = slot.stalled.swap(failed.is_some(), Ordering::AcqRel);
+        match failed {
+            Some(why) if !was || slot.stall_held.load(Ordering::Acquire) != held => {
+                self.stall_as(slot, false, held, || Cow::Borrowed(why));
             }
+            None if was => self.unstall(slot),
+            _ => {}
         }
         slot.in_tick.store(false, Ordering::Release);
         next
@@ -4756,6 +4860,31 @@ impl Host {
 
     pub fn device(&self, id: &str) -> Option<DeviceInfo> {
         self.inner.slot_by_id(id).map(|slot| self.info(&slot))
+    }
+
+    /// The host's clock now: the clock stalls, ticks and the lane log are stamped with.
+    #[must_use]
+    pub fn clock_ns(&self) -> u64 {
+        self.inner.clock.now_ns()
+    }
+
+    /// Where the device's tick stands and its driver's own figures, for a stall record. Never
+    /// waits for a driver that is in a call or tick. `None` for no such device.
+    pub fn diagnose(&self, index: u32) -> Option<Diagnosis> {
+        let slot = self.inner.slot(index)?;
+        let figures = match slot.instance.try_lock() {
+            Ok(guard) => guard.as_ref().and_then(|instance| {
+                catch_unwind(AssertUnwindSafe(|| instance.diagnostics())).ok()
+            }),
+            Err(_) => None,
+        };
+        Some(Diagnosis {
+            in_tick: slot.in_tick.load(Ordering::Acquire),
+            hung: slot.hung.load(Ordering::Acquire),
+            posted: slot.posted.load(Ordering::Acquire),
+            next_tick_ns: slot.next_tick_ns.load(Ordering::Acquire),
+            figures,
+        })
     }
 
     /// Every device providing `tag`.

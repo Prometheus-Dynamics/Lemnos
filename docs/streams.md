@@ -498,7 +498,7 @@ camera. The host now says, in the job-ack page, what the producing device is doi
 | 0 | jobs the host has collected (as before) |
 | 1 | sequence lock: odd while the host writes words 2 to 5 |
 | 2 | edges: how many times the state changed on this attachment |
-| 3 | state: 0 running, 1 retrying (another value is passed through, and is not running) |
+| 3 | state: 0 running, 1 retrying, 2 held by the consumer (another value is passed through, and is not running) |
 | 4 | `CLOCK_MONOTONIC` nanoseconds of the failure, 0 while running |
 | 5 | recovery at the last edge back: 0 kept, 1 lost |
 
@@ -522,6 +522,12 @@ instance reports `Health::Failed` or `Health::Gone`. The rule:
 
 - The stream reads `Retrying` while any covered device is failing. `since_ns` is when the stall
   began: the earliest failure of it, fixed at the edge.
+- It reads `HeldByConsumer` (state 2) instead when every failure standing is the consumer's doing:
+  the driver says its `Failed` health is a hold of its consumer's (`Lifecycle::held_by_consumer`,
+  a receiver whose consumer has held every buffer for over 1 s). Nothing is wrong on the device's
+  side, and the stall ends when the consumer gives buffers back: the move is the consumer's. A
+  failure of a driver's own while it stands, on the device or upstream, turns it to `Retrying`,
+  and its end turns it back; each change is an edge and keeps `since_ns`.
 - There is one edge per transition. A second covered device failing during a stall is not a new
   edge, and one device coming back while another is still failing is not an edge either.
 - It reads `Running` again only when every covered device is back. The recovery is `Kept` only if
@@ -630,15 +636,21 @@ and not yet returned): the producer is starved by its consumer, not stalled by t
 held at now until a buffer comes back, so a real stall that begins while the consumer holds buffers is
 judged one bound after one is released, and a stall with a buffer free is judged one bound after the last
 frame, as before. While starved, health is degraded and names the count the consumer holds: `the producer
-is waiting for buffers the consumer holds (N held)`. `k230-capture` counts frame ends whether or not a
+is waiting for buffers the consumer holds (N held)`. Starved for longer than 1 s
+(`HELD_BOUND_NS`), it is a stall, the consumer's: health is failed, `the consumer has held every
+buffer of the stream (N held) for over 1 s: no frame can be made until it gives one back`, with the
+figures `consumer_held`, `buffers`, `held_ms` and `frames`, and the stream reads `HeldByConsumer`.
+The receiver is not restarted for it (a restart cannot take back what the consumer holds); the
+first buffer given back ends it. `k230-capture` counts frame ends whether or not a
 consumer holds a buffer, so a consumer holding every buffer is never a stop there; its frames are dropped,
 and health names the drops: `N frame ends dropped with no buffer free`, where N counts the frame ends
 dropped since the last one delivered (`64 or more` from 64 on). Unmeasured on a board. Named limit: `rkcif`
 and `sunxi-vin` cannot count frame starts (`NOT_SUPPORTED`), so they do not watch yet; that needs a
 kernel-side frame count, which belongs to the CZ-MOD port.
 
-In Rust: `FrameStream::producer()` is `ProducerState::Running`, `Retrying { since_ns }` or
-`Unknown(n)` (atomic loads). `next_or_end` returns `Next::Stalled(state)` once for each failure the
+In Rust: `FrameStream::producer()` is `ProducerState::Running`, `Retrying { since_ns }`,
+`HeldByConsumer { since_ns }` or `Unknown(n)` (atomic loads); a stall that changes between
+`Retrying` and `HeldByConsumer` is told again by `Next::Stalled`. `next_or_end` returns `Next::Stalled(state)` once for each failure the
 reader sees, when no frame is pending (frames from before it come first), and then `Next::TimedOut`
 while it lasts; `Next::Resumed { state: Carried::Kept | Carried::Lost }` once after it and before
 the first frame after the stall. The reader looks at the producer again after it takes a frame while
@@ -652,8 +664,8 @@ cleared when it recovers, which can be before the list is read, so the host keep
 stall (`last_stalls`: start, end, reason). Its `since_ns` is the one `Stalled` reports,
 read from the same producer words that showed the stall: the stall with that start, on whichever
 device along the links it is, says why. In C,
-`lemnos_stream_producer(client, stream, &state, &since_ns)`, `LEMNOS_STREAM_PRODUCER_RUNNING` (0) and
-`_RETRYING` (1), others passed through. A reader that never looks at any of this sees exactly what
+`lemnos_stream_producer(client, stream, &state, &since_ns)`, `LEMNOS_STREAM_PRODUCER_RUNNING` (0),
+`_RETRYING` (1) and `_HELD` (2), others passed through. A reader that never looks at any of this sees exactly what
 it saw before: silence, then frames.
 
 ## Giving a stream back

@@ -120,6 +120,11 @@
 //! driver gets a buffer back, so a stall that begins while buffers are held is judged one bound
 //! after one is released, and a stall with a buffer free is judged one bound after the last frame,
 //! as before. While starved, health is degraded and names the count of buffers the consumer holds.
+//! Starved for longer than [`HELD_BOUND_NS`] (1 s), it is a stall of the consumer's: health is
+//! failed with the count, `held_by_consumer` answers `true` so the stream reads held by its
+//! consumer (not retrying), and the figures say how many buffers of how many, for how long, and the
+//! frames moved. The receiver is not restarted for it, since a restart cannot take back what the
+//! consumer holds; the first buffer given back ends it. Unmeasured on a board.
 //!
 //! A stop restarts the receiver under the failure rule above, and health is failed with a reason
 //! that names the stop. Unmeasured on a board.
@@ -135,8 +140,9 @@ use lemnos_contract_camera_receiver::{
     CameraReceiver, Counters, FrameLayout, FrameStarts, Limits, LinkConfig, Packing,
 };
 use lemnos_core::{
-    BufferHandle, CallerId, Config, ConfigError, Description, Dev, Health, Item, Key, Kind,
-    Lifecycle, MethodId, RefusalKind, Reply, Result, ResumeRecord, Status, StreamHandle, driver,
+    BufferHandle, CallerId, Config, ConfigError, Description, Dev, Figures, Health, Item, Key,
+    Kind, Lifecycle, MethodId, RefusalKind, Reply, Result, ResumeRecord, Status, StreamHandle,
+    driver,
 };
 
 use lemnos_hal::blocks::BufferKind;
@@ -181,6 +187,9 @@ const FRAME_STOP_PERIODS: u64 = 4;
 /// sensor's exposure and readout, which the driver has not measured yet (the same allowance the
 /// `ov9782` driver gives the first frame after a restart).
 const FIRST_FRAME_NS: u64 = 3_000_000_000;
+/// How long the consumer may hold every buffer of the stream before the stream reads held by it
+/// (`Lifecycle::held_by_consumer`): a stall, the consumer's to end.
+pub const HELD_BOUND_NS: u64 = 1_000_000_000;
 /// The stream the board declares on the device, and the name its consumer opens it by.
 const STREAM: &str = "frames";
 /// The stream of the embedded data, when the board declares one on the device.
@@ -197,6 +206,21 @@ macro_rules! starved_reasons {
     };
 }
 const STARVED: [&str; relay::MAX_BUFFERS + 1] = starved_reasons!(
+    0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33
+    34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60 61 62 63 64
+);
+
+/// Health reasons once the consumer has held every buffer for longer than [`HELD_BOUND_NS`], one
+/// per count it holds, as [`STARVED`].
+macro_rules! held_reasons {
+    ($($count:literal)*) => {
+        [$(concat!(
+            "the consumer has held every buffer of the stream (", $count, " held) for over 1 s: ",
+            "no frame can be made until it gives one back"
+        ),)*]
+    };
+}
+const HELD: [&str; relay::MAX_BUFFERS + 1] = held_reasons!(
     0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33
     34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60 61 62 63 64
 );
@@ -373,6 +397,14 @@ pub struct Rp1Csi2 {
     last_frame_ns: Option<u64>,
     /// Set while recovering from a frame stop, so health names it.
     frame_stopped: bool,
+    /// Since when the consumer has held every buffer of the stream, while it does.
+    starved_since: Option<u64>,
+    /// The consumer has held every buffer for longer than [`HELD_BOUND_NS`]: a stall of its own.
+    held_up: bool,
+    /// The clock at the last tick that looked at the holds, for the figures.
+    holds_seen_ns: u64,
+    /// When a frame last moved, on the host's clock (0 before the first).
+    frame_moved_ns: u64,
     /// The frame times the block reports, for the measured frame period.
     clock: FrameClock,
     /// The block's DMA while the kernel holds it wedged (`None` when it isn't), and the looks for
@@ -547,6 +579,52 @@ impl Lifecycle for Rp1Csi2 {
         self.caller = Some(caller);
     }
 
+    fn held_by_consumer(&self) -> bool {
+        self.held_up && matches!(self.state, State::Streaming { .. }) && self.wedge.is_none()
+    }
+
+    /// While the consumer holds every buffer: how many it holds of how many, for how long, and
+    /// the frames moved since the start.
+    fn figures(&self) -> Figures {
+        match self.starved_since {
+            Some(since) if matches!(self.state, State::Streaming { .. }) => Figures::NONE
+                .with("consumer_held", i64::from(self.relay.consumer_held()))
+                .with("buffers", i64::from(self.relay.buffers()))
+                .with(
+                    "held_ms",
+                    i64::try_from(self.holds_seen_ns.saturating_sub(since) / 1_000_000)
+                        .unwrap_or(i64::MAX),
+                )
+                .with(
+                    "frames",
+                    i64::try_from(self.frames_moved).unwrap_or(i64::MAX),
+                ),
+            _ => Figures::NONE,
+        }
+    }
+
+    /// The state (0 stopped, 1 streaming, 2 recovering), the buffers the consumer holds, the
+    /// frames moved since the start, and how long before the last tick a frame last moved.
+    fn diagnostics(&self) -> Figures {
+        let state = match self.state {
+            State::Stopped => 0,
+            State::Streaming { .. } => 1,
+            State::Recovering { .. } => 2,
+        };
+        Figures::NONE
+            .with("state", state)
+            .with("consumer_held", i64::from(self.relay.consumer_held()))
+            .with(
+                "frames",
+                i64::try_from(self.frames_moved).unwrap_or(i64::MAX),
+            )
+            .with(
+                "since_frame_ms",
+                i64::try_from(self.holds_seen_ns.saturating_sub(self.frame_moved_ns) / 1_000_000)
+                    .unwrap_or(i64::MAX),
+            )
+    }
+
     fn refusal(&mut self, _status: Status, words: &mut Reply<'_>) {
         if let Some(why) = self.why.take() {
             lemnos_core::say(words, &why);
@@ -688,6 +766,9 @@ impl Lifecycle for Rp1Csi2 {
                 "the frames stream's buffers are not memory the block can take \
                  (smaller than a frame?): no frame can reach its consumer",
             ),
+            State::Streaming { .. } if self.held_up => Health::Failed(
+                HELD[self.relay.consumer_held().min(relay::MAX_BUFFERS as u32) as usize],
+            ),
             State::Streaming { .. } if self.starved() => Health::Degraded(
                 STARVED[self.relay.consumer_held().min(relay::MAX_BUFFERS as u32) as usize],
             ),
@@ -712,6 +793,10 @@ impl Lifecycle for Rp1Csi2 {
                         due: None,
                     };
                     return self.tick(now_ns);
+                }
+                self.watch_holds(now_ns);
+                if self.frames_moved != moved {
+                    self.frame_moved_ns = now_ns;
                 }
                 if self.frames_moved != moved || self.last_frame_ns.is_none() || self.starved() {
                     // Starved by the consumer's holds: no frame is due, so the clock is held at
@@ -759,6 +844,8 @@ impl Lifecycle for Rp1Csi2 {
             State::Recovering { attempt, .. } => match self.restart() {
                 Ok(()) => {
                     self.frame_stopped = false;
+                    self.starved_since = None;
+                    self.held_up = false;
                     self.last_frame_ns = Some(now_ns);
                     // A restart is a new stream: its first interval is not the gap across the stop.
                     self.clock = FrameClock::default();
@@ -816,6 +903,19 @@ impl Rp1Csi2 {
         let at = now_ns.saturating_add(backoff_ns(self.wedge_attempt));
         self.wedge_due = Some(at);
         Some(at)
+    }
+
+    /// Times how long the consumer has held every buffer: past [`HELD_BOUND_NS`] the stream is
+    /// stalled by its consumer (`held_up`), until a buffer comes back. Reads no hardware.
+    fn watch_holds(&mut self, now_ns: u64) {
+        self.holds_seen_ns = now_ns;
+        if !self.starved() {
+            self.starved_since = None;
+            self.held_up = false;
+            return;
+        }
+        let since = *self.starved_since.get_or_insert(now_ns);
+        self.held_up = now_ns.saturating_sub(since) > HELD_BOUND_NS;
     }
 
     /// Whether the driver is waiting on the consumer: the stream has buffers and holds none of
@@ -878,6 +978,10 @@ impl Rp1Csi2 {
             lost_wakes: 0,
             last_frame_ns: None,
             frame_stopped: false,
+            starved_since: None,
+            held_up: false,
+            holds_seen_ns: 0,
+            frame_moved_ns: 0,
             clock: FrameClock::default(),
             wedge: None,
             wedge_attempt: 0,
@@ -1116,6 +1220,8 @@ impl CameraReceiver for Rp1Csi2 {
         self.state = State::Stopped;
         self.last_frame_ns = None;
         self.frame_stopped = false;
+        self.starved_since = None;
+        self.held_up = false;
         self.clock = FrameClock::default();
         if let Some(frames) = self.frames.as_mut() {
             self.relay.abandon_open(&mut **frames);

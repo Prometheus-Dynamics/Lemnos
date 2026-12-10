@@ -190,13 +190,16 @@ fn a_reconnect_forgets_the_old_offset() {
     let fake = synced_fake();
     let (mut imu, now) = ready(&fake);
     // The server restarts with its clock 2 s further ahead.
-    fake.set(|s| {
+    let (syncs, texts) = fake.set(|s| {
         s.sync_offset_us = Some(OFFSET_US + 2_000_000);
         s.close = true;
+        (s.syncs, s.texts.len())
     });
-    // The reconnect sends its time sync as it subscribes.
+    // The reconnect sends its time sync as it subscribes. The sample below is sent only once the
+    // server has both, so its answer and the announce go out first, as a real server's would; the
+    // upgrade alone comes before either, and a sample sent then could beat them on a loaded machine.
     let mut at = now;
-    while fake.set(|s| s.upgraded) < 2 {
+    while fake.set(|s| s.upgraded < 2 || s.syncs == syncs || s.texts.len() == texts) {
         at += 50;
         tick(&mut imu, at);
         assert!(at < now + 20_000, "the driver never reconnected");

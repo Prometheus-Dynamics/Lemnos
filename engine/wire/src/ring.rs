@@ -1027,9 +1027,9 @@ pub mod producer {
     pub const SEQ: usize = 1;
     /// Word counting the producer's state changes on this page.
     pub const EDGES: usize = 2;
-    /// Word of the state: [`RUNNING`] or [`RETRYING`]; any other value is passed through.
+    /// Word of the state: [`RUNNING`], [`RETRYING`] or [`HELD`]; any other value is passed through.
     pub const STATE: usize = 3;
-    /// Word of `CLOCK_MONOTONIC` nanoseconds of the change to retrying, 0 while running.
+    /// Word of `CLOCK_MONOTONIC` nanoseconds of the stall's start, 0 while running.
     pub const SINCE: usize = 4;
     /// Word of the last change back to running: [`KEPT`] or [`LOST`].
     pub const RECOVERY: usize = 5;
@@ -1039,6 +1039,9 @@ pub mod producer {
     pub const RUNNING: u64 = 0;
     /// The device failed and the host is retrying it.
     pub const RETRYING: u64 = 1;
+    /// The device has stopped because a consumer holds what it needs (every buffer of a stream):
+    /// the stall is the consumer's to end, by giving back what it holds.
+    pub const HELD: u64 = 2;
     /// The same driver instance recovered: what the caller gave it is still there.
     pub const KEPT: u64 = 0;
     /// The host bound the device again, as a new driver instance: what the caller gave it is gone.

@@ -2664,3 +2664,49 @@ fn the_boards_oversized_exposure_post_lands_clamped_at_the_frames_ceiling() {
     assert_eq!(in_force.frame_length, Some(915));
     assert_eq!(in_force.clamped, CLAMP_EXPOSURE);
 }
+
+/// A caller that posts control values more than twice a frame over a window is noted in health,
+/// by its number, with its posts and the frames a second; every post is still served. A window
+/// within the bound clears the note. The camera service posted three times a frame for 31 s on the
+/// reference board and nothing said so. Fails before the note: health stayed ok.
+#[test]
+fn a_caller_posting_more_than_twice_a_frame_is_noted_by_number_and_cleared_after_a_quiet_window() {
+    let (mut s, _bus) = streaming_sensor(None);
+    Lifecycle::caller(&mut s, CallerId(9));
+    let start = 5_000_000_000;
+    Lifecycle::tick(&mut s, start);
+    let before = Lifecycle::health(&s);
+    for gain in 0..1_000u32 {
+        s.set_controls(Controls {
+            analogue_gain: Some(0x10 + gain % 16),
+            ..Controls::default()
+        })
+        .unwrap();
+    }
+    assert_eq!(
+        Lifecycle::health(&s),
+        before,
+        "judged only when the window ends"
+    );
+    Lifecycle::tick(&mut s, start + POST_WINDOW_NS);
+    assert_eq!(Lifecycle::health(&s), Health::Degraded(POST_RATE_REASON));
+    let figures = Lifecycle::figures(&s);
+    let figure = |name: &str| figures.iter().find(|(n, _)| *n == name).map(|(_, v)| v);
+    assert_eq!(figure("caller"), Some(9), "{figures:?}");
+    assert_eq!(figure("posts_per_s"), Some(1_000), "{figures:?}");
+    assert!(
+        figure("frames_per_s").is_some_and(|fps| fps > 0 && fps < 500),
+        "{figures:?}"
+    );
+    s.set_controls(Controls {
+        analogue_gain: Some(0x10),
+        ..Controls::default()
+    })
+    .unwrap();
+    Lifecycle::tick(&mut s, start + 2 * POST_WINDOW_NS);
+    assert_eq!(
+        Lifecycle::health(&s),
+        before,
+        "a window within the bound clears it"
+    );
+}

@@ -255,6 +255,14 @@ pub trait Driver: Sized {
     fn retrying(&self) -> Option<Retry> {
         None
     }
+    /// See [`Lifecycle::held_by_consumer`].
+    fn held_by_consumer(&self) -> bool {
+        false
+    }
+    /// See [`Lifecycle::diagnostics`].
+    fn diagnostics(&self) -> Figures {
+        Figures::NONE
+    }
     /// See [`Lifecycle::notes`].
     fn notes(&mut self) -> Option<&mut Notes> {
         None
@@ -385,6 +393,21 @@ pub trait Lifecycle: Sized {
     /// none is shown for a device that is `Ok`. [`Figures::NONE`] by default.
     fn figures(&self) -> Figures {
         Figures::NONE
+    }
+    /// Figures that say what the driver is doing now, whatever its health: for a stall record, not
+    /// for a reason. Read when a stream stalls, from outside any call or tick, so a driver says
+    /// only what it already holds (a state, counts, times on the host's clock) and reads no
+    /// hardware. [`Figures::NONE`] by default.
+    fn diagnostics(&self) -> Figures {
+        Figures::NONE
+    }
+    /// Whether a [`Health::Failed`] this driver reports is its consumer's doing: the driver has
+    /// stopped because a consumer holds what it needs (every buffer of a stream) and has held it
+    /// past the driver's bound. Its streams then read held by the consumer, not retrying, so the
+    /// consumer knows the move is its own (`docs/streams.md`). Read only with a `Failed` health.
+    /// `false` by default.
+    fn held_by_consumer(&self) -> bool {
+        false
     }
     /// Whether the driver is retrying a failed step itself, and how far it has got. See [`Retry`].
     /// `None` by default: a driver the host retries (a failed bind) says nothing here.

@@ -24,6 +24,7 @@ pub mod privilege;
 mod readers;
 mod requests;
 mod serve;
+pub mod stall_record;
 mod streams;
 pub mod supervisor;
 mod waits;
@@ -432,6 +433,17 @@ impl Service {
                 {
                 }
             })?;
+        self.threads.push(thread);
+        Ok(())
+    }
+
+    /// Writes a stall record for each stream stall the host tells `writer` of, on a thread of its
+    /// own, until the service stops (`LEMNOSD_DIAGNOSTICS`, see [`stall_record`]).
+    pub fn record_stalls(&mut self, writer: stall_record::Writer) -> io::Result<()> {
+        let core = Arc::clone(&self.core);
+        let thread = thread::Builder::new()
+            .name("lemnosd-stalls".to_string())
+            .spawn(move || stall_record::run(&writer, &core.host, &|| core.stopping()))?;
         self.threads.push(thread);
         Ok(())
     }

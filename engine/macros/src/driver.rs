@@ -210,6 +210,12 @@ pub fn expand(args: TokenStream, item: TokenStream) -> Result<TokenStream> {
             fn retrying(&self) -> ::core::option::Option<::lemnos_core::Retry> {
                 <Self as ::lemnos_core::Lifecycle>::retrying(self)
             }
+            fn held_by_consumer(&self) -> bool {
+                <Self as ::lemnos_core::Lifecycle>::held_by_consumer(self)
+            }
+            fn diagnostics(&self) -> ::lemnos_core::Figures {
+                <Self as ::lemnos_core::Lifecycle>::diagnostics(self)
+            }
 
             fn notes(&mut self) -> ::core::option::Option<&mut ::lemnos_core::Notes> {
                 <Self as ::lemnos_core::Lifecycle>::notes(self)

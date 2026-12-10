@@ -266,6 +266,11 @@ pub enum ProducerState {
     /// [`DeviceEntry::last_stall`](crate::DeviceEntry::last_stall) with this `since_ns`, which
     /// is kept after the device recovers.
     Retrying { since_ns: u64 },
+    /// The device has stopped because a consumer holds what it needs (every buffer of the stream,
+    /// held or not yet read) and has held it past the driver's bound. Nothing is failing on the
+    /// device's side: the stall ends when the consumer gives buffers back. `since_ns` is as for
+    /// [`ProducerState::Retrying`]; a stall that turns from one into the other keeps it.
+    HeldByConsumer { since_ns: u64 },
     /// A state this build does not know, passed through as its number: not running.
     Unknown(u32),
 }
@@ -275,6 +280,7 @@ fn producer_state(state: u64, since_ns: u64) -> ProducerState {
     match state {
         producer::RUNNING => ProducerState::Running,
         producer::RETRYING => ProducerState::Retrying { since_ns },
+        producer::HELD => ProducerState::HeldByConsumer { since_ns },
         other => ProducerState::Unknown(other as u32),
     }
 }
@@ -374,7 +380,9 @@ pub enum Next {
     /// holds nothing for it and should release whatever it held for `identity`. Counted by
     /// [`FrameStream::job_ends`].
     JobEnded { identity: u64, reason: JobReason },
-    /// The producer failed and is being retried. Returned once for each failure the reader sees,
+    /// The producer failed and is being retried, or is held up by its consumer (the state says
+    /// which). Returned once for each failure the reader sees, and again when a standing stall
+    /// changes between the two,
     /// when no frame is pending (frames from before it come first), then [`Next::TimedOut`]
     /// continues while it lasts. Never an end.
     Stalled(ProducerState),

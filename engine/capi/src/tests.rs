@@ -50,6 +50,11 @@ fn the_stream_end_defines_match() {
     }
     assert_eq!(define("LEMNOS_STREAM_PRODUCER_RUNNING"), "0");
     assert_eq!(define("LEMNOS_STREAM_PRODUCER_RETRYING"), "1");
+    assert_eq!(define("LEMNOS_STREAM_PRODUCER_HELD"), "2");
+    assert_eq!(
+        crate::surface::STREAM_PRODUCER_HELD,
+        u32::try_from(lemnos_wire::ring::producer::HELD).unwrap()
+    );
     assert_eq!(
         crate::surface::STREAM_PRODUCER_RETRYING,
         u32::try_from(lemnos_wire::ring::producer::RETRYING).unwrap()

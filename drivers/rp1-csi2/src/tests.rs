@@ -1555,13 +1555,13 @@ fn started_with_every_buffer_held() -> (Rp1Csi2, Hw, MockStream, u64) {
     (d, hw, frames, now)
 }
 
-/// A consumer that holds every buffer past the bound is no frame stop, and health says the producer
-/// is waiting on what the consumer holds, with the count. Fails before the starvation rule: the
-/// stop was judged on a buffer the block could take again, after the bound.
+/// A consumer that holds every buffer past the frame-stop bound is no frame stop, and health says
+/// the producer is waiting on what the consumer holds, with the count. Fails before the starvation
+/// rule: the stop was judged on a buffer the block could take again, after the bound.
 #[test]
 fn a_consumer_holding_every_buffer_past_the_bound_is_no_stop_and_health_names_the_count() {
     let (mut d, hw, _frames, now) = started_with_every_buffer_held();
-    tick_to(&mut d, now, 5_000_000_000);
+    tick_to(&mut d, now, 900_000_000);
     assert_eq!(
         hw.with(|m| m.made.len()),
         1,
@@ -1574,6 +1574,47 @@ fn a_consumer_holding_every_buffer_past_the_bound_is_no_stop_and_health_names_th
         ),
         other => panic!("a producer waiting on the consumer says so: {other:?}"),
     }
+}
+
+/// A consumer that has held every buffer for longer than `HELD_BOUND_NS` stalls the stream, and
+/// the stall is the consumer's: health failed with the count, `held_by_consumer`, figures with the
+/// count and how long, and no restart (a restart cannot take back what the consumer holds). A
+/// buffer given back ends it. Fails before the held stall: health stayed degraded, so the stream
+/// never stalled and its consumer was never told.
+#[test]
+fn a_consumer_holding_every_buffer_past_one_second_stalls_the_stream_as_its_own() {
+    let (mut d, hw, frames, now) = started_with_every_buffer_held();
+    let now = tick_to(&mut d, now, 1_000_000_000);
+    assert!(
+        !lemnos_core::Lifecycle::held_by_consumer(&d),
+        "inside the bound the holds are no stall"
+    );
+    let now = tick_to(&mut d, now, 1_100_000_000);
+    match d.health() {
+        Health::Failed(reason) => assert!(
+            reason.contains("consumer has held every buffer") && reason.contains("(4 held)"),
+            "the reason names the consumer and the count: {reason}"
+        ),
+        other => panic!("past the bound the holds stall the stream: {other:?}"),
+    }
+    assert!(lemnos_core::Lifecycle::held_by_consumer(&d));
+    let figures = lemnos_core::Lifecycle::figures(&d);
+    let figure = |name: &str| figures.iter().find(|(n, _)| *n == name).map(|(_, v)| v);
+    assert_eq!(figure("consumer_held"), Some(4), "{figures:?}");
+    assert_eq!(figure("buffers"), Some(4), "{figures:?}");
+    assert!(
+        figure("held_ms").is_some_and(|ms| ms > 1_000),
+        "{figures:?}"
+    );
+    assert_eq!(
+        hw.with(|m| m.made.len()),
+        1,
+        "and the receiver is not restarted"
+    );
+    frames.return_buffer(0).unwrap();
+    d.tick(now + 1_000_000).unwrap();
+    assert!(!lemnos_core::Lifecycle::held_by_consumer(&d));
+    assert_eq!(d.health(), Health::Ok, "a buffer back ends the stall");
 }
 
 /// A stall that begins while buffers are held is judged one bound after a buffer comes back, not at

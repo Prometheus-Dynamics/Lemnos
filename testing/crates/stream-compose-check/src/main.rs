@@ -129,7 +129,9 @@ fn reason(client: &Client, stalled: ProducerState) -> Result<String, String> {
 /// The reason of the stall in `stalls` that began when the stream says `stalled` did, or what was
 /// found instead.
 fn stall_reason(stalls: &[Stall], stalled: ProducerState) -> String {
-    let ProducerState::Retrying { since_ns } = stalled else {
+    let (ProducerState::Retrying { since_ns } | ProducerState::HeldByConsumer { since_ns }) =
+        stalled
+    else {
         return format!("the stream reported a stall as {stalled:?}");
     };
     stalls

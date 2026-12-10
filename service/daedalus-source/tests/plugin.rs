@@ -74,6 +74,24 @@ fn take_wire<T: WireForm>(host: &mut LoadedHost, port: &str) -> T {
     T::read_cell(bytes).unwrap_or_else(|| panic!("decode WireForm `{port}`"))
 }
 
+/// Takes and drops one value from each of the dynamic graph's outputs that a step fills, so a loop
+/// that steps without reading them all cannot fill an edge (64 deep) and stop the graph.
+fn drain_outputs(host: &mut LoadedHost) {
+    for port in [
+        "devices_json",
+        "fan_json",
+        "fan_ts",
+        "fan_valid",
+        "temp_json",
+        "temp_ts",
+        "temp_valid",
+        "hold_ok",
+        "enable_ok",
+    ] {
+        let _ = host.host().take_value(port).expect("take_value");
+    }
+}
+
 fn feed_lights(host: &mut LoadedHost, r: u8, g: u8, b: u8, pattern: &str) {
     let io = host.host();
     io.feed_inline("r", &[r]).unwrap();
@@ -840,6 +858,9 @@ fn loaded_cdylib_dynamic_catalog_read_and_write_nodes_work_end_to_end() {
             && fan_valid
             && fan_json.contains("\"duty\":750")
             && temp_valid
+            // The simulated board's clock starts at 0: a read made at once is stamped 0. Wait for
+            // a stamped one, which is what is checked below.
+            && temp_ts > 0
             && hold_ok
             && enable_ok
         {
@@ -880,6 +901,7 @@ fn loaded_cdylib_dynamic_catalog_read_and_write_nodes_work_end_to_end() {
         feed_str(&mut host, "hold_payload", hold_cmd);
         feed_str(&mut host, "enable_payload", enable_cmd);
         host.step().expect("unchanged write step");
+        drain_outputs(&mut host);
     }
     std::thread::sleep(Duration::from_millis(50));
     assert_eq!(fan_log().hold_calls.load(Ordering::SeqCst), holds_before);
@@ -898,6 +920,19 @@ fn loaded_cdylib_dynamic_catalog_read_and_write_nodes_work_end_to_end() {
         host.step().expect("post-stop step");
         let cat = take_wire::<String>(&mut host, "devices_json");
         let fv = take_wire::<bool>(&mut host, "fan_valid");
+        // The rest are not looked at here, but each step fills them: lemnosd's going may take
+        // many steps to read on a loaded machine.
+        for port in [
+            "fan_json",
+            "fan_ts",
+            "temp_json",
+            "temp_ts",
+            "temp_valid",
+            "hold_ok",
+            "enable_ok",
+        ] {
+            let _ = host.host().take_value(port).expect("take_value");
+        }
         if cat == "[]" && !fv {
             went_down = true;
             break;

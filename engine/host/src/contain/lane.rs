@@ -22,11 +22,12 @@
 //! extended by that lateness. On time, as on a machine with room, it adds nothing.
 
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::fs::File;
 use std::os::unix::fs::FileExt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc};
-use std::thread;
+use std::thread::{self, Thread};
 use std::time::{Duration, Instant};
 
 use lemnos_core::{CallerId, MethodId, Result};
@@ -87,50 +88,65 @@ impl Work {
     }
 }
 
-#[derive(Default)]
-struct State {
-    work: Option<Work>,
-    /// Finished work not yet collected by its caller: its ticket, its result, and the buffer its
-    /// reply is in. The lane thread frees the lane as it stores one, so the next caller's work can
-    /// start before this caller has woken to collect it.
-    done: Vec<(u64, Result<usize>, Vec<u8>, Duration)>,
-    /// Reply buffers collected and free for the next work: no work allocates one once the lane has
-    /// run as many works at once as it will (at most one running and one being collected).
-    spare: Vec<Vec<u8>>,
-    /// The ticket the next work gets, and the running work's.
-    next_ticket: u64,
-    running: u64,
-    busy: bool,
-    stop: bool,
-    /// Callers waiting on `free_ready` for `busy` to clear.
-    queued: usize,
-    /// What `busy` is for.
-    holder: Option<Holder>,
+/// A work waiting for the lane thread, with the buffers it runs with and the thread to wake when
+/// it ends.
+struct Queued {
+    ticket: u64,
+    work: Work,
     args: Vec<u8>,
     reply: Vec<u8>,
-    /// Active slice length of `reply` for the current work item. `reply` itself grows
-    /// monotonically so interleaving ticks (`reply_len = 0`) with large reads never re-zeroes it.
     reply_len: usize,
+    waiter: Thread,
 }
 
-/// A caller's deadline is its timed wait on `done_ready` / `free_ready`, and a timed wait takes
-/// `state` again before it returns: the deadline holds only while nothing that can block runs under
-/// `state`. So only bookkeeping runs under it (handing work over, storing its result, waking the
-/// other side), and the driver's call or tick always runs with it released. Keep it so: anything
-/// under `state` that could wait, on a driver, a file or another lock, would make every deadline on
-/// the lane wait with it (`a_holder_of_the_lanes_mutex_stops_the_callers_deadline_with_it`).
+/// A finished work not yet collected by its caller.
+struct Done {
+    ticket: u64,
+    result: Result<usize>,
+    args: Vec<u8>,
+    reply: Vec<u8>,
+    began: Instant,
+    ran: Duration,
+}
+
+#[derive(Default)]
+struct State {
+    /// Works waiting for the lane thread, in the order they were asked: it takes the next as soon
+    /// as one ends, without waiting for anyone to wake.
+    queue: VecDeque<Queued>,
+    /// Finished works not yet collected by their callers.
+    done: Vec<Done>,
+    /// Buffers collected and free for the next work's arguments and reply: no work allocates one
+    /// once the lane has had as many works in hand at once as it will.
+    spare: Vec<Vec<u8>>,
+    /// The ticket the next work gets.
+    next_ticket: u64,
+    /// The work the lane thread is running: its ticket, its caller's thread, and when it began.
+    running: Option<(u64, Thread, Instant)>,
+    /// The lane thread is running a work.
+    busy: bool,
+    /// The lane thread is waiting on `work_ready` for a work.
+    idle: bool,
+    stop: bool,
+    /// What `busy` is for.
+    holder: Option<Holder>,
+}
+
+/// A caller's deadline is its timed wait for its work to end, and the wait takes `state` again
+/// before it returns: the deadline holds only while nothing that can block runs under `state`. So
+/// only bookkeeping runs under it (queueing work, storing its result, waking the other side), and
+/// the driver's call or tick always runs with it released. Keep it so: anything under `state` that
+/// could wait, on a driver, a file or another lock, would make every deadline on the lane wait
+/// with it (`a_holder_of_the_lanes_mutex_stops_the_callers_deadline_with_it`).
 ///
-/// Separate condvars keep each wake targeted: `work_ready` wakes the lane thread when work arrives
-/// (never on `busy = false`), `done_ready` wakes the callers collecting results when work finishes (each takes its own by
-/// ticket), and `free_ready` wakes a queued caller only when one is waiting. The lane thread frees
-/// the lane and wakes the next queued caller itself as work ends, in parallel with waking the caller
-/// whose work it was, so handing the lane over in turn costs no more than a newcomer taking it.
+/// Works queue in the order they are asked and the lane thread runs them back to back: handing the
+/// lane from one work to the next wakes nobody. Each wake is targeted: `work_ready` wakes the lane
+/// thread only when it is idle and work arrives, and a work's caller is unparked only when its own
+/// work ends (or the lane is given up).
 #[derive(Default)]
 struct Shared {
     state: Mutex<State>,
     work_ready: Condvar,
-    done_ready: Condvar,
-    free_ready: Condvar,
     /// The lane thread's own counts, once it has opened them.
     counts: Mutex<Option<Arc<dyn RunWait>>>,
     /// The lane this lane's thread is in a call on, while it is.
@@ -309,26 +325,36 @@ enum Past {
 fn serve(shared: &Shared) {
     let mut state = shared.lock();
     loop {
-        while state.work.is_none() {
+        let next = loop {
             if state.stop {
                 return;
             }
+            if let Some(next) = state.queue.pop_front() {
+                break next;
+            }
+            state.idle = true;
             state = shared
                 .work_ready
                 .wait(state)
                 .unwrap_or_else(PoisonError::into_inner);
+            state.idle = false;
             #[cfg(test)]
             shared.worker_wakes.fetch_add(1, Ordering::Relaxed);
-        }
-        let Some(work) = state.work.take() else {
-            continue;
         };
-        let args = std::mem::take(&mut state.args);
-        let mut reply = std::mem::take(&mut state.reply);
-        let reply_len = state.reply_len;
+        let Queued {
+            ticket,
+            work,
+            args,
+            mut reply,
+            reply_len,
+            waiter,
+        } = next;
+        let began = Instant::now();
+        state.busy = true;
+        state.holder = Some(work.holder());
+        state.running = Some((ticket, waiter, began));
         drop(state);
 
-        let began = Instant::now();
         let result = match work {
             Work::Call(call) => call.run(&args, &mut reply[..reply_len]),
             Work::Tick(tick) => tick.run(),
@@ -337,19 +363,19 @@ fn serve(shared: &Shared) {
         let ran = began.elapsed();
 
         state = shared.lock();
-        state.args = args;
-        let ticket = state.running;
-        state.done.push((ticket, result, reply, ran));
-        state.reply = state.spare.pop().unwrap_or_default();
-        shared.done_ready.notify_all();
-        if state.stop {
-            return;
-        }
-        // The lane is free now, not when its caller wakes: a queued caller is woken at once, so
-        // handing the lane over costs one wake, as taking a free lane does.
         state.busy = false;
         state.holder = None;
-        Lane::pass_on(shared, &state);
+        state.done.push(Done {
+            ticket,
+            result,
+            args,
+            reply,
+            began,
+            ran,
+        });
+        if let Some((_, waiter, _)) = state.running.take() {
+            waiter.unpark();
+        }
     }
 }
 
@@ -453,139 +479,118 @@ impl Lane {
         let shared = &*self.shared;
         let mut state = shared.lock();
 
-        // Queued behind other work: the lane's thread waiting for a CPU does not use this deadline
-        // up either. Past it, by the same rule, this work never starts. A lane given up (its call
-        // judged hung) never serves again: queued work is refused at once, and never judged by
-        // that lane's thread, which ends when its call returns.
-        // A caller that finds others queued waits behind them, even when the lane is free between two
-        // of its works: the queued are woken one at a time as each work ends, and a caller that has
-        // not waited yet must not take the lane from the one just woken. Without it, a device whose
-        // tick is posted again at once can keep a waiting call off its lane until the call's deadline.
-        let mut waited_busy = false;
-        while state.stop || state.busy || (!waited_busy && state.queued > 0) {
-            waited_busy = true;
-            if state.stop {
-                times.waited = start.elapsed();
-                return Err(LaneError::Busy(state.holder));
+        // A lane given up (its call judged hung) never serves again: work asked of it is refused
+        // at once, and never judged by that lane's thread, which ends when its call returns.
+        if state.stop {
+            return Err(LaneError::Busy(state.holder));
+        }
+        let ticket = state.next_ticket;
+        state.next_ticket = ticket.wrapping_add(1);
+        let mut kept_args = state.spare.pop().unwrap_or_default();
+        kept_args.clear();
+        kept_args.extend_from_slice(args);
+        let mut kept_reply = state.spare.pop().unwrap_or_default();
+        if kept_reply.len() < reply.len() {
+            kept_reply.resize(reply.len(), 0);
+        }
+        // Behind other work, it runs after all of it, in turn: work asked later, even by the
+        // thread whose work just ended, runs after this.
+        state.queue.push_back(Queued {
+            ticket,
+            work,
+            args: kept_args,
+            reply: kept_reply,
+            reply_len: reply.len(),
+            waiter: thread::current(),
+        });
+        if state.idle {
+            state.idle = false;
+            shared.work_ready.notify_one();
+        }
+
+        // Queued behind other work, the lane's thread waiting for a CPU does not use this deadline
+        // up either. Past it, by the same rule, this work never starts. Once it runs, it is hung
+        // by the same rule past its deadline.
+        loop {
+            if let Some(at) = state.done.iter().position(|done| done.ticket == ticket) {
+                let done = state.done.swap_remove(at);
+                times.ran = done.ran;
+                times.waited = done.began.saturating_duration_since(start);
+                if let Ok(n) = done.result
+                    && let Some(from) = done.reply.get(..n)
+                    && let Some(to) = reply.get_mut(..n)
+                {
+                    to.copy_from_slice(from);
+                }
+                state.spare.push(done.args);
+                state.spare.push(done.reply);
+                return Ok(done.result);
+            }
+            let queued = state.queue.iter().position(|q| q.ticket == ticket);
+            if let Some(at) = queued
+                && state.stop
+            {
+                return Err(Self::withdraw(&mut state, at, start, times));
             }
             let now = Instant::now();
             let mut left = until.saturating_duration_since(now);
             if left.is_zero() {
+                // The read runs with the lane's mutex released (only bookkeeping runs under it).
                 drop(state);
                 let past = self.past(&mut sample, now, until, cap, deadline);
                 state = shared.lock();
-                if !state.busy {
-                    break;
+                if state.done.iter().any(|done| done.ticket == ticket) {
+                    continue;
                 }
                 match past {
                     Past::Extended(to) => {
                         until = to;
                         left = until.saturating_duration_since(Instant::now());
+                        if left.is_zero() {
+                            continue;
+                        }
                     }
                     Past::Hung => {
-                        let holder = state.holder;
-                        Self::pass_on(shared, &state);
-                        times.waited = start.elapsed();
-                        return Err(LaneError::Busy(holder));
+                        let queued = state.queue.iter().position(|q| q.ticket == ticket);
+                        // Behind other work all its time: it never started, and is refused.
+                        if let Some(at) = queued
+                            && state.busy
+                        {
+                            return Err(Self::withdraw(&mut state, at, start, times));
+                        }
+                        // Not behind any work, yet not taken: the lane thread is the one not
+                        // getting on, as if this work had taken the lane and hung.
+                        if let Some(at) = queued {
+                            let _ = Self::withdraw(&mut state, at, start, times);
+                        }
+                        // This work is running and hung. Whatever the driver is doing, this lane
+                        // never serves again, and the work queued behind it is told so now.
+                        let began = state.running.as_ref().map(|(_, _, began)| *began);
+                        state.stop = true;
+                        shared.work_ready.notify_one();
+                        for queued in &state.queue {
+                            queued.waiter.unpark();
+                        }
+                        times.waited = began.map_or(Duration::ZERO, |b| b.duration_since(start));
+                        times.ran = began.map_or(Duration::ZERO, |b| b.elapsed());
+                        return Err(LaneError::Deadline);
                     }
-                }
-                if left.is_zero() {
-                    continue;
                 }
             }
-            state.queued += 1;
-            state = shared
-                .free_ready
-                .wait_timeout(state, left)
-                .unwrap_or_else(PoisonError::into_inner)
-                .0;
-            state.queued -= 1;
+            drop(state);
+            thread::park_timeout(left);
+            state = shared.lock();
         }
-
-        let taken = Instant::now();
-        times.waited = taken.duration_since(start);
-        state.busy = true;
-        state.holder = Some(work.holder());
-        let ticket = state.next_ticket;
-        state.next_ticket = ticket.wrapping_add(1);
-        state.running = ticket;
-        state.args.clear();
-        state.args.extend_from_slice(args);
-        if state.reply.len() < reply.len() {
-            state.reply.resize(reply.len(), 0);
-        }
-        state.reply_len = reply.len();
-        state.work = Some(work);
-        shared.work_ready.notify_one();
-
-        let mut first_wait = !waited_busy && !deadline.is_zero();
-        let finished = |state: &State| state.done.iter().any(|(t, ..)| *t == ticket);
-        while !finished(&state) {
-            let left = if first_wait {
-                first_wait = false;
-                deadline
-            } else {
-                let now = Instant::now();
-                let left = until.saturating_duration_since(now);
-                if left.is_zero() {
-                    // The read runs with the lane's mutex released (only bookkeeping runs under it).
-                    drop(state);
-                    let past = self.past(&mut sample, now, until, cap, deadline);
-                    state = shared.lock();
-                    if finished(&state) {
-                        break;
-                    }
-                    match past {
-                        Past::Extended(to) => {
-                            until = to;
-                            let rem = until.saturating_duration_since(Instant::now());
-                            if rem.is_zero() {
-                                continue;
-                            }
-                            rem
-                        }
-                        Past::Hung => {
-                            // Whatever the driver is doing, this lane never serves again, and the
-                            // work queued behind it is told so now.
-                            state.stop = true;
-                            shared.work_ready.notify_one();
-                            shared.free_ready.notify_all();
-                            times.ran = taken.elapsed();
-                            return Err(LaneError::Deadline);
-                        }
-                    }
-                } else {
-                    left
-                }
-            };
-            state = shared
-                .done_ready
-                .wait_timeout(state, left)
-                .unwrap_or_else(PoisonError::into_inner)
-                .0;
-        }
-
-        let Some(at) = state.done.iter().position(|(t, ..)| *t == ticket) else {
-            return Ok(Err(lemnos_core::Status::IO));
-        };
-        let (_, result, kept, ran) = state.done.swap_remove(at);
-        times.ran = ran;
-        if let Ok(n) = result
-            && let Some(from) = kept.get(..n)
-            && let Some(to) = reply.get_mut(..n)
-        {
-            to.copy_from_slice(from);
-        }
-        state.spare.push(kept);
-        Ok(result)
     }
 
-    /// Wakes the next queued caller when the lane is free: when work ends, and when a queued caller
-    /// gives up, so a caller that queued behind it is not left waiting for a wake no one sends.
-    fn pass_on(shared: &Shared, state: &State) {
-        if !state.busy && state.queued > 0 {
-            shared.free_ready.notify_one();
+    /// Takes the queued work at `at` back: it never started. Its buffers go back to the spares.
+    fn withdraw(state: &mut State, at: usize, start: Instant, times: &mut LaneTimes) -> LaneError {
+        if let Some(queued) = state.queue.remove(at) {
+            state.spare.push(queued.args);
+            state.spare.push(queued.reply);
         }
+        times.waited = start.elapsed();
+        LaneError::Busy(state.holder)
     }
 }
 
@@ -594,8 +599,12 @@ impl Drop for Lane {
         let mut state = self.shared.lock();
         state.stop = true;
         self.shared.work_ready.notify_one();
-        self.shared.done_ready.notify_all();
-        self.shared.free_ready.notify_all();
+        for queued in &state.queue {
+            queued.waiter.unpark();
+        }
+        if let Some((_, waiter, _)) = &state.running {
+            waiter.unpark();
+        }
     }
 }
 
@@ -1146,8 +1155,8 @@ mod tests {
             "expected at most 1 worker wake per spaced call: {wakes} wakes for {SPACED} calls"
         );
 
-        // Contended calls: multiple threads queued behind `busy = true` wake via `free_ready`
-        // without extra wakes on `work_ready`.
+        // Contended calls: works queued behind a busy lane thread are taken as each ends, without
+        // extra wakes on `work_ready`.
         lane.shared.worker_wakes.store(0, Ordering::SeqCst);
         const THREADS: u64 = 4;
         const PER_THREAD: u64 = 50;
@@ -1201,7 +1210,14 @@ mod tests {
             lane.run(&[], &mut [], Duration::from_secs(2), tick),
             Ok(Ok(0))
         );
-        assert_eq!(lane.shared.lock().reply.len(), 4096);
+        assert!(
+            lane.shared
+                .lock()
+                .spare
+                .iter()
+                .any(|buffer| buffer.capacity() >= 4096),
+            "the large reply buffer is kept, with its capacity"
+        );
 
         // Next large call sees the exact requested slice length and writes fresh bytes cleanly.
         let mut small = [0u8; 8];
@@ -1260,7 +1276,7 @@ mod tests {
                 lane.run(&[], &mut [], DEADLINE, work).unwrap().unwrap();
             })
         };
-        while lane.shared.lock().queued == 0 {
+        while lane.shared.lock().queue.is_empty() {
             thread::yield_now();
         }
         release.send(()).unwrap();

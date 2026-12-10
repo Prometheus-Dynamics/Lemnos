@@ -294,14 +294,32 @@ fn main() -> ExitCode {
     }
     // The lane log (`LEMNOSD_LANE_LOG=<file>`): each call's and tick's wait for its lane and run
     // time, for a board run. Made here, while lemnosd is still root.
-    let lane_log = match set("LEMNOSD_LANE_LOG") {
-        Some(path) => match lemnosd::lane_log::start(Path::new(&path)) {
+    let lane_log_path = set("LEMNOSD_LANE_LOG");
+    let lane_log = match lane_log_path.as_deref() {
+        Some(path) => match lemnosd::lane_log::start(Path::new(path)) {
             Ok((log, devices)) => {
                 lemnos_host::set_lane_log(log);
                 Some(devices)
             }
             Err(error) => return complain(&format!("LEMNOSD_LANE_LOG: {error}")),
         },
+        None => None,
+    };
+    // Stall records (`LEMNOSD_DIAGNOSTICS=<dir>`): one file for each stream stall, with what lemnosd
+    // saw at that moment. The directory is made here, while lemnosd is still root.
+    let stall_writer = match set("LEMNOSD_DIAGNOSTICS") {
+        Some(dir) => {
+            match lemnosd::stall_record::start(
+                Path::new(&dir),
+                lane_log_path.as_deref().map(Path::new),
+            ) {
+                Ok((records, writer)) => {
+                    lemnos_host::set_stall_log(records);
+                    Some(writer)
+                }
+                Err(error) => return complain(&format!("LEMNOSD_DIAGNOSTICS: {error}")),
+            }
+        }
         None => None,
     };
     // The host's warnings are journal lines at warning priority, with or without the start trace.
@@ -513,6 +531,11 @@ fn main() -> ExitCode {
         log_warn(&format!(
             "the lane log's device list can't be written: {error}"
         ));
+    }
+    if let Some(writer) = stall_writer
+        && let Err(error) = service.record_stalls(writer)
+    {
+        log_warn(&format!("stall records are not written: {error}"));
     }
     // Every board device took up its hold at start; one kept for a device this board no longer
     // has is let go here, which ends that hold.

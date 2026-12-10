@@ -1876,6 +1876,30 @@ fn a_stall_is_read_at_attach_before_any_wait() {
     ));
 }
 
+/// A stall the consumer holds the producer in reads as such, and a change of a standing stall
+/// between held and retrying is told again, keeping its start. Fails before the held state: the
+/// state read `Unknown(2)`.
+#[test]
+fn a_stall_held_by_the_consumer_reads_as_its_own_and_a_change_is_told_again() {
+    let (mut host, fds) = good();
+    let (_fake, mut session) = host_with(layout(), 8, fds);
+    let mut stream = session.open_stream(4, "cam", platform()).unwrap();
+    host.producer(2, 900, 0);
+    assert_eq!(
+        stream.producer(),
+        ProducerState::HeldByConsumer { since_ns: 900 }
+    );
+    assert!(matches!(
+        stream.next_or_end(Duration::from_millis(10)).unwrap(),
+        Next::Stalled(ProducerState::HeldByConsumer { since_ns: 900 })
+    ));
+    host.producer(1, 900, 0);
+    assert!(matches!(
+        stream.next_or_end(Duration::from_millis(10)).unwrap(),
+        Next::Stalled(ProducerState::Retrying { since_ns: 900 })
+    ));
+}
+
 #[test]
 fn next_frame_ignores_a_stall_and_an_unknown_producer_state_is_not_running() {
     let (mut host, fds) = good();

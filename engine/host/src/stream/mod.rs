@@ -35,7 +35,7 @@ use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use lemnos_core::{CallerId, Status};
 use lemnos_wire::Planes;
-use lemnos_wire::ring::Layout;
+use lemnos_wire::ring::{Layout, producer};
 
 use endpoint::StreamCore;
 pub use endpoint::{BufferWriter, ProducerEndpoint};
@@ -312,6 +312,9 @@ struct Causes {
     id: Vec<String>,
     /// Since when the device is failed or retrying (its own driver, or the host's retry).
     since: Vec<Option<u64>>,
+    /// Whether the device's failure is its consumer's doing ([`producer::HELD`]), for each device
+    /// with a failure standing.
+    held: Vec<bool>,
 }
 
 impl Causes {
@@ -322,11 +325,13 @@ impl Causes {
             self.link_id.resize(at + 1, None);
             self.link.resize(at + 1, None);
             self.since.resize(at + 1, None);
+            self.held.resize(at + 1, false);
         }
         self.id[at].clone_from(&device.id);
         self.link_id[at].clone_from(&device.link);
         self.link[at] = None;
         self.since[at] = None;
+        self.held[at] = false;
         // This device's link, and every device already added whose link names this one.
         for to in 0..self.id.len() {
             if self.link[to].is_none()
@@ -357,12 +362,32 @@ impl Causes {
     }
 
     /// The earliest failure still standing among `device` and every device whose chain of links
-    /// reaches it.
-    fn standing(&self, device: usize) -> Option<u64> {
-        (0..self.since.len())
-            .filter(|&other| self.reaches(other, device))
-            .filter_map(|other| self.since[other])
-            .min()
+    /// reaches it, and the state it gives the stream: [`producer::HELD`] when each failure standing
+    /// is its consumer's doing, [`producer::RETRYING`] when any is not.
+    fn standing(&self, device: usize) -> Option<(u64, u64)> {
+        let mut found: Option<(u64, u64)> = None;
+        for other in (0..self.since.len()).filter(|&other| self.reaches(other, device)) {
+            let Some(since) = self.since[other] else {
+                continue;
+            };
+            let state = if self.held[other] {
+                producer::HELD
+            } else {
+                producer::RETRYING
+            };
+            found = Some(match found {
+                None => (since, state),
+                Some((first, was)) => (
+                    first.min(since),
+                    if was == producer::RETRYING || state == producer::RETRYING {
+                        producer::RETRYING
+                    } else {
+                        producer::HELD
+                    },
+                ),
+            });
+        }
+        found
     }
 }
 
@@ -583,16 +608,26 @@ impl Streams {
 
     /// `device` failed (its driver says so, or the host is retrying it) from `since_ns`. A stream's
     /// producer state covers the stream's own device and every device that links to it, directly or
-    /// through others (`docs/streams.md`): each such stream reads retrying, and `lost` says the host
-    /// dropped the driver instance, so what comes back is a new one. Allocates nothing.
-    pub(crate) fn producer_failed(&self, device: u32, since_ns: u64, lost: bool) {
+    /// through others (`docs/streams.md`): each such stream reads retrying (held, when `held` says
+    /// the failure is the consumer's doing and no other one stands), and `lost` says the host
+    /// dropped the driver instance, so what comes back is a new one. A failure already standing
+    /// keeps its start; `held` may change while it stands. Whether a stream's state changed: an
+    /// edge on at least one stream. Allocates nothing.
+    pub(crate) fn producer_failed(
+        &self,
+        device: u32,
+        since_ns: u64,
+        lost: bool,
+        held: bool,
+    ) -> bool {
         let mut causes = self.causes.lock().unwrap_or_else(PoisonError::into_inner);
         let at = device as usize;
         if at >= causes.since.len() {
-            return;
+            return false;
         }
         causes.since[at].get_or_insert(since_ns);
-        self.follow(&causes, at, lost);
+        causes.held[at] = held;
+        self.follow(&causes, at, lost)
     }
 
     /// `device` works again: each stream it was holding back reads running once nothing it covers is
@@ -603,24 +638,27 @@ impl Streams {
         if at >= causes.since.len() || causes.since[at].take().is_none() {
             return;
         }
+        causes.held[at] = false;
         self.follow(&causes, at, false);
     }
 
     /// Updates the streams of `device` and of each device it links to, then those they link to:
-    /// the streams whose covered set holds `device`.
-    fn follow(&self, causes: &Causes, device: usize, lost: bool) {
+    /// the streams whose covered set holds `device`. Whether any stream's state changed.
+    fn follow(&self, causes: &Causes, device: usize, lost: bool) -> bool {
         let mut at = device;
+        let mut edged = false;
         for _ in 0..=causes.link.len() {
             let standing = causes.standing(at);
             self.each_of(at as u32, |core| match standing {
-                Some(since) => core.producer_failed(since, lost),
-                None => core.producer_back(),
+                Some((since, state)) => edged |= core.producer_failed(since, lost, state),
+                None => edged |= core.producer_back(),
             });
             match causes.link[at] {
                 Some(next) => at = next as usize,
                 None => break,
             }
         }
+        edged
     }
 
     /// Tells every consumer the host is going, and makes no more memory.

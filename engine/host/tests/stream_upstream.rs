@@ -21,6 +21,7 @@ const CONSUMER: CallerId = CallerId(7);
 #[contract("example.node", version = 1)]
 pub trait Node {
     /// Reports itself failed (it is recovering by itself) or working again.
+    /// 1: failed by itself; 2: failed because its consumer holds what it needs.
     #[method(1)]
     fn set_failed(&mut self, failed: u32) -> Result<u32>;
     /// Breaks the way a driver does: it panics, and the host binds it again.
@@ -41,12 +42,14 @@ pub struct Holder {
     #[needs(free)]
     frames: StreamHandle,
     failed: bool,
+    held: bool,
 }
 
 /// A device with no stream, linked to another (a feeder; a second feeder links to the first).
 #[driver("feeder", provides = [Node])]
 pub struct Feeder {
     failed: bool,
+    held: bool,
     /// What `failed` becomes at the next watch.
     pending: bool,
     /// When the next watch is due.
@@ -64,6 +67,7 @@ impl Lifecycle for Holder {
         Ok(Self {
             frames: needs.frames,
             failed: false,
+            held: false,
         })
     }
 
@@ -73,6 +77,10 @@ impl Lifecycle for Holder {
         } else {
             Health::Ok
         }
+    }
+
+    fn held_by_consumer(&self) -> bool {
+        self.held
     }
 
     fn tick(&mut self, now_ns: u64) -> Option<u64> {
@@ -87,6 +95,7 @@ impl Lifecycle for Feeder {
     fn start(_: FeederNeeds, _: &Config<'_>) -> Result<Self> {
         Ok(Self {
             failed: false,
+            held: false,
             pending: false,
             watch_at_ns: 0,
         })
@@ -98,6 +107,10 @@ impl Lifecycle for Feeder {
         } else {
             Health::Ok
         }
+    }
+
+    fn held_by_consumer(&self) -> bool {
+        self.held
     }
 
     fn tick(&mut self, now_ns: u64) -> Option<u64> {
@@ -112,6 +125,7 @@ impl Lifecycle for Feeder {
 impl Node for Holder {
     fn set_failed(&mut self, failed: u32) -> Result<u32> {
         self.failed = failed != 0;
+        self.held = failed == 2;
         Ok(0)
     }
 
@@ -146,6 +160,7 @@ impl Node for Holder {
 impl Node for Feeder {
     fn set_failed(&mut self, failed: u32) -> Result<u32> {
         self.failed = failed != 0;
+        self.held = failed == 2;
         self.pending = self.failed;
         Ok(0)
     }
@@ -240,11 +255,17 @@ impl Rig {
 
     /// The device's own recovery begins (or ends), as its driver reports it.
     fn set_failed(&self, device: u32, failed: bool) {
+        self.set_failed_as(device, u32::from(failed));
+    }
+
+    /// As `set_failed`: 0 working, 1 failed by itself, 2 failed because its consumer holds what it
+    /// needs.
+    fn set_failed_as(&self, device: u32, failed: u32) {
         let id = MethodId {
             contract: 0,
             method: 1,
         };
-        let args = u32::from(failed).to_le_bytes();
+        let args = failed.to_le_bytes();
         self.host.call(device, id, &args, &mut [0u8; 8]).unwrap();
         self.settle();
     }
@@ -579,4 +600,41 @@ fn a_frame_published_while_the_stream_reads_retrying_marks_it_back_before_the_fr
         (words(&consumer).state, words(&consumer).edges),
         (producer::RETRYING, 3)
     );
+}
+
+/// A failure the driver says its consumer holds it in reads held, not retrying: the consumer's
+/// move. A failure of the driver's own while it stands, there or upstream, turns it to retrying,
+/// and back, each an edge that keeps the stall's start; the last device back makes it running,
+/// kept. Fails before the held state: the stream read retrying throughout.
+#[test]
+fn a_stall_held_by_the_consumer_reads_held_and_turns_retrying_while_one_of_the_drivers_own_stands()
+{
+    let rig = Rig::new();
+    let consumer = rig.attach(R);
+    rig.set_failed_as(R, 2);
+    let held = words(&consumer);
+    assert_eq!(held.state, producer::HELD, "{held:?}");
+    let reason = last_stall(&rig, "r").unwrap().reason;
+    rig.set_failed_as(R, 1);
+    let own = words(&consumer);
+    assert_eq!(own.state, producer::RETRYING, "{own:?}");
+    assert_eq!(own.edges, held.edges + 1, "a change of state is an edge");
+    assert_eq!(own.since_ns, held.since_ns, "the stall keeps its start");
+    rig.set_failed_as(R, 2);
+    assert_eq!(words(&consumer).state, producer::HELD);
+    rig.set_failed_as(S, 1);
+    let upstream = words(&consumer);
+    assert_eq!(
+        upstream.state,
+        producer::RETRYING,
+        "a failure upstream of its own is not the consumer's"
+    );
+    assert_eq!(upstream.since_ns, held.since_ns);
+    rig.set_failed_as(S, 0);
+    assert_eq!(words(&consumer).state, producer::HELD);
+    rig.set_failed_as(R, 0);
+    let back = words(&consumer);
+    assert_eq!(back.state, producer::RUNNING);
+    assert_eq!(back.recovery, producer::KEPT);
+    assert_eq!(reason, "recovering");
 }

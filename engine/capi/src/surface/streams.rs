@@ -255,6 +255,9 @@ pub const STREAM_END_DEVICE_FAILED: u32 = 3;
 pub const STREAM_PRODUCER_RUNNING: u32 = 0;
 /// `LEMNOS_STREAM_PRODUCER_RETRYING`: the producing device failed and is being retried.
 pub const STREAM_PRODUCER_RETRYING: u32 = 1;
+/// `LEMNOS_STREAM_PRODUCER_HELD`: the producing device has stopped because a consumer holds every
+/// buffer of the stream, past the driver's bound; the stall ends when buffers are given back.
+pub const STREAM_PRODUCER_HELD: u32 = 2;
 
 /// `LEMNOS_LAYOUT_RING`: the frame ring's header, which `lemnos_layout_refusal` reports.
 pub const LAYOUT_RING: u32 = 0;
@@ -804,7 +807,7 @@ pub unsafe extern "C" fn lemnos_stream_end(
 
 /// What the stream's producing device is doing: `*state` is a `LEMNOS_STREAM_PRODUCER_*` code (a
 /// code this build does not know is passed through, and is not running), and `*since_ns` the
-/// `CLOCK_MONOTONIC` nanoseconds of the failure while it is retrying, else 0.
+/// `CLOCK_MONOTONIC` nanoseconds of the stall's start while it is retrying or held, else 0.
 ///
 /// # Safety
 /// `state` and `since_ns` are each null, or valid for a write.
@@ -823,6 +826,7 @@ pub unsafe extern "C" fn lemnos_stream_producer(
             let (code, since) = match s.stream.producer() {
                 ProducerState::Running => (STREAM_PRODUCER_RUNNING, 0),
                 ProducerState::Retrying { since_ns } => (STREAM_PRODUCER_RETRYING, since_ns),
+                ProducerState::HeldByConsumer { since_ns } => (STREAM_PRODUCER_HELD, since_ns),
                 ProducerState::Unknown(code) => (code, 0),
             };
             // SAFETY: not null, and valid for a write by the contract.

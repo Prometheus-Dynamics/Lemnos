@@ -234,31 +234,41 @@ impl StreamCore {
         }
     }
 
-    /// The producing device failed and is being retried, from `since_ns`. `lost` says the host
-    /// dropped the driver instance. A change from running is an edge: the page says so and the
-    /// consumer's doorbell rings. Already retrying, only learning that the instance was dropped
-    /// changes anything, and that is no edge. Allocates nothing.
-    pub(crate) fn producer_failed(&mut self, since_ns: u64, lost: bool) {
-        if self.producer.state == producer::RETRYING {
-            if lost && !self.producer_lost {
-                self.producer_lost = true;
-            }
-            return;
+    /// The producing device failed and is being retried, from `since_ns`, or is held up by its
+    /// consumer: `state` is [`producer::RETRYING`] or [`producer::HELD`]. `lost` says the host
+    /// dropped the driver instance. A change of state is an edge: the page says so and the
+    /// consumer's doorbell rings. Already in `state`, only learning that the instance was dropped
+    /// changes anything, and that is no edge. A stall keeps its start across a change between
+    /// retrying and held. Whether it was an edge. Allocates nothing.
+    pub(crate) fn producer_failed(&mut self, since_ns: u64, lost: bool, state: u64) -> bool {
+        if lost && !self.producer_lost {
+            self.producer_lost = true;
         }
-        self.producer_lost = lost;
+        if self.producer.state == state {
+            return false;
+        }
+        if self.producer.state == producer::RUNNING {
+            self.producer_lost = lost;
+        }
+        let since_ns = if self.producer.state == producer::RUNNING {
+            since_ns
+        } else {
+            self.producer.since_ns
+        };
         self.producer = ProducerWords {
             edges: self.producer.edges + 1,
-            state: producer::RETRYING,
+            state,
             since_ns,
             recovery: self.producer.recovery,
         };
         self.publish_producer();
+        true
     }
 
-    /// The producing device works again. An edge only if it was retrying.
-    pub(crate) fn producer_back(&mut self) {
-        if self.producer.state != producer::RETRYING {
-            return;
+    /// The producing device works again. An edge only if it was retrying or held: whether it was.
+    pub(crate) fn producer_back(&mut self) -> bool {
+        if self.producer.state == producer::RUNNING {
+            return false;
         }
         self.producer = ProducerWords {
             edges: self.producer.edges + 1,
@@ -272,6 +282,7 @@ impl StreamCore {
         };
         self.producer_lost = false;
         self.publish_producer();
+        true
     }
 
     /// Writes the producer's words into the consumer's page and rings its doorbell.

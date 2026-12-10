@@ -110,6 +110,18 @@
 //! buffer to receive into answers `None` ("cannot say now"), so a consumer that holds every buffer
 //! is not taken for a silent sensor (`camera.receiver` `frame_starts`).
 //!
+//! Posts by caller. Each post of control values (`set_controls`, `post_values`, `post_values_at`,
+//! `post_values_for`, and the setters, which post one control) is counted against its caller, for up
+//! to four callers at once, over a window of [`POST_WINDOW_NS`] (1 s), ended at the first streaming
+//! tick after it (the watch runs every 100 ms). A caller that posted more than
+//! [`POSTS_PER_FRAME_BOUND`] (2) times a frame period over the window, at the frame length in force,
+//! is noted in health until a window within the bound: `Degraded("a caller posts control values
+//! more than twice a frame: ...")` with the figures `caller`, `posts_per_s` and `frames_per_s`. Every
+//! post is still served, in turn with other callers on the lane: the note says, it never refuses. It
+//! ranks above an unconfirmed link and below any failure. Counting is a compare and an add per post,
+//! with nothing allocated. A sensor with neither a receiver nor a values ring is not ticked while it
+//! streams, so it never ends a window and is never noted.
+//!
 //! The driver does not carry calibration, 3A or any tuning: those belong to the caller.
 
 #![no_std]
@@ -176,6 +188,79 @@ const IDENTITY: Option<&[u8]> = None;
 /// The reason health gives while the receiver's frame-start count stands still. How long it stood
 /// still, and the frame length it stood at, are the figures that go with it.
 const SILENT_REASON: &str = "no frame start: restarting the sensor";
+/// The health note while a caller posts control values faster than the bound.
+const POST_RATE_REASON: &str = "a caller posts control values more than twice a frame: each post is \
+     served in turn with other callers, and none is refused";
+/// Posts a frame period one caller may make on average over a window before the note.
+pub const POSTS_PER_FRAME_BOUND: u64 = 2;
+/// The window posts are counted over.
+pub const POST_WINDOW_NS: u64 = 1_000_000_000;
+/// Callers counted at once; a caller beyond them is not counted until a window ends.
+const POST_CALLERS: usize = 4;
+
+/// Posts of control values counted by caller over a window, and the note the last full window
+/// left: the caller that posted most over the bound, its posts a second and the frames a second.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct PostRate {
+    since: Option<u64>,
+    counts: [(Option<CallerId>, u32); POST_CALLERS],
+    noted: Option<(CallerId, u64, u64)>,
+    /// The most posts a second any caller made in the last full window.
+    top_per_s: u64,
+}
+
+impl PostRate {
+    /// One post by `caller`. A few compares; allocates nothing.
+    fn count(&mut self, caller: Option<CallerId>) {
+        let Some(caller) = caller else {
+            return;
+        };
+        for slot in &mut self.counts {
+            match slot.0 {
+                Some(who) if who == caller => {
+                    slot.1 = slot.1.saturating_add(1);
+                    return;
+                }
+                None => {
+                    *slot = (Some(caller), 1);
+                    return;
+                }
+                Some(_) => {}
+            }
+        }
+    }
+
+    /// Ends the window at `now_ns` once it is [`POST_WINDOW_NS`] long, with frames `period_ps`
+    /// apart: the note stands for the window after one whose busiest caller posted more than
+    /// [`POSTS_PER_FRAME_BOUND`] a frame, and clears after one that did not.
+    fn roll(&mut self, now_ns: u64, period_ps: u128) {
+        let since = *self.since.get_or_insert(now_ns);
+        let elapsed = now_ns.saturating_sub(since);
+        if elapsed < POST_WINDOW_NS {
+            return;
+        }
+        let frames_per_s = 1_000_000_000_000_u128
+            .checked_div(period_ps)
+            .map_or(0, |per_s| u64::try_from(per_s).unwrap_or(u64::MAX));
+        let mut top: Option<(CallerId, u64)> = None;
+        for (who, count) in self.counts {
+            if let Some(who) = who {
+                let per_s = u64::from(count).saturating_mul(1_000_000_000) / elapsed.max(1);
+                if top.is_none_or(|(_, most)| per_s > most) {
+                    top = Some((who, per_s));
+                }
+            }
+        }
+        self.top_per_s = top.map_or(0, |(_, per_s)| per_s);
+        self.noted = top
+            .filter(|(_, per_s)| {
+                frames_per_s > 0 && *per_s > POSTS_PER_FRAME_BOUND.saturating_mul(frames_per_s)
+            })
+            .map(|(who, per_s)| (who, per_s, frames_per_s));
+        self.counts = [(None, 0); POST_CALLERS];
+        self.since = Some(now_ns);
+    }
+}
 
 const START: MethodId = MethodId {
     contract: 0,
@@ -557,6 +642,8 @@ pub struct Ov9782 {
     powered: bool,
     /// The caller of the call in progress, told by the host (`Lifecycle::caller`).
     caller: Option<CallerId>,
+    /// Posts of control values by caller (see [`PostRate`]).
+    posts: PostRate,
     /// The caller whose START started the sensor. Its going away (`Lifecycle::caller_gone`)
     /// stops the sensor: nothing else owns a stream the client left running.
     owner: Option<CallerId>,
@@ -711,6 +798,7 @@ impl Lifecycle for Ov9782 {
             return false;
         }
         self.watch = Watch::default();
+        self.posts = PostRate::default();
         self.owner = saved.owner;
         match self.issue_reset() {
             Ok(()) => {
@@ -753,6 +841,7 @@ impl Lifecycle for Ov9782 {
             held: HeldPosts::new(),
             powered: false,
             caller: None,
+            posts: PostRate::default(),
             owner: None,
         })
     }
@@ -846,8 +935,51 @@ impl Lifecycle for Ov9782 {
                     .with("silent_ms", ms as i64)
                     .with("frame_length", i64::from(frame_length))
             }
+            (State::Streaming, _) if self.health() == Health::Degraded(POST_RATE_REASON) => {
+                match self.posts.noted {
+                    Some((caller, per_s, frames_per_s)) => Figures::NONE
+                        .with("caller", i64::try_from(caller.0).unwrap_or(i64::MAX))
+                        .with("posts_per_s", i64::try_from(per_s).unwrap_or(i64::MAX))
+                        .with(
+                            "frames_per_s",
+                            i64::try_from(frames_per_s).unwrap_or(i64::MAX),
+                        ),
+                    None => Figures::NONE,
+                }
+            }
             _ => Figures::NONE,
         }
+    }
+
+    /// The state (0 stopped, 1 powering up, 2 resetting, 3 streaming, 4 recovering), the
+    /// receiver's frame-start count at the last watch (-1 when unknown), how long it has stood
+    /// still at that watch, and the most posts a second a caller made in the last full window.
+    fn diagnostics(&self) -> Figures {
+        let state = match self.state {
+            State::Stopped => 0,
+            State::PowerUp { .. } => 1,
+            State::Resetting { .. } => 2,
+            State::Streaming => 3,
+            State::Recovering { .. } => 4,
+        };
+        let watched = self.watch.due.saturating_sub(RECEIVER_WATCH_NS);
+        Figures::NONE
+            .with("state", state)
+            .with(
+                "frame_starts",
+                self.watch
+                    .last
+                    .map_or(-1, |count| i64::try_from(count).unwrap_or(i64::MAX)),
+            )
+            .with(
+                "still_ms",
+                i64::try_from(watched.saturating_sub(self.watch.since) / 1_000_000)
+                    .unwrap_or(i64::MAX),
+            )
+            .with(
+                "posts_per_s",
+                i64::try_from(self.posts.top_per_s).unwrap_or(i64::MAX),
+            )
     }
 
     fn health(&self) -> Health {
@@ -869,6 +1001,10 @@ impl Lifecycle for Ov9782 {
             }),
             (State::PowerUp { .. }, _) => Health::Degraded("powering up"),
             (State::Resetting { recovery: None, .. }, _) => Health::Degraded("resetting"),
+            // What a caller is doing now outranks what the board left unconfirmed.
+            (State::Streaming, _) if self.posts.noted.is_some() => {
+                Health::Degraded(POST_RATE_REASON)
+            }
             (_, LinkCheck::Unknown(reason)) => Health::Degraded(reason),
             _ => Health::Ok,
         }
@@ -960,6 +1096,9 @@ impl Lifecycle for Ov9782 {
                 }
             }
             State::Streaming => {
+                if let Some(period_ps) = self.period_in_force_ps() {
+                    self.posts.roll(now_ns, period_ps);
+                }
                 let read = self.read_starts();
                 if matches!(read, Some(Err(Status::NO_DEVICE | Status::STALE_HANDLE))) {
                     self.lost_receiver();
@@ -1258,6 +1397,16 @@ impl Ov9782 {
         )
     }
 
+    /// The frame period at the frame length in force, in picoseconds.
+    fn period_in_force_ps(&self) -> Option<u128> {
+        let (entry, current) = self.mode_entry().ok()?;
+        Some(
+            entry
+                .describe(self.continuous_clock)
+                .period_ps(current.frame_length),
+        )
+    }
+
     /// The silence bound now, from the mode and the longest frame length in force.
     fn silence_bound(&self) -> Option<u64> {
         let (entry, current) = self.mode_entry().ok()?;
@@ -1330,6 +1479,7 @@ impl Ov9782 {
         let _ = self.reg(MODE_SELECT, STANDBY);
         self.state = State::Stopped;
         self.watch = Watch::default();
+        self.posts = PostRate::default();
         self.held.clear();
     }
 
@@ -1538,6 +1688,7 @@ impl CameraSensor for Ov9782 {
             // Whoever starts the sensor owns it until it stops, even if this start then fails.
             self.owner = self.caller;
             self.watch = Watch::default();
+            self.posts = PostRate::default();
         }
         if matches!(
             self.state,
@@ -1578,15 +1729,18 @@ impl CameraSensor for Ov9782 {
             // Software reset already left the chip in standby; leave the bus alone during settle.
             self.state = State::Stopped;
             self.watch = Watch::default();
+            self.posts = PostRate::default();
             return Ok(());
         }
         self.reg(MODE_SELECT, STANDBY)?;
         self.state = State::Stopped;
         self.watch = Watch::default();
+        self.posts = PostRate::default();
         Ok(())
     }
 
     fn set_controls(&mut self, controls: Controls) -> Result<()> {
+        self.posts.count(self.caller);
         let (entry, current) = self.mode_entry()?;
         self.check_not_recovering()?;
         let merged = current.merged(&controls, entry)?;
@@ -1602,6 +1756,7 @@ impl CameraSensor for Ov9782 {
     }
 
     fn post_values(&mut self, values: FrameValues) -> Result<()> {
+        self.posts.count(self.caller);
         self.mode_entry()?;
         self.check_not_recovering()?;
         if self.state != State::Streaming {
@@ -1611,6 +1766,7 @@ impl CameraSensor for Ov9782 {
     }
 
     fn post_values_at(&mut self, values: FrameValues) -> Result<Landing> {
+        self.posts.count(self.caller);
         self.mode_entry()?;
         self.check_not_recovering()?;
         if self.state != State::Streaming {
@@ -1677,6 +1833,7 @@ impl CameraSensor for Ov9782 {
     }
 
     fn post_values_for(&mut self, frame: u64, values: FrameValues) -> Result<Landing> {
+        self.posts.count(self.caller);
         let (entry, current) = self.mode_entry()?;
         self.check_not_recovering()?;
         if self.state != State::Streaming {

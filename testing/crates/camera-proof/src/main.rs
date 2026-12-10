@@ -208,7 +208,8 @@ fn next_through_stall(stream: &mut FrameStream, tracker: &mut Tracker) -> Result
             }
             Next::Stalled(state) => Event::Stalled {
                 since_ns: match state {
-                    ProducerState::Retrying { since_ns } => Some(since_ns),
+                    ProducerState::Retrying { since_ns }
+                    | ProducerState::HeldByConsumer { since_ns } => Some(since_ns),
                     _ => None,
                 },
             },

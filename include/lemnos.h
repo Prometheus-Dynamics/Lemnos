@@ -84,6 +84,8 @@ extern "C" {
  * is not running, and is passed through as its number. */
 #define LEMNOS_STREAM_PRODUCER_RUNNING 0
 #define LEMNOS_STREAM_PRODUCER_RETRYING 1
+/* The device stopped because a consumer holds every buffer of the stream: the consumer's move. */
+#define LEMNOS_STREAM_PRODUCER_HELD 2
 
 /* lemnos_layout_refusal's `which`: the shared structure whose layout a stream open refused. */
 #define LEMNOS_LAYOUT_RING 0
