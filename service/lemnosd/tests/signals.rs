@@ -17,6 +17,12 @@ fn eventually(mut done: impl FnMut() -> bool, what: &str) {
 }
 
 fn stops_on(signal: &str, backend: &[&str]) {
+    stops_with(signal, backend, &[]);
+}
+
+/// As [`stops_on`], with `switches` in the daemon's environment: each names a path, made under the
+/// test's own directory.
+fn stops_with(signal: &str, backend: &[&str], switches: &[&str]) {
     let dir = lemnos_socket_dir::scratch_dir().unwrap();
     std::fs::create_dir_all(&dir).unwrap();
     let board = dir.join("board.toml");
@@ -29,6 +35,7 @@ fn stops_on(signal: &str, backend: &[&str]) {
             .arg(&board)
             .arg("--socket")
             .arg(&socket)
+            .envs(switches.iter().map(|name| (name, dir.join(name))))
             .stdin(Stdio::null())
             .spawn()
             .unwrap(),
@@ -40,6 +47,13 @@ fn stops_on(signal: &str, backend: &[&str]) {
             client.is_some()
         },
         "the daemon never listened",
+    );
+    // A signal sent to a process goes to any of its threads that has it unblocked, and there it
+    // takes the default action: the whole process dies, with nothing of its stop done.
+    let deaf = threads_open_to_the_stop(daemon.0.id());
+    assert!(
+        deaf.is_empty(),
+        "threads that would die on a stop: {deaf:?}"
     );
     let sent = Command::new("kill")
         .arg(format!("-{signal}"))
@@ -87,6 +101,45 @@ fn sigint_stops_the_daemon_and_removes_the_socket() {
 #[test]
 fn the_real_backend_is_the_default_and_stops_the_same_way() {
     stops_on("TERM", &[]);
+}
+
+/// The board's lost stops: with the lane log on, its writer started before the stop signals were
+/// blocked, so a SIGTERM killed the daemon in that thread. Nothing of the stop was done (no stream
+/// was told of its end), and systemd calls a death by SIGTERM clean, so it said nothing.
+#[test]
+fn a_stop_with_the_lane_log_and_stall_records_on_is_the_same_stop() {
+    stops_with(
+        "TERM",
+        &["--sim"],
+        &["LEMNOSD_LANE_LOG", "LEMNOSD_DIAGNOSTICS"],
+    );
+}
+
+/// The names of the threads of `pid` that have SIGTERM or SIGINT unblocked.
+fn threads_open_to_the_stop(pid: u32) -> Vec<String> {
+    let stop = 1u64 << (lemnos_linux_sys::signal::SIGTERM - 1)
+        | 1u64 << (lemnos_linux_sys::signal::SIGINT - 1);
+    let mut open = Vec::new();
+    for task in std::fs::read_dir(format!("/proc/{pid}/task")).unwrap() {
+        // A thread that ends while it is read is not one that can be signalled.
+        let Ok(status) = std::fs::read_to_string(task.unwrap().path().join("status")) else {
+            continue;
+        };
+        let field = |name: &str| {
+            status
+                .lines()
+                .find_map(|line| line.strip_prefix(name))
+                .map(|rest| rest.trim().to_string())
+        };
+        let Some(blocked) = field("SigBlk:").and_then(|hex| u64::from_str_radix(&hex, 16).ok())
+        else {
+            continue;
+        };
+        if blocked & stop != stop {
+            open.push(field("Name:").unwrap_or_default());
+        }
+    }
+    open
 }
 
 /// Whether the daemon's main thread has SIGTERM blocked, which it does once it has made the signal

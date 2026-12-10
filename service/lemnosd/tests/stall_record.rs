@@ -96,7 +96,7 @@ fn a_stall_held_by_the_consumer_writes_one_record_naming_it_with_the_drivers_fig
     host.tick();
 
     let deadline = Instant::now() + Duration::from_secs(10);
-    let record = loop {
+    let path = loop {
         let found = std::fs::read_dir(dir.path())
             .unwrap()
             .flatten()
@@ -104,13 +104,15 @@ fn a_stall_held_by_the_consumer_writes_one_record_naming_it_with_the_drivers_fig
         if let Some(entry) = found {
             let name = entry.file_name().into_string().unwrap();
             assert!(name.ends_with("-cam.txt"), "{name}");
-            break std::fs::read_to_string(entry.path()).unwrap();
+            break entry.path();
         }
         assert!(Instant::now() < deadline, "no stall record was written");
         std::thread::sleep(Duration::from_millis(20));
     };
     stop.store(true, Ordering::Relaxed);
     written.join().unwrap();
+    // Read once its writer has ended: the file is there before all of it is.
+    let record = std::fs::read_to_string(path).unwrap();
     for line in [
         "device: cam (index 0)",
         "whose: the consumer's",

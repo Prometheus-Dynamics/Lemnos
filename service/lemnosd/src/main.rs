@@ -292,6 +292,17 @@ fn main() -> ExitCode {
     } else if stop_after.is_some() {
         log_warn("LEMNOSD_STOP_AFTER is honoured only with LEMNOSD_START_TRACE: not stopping");
     }
+    // The stop signals are blocked from here on, before the board is read, the privilege phase
+    // forks anything, or a thread starts: the lane log's, below, is the first. A thread started
+    // before this line keeps them unblocked, and a stop sent to the process is delivered there:
+    // the process dies with none of its stop done, and systemd reports it as a clean one. Until
+    // this line a SIGTERM takes the process down with the default action (status 143), so a stop
+    // that comes during start-up is a crash, not a stop. Pending until `wait_for_signal` reads
+    // them, the signal is then handled as any other.
+    let signals = match SignalFd::new(&[SIGTERM, SIGINT]) {
+        Ok(signals) => signals,
+        Err(error) => return complain(&format!("signals: {error}")),
+    };
     // The lane log (`LEMNOSD_LANE_LOG=<file>`): each call's and tick's wait for its lane and run
     // time, for a board run. Made here, while lemnosd is still root.
     let lane_log_path = set("LEMNOSD_LANE_LOG");
@@ -332,14 +343,6 @@ fn main() -> ExitCode {
             "open" => true,
             _ => return complain(USAGE),
         },
-    };
-    // The stop signals are blocked from here on, before the board is read, the privilege phase
-    // forks anything, or a thread starts. Until this line a SIGTERM takes the process down with
-    // the default action (status 143), so a stop that comes during start-up is a crash, not a
-    // stop. Pending until `wait_for_signal` reads them, the signal is then handled as any other.
-    let signals = match SignalFd::new(&[SIGTERM, SIGINT]) {
-        Ok(signals) => signals,
-        Err(error) => return complain(&format!("signals: {error}")),
     };
     let text = match std::fs::read_to_string(&board) {
         Ok(text) => text,

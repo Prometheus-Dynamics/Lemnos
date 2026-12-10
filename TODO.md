@@ -158,9 +158,9 @@ one thing it needs is named), **parked** (in `PARKED.md`).
       in the core hash (`0xf80283e5b2e1835d`).
 - [x] `SIM-HOLD`: `sim.camera/1` method 17 `hold` and `Sim::receiver_held`: the receiver reports
       `Held` and makes no frames.
-- [ ] `END-WORD-ON-BOARD` (**next**): the reference board's clean restarts left the end word 0 in
-      run (d); the PC does not show it. Read a consumer's end word after a daemon restart at the
-      next board touch.
+- [x] `END-WORD-ON-BOARD`: the reference board's clean restarts that left the end word 0 were the
+      daemons with the lane log on. Its writer thread started before the stop signals were blocked,
+      so the stop killed the daemon there. `lemnosd --test signals` covers it.
 
 ## Flakes and their confirmation
 
