@@ -1,7 +1,7 @@
 //! Fault injection: every simulated resource is a [`Faulty`] over a mock.
 
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::Duration;
 
 use lemnos_core::ErrorKind;
@@ -31,9 +31,74 @@ struct Outage {
     error: ErrorKind,
 }
 
+/// A transfer that does not complete until the test lets it: see [`FaultScript::stall_next`].
+#[derive(Debug, Clone)]
+pub struct Stalled(Arc<StallGate>);
+
+#[derive(Debug)]
+struct StallGate {
+    operation: Option<&'static str>,
+    /// What the operation fails with once let go, as a kernel transfer that timed out does.
+    error: ErrorKind,
+    state: Mutex<(bool, bool)>,
+    changed: Condvar,
+}
+
+impl Stalled {
+    /// The stalled operation has begun and is waiting.
+    pub fn entered(&self) -> bool {
+        self.0.lock().0
+    }
+
+    /// Waits until the stalled operation has begun, for at most `limit`.
+    pub fn wait_entered(&self, limit: Duration) -> bool {
+        let until = std::time::Instant::now() + limit;
+        let mut state = self.0.lock();
+        while !state.0 {
+            let left = until.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            state = self
+                .0
+                .changed
+                .wait_timeout(state, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+        true
+    }
+
+    /// Lets the stalled operation end, with the error it was given.
+    pub fn release(&self) {
+        self.0.lock().1 = true;
+        self.0.changed.notify_all();
+    }
+}
+
+impl StallGate {
+    fn lock(&self) -> std::sync::MutexGuard<'_, (bool, bool)> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn hold(&self) -> ErrorKind {
+        let mut state = self.lock();
+        state.0 = true;
+        self.changed.notify_all();
+        while !state.1 {
+            state = self
+                .changed
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        self.error
+    }
+}
+
 #[derive(Debug, Default)]
 struct ScriptState {
     queued: VecDeque<Fault>,
+    stalls: VecDeque<Arc<StallGate>>,
     outages: Vec<Outage>,
     clock: Option<SimClock>,
 }
@@ -91,6 +156,19 @@ impl FaultScript {
         });
     }
 
+    /// The next `operation` (any, when `None`) does not complete: it waits until the returned
+    /// handle lets it go, then fails with `error`. Stands in for a bus transfer that hangs.
+    pub fn stall_next(&self, operation: Option<&'static str>, error: ErrorKind) -> Stalled {
+        let gate = Arc::new(StallGate {
+            operation,
+            error,
+            state: Mutex::new((false, false)),
+            changed: Condvar::new(),
+        });
+        self.with(|s| s.stalls.push_back(Arc::clone(&gate)));
+        Stalled(gate)
+    }
+
     /// Drops everything planned.
     pub fn clear(&self) {
         self.with(|s| {
@@ -100,6 +178,16 @@ impl FaultScript {
     }
 
     pub(crate) fn check(&self, operation: &'static str) -> Result<(), ErrorKind> {
+        let stalled = self.with(|s| {
+            let hit = s
+                .stalls
+                .front()
+                .is_some_and(|g| g.operation.is_none_or(|op| op == operation));
+            if hit { s.stalls.pop_front() } else { None }
+        });
+        if let Some(gate) = stalled {
+            return Err(gate.hold());
+        }
         self.with(|s| {
             if let Some(clock) = &s.clock {
                 let now = clock.now_ns();

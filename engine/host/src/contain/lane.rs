@@ -29,7 +29,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use lemnos_core::Result;
+use lemnos_core::{CallerId, MethodId, Result};
 
 use crate::host::{CallWork, TickWork};
 
@@ -48,10 +48,36 @@ type OnceWork = Box<dyn FnOnce(&[u8], &mut [u8]) -> Result<usize> + Send>;
 pub(crate) enum LaneError {
     /// The work didn't finish in time. The lane is stuck, so replace it.
     Deadline,
-    /// Other work held the lane for the whole wait. This work never started.
-    Busy,
+    /// Other work held the lane for the whole wait. This work never started. What held it last,
+    /// when the lane knows.
+    Busy(Option<Holder>),
     /// The thread couldn't be started.
     Spawn,
+}
+
+/// What a lane is running, so a caller refused for a busy lane can be told what held it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Holder {
+    /// The device's tick, by its index.
+    Tick { device: u32 },
+    /// A method of the device, and its caller.
+    Call {
+        device: u32,
+        method: MethodId,
+        caller: CallerId,
+    },
+    /// The host's own work: a bind, a teardown, a caller's leaving.
+    Host,
+}
+
+impl Work {
+    fn holder(&self) -> Holder {
+        match self {
+            Self::Call(call) => call.holder(),
+            Self::Tick(tick) => tick.holder(),
+            Self::Once(_) => Holder::Host,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -62,6 +88,8 @@ struct State {
     stop: bool,
     /// Callers waiting on `free_ready` for `busy` to clear.
     queued: usize,
+    /// What `busy` is for.
+    holder: Option<Holder>,
     args: Vec<u8>,
     reply: Vec<u8>,
     /// Active slice length of `reply` for the current work item. `reply` itself grows
@@ -389,11 +417,15 @@ impl Lane {
         // up either. Past it, by the same rule, this work never starts. A lane given up (its call
         // judged hung) never serves again: queued work is refused at once, and never judged by
         // that lane's thread, which ends when its call returns.
+        // A caller that finds others queued waits behind them, even when the lane is free between two
+        // of its works: the queued are woken one at a time as each work ends, and a caller that has
+        // not waited yet must not take the lane from the one just woken. Without it, a device whose
+        // tick is posted again at once can keep a waiting call off its lane until the call's deadline.
         let mut waited_busy = false;
-        while state.busy {
+        while state.busy || (!waited_busy && state.queued > 0) {
             waited_busy = true;
             if state.stop {
-                return Err(LaneError::Busy);
+                return Err(LaneError::Busy(state.holder));
             }
             let now = Instant::now();
             let mut left = until.saturating_duration_since(now);
@@ -409,7 +441,11 @@ impl Lane {
                         until = to;
                         left = until.saturating_duration_since(Instant::now());
                     }
-                    Past::Hung => return Err(LaneError::Busy),
+                    Past::Hung => {
+                        let holder = state.holder;
+                        Self::pass_on(shared, &state);
+                        return Err(LaneError::Busy(holder));
+                    }
                 }
                 if left.is_zero() {
                     continue;
@@ -425,6 +461,7 @@ impl Lane {
         }
 
         state.busy = true;
+        state.holder = Some(work.holder());
         state.done = None;
         state.args.clear();
         state.args.extend_from_slice(args);
@@ -488,10 +525,17 @@ impl Lane {
             to.copy_from_slice(from);
         }
         state.busy = false;
-        if state.queued > 0 {
+        state.holder = None;
+        Self::pass_on(shared, &state);
+        Ok(result)
+    }
+
+    /// Wakes the next queued caller when the lane is free: when work ends, and when a queued caller
+    /// gives up, so a caller that queued behind it is not left waiting for a wake no one sends.
+    fn pass_on(shared: &Shared, state: &State) {
+        if !state.busy && state.queued > 0 {
             shared.free_ready.notify_one();
         }
-        Ok(result)
     }
 }
 
@@ -830,7 +874,8 @@ mod tests {
     fn a_call_queued_behind_a_hung_call_is_refused_one_window_after_its_deadline() {
         let (lane, _) = lane_with(0, true);
         let (got, took) = queued_behind(&Arc::new(lane), sleeping(Duration::from_secs(5)));
-        assert_eq!(got.err(), Some(LaneError::Busy));
+        // The refusal names what held the lane: here the host's own kind of work.
+        assert_eq!(got.err(), Some(LaneError::Busy(Some(Holder::Host))));
         assert!(took >= DEADLINE, "refused at {took:?}");
         assert!(
             took < DEADLINE + DEADLINE / SAMPLE_DIVISOR + Duration::from_millis(400),
@@ -874,7 +919,11 @@ mod tests {
         // The stuck call returns and the lane's thread ends.
         release.send(()).unwrap();
         let (got, at) = queued.join().unwrap();
-        assert_eq!(got.err(), Some(LaneError::Busy));
+        assert!(
+            matches!(got.err(), Some(LaneError::Busy(_))),
+            "{:?}",
+            got.err()
+        );
         let after = at.saturating_duration_since(given_up);
         assert!(
             after < queued_deadline / 2,
@@ -1116,5 +1165,61 @@ mod tests {
             Ok(Ok(3))
         );
         assert_eq!(&small[..3], &[9, 8, 7]);
+    }
+
+    /// A thread that runs work on a lane back to back (a device's tick posted again as soon as it
+    /// ends) does not take the lane from a caller already waiting for it: the waiting call runs
+    /// before the second work. Before, the second work found the lane free and took it before the
+    /// woken caller could, and a device ticking at once again kept a call off its lane until the
+    /// call's deadline.
+    #[test]
+    fn a_waiting_call_runs_before_work_asked_again_by_the_thread_that_just_ran() {
+        let lane = Arc::new(Lane::spawn("lane-test".into(), 256 * 1024).unwrap());
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let (release, gate) = mpsc::channel::<()>();
+        let ticker = {
+            let (lane, order) = (Arc::clone(&lane), Arc::clone(&order));
+            thread::spawn(move || {
+                let first = {
+                    let order = Arc::clone(&order);
+                    Work::Once(Box::new(move |_: &[u8], _: &mut [u8]| {
+                        let _ = gate.recv();
+                        order.lock().unwrap().push("first tick");
+                        Ok(0)
+                    }))
+                };
+                lane.run(&[], &mut [], DEADLINE, first).unwrap().unwrap();
+                // At once again, as a tick due now is posted again as soon as it ends.
+                let second = Work::Once(Box::new(move |_: &[u8], _: &mut [u8]| {
+                    order.lock().unwrap().push("second tick");
+                    Ok(0)
+                }));
+                lane.run(&[], &mut [], DEADLINE, second).unwrap().unwrap();
+            })
+        };
+        while !lane.shared.lock().busy {
+            thread::yield_now();
+        }
+        let call = {
+            let (lane, order) = (Arc::clone(&lane), Arc::clone(&order));
+            thread::spawn(move || {
+                let work = Work::Once(Box::new(move |_: &[u8], _: &mut [u8]| {
+                    order.lock().unwrap().push("call");
+                    Ok(0)
+                }));
+                lane.run(&[], &mut [], DEADLINE, work).unwrap().unwrap();
+            })
+        };
+        while lane.shared.lock().queued == 0 {
+            thread::yield_now();
+        }
+        release.send(()).unwrap();
+        ticker.join().unwrap();
+        call.join().unwrap();
+        assert_eq!(
+            *order.lock().unwrap(),
+            ["first tick", "call", "second tick"],
+            "the waiting call goes before the work asked again"
+        );
     }
 }

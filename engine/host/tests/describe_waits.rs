@@ -9,7 +9,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use lemnos_core::{
-    Config, ConfigError, Key, Kind, Lifecycle, MethodId, Result, Status, contract, driver,
+    CallerId, Config, ConfigError, Key, Kind, Lifecycle, MethodId, Result, Status, contract, driver,
 };
 use lemnos_host::board::parse;
 use lemnos_host::{Host, Options, entry};
@@ -244,5 +244,35 @@ fn a_driver_that_never_comes_back_gives_the_typed_refusal_on_time() {
     assert_eq!(caller.join().unwrap(), Err(Status::TIMED_OUT));
     // Once the host has contained it, the device is not described by a driver that is gone.
     assert_eq!(host.describe(index).err(), Some(Status::NO_DEVICE));
+    gate.release();
+}
+
+/// A call that never got onto its device's lane is refused `BUSY`, not `TIMED_OUT`: the device did
+/// not fail to answer, other work held its lane for the call's whole deadline. The refusal's words
+/// say what held it. The call that held it, and ran past its deadline, is the one refused
+/// `TIMED_OUT`.
+#[test]
+fn a_call_that_never_got_onto_a_busy_lane_is_refused_busy_with_what_held_it() {
+    let options = Options {
+        call_deadline: Duration::from_millis(300),
+        ..Options::default()
+    };
+    let (host, _) = host(3, options);
+    let gate = &GATES[3];
+    let index = host.device("p").unwrap().index;
+    let holder = {
+        let host = Arc::clone(&host);
+        std::thread::spawn(move || host.call_as(CallerId(1), index, method(2), &[], &mut []))
+    };
+    gate.wait_entered();
+    let mut reply = [0u8; 4];
+    let refused = host.call_as(CallerId(2), index, method(1), &[], &mut reply);
+    assert_eq!(refused, Err(Status::BUSY));
+    let words = host
+        .take_refusal(index, CallerId(2))
+        .expect("words for the refusal");
+    assert!(words.contains("busy"), "{words}");
+    assert!(words.contains("park") && words.contains("to p"), "{words}");
+    assert_eq!(holder.join().unwrap(), Err(Status::TIMED_OUT));
     gate.release();
 }

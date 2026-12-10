@@ -21,7 +21,7 @@ mod stream;
 
 pub use board::SimBoard;
 pub use clock::SimClock;
-pub use faults::{Fault, FaultScript, Faulty};
+pub use faults::{Fault, FaultScript, Faulty, Stalled};
 pub use hints::SimHints;
 pub use i2c::{FifoLevel, Layout, SimI2c};
 pub use lemnos_hal::mock;

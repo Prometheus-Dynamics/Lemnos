@@ -22,7 +22,7 @@ use crate::board::{
     BoardError, BoardFile, Callers, DeviceSpec, EACH_SEPARATOR, EachSpec, OwnedValue, Owner,
     resolve_kinds,
 };
-use crate::contain::{Lane, LaneError, Work};
+use crate::contain::{Holder, Lane, LaneError, Work};
 use crate::stream::{
     Lease, MemfdAllocator, ProducerEndpoint, ReaderTicket, StreamAllocator, StreamMemory,
     StreamStats, Streams, TicketRefused, TicketState,
@@ -742,6 +742,10 @@ struct Slot {
     refusals: Mutex<Vec<(CallerId, String)>>,
     /// `refusals` has an entry: a call clears its caller's words only then.
     refused: AtomicBool,
+    /// Calls refused because the device's lane stayed busy, since the last line said so, and when
+    /// that line was written (see [`Inner::refuse_busy`]).
+    busy_refusals: AtomicU32,
+    busy_said_ns: AtomicU64,
     /// The callers that have called this device and have not gone, for [`Router::others_use`]. A
     /// full set holds at least `MAX_USERS - 1` callers, so a caller that does not fit is not kept:
     /// the answer for any asker is the same.
@@ -792,6 +796,8 @@ struct Kept {
 }
 
 const NO_TICK: u64 = u64::MAX;
+/// The least time between two log lines for calls refused on a device's busy lane.
+const BUSY_SAID_EVERY_NS: u64 = 10_000_000_000;
 /// [`Inner::planned_ns`] while the loop works out its next wake, or before it has: no plan, so a
 /// finished tick wakes it. A plan is never this value (a tick due at 0 is planned as 1).
 const PLANNING: u64 = 0;
@@ -1046,6 +1052,8 @@ impl Slot {
             kept: Mutex::new(None),
             refusals: Mutex::new(Vec::new()),
             refused: AtomicBool::new(false),
+            busy_refusals: AtomicU32::new(0),
+            busy_said_ns: AtomicU64::new(0),
             errors: AtomicU32::new(0),
             missing: Mutex::new(Vec::new()),
             link_refusal: Mutex::new(None),
@@ -1642,6 +1650,14 @@ pub(crate) struct CallWork {
 }
 
 impl CallWork {
+    pub(crate) fn holder(&self) -> Holder {
+        Holder::Call {
+            device: self.slot.index,
+            method: self.method,
+            caller: self.caller,
+        }
+    }
+
     pub(crate) fn run(self, args: &[u8], reply: &mut [u8]) -> Result<usize> {
         // This is the way in for every call that is not a driver calling a device it uses (those
         // go through `Routes` and `Reading`). On a device only its users may drive, such a caller
@@ -1720,6 +1736,12 @@ pub(crate) struct TickWork {
 }
 
 impl TickWork {
+    pub(crate) fn holder(&self) -> Holder {
+        Holder::Tick {
+            device: self.slot.index,
+        }
+    }
+
     pub(crate) fn run(self) -> Result<usize> {
         self.inner.tick_here(&self.slot, self.from_start);
         Ok(0)
@@ -3224,6 +3246,67 @@ impl Inner {
             .remove(slot.lane_key.as_str());
     }
 
+    /// A call of `caller`'s that never started: `holder` kept the device's lane busy past the call's
+    /// deadline. The caller is told so ([`Host::take_refusal`]), apart from a device that did not
+    /// answer (`TIMED_OUT`), and the log says it at most once every [`BUSY_SAID_EVERY_NS`], with how
+    /// many such refusals there were since.
+    fn refuse_busy(&self, slot: &Slot, method: MethodId, caller: CallerId, holder: Option<Holder>) {
+        let held = self.holder_text(holder);
+        let words = format!(
+            "not started: the device's lane was busy for this call's whole {} ms deadline, with {held}",
+            self.options.call_deadline.as_millis()
+        );
+        let refusals = slot.busy_refusals.fetch_add(1, Ordering::AcqRel) + 1;
+        let now = self.clock.now_ns();
+        let said = slot.busy_said_ns.load(Ordering::Acquire);
+        if (said == 0 || now.saturating_sub(said) >= BUSY_SAID_EVERY_NS)
+            && slot
+                .busy_said_ns
+                .compare_exchange(said, now.max(1), Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            slot.busy_refusals.store(0, Ordering::Release);
+            warn(|| {
+                format!(
+                    "device {} (driver {}): the call {} from {} was refused: {words}; {refusals} call(s) refused so since the last line",
+                    slot.spec.id,
+                    slot.spec.driver,
+                    slot.method_text(method),
+                    self.caller_text(caller),
+                )
+            });
+        }
+        slot.keep_refusal(caller, words);
+    }
+
+    /// What held a lane, in words: `cam0-sensor's tick`, `the call camera.sensor.in_force from
+    /// caller 7 (camera-service) to cam0-sensor`, `the host's own work`.
+    fn holder_text(&self, holder: Option<Holder>) -> String {
+        let name = |device: u32| {
+            self.slot(device)
+                .map_or_else(|| format!("device {device}"), |slot| slot.spec.id.clone())
+        };
+        match holder {
+            Some(Holder::Tick { device }) => format!("{}'s tick", name(device)),
+            Some(Holder::Call {
+                device,
+                method,
+                caller,
+            }) => {
+                let text = self
+                    .slot(device)
+                    .map_or_else(|| format!("{method:?}"), |slot| slot.method_text(method));
+                format!(
+                    "the call {text} from {} to {}",
+                    self.caller_text(caller),
+                    name(device)
+                )
+            }
+            Some(Holder::Host) => "the host's own work".to_string(),
+            None => "other work".to_string(),
+        }
+    }
+
     /// Whichever call was running, the lane is gone. Every device on it
     /// keeps working through a new lane; only `slot` is marked. The line names what ran: the
     /// tick, the method and its caller, or the host's own work and whose it was.
@@ -3423,7 +3506,7 @@ impl Inner {
                 self.on_deadline(&slot, Ran::Work { what, caller });
                 Err(Status::TIMED_OUT)
             }
-            Err(LaneError::Busy) => Err(Status::TIMED_OUT),
+            Err(LaneError::Busy(_)) => Err(Status::TIMED_OUT),
             Err(LaneError::Spawn) => Err(Status::NO_MEMORY),
         }
     }
@@ -3463,9 +3546,10 @@ impl Inner {
                 self.on_deadline(&slot, Ran::Call { method, caller });
                 Err(Status::TIMED_OUT)
             }
-            Err(LaneError::Busy) => {
-                report_refused(refused.as_ref(), Status::TIMED_OUT);
-                Err(Status::TIMED_OUT)
+            Err(LaneError::Busy(holder)) => {
+                self.refuse_busy(&slot, method, caller, holder);
+                report_refused(refused.as_ref(), Status::BUSY);
+                Err(Status::BUSY)
             }
             Err(LaneError::Spawn) => {
                 report_refused(refused.as_ref(), Status::NO_MEMORY);
@@ -3704,7 +3788,10 @@ impl Inner {
                 self.abandon_lane(&slot);
                 self.record_failed_bind(&slot, "bind did not finish in time");
             }
-            Err(LaneError::Busy) => self.record_failed_bind(&slot, "its bus is busy"),
+            Err(LaneError::Busy(holder)) => self.record_failed_bind(
+                &slot,
+                &format!("its bus was busy with {}", self.holder_text(holder)),
+            ),
             Err(LaneError::Spawn) => self.record_failed_bind(&slot, "no thread for the driver"),
         }
     }
