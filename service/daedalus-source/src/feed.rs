@@ -242,6 +242,7 @@ pub(crate) fn run_imu_feed(
             let Ok(mut session) = connect_once(socket, "daedalus-imu") else {
                 return false;
             };
+            let connection = session.generation();
             let Ok(mut accel) = session.open(device, ACCEL_TAG) else {
                 return false;
             };
@@ -271,7 +272,7 @@ pub(crate) fn run_imu_feed(
             let mut have_gyro = false;
             let mut progressed = false;
 
-            while !stop.is_stopped() && session.is_connected() {
+            while !stop.is_stopped() && session.generation() == connection {
                 let first = match session.next_value(&mut buf, VALUE_WAIT) {
                     Ok(Some(v)) => v,
                     Ok(None) => continue,
@@ -333,6 +334,7 @@ pub(crate) fn run_orientation_feed(
             let Ok(mut session) = connect_once(socket, "daedalus-orientation") else {
                 return false;
             };
+            let connection = session.generation();
             let Ok(mut handle) = session.open(device, ORIENTATION_TAG) else {
                 return false;
             };
@@ -341,7 +343,7 @@ pub(crate) fn run_orientation_feed(
                 return false;
             };
             let mut progressed = false;
-            while !stop.is_stopped() && session.is_connected() {
+            while !stop.is_stopped() && session.generation() == connection {
                 let mut newest = match session.next_value(&mut buf, VALUE_WAIT) {
                     Ok(Some(v)) => v,
                     Ok(None) => continue,
@@ -398,6 +400,7 @@ pub(crate) fn run_mag_feed(
             let Ok(mut session) = connect_once(socket, "daedalus-magnetometer") else {
                 return false;
             };
+            let connection = session.generation();
             let Ok(mut handle) = session.open(device, MAG_TAG) else {
                 return false;
             };
@@ -405,7 +408,7 @@ pub(crate) fn run_mag_feed(
                 return false;
             };
             let mut progressed = false;
-            while !stop.is_stopped() && session.is_connected() {
+            while !stop.is_stopped() && session.generation() == connection {
                 let mut newest = match session.next_value(&mut buf, VALUE_WAIT) {
                     Ok(Some(v)) => v,
                     Ok(None) => continue,
@@ -454,6 +457,7 @@ pub(crate) fn run_power_feed(
             let Ok(mut session) = connect_once(socket, "daedalus-power") else {
                 return false;
             };
+            let connection = session.generation();
             let Ok(mut power) = session.open(device, POWER_TAG) else {
                 return false;
             };
@@ -475,7 +479,7 @@ pub(crate) fn run_power_feed(
             let mut have_power = false;
             let mut progressed = false;
 
-            while !stop.is_stopped() && session.is_connected() {
+            while !stop.is_stopped() && session.generation() == connection {
                 let first = match session.next_value(&mut buf, VALUE_WAIT) {
                     Ok(Some(v)) => v,
                     Ok(None) => continue,
@@ -529,6 +533,7 @@ pub(crate) fn run_thermal_feed(
             let Ok(mut session) = connect_once(socket, "daedalus-thermal") else {
                 return false;
             };
+            let connection = session.generation();
             let Ok(mut handle) = session.open(device, TEMP_TAG) else {
                 return false;
             };
@@ -536,7 +541,7 @@ pub(crate) fn run_thermal_feed(
                 return false;
             };
             let mut progressed = false;
-            while !stop.is_stopped() && session.is_connected() {
+            while !stop.is_stopped() && session.generation() == connection {
                 let mut newest = match session.next_value(&mut buf, VALUE_WAIT) {
                     Ok(Some(v)) => v,
                     Ok(None) => continue,
@@ -695,6 +700,7 @@ fn run_lights_worker(socket: &str, device: &str, shared: &LightsShared) {
             delay = (delay * 2).min(RETRY_CAP);
             continue;
         };
+        let connection = session.generation();
 
         let mut indicator = session.open(device, INDICATOR_TAG).ok();
         let mut pixels = session.open(device, PIXELS_TAG).ok();
@@ -762,7 +768,7 @@ fn run_lights_worker(socket: &str, device: &str, shared: &LightsShared) {
             match result {
                 Ok(()) => applied_gen = cmd_gen,
                 Err(_) => {
-                    if !session.is_connected() {
+                    if session.generation() != connection {
                         break;
                     }
                     // Refusal (e.g. unknown pattern or BUSY): mark this generation attempted so we
@@ -965,6 +971,7 @@ fn run_generic_read(
             let Ok(mut session) = connect_once(socket, "daedalus-read") else {
                 return false;
             };
+            let connection = session.generation();
             let Ok(devices) = session.list() else {
                 return false;
             };
@@ -983,7 +990,7 @@ fn run_generic_read(
 
             let mut progressed = false;
             if let Ok(sub) = session.subscribe(&mut handle, target.method.id, period_us, true) {
-                while !stop.is_stopped() && session.is_connected() {
+                while !stop.is_stopped() && session.generation() == connection {
                     let mut newest = match session.next_value(&mut buf, VALUE_WAIT) {
                         Ok(Some(v)) => v,
                         Ok(None) => continue,
@@ -1017,7 +1024,7 @@ fn run_generic_read(
             // Fallback for non-subscribable zero-arg methods: periodic direct `call()`.
             let interval = Duration::from_micros(period_us);
             let origin = Instant::now();
-            while !stop.is_stopped() && session.is_connected() {
+            while !stop.is_stopped() && session.generation() == connection {
                 match session.call(&mut handle, target.method.id, &[], &mut buf) {
                     Ok(len) => {
                         if let Some(value_json) = format_reading_json(device, &target, &buf[..len])
@@ -1032,7 +1039,7 @@ fn run_generic_read(
                             progressed = true;
                         }
                     }
-                    Err(_) if !session.is_connected() => break,
+                    Err(_) if session.generation() != connection => break,
                     Err(_) => {}
                 }
                 if stop.sleep(interval) {
@@ -1187,6 +1194,7 @@ fn run_generic_write(
             delay = (delay * 2).min(RETRY_CAP);
             continue;
         };
+        let connection = session.generation();
 
         let target = session
             .list()
@@ -1248,7 +1256,7 @@ fn run_generic_write(
                         }
                         Err(_) => {
                             shared.last_ok.store(false, Ordering::Release);
-                            if !session.is_connected() {
+                            if session.generation() != connection {
                                 break;
                             }
                             applied_gen = cmd_gen;
@@ -1330,8 +1338,9 @@ fn run_catalog_feed(socket: &str, refresh_ms: u64, latest: &Mutex<String>, stop:
             let Ok(mut session) = connect_once(socket, "daedalus-catalog") else {
                 return false;
             };
+            let connection = session.generation();
             let mut progressed = false;
-            while !stop.is_stopped() && session.is_connected() {
+            while !stop.is_stopped() && session.generation() == connection {
                 let Ok(devices) = session.list() else {
                     break;
                 };
@@ -1351,7 +1360,7 @@ fn run_catalog_feed(socket: &str, refresh_ms: u64, latest: &Mutex<String>, stop:
 
                 // Wait until `refresh` elapses, waking early on stop or daemon state events.
                 let deadline = Instant::now() + refresh;
-                while !stop.is_stopped() && session.is_connected() {
+                while !stop.is_stopped() && session.generation() == connection {
                     if session.next_event().is_some() {
                         while session.next_event().is_some() {}
                         break;

@@ -194,6 +194,9 @@ struct Running {
 /// cancel. Its holds last for the lease after that, while no run of the session is in progress.
 struct Lemnosd {
     client: Client,
+    /// Which of the client's connections the caller's jobs and holds are on. The client makes a lost
+    /// one again by itself, and nothing of the caller's is on the new one.
+    connection: u64,
     seen: Instant,
     /// The class of the session's identity (`local`, `operator`, ...), the only thing a log names.
     class: &'static str,
@@ -202,10 +205,16 @@ struct Lemnosd {
 impl Lemnosd {
     fn new(client: Client, class: &'static str) -> Self {
         Self {
+            connection: client.generation(),
             client,
             seen: Instant::now(),
             class,
         }
+    }
+
+    /// Whether the connection the caller's jobs and holds are on is still up.
+    fn stands(&self) -> bool {
+        self.client.generation() == self.connection && self.client.is_connected()
     }
 }
 
@@ -690,7 +699,7 @@ fn run_one(
     if let Some(lemnosd) = clients.get_mut(caller) {
         lemnosd.seen = Instant::now();
     }
-    if !clients.get(caller).is_some_and(|l| l.client.is_connected()) {
+    if !clients.get(caller).is_some_and(Lemnosd::stands) {
         // Jobs on the connection that went are over: lemnosd ended them with it.
         lost(caller, running, shared);
         clients.remove(caller);
@@ -702,11 +711,7 @@ fn run_one(
     };
     // A connection that went quiet with lemnosd is found dead only when used: connect
     // again and run the job once more: the call never reached the lemnosd that is there now.
-    if served.is_err()
-        && clients
-            .get(caller)
-            .is_some_and(|l| !l.client.is_connected())
-    {
+    if served.is_err() && clients.get(caller).is_some_and(|l| !l.stands()) {
         lost(caller, running, shared);
         clients.remove(caller);
         if let Ok(client) = Client::connect(socket, LEMNOSD_CALLS_NAME) {
@@ -768,7 +773,7 @@ fn follow(
     for (caller, lemnosd) in clients.iter() {
         match lemnosd.client.wait_job_event(wait) {
             Some(event) => news.push((caller.clone(), event)),
-            None if !lemnosd.client.is_connected() => gone.push(caller.clone()),
+            None if !lemnosd.stands() => gone.push(caller.clone()),
             None => {}
         }
     }

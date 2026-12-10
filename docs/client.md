@@ -260,15 +260,18 @@ The connection looks after itself. If the daemon restarts, the client reconnects
 and finds its handles again by name and tag. A call made while the daemon is away fails with
 `Disconnected`; the next one after it is back works. `Client::connecting` returns at once and
 connects whenever the daemon appears. A connect the system refuses (no socket, or nothing listening
-on it) fails with `Disconnected` as soon as it is refused: the session's backoff (1 s, doubling to
+on it) fails with `Disconnected` as soon as it is refused: the session's backoff (100 ms, doubling to
 8 s) spaces its own tries and is never added to a connect that has already failed, so a program
-that reconnects on a delay of its own waits that delay and no more. `Client::generation()` goes up
-each time a connection ends, so a caller can tell what it kept per connection is gone. A frame
-stream is one such thing: it ends with the connection it was opened on, and is opened again on the
+that reconnects on a delay of its own waits that delay and no more. The first try after a connection
+ends is made at once, unless that connection stood less than a second: then it waits on the backoff
+too, so a service that ends each connection it takes is not asked again without a pause.
+`Client::generation()` goes up each time a connection ends, so a caller can tell what it kept per
+connection is gone. Compare that, and do not poll `is_connected()` for it: a connection lost and made
+again between two looks reads as connected at both. A frame stream is one such thing: it ends with the connection it was opened on, and is opened again on the
 new one ([A daemon that dies](streams.md#a-daemon-that-dies)).
 
 `Client::connect_within(path, name, bound)` is a first connect that waits. It tries on the same
-backoff as `connecting` (1 s, doubling, capped at 8 s), until the service answers or `bound` passes.
+backoff as `connecting` (100 ms, doubling, capped at 8 s), until the service answers or `bound` passes.
 A service that is refused at once (a version or part mismatch) still fails at once. When the bound
 passes first it fails with `TimedOut` (its text is "no answer in time"), at the bound, within the
 time one sleep takes over it. A zero bound is `connect`: it makes one try and fails with

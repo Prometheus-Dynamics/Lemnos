@@ -74,6 +74,9 @@ struct Active {
     hasher: Sha256,
     job: u64,
     handle: Handle,
+    /// The connection the stream began on: a write goes with its connection, and the client makes a
+    /// lost one again by itself.
+    connection: u64,
     data: u16,
     /// The device's `info`: read when the write fails, for the reason the device gives.
     info: u16,
@@ -246,6 +249,7 @@ impl Streamer {
             hasher: Sha256::new(),
             job,
             handle,
+            connection: client.generation(),
             data: data_id,
             info: info_id,
             seen: Instant::now(),
@@ -288,7 +292,10 @@ impl Streamer {
             return rejected("no stream is being received".into());
         };
         let data = active.data;
-        let sent = match self.client.as_ref().filter(|c| c.is_connected()) {
+        let connection = active.connection;
+        let sent = match (self.client.as_ref())
+            .filter(|c| c.is_connected() && c.generation() == connection)
+        {
             Some(client) => offer(client, &mut active.handle, data, &args),
             None => Err("lemnosd went away during the stream".to_string()),
         };

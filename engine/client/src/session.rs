@@ -26,7 +26,13 @@ use crate::values::ValueQueue;
 pub(crate) trait Pick<R>: FnMut(Frame<'_>) -> Option<Result<R, Error>> {}
 impl<R, F: FnMut(Frame<'_>) -> Option<Result<R, Error>>> Pick<R> for F {}
 
-const RETRY_FIRST: Duration = Duration::from_secs(1);
+const RETRY_FIRST: Duration = Duration::from_millis(100);
+/// The first wait before a refused subscription is asked for again.
+const SUB_RETRY_FIRST: Duration = Duration::from_secs(1);
+/// A connection that stood this long had a working service: when it ends, the first try to make it
+/// again is made at once. One that ended sooner waits its turn, so a service that takes connections
+/// only to end them is not asked without a pause.
+const STEADY: Duration = Duration::from_secs(1);
 /// Subscribes cancelled while their answer was in flight, kept until the answer comes. Past this
 /// many the oldest go, and a late answer for one of them stands on the service: see docs/client.md.
 const CANCELLED_MAX: usize = 64;
@@ -392,6 +398,8 @@ struct Sub {
 #[derive(Debug)]
 struct Shared {
     ready: bool,
+    /// When the service answered this connection.
+    ready_at: Option<Instant>,
     next_id: u32,
     retry_delay: Duration,
     subs: Vec<Sub>,
@@ -542,7 +550,7 @@ impl Shared {
     fn sub_refused(&mut self) {
         let delay = self
             .sub_retry
-            .map_or(RETRY_FIRST, |(_, d)| (d * 2).min(RETRY_CAP));
+            .map_or(SUB_RETRY_FIRST, |(_, d)| (d * 2).min(RETRY_CAP));
         self.sub_retry = Some((Instant::now() + delay, delay));
     }
 
@@ -579,7 +587,7 @@ impl Shared {
                 self.features = features & !parts.refused;
                 self.refusal = parts;
                 self.ready = true;
-                self.retry_delay = RETRY_FIRST;
+                self.ready_at = Some(Instant::now());
                 self.sub_retry = None;
                 self.arm_subscriptions(tx);
                 false
@@ -820,7 +828,7 @@ impl Session {
     }
 
     /// Connects, waiting up to `bound` for the service to answer. It retries on the schedule
-    /// [`Session::connecting`] uses (1 s, doubling, capped at 8 s). Fails with
+    /// [`Session::connecting`] uses (100 ms, doubling, capped at 8 s). Fails with
     /// [`Error::TimedOut`] when the bound passes first. A zero bound is [`Session::connect`].
     pub fn connect_within(
         path: impl AsRef<Path>,
@@ -854,6 +862,7 @@ impl Session {
             next_local: 0,
             shared: Shared {
                 ready: false,
+                ready_at: None,
                 next_id: 0,
                 retry_delay: RETRY_FIRST,
                 subs: Vec::new(),
@@ -1037,7 +1046,17 @@ impl Session {
         for sub in &mut self.shared.subs {
             sub.state = SubState::Waiting;
         }
-        self.arm_retry();
+        if self
+            .shared
+            .ready_at
+            .take()
+            .is_some_and(|at| at.elapsed() >= STEADY)
+        {
+            self.shared.retry_delay = RETRY_FIRST;
+            self.next_try = Instant::now();
+        } else {
+            self.arm_retry();
+        }
     }
 
     fn arm_retry(&mut self) {
@@ -2800,7 +2819,7 @@ mod tests {
 
     /// Wall-time room for one try against the session's own times: a try is a refused
     /// `connect(2)` and a sleep's wake-up, far less than this, and the faults it tells apart are
-    /// whole backoffs (a second or more).
+    /// whole backoffs (800 ms or more).
     const SLACK: Duration = Duration::from_millis(250);
 
     /// A path with no socket at it, so every try is refused at once.
@@ -2827,12 +2846,53 @@ mod tests {
         (session.next_try - delay, delay, turns)
     }
 
+    /// A listener whose one connection `session` has made, and which then ends it. The session had been
+    /// answered `answered` ago.
+    fn ended_after(label: &str, answered: Duration) -> (Session, std::os::unix::net::UnixListener) {
+        let path = absent(label);
+        let _ = std::fs::remove_file(&path);
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let mut session = Session::new(&path, "t", Mode::Blocking);
+        assert!(!session.try_connect());
+        session.shared.ready = true;
+        session.shared.ready_at = Instant::now().checked_sub(answered);
+        drop(listener.accept().unwrap());
+        while session.connection.is_some() {
+            session.turn(Some(REQUEST_TIMEOUT), &mut |_| false);
+        }
+        let _ = std::fs::remove_file(&path);
+        (session, listener)
+    }
+
+    /// A service that went is most often back already (a restart): the first try is made at once.
+    #[test]
+    fn a_connection_that_ends_is_made_again_at_once() {
+        let (session, _listener) = ended_after("at-once", STEADY);
+        assert_eq!(session.until_next_try(), Duration::ZERO);
+        assert_eq!(session.shared.retry_delay, RETRY_FIRST);
+    }
+
+    /// A service that takes each connection and ends it would be asked again without a pause: one that
+    /// ended as it began waits, and longer each time.
+    #[test]
+    fn a_connection_that_ends_as_it_began_waits_its_turn() {
+        let (session, _listener) = ended_after("as-it-began", Duration::ZERO);
+        assert!(session.until_next_try() > Duration::ZERO);
+        assert_eq!(session.shared.retry_delay, RETRY_FIRST * 2);
+    }
+
     #[test]
     fn the_background_reconnect_keeps_its_cadence_and_says_when_it_tries_next() {
         let mut session = Session::new(&absent("cadence"), "t", Mode::Blocking);
         let (mut at, mut delay, turns) = next_try(&mut session);
         assert_eq!((delay, turns), (RETRY_FIRST, 1));
         let mut delays = vec![delay];
+        // The first waits are taken as served: they are no longer than the room given for one.
+        for _ in 0..3 {
+            session.next_try = Instant::now();
+            (at, delay, _) = next_try(&mut session);
+            delays.push(delay);
+        }
         // In real time: each try comes when the one before it said, never before and never a
         // backoff late; what the session says is left of the wait is what is left; and the
         // wait is one sleep, not a spin.
@@ -2862,20 +2922,23 @@ mod tests {
             assert_eq!(turns, 1);
             delays.push(delay);
         }
-        let secs = |s| Duration::from_secs(s);
+        let ms = Duration::from_millis;
         assert_eq!(
             delays,
             [
-                secs(1),
-                secs(2),
-                secs(4),
-                secs(8),
-                secs(8),
-                secs(8),
-                secs(8)
+                ms(100),
+                ms(200),
+                ms(400),
+                ms(800),
+                ms(1600),
+                ms(3200),
+                ms(6400),
+                ms(8000),
+                ms(8000),
+                ms(8000)
             ]
         );
-        assert_eq!(RETRY_CAP, secs(8));
+        assert_eq!(RETRY_CAP, ms(8000));
         assert!(!session.is_connected());
     }
 }

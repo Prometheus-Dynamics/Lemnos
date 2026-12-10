@@ -450,7 +450,7 @@ const BOUND_TOLERANCE: Duration = Duration::from_millis(250);
 #[test]
 fn a_bounded_connect_connects_when_the_service_appears_inside_the_bound() {
     // The socket appears 300 ms after the connect starts: the first try is refused, and the
-    // next one, after the 1 s backoff, finds it.
+    // one after the socket appears finds it.
     let host = FakeHost::start_after(Duration::from_millis(300));
     let bound = Duration::from_secs(5);
     let started = Instant::now();

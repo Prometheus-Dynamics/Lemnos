@@ -206,6 +206,9 @@ fn session(
     period: Duration,
     samples_period: Duration,
 ) -> Result<Ended, Error> {
+    // What is kept below belongs to this connection. The client makes a lost one again by itself, at
+    // once when it can, so its count of them is what says this one is over.
+    let connection = client.generation();
     let (specs, planned, undescribed, identity_device) = discover(client)?;
     let mut routes: HashMap<u64, Route> = HashMap::new();
     let mut active: HashMap<u32, Vec<u64>> = HashMap::new();
@@ -233,7 +236,7 @@ fn session(
     backoff.reset();
     let mut next_health = Instant::now() + HEALTH_EVERY;
     while !shared.stopping() {
-        if !client.is_connected() {
+        if client.generation() != connection {
             return Err(Error::Disconnected);
         }
         let version = shared.watched_version();
