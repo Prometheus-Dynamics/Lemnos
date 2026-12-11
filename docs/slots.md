@@ -605,7 +605,11 @@ over. The inode changes on each render, and a reader never sees a partial file.
 **The truth** is a record of two 512-byte copies, each with a CRC and a sequence number (the
 generation), so a power cut leaves the old value or the new one. The first write is a temporary file
 renamed into place, so a cut before the rename leaves no record (absent, off). A record that is
-present but has no valid copy reads as corrupt (on). The record is written before the view is
+present but has no valid copy reads as corrupt (on). The record's file is under `/var/lib/lemnos`, or in
+`/data/board/slots` on a board with slots. It must outlive a restart: where `/var` is in memory, a record there
+is gone at each boot and the switch turns itself off, so such a board uses `/data/board/slots`. A data restore
+never replaces that directory (it replaces `app`, `calibrations` and `orion`). An older image whose board file
+names another place doesn't see this record, so a fall back to one reads off. The record is written before the view is
 rendered; if the render fails the view is `pending`, the record stands, and each later call retries
 the render. The daemon renders the view from the record again at start.
 

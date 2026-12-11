@@ -150,9 +150,12 @@ for name in sorted(os.listdir(boards)):
         record = security.get("record", "")
         if record and record != "boot":
             needs.append(os.path.dirname(record))
+        # A record beside the slots device's own is granted by that device's drop-in.
+        if any(device.get("driver") == "system-slots" for device in board.get("devices", [])):
+            paths = paths + read_paths(DROPINS["slots"])
         for need in needs:
             if not granted(need, paths):
-                fail(f"{where}: [security] writes {need}, which no security drop-in grants ({DROPINS['security']})")
+                fail(f"{where}: [security] writes {need}, which no drop-in of its grants ({DROPINS['security']})")
 
 if failures:
     for msg in failures:

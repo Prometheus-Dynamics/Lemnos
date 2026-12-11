@@ -908,6 +908,10 @@ fn good_boot_dropin(deadline: u32) -> String {
     )
 }
 
+/// The slots device's state directory on the data partition, as the lemnosd drop-in `slots.conf`
+/// grants it.
+const SLOT_STATE: &str = "/data/board/slots";
+
 /// The unit that renders the security switch's view before the daemon and the comm core start. It
 /// makes `/run/board` (the directory `/etc/board` links to on the image) and writes `security` into it
 /// from the record. An absent record renders off; an unreadable one renders on, as the switch reads it.
@@ -915,24 +919,28 @@ fn good_boot_dropin(deadline: u32) -> String {
 /// It also makes the places the daemon writes later, so lemnosd chowns nothing. It runs as the
 /// daemon's user and group: `/run/board` is theirs, mode 0775, so the daemon (and the bridge, in the
 /// group) re-render the view; a record file's directory is a state directory under
-/// `/var/lib/lemnos`, theirs, mode 0750, and systemd gives a record already there to them too. The lemnosd drop-in `security.conf` grants both paths under
+/// `/var/lib/lemnos`, theirs, mode 0750, and systemd gives a record already there to them too. A
+/// record in [`SLOT_STATE`] needs no state directory: the slots device's root phase gives that one to
+/// the daemon. The lemnosd drop-ins `security.conf` and `slots.conf` grant the paths under
 /// `ProtectSystem=strict`.
 ///
 /// # Errors
 ///
-/// A record file outside `/var/lib/lemnos`: no drop-in grants it, so the daemon could never write it.
+/// A record file anywhere else: no drop-in grants it, so the daemon could never write it.
 fn security_unit(record: &str) -> Result<String, String> {
-    let state = {
-        let dir = std::path::Path::new(record)
-            .parent()
+    let dir = std::path::Path::new(record).parent();
+    let state = if dir == Some(std::path::Path::new(SLOT_STATE)) {
+        String::new()
+    } else {
+        let dir = dir
             .and_then(|d| d.strip_prefix("/var/lib").ok())
             .filter(|d| d.starts_with("lemnos"))
             .and_then(|d| d.to_str())
             .ok_or_else(|| {
                 format!(
-                    "the record {record:?} is not under /var/lib/lemnos: the daemon's unit grants \
-                     only that directory (packaging/systemd/lemnosd.service.d/security.conf), so the \
-                     record could never be written"
+                    "the record {record:?} is not under /var/lib/lemnos and not in {SLOT_STATE}: the \
+                     daemon's unit grants only those (packaging/systemd/lemnosd.service.d, \
+                     security.conf and slots.conf), so the record could never be written"
                 )
             })?;
         format!("StateDirectory={dir}\nStateDirectoryMode=0750\n")
@@ -1783,6 +1791,25 @@ mod security_unit_tests {
             "{unit}"
         );
         assert!(unit.contains("Type=oneshot"), "{unit}");
+    }
+
+    /// In the slots device's state directory the record outlives a restart where `/var` does not. The
+    /// slots device owns that directory, so the unit makes none.
+    #[test]
+    fn a_record_with_the_slots_records_makes_no_state_directory() {
+        let unit = security_unit("/data/board/slots/security.rec").unwrap();
+        assert!(!unit.contains("StateDirectory"), "{unit}");
+        assert!(
+            unit.contains("render --record \"/data/board/slots/security.rec\" --dir /run/board"),
+            "{unit}"
+        );
+        for elsewhere in [
+            "/data/security.rec",
+            "/data/board/security.rec",
+            "/data/board/slots/../security.rec",
+        ] {
+            assert!(security_unit(elsewhere).is_err(), "{elsewhere}");
+        }
     }
 }
 

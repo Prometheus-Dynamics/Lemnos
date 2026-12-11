@@ -163,7 +163,8 @@ A board file with a `[security]` table takes `packaging/systemd/lemnosd.service.
 a file under `/var/lib/lemnos`) and re-render the view in `/run/board`. Both are made before lemnosd starts
 by the generated unit `lemnos-board-security.service` (`lemnos-ctl tree --security-unit`), which runs as the
 daemon's user: `/run/board` is its `RuntimeDirectory` (mode 0775) and the record's directory its
-`StateDirectory` (mode 0750), so the daemon chowns neither. A record outside `/var/lib/lemnos` is refused by
+`StateDirectory` (mode 0750), so the daemon chowns neither. Where `/var` does not outlive a restart, a board
+with slots puts the record in `/data/board/slots`, which `slots.conf` grants. A record anywhere else is refused by
 name by the generator and by `scripts/check-packaging-files.py`. When the record can't be written, the
 change is refused with `missing: the record was not written: <error>`; a view that can't be rendered is
 `view pending: <dir>: <error>` in the device's state, and is rendered again before each change and read.
@@ -453,7 +454,7 @@ On an image without Lemnos, `/etc/board` is a real directory and Orion owns it: 
 
 `/etc/lemnos/lemnosd.env` is read by the daemon's unit and script (`EnvironmentFile=-`, so it may be
 absent). It takes the `LEMNOSD_*` variables of [docs/daemon.md](../docs/daemon.md), including
-`LEMNOSD_USER` and `LEMNOSD_GROUP`. A flag in the unit's `ExecStart` wins over its variable, so
+`LEMNOSD_USER`, `LEMNOSD_GROUP` and `LEMNOSD_GROUPS`. A flag in the unit's `ExecStart` wins over its variable, so
 `LEMNOSD_BOARD` does nothing while `ExecStart` names `--board`.
 
 ## Kernel module (optional)
