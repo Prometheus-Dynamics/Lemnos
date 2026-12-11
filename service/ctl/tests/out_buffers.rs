@@ -50,6 +50,7 @@ const CONTRACTS: &[ContractInfo] = &[
     <dyn lemnos_contract_system_identity::SystemIdentity as Contract>::INFO,
     <dyn lemnos_contract_system_reboot::Reboot as Contract>::INFO,
     <dyn lemnos_contract_system_slots::Slots as Contract>::INFO,
+    <dyn lemnos_contract_system_start::Start as Contract>::INFO,
     <dyn lemnos_contract_temperature::Temperature as Contract>::INFO,
     <dyn lemnos_contract_usb_function::UsbFunction as Contract>::INFO,
 ];

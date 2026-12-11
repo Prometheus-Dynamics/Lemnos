@@ -121,6 +121,7 @@ grant = [
   {path = "/sys/class/net", kind = "path", access = "ro", how = "none", drivers = ["backends/linux", "drivers/linux-netdev"], reason = "network and SocketCAN interface sysfs attributes (`operstate`, `carrier`, `speed`, `statistics/*`, CAN state/errors), read"},
   {path = "/sys/class/video4linux", kind = "path", access = "ro", how = "none", drivers = ["drivers/rkvpss"], reason = "the video nodes' sysfs names, read"},
   {path = "/sys/class/watchdog", kind = "path", access = "ro", how = "none", drivers = ["drivers/system-slots"], reason = "the watchdog's sysfs, read to name it"},
+  {path = "/sys/class/hwmon", kind = "path", access = "ro", how = "none", drivers = ["drivers/system-slots"], reason = "the board's under-voltage alarm (`power_alarm = \"hwmon:<name>/<file>\"`), found by the hwmon device's name and read each second for the boot history"},
   {path = "/sys/class/rtc", kind = "path", access = "ro", how = "none", drivers = ["drivers/system-slots"], reason = "the RTCs' hctosys flags, read to say whether the clock was known when the boot began"},
   {path = "/run/systemd/timesync/synchronized", kind = "file", access = "ro", how = "none", drivers = ["drivers/system-slots"], reason = "systemd-timesyncd's mark that the clock is synchronized, read for the same flag"},
   {path = "/sys/class/regulator", kind = "path", access = "ro", how = "none", drivers = ["service/lemnosd"], reason = "regulator sysfs, read"},

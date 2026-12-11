@@ -660,6 +660,13 @@ fn a_silent_receiver_makes_no_frames_and_no_fault_and_records_the_first_unmade_f
     let mut consumer = started(&sim);
     sim.receiver_silent(true);
     for _ in 0..2 {
+        // `next` grants only when no grant waits: on a loaded machine the receiver may not have
+        // taken the last one yet, and the two grants would be one.
+        let until = Instant::now() + WAIT;
+        while sim.grant_waiting() {
+            assert!(Instant::now() < until, "the receiver never took the grant");
+            std::thread::yield_now();
+        }
         match consumer.next(Duration::from_millis(200)).unwrap() {
             Event::Idle => {}
             _ => panic!("a silent receiver is idle, not stalled and not framed"),

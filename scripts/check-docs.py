@@ -267,7 +267,8 @@ def check_drivers(problems):
                 types[m.group(3)] = (m.group(1), m.group(2))
         for kind, (name, provides) in types.items():
             if f"entry::<{crate}::{kind}>()" in builtin:
-                traits = [t.strip() for t in provides.split(",") if t.strip()]
+                # A contract named by its path counts by its trait name.
+                traits = [t.strip().rsplit("::", 1)[-1] for t in provides.split(",") if t.strip()]
                 built_in[name] = {tags.get(renamed.get(t, t), t) for t in traits}
                 built_in_dirs.add(manifest.parent.name)
     text = (ROOT / "docs/drivers.md").read_text()

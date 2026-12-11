@@ -6,15 +6,20 @@
 //! (the kernel's boot id is in it, so a driver restarted within a boot writes none more), and a
 //! trial's entry is rewritten once when the trial resolves.
 //!
-//! An entry is one line of nine space-separated fields, a value's whitespace replaced by `_`:
-//! `<n> <utc> <slot> <outcome> <reset> <requested> <boot> <reason> <utc-unknown>`. `outcome` is
+//! An entry is one line of ten space-separated fields, a value's whitespace replaced by `_`:
+//! `<n> <utc> <slot> <outcome> <reset> <requested> <boot> <reason> <utc-unknown> <end>`. `outcome` is
 //! `on-trial`, `confirmed`, `fell-back`, `power-lost` (the board started because its power was lost),
 //! `previous-by-count` (the boot count started the previous slot) or `unknown`; `reset` is the raw reset reason (`none` when unreadable); `requested` is `by:<caller>` when the previous run asked for the restart through
 //! `system.reboot`, else `-`. `reason` is why a trial fell back (the resolution's reason), or what the
 //! boot found on `previous-by-count`, cut to [`MAX_FIELD`] bytes, else `-`. `utc-unknown` is `yes` when the board's clock was not known to
 //! be set when the boot began (no RTC had set it and time sync had not), `no` when it was.
+//! `end` is how the boot ended, written by the boot itself: [`END_SHORT`] from its start, [`END_UP`]
+//! once it has run [`SETTLED`], [`END_STOPPED`] when the daemon stopped cleanly; any of them with
+//! [`UV`] after it once the board saw its supply under voltage. A boot whose line still says
+//! `short` when the next one starts ended with no clean stop within its first two minutes.
 //! A line of the first seven fields, from before `reason` and `utc-unknown`, still reads: its
-//! reason is `-` and its flag is not recorded ([`Entry::utc_unknown`] is `None`).
+//! reason is `-` and its flag is not recorded ([`Entry::utc_unknown`] is `None`). A line of nine,
+//! from before `end`, reads with `end` `-`: not known.
 //! [`render_json`] is the same entries as a JSON array. Nothing secret is stored.
 //!
 //! The file is served as the named file `lemnos/boots`, bounded by [`FILE_BOUND`]. Every free-text
@@ -34,7 +39,19 @@ pub const FILE: &str = "boots";
 /// The boot-partition copy, when the state directory can't be written.
 pub const BOOT_FILE: &str = "boot-history";
 /// The entries kept when the board file gives no `boots_keep`.
-pub const DEFAULT_KEEP: usize = 16;
+pub const DEFAULT_KEEP: usize = 20;
+/// `end` of a boot with no clean stop in its first [`SETTLED`] (and of each boot while it is there).
+pub const END_SHORT: &str = "short";
+/// `end` of a boot that has run [`SETTLED`] with no clean stop yet.
+pub const END_UP: &str = "up";
+/// `end` of a boot whose daemon stopped cleanly.
+pub const END_STOPPED: &str = "stopped";
+/// After `end` when the board saw its supply under voltage in that boot.
+pub const UV: &str = "+uv";
+/// How long a boot runs before its `end` says [`END_UP`].
+pub const SETTLED: std::time::Duration = std::time::Duration::from_secs(120);
+/// The most bytes of `end`: `stopped+uv`.
+const END_LEN: usize = 10;
 /// The outcome an entry has while its trial is still running.
 pub const ON_TRIAL: &str = "on-trial";
 /// The outcome of a boot the board made because its power was lost: by the supply, or by someone
@@ -52,8 +69,8 @@ const NUMBER_LEN: usize = u64::MAX.ilog10() as usize + 1;
 /// The width of the flag, `yes` or `no` (or `-`).
 const FLAG_LEN: usize = 3;
 /// The most bytes of one line: the number, the timestamp, the six free-text fields at their cut,
-/// the flag, eight separators and the newline.
-pub const MAX_LINE: usize = NUMBER_LEN + UTC_LEN + 6 * MAX_FIELD + FLAG_LEN + 8 + 1;
+/// the flag, the end, nine separators and the newline.
+pub const MAX_LINE: usize = NUMBER_LEN + UTC_LEN + 6 * MAX_FIELD + FLAG_LEN + END_LEN + 9 + 1;
 /// The most boots the history keeps: every entry at its full size still fits [`FILE_BOUND`].
 pub const MAX_KEEP: usize = FILE_BOUND / MAX_LINE;
 
@@ -157,6 +174,22 @@ pub struct Entry {
     /// Whether the board's clock was unknown when the boot began; `None` for a record that
     /// predates the flag.
     pub utc_unknown: Option<bool>,
+    /// How the boot ended (see the module's documentation): `-` for a line from before the field.
+    pub end: String,
+}
+
+impl Entry {
+    /// `end` without its [`UV`].
+    #[must_use]
+    pub fn ended(&self) -> &str {
+        self.end.strip_suffix(UV).unwrap_or(&self.end)
+    }
+
+    /// Whether the board saw its supply under voltage in this boot.
+    #[must_use]
+    pub fn under_voltage(&self) -> bool {
+        self.end.ends_with(UV)
+    }
 }
 
 /// A value as one field: whitespace becomes `_`, an empty value `-`.
@@ -180,7 +213,7 @@ fn flag_field(flag: Option<bool>) -> &'static str {
 impl Entry {
     fn line(&self) -> String {
         format!(
-            "{} {} {} {} {} {} {} {} {}\n",
+            "{} {} {} {} {} {} {} {} {} {}\n",
             self.n,
             field(&self.utc),
             field(&self.slot),
@@ -189,7 +222,8 @@ impl Entry {
             field(&self.requested),
             field(&self.boot),
             field(&self.reason),
-            flag_field(self.utc_unknown)
+            flag_field(self.utc_unknown),
+            field(&self.end),
         )
     }
 
@@ -205,6 +239,7 @@ impl Entry {
             boot: parts.next()?.to_string(),
             reason: "-".into(),
             utc_unknown: None,
+            end: "-".into(),
         };
         if let Some(reason) = parts.next() {
             entry.reason = reason.to_string();
@@ -214,6 +249,9 @@ impl Entry {
                 "-" => None,
                 _ => return None,
             };
+            if let Some(end) = parts.next() {
+                entry.end = end.to_string();
+            }
         }
         parts.next().is_none().then_some(entry)
     }
@@ -253,6 +291,7 @@ pub fn render_json(entries: &[Entry]) -> String {
             ("requested", &entry.requested),
             ("boot", &entry.boot),
             ("reason", &entry.reason),
+            ("end", &entry.end),
         ] {
             out.push_str(&format!(",\"{key}\":"));
             quoted(json_text(value), &mut out);
@@ -331,6 +370,7 @@ pub fn append(
         boot: field(boot),
         reason: "-".into(),
         utc_unknown: Some(utc_unknown),
+        end: END_SHORT.into(),
     });
     let keep = keep.max(1);
     if entries.len() > keep {
@@ -356,6 +396,43 @@ pub fn annotate(layout: &Layout, boot: &str, outcome: &str, reason: &str) -> io:
     entry.reason = field(reason);
     save(layout, &entries)?;
     Ok(true)
+}
+
+/// Sets how boot `boot` ended, to `end` (one of the `END_*` words), keeping its [`UV`]; with `uv`,
+/// adds [`UV`]. Writes nothing when the entry already says so. Returns whether it changed.
+pub fn set_end(layout: &Layout, boot: &str, end: &str, uv: bool) -> io::Result<bool> {
+    let mut entries = load(layout);
+    let Some(entry) = entries
+        .iter_mut()
+        .rev()
+        .find(|entry| entry.boot == field(boot))
+    else {
+        return Ok(false);
+    };
+    let uv = uv || entry.under_voltage();
+    let next = format!("{end}{}", if uv { UV } else { "" });
+    if entry.end == next {
+        return Ok(false);
+    }
+    entry.end = next;
+    save(layout, &entries)?;
+    Ok(true)
+}
+
+/// How many starts in a row, this one (`boot`) included, came after a boot that ended
+/// [`END_SHORT`]: the boots before `boot`, newest first, counted until one ended otherwise. A line
+/// from before `end` ends the count. Zero when the boot before ended well.
+#[must_use]
+pub fn unclean_starts(entries: &[Entry], boot: &str) -> u32 {
+    let boot = field(boot);
+    let mut count = 0;
+    for entry in entries.iter().rev().filter(|entry| entry.boot != boot) {
+        if entry.ended() != END_SHORT {
+            break;
+        }
+        count += 1;
+    }
+    count
 }
 
 /// Sets the outcome and reason of the newest entry for `slot` that is still on trial, so a fall
@@ -405,6 +482,7 @@ mod tests {
             boot: "b1".into(),
             reason: "-".into(),
             utc_unknown: None,
+            end: "-".into(),
         };
         let text = format!("garbage\n{}", render(std::slice::from_ref(&entry)));
         assert_eq!(
@@ -481,6 +559,7 @@ mod tests {
             boot: "b4".into(),
             reason: "power_lost_before_daemon".into(),
             utc_unknown: Some(true),
+            end: "stopped+uv".into(),
         };
         assert_eq!(parse(&render(std::slice::from_ref(&entry))), vec![entry]);
     }
@@ -493,7 +572,7 @@ mod tests {
         assert_eq!(entries[0].utc_unknown, None, "the flag was not recorded");
         assert_eq!(
             render(&entries),
-            "3 2026-11-13T10:00:00Z a on-trial wdt_32 by:7 b1 - -\n"
+            "3 2026-11-13T10:00:00Z a on-trial wdt_32 by:7 b1 - - -\n"
         );
     }
 
@@ -544,7 +623,7 @@ mod tests {
                     2 2026-09-04T00:00:09Z a fell-back wdt_32 by:7 b2 power_lost_before_daemon yes\n";
         assert_eq!(
             render_json_text(text),
-            "[{\"n\":1,\"utc\":\"2026-09-04T00:00:00Z\",\"slot\":\"\",\"outcome\":\"unknown\",\"reset\":\"none\",\"requested\":\"\",\"boot\":\"b1\",\"reason\":\"\",\"utc_unknown\":null},{\"n\":2,\"utc\":\"2026-09-04T00:00:09Z\",\"slot\":\"a\",\"outcome\":\"fell-back\",\"reset\":\"wdt_32\",\"requested\":\"by:7\",\"boot\":\"b2\",\"reason\":\"power_lost_before_daemon\",\"utc_unknown\":true}]"
+            "[{\"n\":1,\"utc\":\"2026-09-04T00:00:00Z\",\"slot\":\"\",\"outcome\":\"unknown\",\"reset\":\"none\",\"requested\":\"\",\"boot\":\"b1\",\"reason\":\"\",\"end\":\"\",\"utc_unknown\":null},{\"n\":2,\"utc\":\"2026-09-04T00:00:09Z\",\"slot\":\"a\",\"outcome\":\"fell-back\",\"reset\":\"wdt_32\",\"requested\":\"by:7\",\"boot\":\"b2\",\"reason\":\"power_lost_before_daemon\",\"end\":\"\",\"utc_unknown\":true}]"
         );
         assert_eq!(render_json_text(""), "[]");
     }
@@ -562,6 +641,7 @@ mod tests {
             boot: full.clone(),
             reason: full,
             utc_unknown: Some(true),
+            end: format!("{END_STOPPED}{UV}"),
         }
     }
 
@@ -614,5 +694,89 @@ mod tests {
     #[test]
     fn a_clock_utc_is_the_width_the_line_is_sized_for() {
         assert_eq!(crate::store::now_utc().len(), UTC_LEN);
+    }
+
+    #[test]
+    fn a_line_from_before_the_end_reads_with_end_not_known() {
+        let nine = "5 2026-12-11T09:13:25Z a power-lost rsts=0x1000 - b5 - no\n";
+        let entry = &parse(nine)[0];
+        assert_eq!(entry.end, "-");
+        assert!(!entry.under_voltage());
+        assert_eq!(
+            unclean_starts(&parse(nine), "b6"),
+            0,
+            "an unknown end counts nothing"
+        );
+    }
+
+    #[test]
+    fn a_boot_starts_short_then_says_how_it_ended_and_keeps_under_voltage() {
+        let dir = TempDir::new("boots-end");
+        let layout = layout(&dir);
+        append(&layout, "b1", "a", "unknown", "-", "-", false, DEFAULT_KEEP).unwrap();
+        assert_eq!(load(&layout)[0].end, END_SHORT);
+        assert!(set_end(&layout, "b1", END_SHORT, true).unwrap());
+        assert_eq!(load(&layout)[0].end, "short+uv");
+        assert!(set_end(&layout, "b1", END_UP, false).unwrap());
+        assert_eq!(
+            load(&layout)[0].end,
+            "up+uv",
+            "under voltage once seen stays"
+        );
+        assert!(
+            !set_end(&layout, "b1", END_UP, false).unwrap(),
+            "no change, no write"
+        );
+        assert!(set_end(&layout, "b1", END_STOPPED, false).unwrap());
+        let entry = &load(&layout)[0];
+        assert_eq!((entry.ended(), entry.under_voltage()), (END_STOPPED, true));
+    }
+
+    #[test]
+    fn unclean_starts_count_back_until_a_boot_ended_well() {
+        let dir = TempDir::new("boots-unclean");
+        let layout = layout(&dir);
+        let ends = [
+            END_SHORT,
+            END_STOPPED,
+            END_SHORT,
+            END_SHORT,
+            END_UP,
+            END_SHORT,
+            END_SHORT,
+        ];
+        for (i, end) in ends.iter().enumerate() {
+            let boot = format!("b{i}");
+            append(
+                &layout,
+                &boot,
+                "a",
+                "unknown",
+                "-",
+                "-",
+                false,
+                DEFAULT_KEEP,
+            )
+            .unwrap();
+            set_end(&layout, &boot, end, false).unwrap();
+        }
+        append(&layout, "b7", "a", "unknown", "-", "-", false, DEFAULT_KEEP).unwrap();
+        let entries = load(&layout);
+        assert_eq!(
+            unclean_starts(&entries, "b7"),
+            2,
+            "b6 and b5; b4 ran past two minutes"
+        );
+        assert_eq!(
+            unclean_starts(&entries[..4], "b4"),
+            2,
+            "b3 and b2; b1 stopped cleanly"
+        );
+        assert_eq!(unclean_starts(&entries[..2], "b2"), 0);
+        assert_eq!(
+            unclean_starts(&entries[..1], "b1"),
+            1,
+            "the first boot ended short"
+        );
     }
 }

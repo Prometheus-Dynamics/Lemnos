@@ -2982,10 +2982,10 @@ The history is `lemnos/boots`: one line per boot, kept with the slot records in
 history is kept on the boot partition as `boot-history`, beside `reason.rec`; the reader takes
 the copy with the later boot. The loader never reads it.
 
-Each line is nine space-separated fields, a value's whitespace replaced by `_`:
+Each line is ten space-separated fields, a value's whitespace replaced by `_`:
 
 ```text
-<n> <utc> <slot> <outcome> <reset> <requested> <boot> <reason> <utc-unknown>
+<n> <utc> <slot> <outcome> <reset> <requested> <boot> <reason> <utc-unknown> <end>
 ```
 
 - `n`: a monotonic boot number, starting at 1.
@@ -3016,17 +3016,24 @@ Each line is nine space-separated fields, a value's whitespace replaced by `_`:
   clock as the last value it was given until time sync runs, so its boots before that are `yes`:
   the `utc` of such an entry is not the wall time. The flag is read when the entry is written,
   at the driver's start, so a clock set later in the boot still reads `yes` for that boot.
+- `end`: how the boot ended, written by the boot itself, so the journal can't push it out.
+  `short` from its start; `up` once it has run two minutes; `stopped` when the daemon stopped
+  cleanly (a shutdown, a restart, or the daemon alone restarted). Any of them with `+uv` once the
+  board saw its supply under voltage in that boot (`power_alarm`, below). A boot whose line still
+  says `short` when the next boot starts lost its power, or crashed, within two minutes of its
+  start. A daemon started again within a boot sets it back to `short` until the boot's two
+  minutes have passed; the under voltage is kept. `-` for a line from before the field.
 
 A line of the first seven fields, written before `reason` and `utc-unknown`, still reads: its
-reason is `-` and its flag is not recorded. The reader never rejects a line for lacking the
-two fields, and the next write rewrites the line with them.
+reason is `-` and its flag is not recorded. A line of nine reads with `end` `-`. The reader never
+rejects a line for lacking these fields, and the next write rewrites the line with them.
 
 **The JSON form.** `lemnos-ctl call DEVICE boots --json` (the system-slots device, `slots` on a
 board) prints the same entries as one JSON array, oldest first, in the order the lines are kept:
 
 ```json
-[{"n":1,"utc":"2026-11-27T09:00:00Z","slot":"a","outcome":"confirmed","reset":"none","requested":"","boot":"8f2c","reason":"","utc_unknown":false},
- {"n":2,"utc":"2026-09-04T00:00:12Z","slot":"b","outcome":"fell-back","reset":"wdt_32","requested":"","boot":"c31d","reason":"slot_b_did_not_reach_a_running_daemon_in_3_boots","utc_unknown":true}]
+[{"n":1,"utc":"2026-11-27T09:00:00Z","slot":"a","outcome":"confirmed","reset":"none","requested":"","boot":"8f2c","reason":"","end":"stopped","utc_unknown":false},
+ {"n":2,"utc":"2026-09-04T00:00:12Z","slot":"b","outcome":"fell-back","reset":"wdt_32","requested":"","boot":"c31d","reason":"slot_b_did_not_reach_a_running_daemon_in_3_boots","end":"short+uv","utc_unknown":true}]
 ```
 
 A missing value is `""` (the file's `-`), and `utc_unknown` is `true`, `false`, or `null` for a
@@ -3036,16 +3043,63 @@ lines (the form `lemnos/boots` serves); the JSON is that text read back, not a s
 
 **The size bound.** `lemnos/boots` is served within 16 KiB (`lemnos_slot_store::boots::FILE_BOUND`), so
 the history is bounded per entry, not only by count. Each free-text field (`slot`, `outcome`, `reset`,
-`requested`, `boot`, `reason`) is cut to 96 bytes (`MAX_FIELD`), the timestamp is its fixed 20 bytes, and
-the number at most 20 digits. A line is then at most 628 bytes (`MAX_LINE`), so the most boots the
-history keeps is 26 (`MAX_KEEP` = 16384 / 628). The board file's `boots_keep` above 26 is refused at
-check and start, and the refusal reads `must be at most 26: lemnos/boots is 16384 bytes and a boot is at
-most 628 bytes`. The cut is the same whichever form is read: the text the file and the `boots` method
+`requested`, `boot`, `reason`) is cut to 96 bytes (`MAX_FIELD`), the timestamp is its fixed 20 bytes,
+the number at most 20 digits, and `end` at most 10 bytes. A line is then at most 639 bytes (`MAX_LINE`),
+so the most boots the history keeps is 25 (`MAX_KEEP` = 16384 / 639). The board file's `boots_keep` above
+25 is refused at check and start, and the refusal reads `must be at most 25: lemnos/boots is 16384 bytes
+and a boot is at most 639 bytes`. The cut is the same whichever form is read: the text the file and the `boots` method
 serve, and the JSON `lemnos-ctl call DEVICE boots --json` builds from it.
 
-The history keeps the newest `boots_keep` boots (16 by default, at most 26). It is written at the driver's
-start, once per boot, after the trial's accounting. It is a record like the slot records: the
+The history keeps the newest `boots_keep` boots (20 by default, at most 25). A boot's entry is written at
+the driver's start, once per boot, after the trial's accounting; its `end` is written again at two
+minutes, when the alarm is first seen, and at a clean stop. It is a record like the slot records: the
 rule that drivers keep no state across restarts is about run-time state, not this.
+
+## Holding the start after power cuts
+
+A board whose supply sags when its work starts can loop: it boots, its pipelines and add-ons start,
+the supply drops, it boots again. Two boards on one supply drop together. So a board that restarted
+several times in a row without shutting down, each time within two minutes of its start, comes up
+with its heavy work held and says why. The slots device serves this as `system.start/1`.
+
+- **The count.** At each start the driver counts the boots before this one, newest first, whose
+  `end` is `short`, stopping at the first that ended otherwise. That is this start's unclean count.
+  At `hold_after_unclean` (3 by default; 0 never holds) the start is held. Three boots of under two
+  minutes each means the three cuts came within about six minutes. A crash or a watchdog reset in
+  the first two minutes counts the same as a power cut: the board can't tell them apart, and holding
+  the work is right for both.
+- **The state.** `state` returns text, one fact per line:
+
+  ```text
+  held
+  unclean 3
+  spread_ms 750
+  reason restarted 3 times in a row without shutting down, each within 2 minutes: power?
+  ```
+
+  The first line is `held` or `go`. After a release, `released by caller <id>` follows and the first
+  line is `go`. The same text is written to `start_file` (`/run/lemnos/start` by default), for a unit
+  that can read the daemon's runtime folder. While held, the slots device's health is degraded with
+  the reason, so a board view shows it.
+- **The release.** `release` lets the held work start in this boot, and is kept for this boot in
+  `board/slots/start-released`, so a daemon restarted within the boot stays released. The count is
+  kept: a board that loses its power again soon after is held again at its next start, one higher.
+- **The spread.** `spread_ms` is from 0 to 4000 ms in 250 ms steps, taken from the board's serial, so
+  two boards powered up together do not start their heavy work at the same instant. The software
+  that starts the work waits that long before the first start, then starts one piece at a time.
+- **What is held.** Lemnos does not know what a pipeline or an add-on is. The software above it reads
+  `state` and starts nothing it saved while it says `held`. Lemnos's own devices start as always.
+- **Under voltage.** A board file that names its under-voltage alarm (`power_alarm`, a path or
+  `hwmon:<name>/<file>`, the hwmon device whose `name` is `<name>`) has it read each second, until it
+  is first seen set in the boot; that boot's `end` then carries `+uv`. An `hwmon:` name not yet there
+  is looked for again each second.
+
+Tests: `three_starts_in_a_row_after_power_cuts_hold_the_heavy_work`,
+`a_boot_that_ran_two_minutes_or_stopped_cleanly_ends_the_count`,
+`a_release_lets_this_boot_start_and_the_next_cut_holds_again`,
+`a_daemon_restart_in_the_same_boot_is_not_a_power_cut`, `hold_after_unclean_zero_never_holds`,
+`the_under_voltage_alarm_is_kept_in_the_boot_history` and `the_state_is_written_where_units_read_it`
+cut the power of the test board at chosen times into its boots. Untested on board.
 
 ## The crash log
 
@@ -3066,7 +3120,7 @@ phase](daemon.md#the-root-phase)):
   (`crash::FsPstore` reads the held copies, not the directory), and:
   1. It reads the record's tail before anything is written. The record it stores is the newest `dmesg-*` record
      (else the newest `console-*`).
-  2. It appends the boot's history entry (`lemnos/boots`, unchanged: seven fields).
+  2. It appends the boot's history entry (`lemnos/boots`, unchanged by the crash log).
   3. It writes the record's text to `lemnos/crash/<n>`, where `<n>` is the boot's number, and its index row to
      `lemnos/crashes`. Both are written by replacing the file and fsyncing it. The text is the record's tail, at
      most `crash_bytes` bytes (8192 by default, at most 65536). When bytes were cut, the text's first line says so:

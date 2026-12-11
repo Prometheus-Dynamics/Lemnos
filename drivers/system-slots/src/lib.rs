@@ -55,7 +55,9 @@
 //! - `keep`: how many slots housekeeping keeps when the board has no setting of its own, 3 by
 //!   default.
 //! - `running`: the running slot, for a test; read from `board/slots/booted` otherwise.
-//! - `boots_keep`: how many boots the boot history keeps (`lemnos/boots`), 16 by default.
+//! - `boots_keep`: how many boots the boot history keeps (`lemnos/boots`), 20 by default.
+//! - `hold_after_unclean`, `power_alarm`, `start_file`: the start hold (`system.start/1`, the
+//!   `start` module): 3 unclean starts in a row by default, no alarm, `/run/lemnos/start`.
 //! - `crash_log`: the pstore mount (`/sys/fs/pstore`) a board declares a crash-log region in. Unset,
 //!   there is no crash log. Set, the previous boot's record is stored in the boot history's crash
 //!   index, and the next start's root phase clears pstore of it (see [`crash`], `docs/slots.md`,
@@ -151,6 +153,7 @@ pub mod offline;
 mod reboot_to_tests;
 mod resolve;
 pub mod restore;
+pub mod start;
 pub use lemnos_slot_store::tar;
 pub use lemnos_slot_store::{json, manifest, store};
 pub mod crash;
@@ -202,7 +205,7 @@ use store::{DEFAULT_KEEP, Layout, Meta, State, read_line, valid_id};
 use trial::{Log, Policy, Resolved, Source};
 use uboot::{TrialUpdates, Uboot, UbootEnv};
 
-#[driver("system-slots", provides = [Slots, SecurityPrecondition])]
+#[driver("system-slots", provides = [Slots, SecurityPrecondition, lemnos_contract_system_start::Start])]
 pub struct SystemSlots {
     layout: Layout,
     record: Box<dyn BootRecord>,
@@ -292,6 +295,8 @@ pub struct SystemSlots {
     board_serial: Option<String>,
     /// How many boots the history keeps (`boots_keep`).
     boots_keep: usize,
+    /// The start hold (`system.start/1`): see the `start` module.
+    start: start::Hold,
     /// The declared crash log (`crash_log`) and its tail size (`crash_bytes`), and what the last
     /// boot's record step said, for `info`.
     crash: Option<Box<dyn crash::Pstore>>,
@@ -760,6 +765,7 @@ impl SystemSlots {
             boot_good_mark_error: None,
             board_serial: None,
             boots_keep: boots::DEFAULT_KEEP,
+            start: start::Hold::default(),
             crash: None,
             crash_bytes: crash::DEFAULT_BYTES,
             crash_note: String::new(),
@@ -1884,6 +1890,11 @@ const KEYS: &[Key] = &[
     Key::optional("reserve_mb", Kind::Int),
     Key::optional("keep", Kind::Int),
     Key::optional("boots_keep", Kind::Int),
+    // The start hold (`system.start/1`): unclean starts in a row that hold it (0 never), the board's
+    // under-voltage alarm (a path, or `hwmon:<name>/<file>`), and where its state is written.
+    Key::optional("hold_after_unclean", Kind::Int),
+    Key::optional("power_alarm", Kind::Str),
+    Key::optional("start_file", Kind::Str),
     Key::optional("crash_log", Kind::Str),
     Key::optional("crash_bytes", Kind::Int),
     Key::optional("reset_reason", Kind::Str),
@@ -2131,6 +2142,9 @@ impl Lifecycle for SystemSlots {
         if self.write_failed().is_some() {
             return Health::Degraded(WRITE_FAILED);
         }
+        if self.start.held() {
+            return Health::Degraded(start::HELD);
+        }
         // The first word: a config.txt that cannot select the default is the one thing the boot needs.
         if let Some(why) = self.config_refusal {
             return Health::Degraded(why);
@@ -2221,10 +2235,13 @@ impl Lifecycle for SystemSlots {
         let grow = self.grow_tick(now_ns);
         let trial = self.trial_watch(now_ns);
         let restart = self.restart_watch(now_ns);
-        [install, settle, slow, count, verify, grow, trial, restart]
-            .into_iter()
-            .flatten()
-            .min()
+        let start = self.start_tick(now_ns);
+        [
+            install, settle, slow, count, verify, grow, trial, restart, start,
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
     fn check_config<'a>(cfg: &Config<'a>) -> core::result::Result<(), ConfigError<'a>> {
@@ -2424,6 +2441,13 @@ impl Lifecycle for SystemSlots {
                 slots.layout.data.clone(),
             ));
         }
+        if let Some(after) = cfg.int("hold_after_unclean") {
+            slots.start.after = u32::try_from(after).map_err(|_| Status::INVALID_ARGUMENT)?;
+        }
+        slots.start.alarm_spec = cfg.str("power_alarm").map(str::to_string);
+        slots.start.file = Some(PathBuf::from(
+            cfg.str("start_file").unwrap_or(start::DEFAULT_FILE),
+        ));
         if ours {
             slots.record_boot();
             slots.arrive_at_start();
@@ -2489,6 +2513,27 @@ impl Lifecycle for SystemSlots {
 /// What stops the security switch changing (`docs/slots.md`, "The security switch"): an install or a
 /// trial in progress, in either direction; and to on, a trust root with the default and the
 /// running slot verified under it.
+/// The start hold: see the `start` module.
+impl lemnos_contract_system_start::Start for SystemSlots {
+    fn state(&mut self, into: &mut [u8]) -> Result<usize> {
+        let text = self.start.text();
+        let out = into.get_mut(..text.len()).ok_or(Status::BUFFER_TOO_SMALL)?;
+        out.copy_from_slice(text.as_bytes());
+        Ok(text.len())
+    }
+
+    fn release(&mut self) -> Result<()> {
+        if !self.start.held() {
+            return Ok(());
+        }
+        let by = format!("caller {}", self.calling.0);
+        start::release(&self.layout.state_dir(), &self.boot, &by).map_err(|_| Status::IO)?;
+        self.start.released_by = Some(by);
+        self.start.publish();
+        Ok(())
+    }
+}
+
 impl SecurityPrecondition for SystemSlots {
     fn apply(&mut self, on: bool) -> Result<()> {
         self.writable()?;
@@ -2989,6 +3034,7 @@ impl Drop for SystemSlots {
                 &self.layout.marker(boot::CLEAN_STOP_FILE),
                 boots::field(&self.boot).as_bytes(),
             );
+            let _ = boots::set_end(&self.layout, &self.boot, boots::END_STOPPED, false);
         }
     }
 }
@@ -3038,6 +3084,62 @@ impl SystemSlots {
         let _ = fs::remove_file(self.layout.marker(boot::CLEAN_STOP_FILE));
         self.boot_recorded = true;
         self.record_restore_in_boot_history();
+        self.start_at_boot();
+    }
+
+    /// This start's hold, from the boot history. A daemon started again in the same boot finds
+    /// the same count (this boot's own entry is not counted) and its release, and says again that
+    /// the boot has not stopped.
+    fn start_at_boot(&mut self) {
+        let entries = boots::load(&self.layout);
+        self.start.unclean = boots::unclean_starts(&entries, &self.boot);
+        self.start.released_by = start::released(&self.layout.state_dir(), &self.boot);
+        let serial = self
+            .resolved_board_serial()
+            .unwrap_or_else(|| self.board_id.clone());
+        self.start.spread_ms = start::spread_ms(&serial);
+        self.start.up_marked = false;
+        self.start.uv_seen = entries
+            .iter()
+            .rev()
+            .find(|entry| entry.boot == boots::field(&self.boot))
+            .is_some_and(boots::Entry::under_voltage);
+        let _ = boots::set_end(&self.layout, &self.boot, boots::END_SHORT, false);
+        self.start.publish();
+    }
+
+    /// Marks this boot `up` once it has run two minutes, and its under voltage once the alarm is
+    /// set. Returns when it wants to look again.
+    fn start_tick(&mut self, now_ns: u64) -> Option<u64> {
+        if !self.boot_recorded {
+            return None;
+        }
+        let settled = u64::try_from(boots::SETTLED.as_nanos()).unwrap_or(u64::MAX);
+        if !self.start.up_marked && now_ns >= settled {
+            self.start.up_marked = true;
+            let _ = boots::set_end(&self.layout, &self.boot, boots::END_UP, false);
+        }
+        let mut next = (!self.start.up_marked).then_some(settled);
+        if self.start.alarm_spec.is_some() && !self.start.uv_seen {
+            if now_ns >= self.start.next_alarm_ns {
+                self.start.next_alarm_ns = now_ns.saturating_add(start::ALARM_EVERY_NS);
+                if self.start.alarm_set() {
+                    self.start.uv_seen = true;
+                    let end = if self.start.up_marked {
+                        boots::END_UP
+                    } else {
+                        boots::END_SHORT
+                    };
+                    let _ = boots::set_end(&self.layout, &self.boot, end, true);
+                }
+            }
+            if !self.start.uv_seen {
+                next = Some(next.map_or(self.start.next_alarm_ns, |at| {
+                    at.min(self.start.next_alarm_ns)
+                }));
+            }
+        }
+        next
     }
 
     /// Whether the board is up because its power was lost: the firmware read a power-on reset, and

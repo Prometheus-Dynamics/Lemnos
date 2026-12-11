@@ -13,6 +13,7 @@ lemnos-core = { path = "../../engine/core", features = ["std"] }
 lemnos-contract-security-precondition = { path = "../../contracts/security-precondition" }
 lemnos-contract-system-slots = { path = "../../contracts/system-slots" }
 lemnos-contract-system-reboot = { path = "../../contracts/system-reboot" }
+lemnos-contract-system-start = { path = "../../contracts/system-start" }
 lemnos-contract-indicator = { path = "../../contracts/indicator" }
 lemnos-linux-sys = { path = "../../backends/linux-sys" }
 # The restart helper's client: how the daemon asks the root helper to restart the board.

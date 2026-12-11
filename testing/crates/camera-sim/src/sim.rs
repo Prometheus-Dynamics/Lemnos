@@ -669,6 +669,13 @@ impl Sim {
         Ok(self.chain.grant())
     }
 
+    /// Whether a granted frame is still waiting for the receiver to take it (lock-step). A test
+    /// that counts the starts a fault took waits for this to clear between grants.
+    #[must_use]
+    pub fn grant_waiting(&self) -> bool {
+        self.chain.grant_waiting()
+    }
+
     /// Posts `control` for frame `frame`: it lands on that frame and holds from there on.
     ///
     /// # Errors

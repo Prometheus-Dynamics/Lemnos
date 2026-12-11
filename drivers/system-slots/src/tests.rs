@@ -20,6 +20,7 @@ use crate::install::Install;
 use crate::json::Json;
 use crate::manifest::BLOCK;
 use crate::resolve::give_back_before_restart;
+use crate::start;
 use crate::store::{self, Layout, Meta, State};
 use crate::trial::{Log, Resolved, Source};
 use crate::{SystemReboot, SystemSlots, TrustedKey};
@@ -339,6 +340,8 @@ impl Board {
         board.slots.boot_args = "board".into();
         board.slots.board_id = BOARD.into();
         board.slots.reserve = 0;
+        // The tests here start many boots with no clean stop; the start hold has tests of its own.
+        board.slots.start.after = 0;
         // Put in place as a first image would be, with nothing running yet.
         board.slots.running = Some(String::new());
         board.install_ok(first);
@@ -7630,4 +7633,171 @@ fn boots_keep_is_refused_above_the_largest_the_history_file_holds_and_names_it()
     let text = refused.to_string();
     assert!(text.contains(&largest.to_string()), "{text}");
     assert!(text.contains(&boots::FILE_BOUND.to_string()), "{text}");
+}
+
+/// A boot cut off by its power `secs` into it: the driver ticked to there, and never stopped.
+fn cut_power_at(board: &mut Board, secs: u64) {
+    board.slots.tick(secs * 1_000_000_000);
+}
+
+/// What `system.start/1` `state` says.
+fn start_state(board: &mut Board) -> String {
+    let mut out = [0u8; 512];
+    let len = lemnos_contract_system_start::Start::state(&mut board.slots, &mut out).unwrap();
+    String::from_utf8(out[..len].to_vec()).unwrap()
+}
+
+/// A board with the start hold as a board file gives it by default.
+fn hold_board() -> Board {
+    let mut board = Board::new("a");
+    board.slots.start.after = start::DEFAULT_HOLD_AFTER;
+    board.slots.board_serial = Some("a317bcbee5226d57".into());
+    board
+}
+
+#[test]
+fn three_starts_in_a_row_after_power_cuts_hold_the_heavy_work() {
+    let mut board = hold_board();
+    board.next_boot(1);
+    // Cut off at 30 s, as the two boards were, three times.
+    for n in 2..=4 {
+        cut_power_at(&mut board, 30);
+        board.next_boot(n);
+        let held = n == 4;
+        assert_eq!(
+            board.slots.start.held(),
+            held,
+            "boot {n}: {}",
+            start_state(&mut board)
+        );
+    }
+    let state = start_state(&mut board);
+    assert!(state.starts_with("held\nunclean 3\nspread_ms "), "{state}");
+    assert!(
+        state.contains("reason restarted 3 times in a row without shutting down"),
+        "{state}"
+    );
+    assert_eq!(board.slots.health(), Health::Degraded(start::HELD));
+    let ends: Vec<String> = history(&board).iter().map(|e| e.end.clone()).collect();
+    assert_eq!(ends[ends.len() - 4..], ["short", "short", "short", "short"]);
+}
+
+#[test]
+fn a_boot_that_ran_two_minutes_or_stopped_cleanly_ends_the_count() {
+    let mut board = hold_board();
+    board.next_boot(1);
+    cut_power_at(&mut board, 30);
+    board.next_boot(2);
+    cut_power_at(&mut board, 30);
+    board.next_boot(3);
+    // This one ran past two minutes before its power went.
+    cut_power_at(&mut board, 121);
+    board.next_boot(4);
+    let state = start_state(&mut board);
+    assert_eq!(board.slots.start.unclean, 0, "{state}");
+    assert_eq!(history(&board).iter().rev().nth(1).unwrap().end, "up");
+    cut_power_at(&mut board, 10);
+    board.next_boot(5);
+    cut_power_at(&mut board, 10);
+    // Shut down cleanly ten seconds in: not a power cut.
+    stop_cleanly(&board);
+    board.next_boot(6);
+    assert_eq!(board.slots.start.unclean, 0);
+    assert_eq!(history(&board).iter().rev().nth(1).unwrap().end, "stopped");
+    assert!(start_state(&mut board).starts_with("go\n"));
+    assert_eq!(board.slots.health(), Health::Ok);
+}
+
+#[test]
+fn a_release_lets_this_boot_start_and_the_next_cut_holds_again() {
+    let mut board = hold_board();
+    for n in 1..=4 {
+        board.next_boot(n);
+        cut_power_at(&mut board, 25);
+    }
+    // Boot 4 is held; nothing was released yet.
+    assert!(board.slots.start.held());
+    board.slots.calling = CallerId(7);
+    lemnos_contract_system_start::Start::release(&mut board.slots).unwrap();
+    assert_eq!(
+        start_state(&mut board),
+        format!(
+            "go\nunclean 3\nspread_ms {}\nreleased by caller 7\n",
+            board.slots.start.spread_ms
+        )
+    );
+    assert_eq!(board.slots.health(), Health::Ok);
+    // The daemon restarts in the same boot: the release stands.
+    board.slots.record_boot();
+    let state = start_state(&mut board);
+    assert!(!board.slots.start.held(), "{state}");
+    // The power goes again soon after: held again, and counted on.
+    cut_power_at(&mut board, 25);
+    board.next_boot(5);
+    assert!(board.slots.start.held());
+    assert_eq!(board.slots.start.unclean, 4);
+}
+
+#[test]
+fn a_daemon_restart_in_the_same_boot_is_not_a_power_cut() {
+    let mut board = hold_board();
+    board.next_boot(1);
+    cut_power_at(&mut board, 5);
+    board.next_boot(2);
+    // lemnosd stops cleanly and starts again within the boot: still one boot, still short.
+    stop_cleanly(&board);
+    board.slots.record_boot();
+    assert_eq!(board.slots.start.unclean, 1);
+    assert_eq!(history(&board).last().unwrap().end, "short");
+    cut_power_at(&mut board, 5);
+    board.next_boot(3);
+    assert_eq!(board.slots.start.unclean, 2);
+}
+
+#[test]
+fn hold_after_unclean_zero_never_holds() {
+    let mut board = hold_board();
+    board.slots.start.after = 0;
+    for n in 1..=6 {
+        board.next_boot(n);
+        cut_power_at(&mut board, 5);
+    }
+    assert_eq!(board.slots.start.unclean, 5);
+    assert!(start_state(&mut board).starts_with("go\n"));
+}
+
+#[test]
+fn the_under_voltage_alarm_is_kept_in_the_boot_history() {
+    let mut board = hold_board();
+    let hwmon = board.dir.0.join("hwmon");
+    let dev = hwmon.join("hwmon3");
+    fs::create_dir_all(&dev).unwrap();
+    fs::write(dev.join("name"), "rpi_volt\n").unwrap();
+    fs::write(dev.join("in0_lcrit_alarm"), "0\n").unwrap();
+    board.slots.start.hwmon = hwmon;
+    board.slots.start.alarm_spec = Some("hwmon:rpi_volt/in0_lcrit_alarm".into());
+    board.next_boot(1);
+    board.slots.tick(1_000_000_000);
+    assert_eq!(history(&board).last().unwrap().end, "short");
+    fs::write(dev.join("in0_lcrit_alarm"), "1\n").unwrap();
+    board.slots.tick(2_000_000_000);
+    assert_eq!(history(&board).last().unwrap().end, "short+uv");
+    // It goes away, and the boot runs on: the history keeps that it was seen.
+    fs::write(dev.join("in0_lcrit_alarm"), "0\n").unwrap();
+    board.slots.tick(121_000_000_000);
+    assert_eq!(history(&board).last().unwrap().end, "up+uv");
+}
+
+#[test]
+fn the_state_is_written_where_units_read_it() {
+    let mut board = hold_board();
+    let file = board.dir.0.join("run/lemnos/start");
+    board.slots.start.file = Some(file.clone());
+    for n in 1..=4 {
+        board.next_boot(n);
+        cut_power_at(&mut board, 25);
+    }
+    assert!(fs::read_to_string(&file).unwrap().starts_with("held\n"));
+    lemnos_contract_system_start::Start::release(&mut board.slots).unwrap();
+    assert_eq!(fs::read_to_string(&file).unwrap(), start_state(&mut board));
 }
