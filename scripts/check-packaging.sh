@@ -217,12 +217,14 @@ grep -q 'lemnos-orion.env' packaging/systemd/lemnos-orion.service || {
 }
 
 # The hardware watchdog is opened by slot-init and then lemnosd only (docs/slots.md, "The watchdog chain"),
-# and a restart delay is constant: no unit may set
-# a systemd watchdog, or a restart delay that grows (packaging/README.md, "The hardware watchdog").
+# and a restart is never held back: no unit may set a systemd watchdog, or a restart delay that grows past 1 s
+# (packaging/README.md, "The hardware watchdog").
 echo "==> watchdog and restart"
 for unit in packaging/systemd/*.service; do
-  if grep -Eq '^(RuntimeWatchdogSec|ShutdownWatchdogSec|WatchdogSec|RestartSteps|RestartMaxDelaySec)=' "$unit"; then
-    echo "packaging: $unit sets a watchdog or a growing restart delay" >&2
+  if grep -Eq '^(RuntimeWatchdogSec|ShutdownWatchdogSec|WatchdogSec)=' "$unit" ||
+    grep -E '^Restart(Steps|MaxDelaySec)=' "$unit" | grep -Evq '^(RestartSteps=[0-9]+|RestartMaxDelaySec=1s)$' ||
+    { grep -q '^RestartSteps=' "$unit" && ! grep -q '^RestartMaxDelaySec=1s$' "$unit"; }; then
+    echo "packaging: $unit sets a watchdog, or a restart delay that grows past 1 s" >&2
     exit 1
   fi
 done

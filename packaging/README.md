@@ -207,7 +207,7 @@ offered`, once. Everything the image needs for the link at boot is listed in
 ## The daemon under systemd
 
 `lemnosd.service` runs `lemnosd --board /etc/lemnos/board.toml --user lemnos --group lemnos` as root
-until the drop, with `Type=notify`, `Restart=always` and a constant `RestartSec=1s`. It has no
+until the drop, with `Type=notify`, `Restart=always` and a delay of 100 ms that grows to 1 s at the sixth restart. It has no
 `StartLimit`, and no `WatchdogSec=` (see "The hardware watchdog").
 
 The hardening that still applies to a daemon that starts as root: `NoNewPrivileges`, `ProtectSystem=strict`
@@ -242,7 +242,7 @@ lemnosd must not stay down. A board with a managed hardware watchdog (the `hw-wa
 default) reboots when the daemon stops feeding it. The daemon feeds it itself, and sets its timeout
 (15 s by default). So the watchdog is the escalation on every board, systemd or BusyBox, and the
 supervisor's restart is the first step: a restart must come back well inside that bound, which is why
-the restart delay is a constant 1 s.
+the restart delay is never longer than 1 s.
 
 Three rules follow, and the OS must keep them:
 

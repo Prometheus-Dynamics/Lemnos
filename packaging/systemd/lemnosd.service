@@ -70,12 +70,15 @@ FileDescriptorStoreMax=64
 # board that was powering off (see "The hardware watchdog" in packaging/README.md).
 TimeoutStopSec=5s
 
-# lemnosd must not stay down. It is restarted at once, with a constant delay: no growing delay, no
-# start limit. 1 s is the shortest delay that cannot spin on a daemon that dies at start. The
+# lemnosd must not stay down, and has no start limit. It is restarted 100 ms after it dies. systemd
+# makes each wait after that longer, to 1 s at the sixth restart since the board started, so a daemon
+# that dies at start does not spin. 1 s is the longest it may be (scripts/check-packaging.sh). The
 # hardware watchdog (hw-watchdog, on by default on a managed board, 15 s) reboots the board if the
 # daemon is not back in time. So the restart, including startup, must come well inside 15 s.
 Restart=always
-RestartSec=1s
+RestartSec=100ms
+RestartSteps=5
+RestartMaxDelaySec=1s
 
 # Kept with the daemon: only the one capability, for the module's register mapping.
 # The root phase needs these five; the daemon drops every other one from its own bounding set after

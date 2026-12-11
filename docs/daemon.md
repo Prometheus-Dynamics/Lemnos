@@ -462,7 +462,7 @@ per gadget: `lemnosd: gadget NAME: network usb0 ifindex 4 → usb0 ifindex 4 (ta
 files that is not whole, or not the board's, is let go and the gadget is set up again. A stop empties the
 store: the gadget goes off the bus, as a stop is for shutdown only.
 
-**The restart window.** Between the old daemon's exit and the new one's take-up (the unit's `RestartSec=1s`
+**The restart window.** Between the old daemon's exit and the new one's take-up (the unit's restart delay
 and the start) the store holds the files open, but nothing reads them. The kernel's own functions and the
 gadget's own requests go on: the host's descriptor reads and its configuration are answered by the
 composite layer, and the network function (`f_ncm`, in the kernel) carries traffic all through. A
@@ -549,8 +549,9 @@ designed around the daemon being stopped or dead. If it dies, the device is dead
 restarted at once, and if it is not healthy again within a short bound, the board's hardware
 watchdog resets the board.
 
-- **Restart at once.** The unit restarts the daemon one second after it exits (`RestartSec=1s`),
-  and does not hold the restart back. A driver that panics or hangs is never a reason to restart:
+- **Restart at once.** The unit restarts the daemon 100 ms after it exits (`RestartSec=100ms`). Each
+  wait after that is longer, up to 1 s at the sixth restart since the board started, so a daemon that
+  dies at start does not spin; it is never longer than that, and restarts are never given up. A driver that panics or hangs is never a reason to restart:
   it is contained on its own lane (see [Drivers](drivers.md)).
 - **The bound.** The board's watchdog is set by its `hw-watchdog` device, to `timeout_s` seconds
   (15 by default, clamped to the range the device reports, and read back). Feeding stops whenever

@@ -57,7 +57,7 @@ const DAEMON: u32 = 999;
 const STAY_SECONDS: u64 = 45;
 /// When `pid1-dead` exits PID 1, after lemnosd has fed the watchdog (its root phase is long over by then).
 const PID1_EXIT_AFTER: u64 = 3;
-/// The unit's restart delay (`RestartSec=1s`), for `daemon-loop`.
+/// The unit's longest restart delay (`RestartMaxDelaySec=1s`), for `daemon-loop`.
 const RESTART: Duration = Duration::from_secs(1);
 /// When udev "finishes" in `daemon-late`, after lemnosd is started.
 const LATE: Duration = Duration::from_secs(3);
@@ -355,7 +355,7 @@ fn fail_past_stop() -> ! {
 }
 
 /// `daemon-loop` and `daemon-loop-bind`: lemnosd stops itself at its stop point on every start, and is killed
-/// there and started again [`RESTART`] later, as `Restart=always` with `RestartSec=1s` does. Only the boot's first
+/// there and started again [`RESTART`] later, as the unit's restarts come once it has been restarted a few times. Only the boot's first
 /// start may feed (its root phase's hold); a restart must not, so the watchdog resets the guest one period after
 /// that first feed. Never returns.
 fn crash_loop(mode: &str, last: f64, store: &Store) -> ! {

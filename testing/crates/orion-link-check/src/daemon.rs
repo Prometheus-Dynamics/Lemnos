@@ -22,7 +22,7 @@ const KILL: i32 = 9;
 const DAEMON_ID: &str = "999";
 /// How long the daemon has to say it is ready.
 const READY_WAIT: Duration = Duration::from_secs(20);
-/// The unit's stop bound (`TimeoutStopSec=5s`) and restart delay (`RestartSec=1s`),
+/// The unit's stop bound (`TimeoutStopSec=5s`) and longest restart delay (`RestartMaxDelaySec=1s`),
 /// packaging/systemd/lemnosd.service.
 const STOP_BOUND: Duration = Duration::from_secs(5);
 const RESTART_DELAY: Duration = Duration::from_secs(1);
