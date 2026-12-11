@@ -15,6 +15,8 @@
 //!   reply for [`WAIT`], under the host's 2 s call deadline. A call that times out, is refused, or loses
 //!   its session says `missing: orion: it did not answer (<why>)`. A lost session is dropped, and the
 //!   worker reconnects at once. A call is never retried.
+//! - Between calls the worker serves the session every 2 s: it answers Orion's pings, and a
+//!   session that was lost (Orion restarted) is found and made again before a call needs it.
 //! - A node below the precheck's interface level says which level it needs and which it speaks.
 //!
 //! The device has no boot-side mark (`apply` does nothing): Orion keeps no mark for the switch.
@@ -40,7 +42,9 @@ pub const CALL: Duration = Duration::from_millis(1500);
 pub const WAIT: Duration = Duration::from_millis(1700);
 const FIRST_NS: u64 = 1_000_000_000;
 const CAP_NS: u64 = 8_000_000_000;
-const IDLE: Duration = Duration::from_secs(3600);
+/// How often the worker serves the session between calls: it answers Orion's pings, and finds a
+/// session that was lost. Orion calls a session quiet after 6 s.
+const SERVE: Duration = Duration::from_secs(2);
 const KEYS: &[Key] = &[Key::optional("address", Kind::Str)];
 
 /// The delay before the next connect after `failures` failures in a row: 1 s, doubling, capped at 8 s.
@@ -135,7 +139,7 @@ fn serve(
             }
         }
         let wait = if orion.is_some() {
-            IDLE
+            SERVE
         } else {
             next_try.saturating_duration_since(Instant::now())
         };
@@ -170,8 +174,30 @@ fn serve(
                     return;
                 }
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                // A session lost between calls is found here, so the next call finds a new one.
+                if orion
+                    .as_ref()
+                    .is_some_and(|session| !serve_session(session))
+                {
+                    orion = None;
+                    connected.store(false, Ordering::Relaxed);
+                    failures.store(0, Ordering::Relaxed);
+                    next_try = Instant::now();
+                }
+            }
             Err(mpsc::RecvTimeoutError::Disconnected) => return,
+        }
+    }
+}
+
+/// Takes in what Orion has sent, and answers it. Whether the session still stands.
+fn serve_session(session: &Orion) -> bool {
+    loop {
+        match session.pump(Duration::ZERO) {
+            Ok(true) => {}
+            Ok(false) => return true,
+            Err(_) => return false,
         }
     }
 }

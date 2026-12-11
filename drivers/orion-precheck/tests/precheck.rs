@@ -145,6 +145,25 @@ fn a_fresh_node_with_no_operator_says_no_to_on_and_yes_to_off() {
     assert_eq!(off, "", "Orion has nothing against off");
 }
 
+/// Orion restarting between prechecks costs none of them: the lost session is found with no call
+/// made, and the first precheck after Orion is back is answered.
+#[test]
+fn an_orion_that_restarts_between_prechecks_is_found_and_the_next_one_answers() {
+    let dir = dir("restart");
+    let core = Core::start(&dir, "enrollment.key = shared\n");
+    let mut dev = device(&core.socket);
+    connected(&dev);
+    drop(core);
+    let until = Instant::now() + CONNECT_WAIT;
+    while dev.health() == Health::Ok {
+        assert!(Instant::now() < until, "the lost session was not found");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let _core = Core::start(&dir, "enrollment.key = shared\n");
+    connected(&dev);
+    assert_eq!(ask(&mut dev, true).0, "");
+}
+
 #[test]
 fn a_node_with_an_enrollment_key_says_yes_to_on() {
     let dir = dir("enrollment");

@@ -871,9 +871,10 @@ other stakeholders, so its lines are named `orion: ...` in the refusal.
 - **Connecting and deadlines.** The session is kept by the driver's own worker thread. Connecting is tried on a
   backoff of 1 s, doubling, capped at 8 s, and is never given up; the device's health is `Degraded` while it is not
   connected. A call has a 1.5 s reply deadline, and the driver waits 1.7 s for the worker's reply, under the host's
-  2 s call deadline. A call is never retried. A lost session is dropped and reconnected at once.
+  2 s call deadline. A call is never retried. A lost session is dropped and reconnected at once, and one lost
+  between calls (Orion restarted) is found within 2 s.
 - **The boot mark.** The device has none: `apply` does nothing, since Orion keeps no mark for the switch.
-- **Tests.** `drivers/orion-precheck/tests/precheck.rs` (a fresh node, a node with an enrollment key, a node at level
+- **Tests.** `drivers/orion-precheck/tests/precheck.rs` (a fresh node, a node with an enrollment key, an Orion that restarts, a node at level
   4, a silent node, no comm core) and `drivers/system-security/tests/orion_bound.rs` (the bound device's answer, the
   unbound refusal, and a board without Orion not asked).
 
