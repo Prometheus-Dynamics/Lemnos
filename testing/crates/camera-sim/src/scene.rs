@@ -123,7 +123,9 @@ pub fn paced_byte(id: u64, at: usize) -> u8 {
 
 /// Fills `out` with the paced content of frame `id`.
 pub fn fill_paced(id: u64, out: &mut [u8]) {
-    for (at, b) in out.iter_mut().enumerate() {
-        *b = paced_byte(id, at);
+    // The bytes repeat every 256, and a copy of them is quick in a build with no optimisation.
+    let block: [u8; 256] = core::array::from_fn(|at| paced_byte(id, at));
+    for part in out.chunks_mut(block.len()) {
+        part.copy_from_slice(&block[..part.len()]);
     }
 }

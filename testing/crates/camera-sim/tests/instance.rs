@@ -14,6 +14,7 @@ use lemnos_camera_sim::chain::SensorFault;
 use lemnos_camera_sim::scene::{self, HEIGHT, RAW10_STRIDE, Scene, WIDTH};
 use lemnos_camera_sim::sim::{MAX_EXPOSURE_US, MAX_GAIN_MILLI, Refusal};
 use lemnos_camera_sim::{Control, Event, Memory, Pace, Sim, SimBuffers};
+use lemnos_contract_camera_receiver::CameraReceiver;
 use lemnos_core::Status;
 
 /// The frame period of a sensor at rest (96 MHz, 4395 lines), in ns.
@@ -332,6 +333,55 @@ fn a_real_paced_stream_stamps_on_its_grid_and_counts_what_it_drops_in_the_sequen
         }
         previous = Some((f.id, f.timestamp_ns));
         consumer.release(f).unwrap();
+    }
+}
+
+/// A machine that draws a frame in six periods is later at each tick if it draws every frame that fell
+/// due in the one before, and the device's calls wait for the tick. It drops those it is late for, so
+/// each call is answered, and the frames it does make go on coming.
+#[test]
+fn a_machine_too_slow_to_draw_every_frame_drops_some_and_still_answers_calls() {
+    let sim = paced(lemnos_camera_sim::ClockSource::Monotonic);
+    let mut consumer = started(&sim);
+    let client = lemnos_client::Client::connect(sim.socket(), "asks").unwrap();
+    let mut receiver = client.open::<dyn CameraReceiver>("cam0-receiver").unwrap();
+    sim.receiver_slow(Duration::from_millis(200));
+    let until = Instant::now() + Duration::from_secs(6);
+    let reader = std::thread::spawn(move || {
+        let mut read = 0u32;
+        while Instant::now() < until {
+            if let Ok(Event::Frame(frame)) = consumer.recv(Duration::from_millis(100)) {
+                read += 1;
+                consumer.release(frame).unwrap();
+            }
+        }
+        read
+    });
+    let mut answers = Vec::new();
+    while Instant::now() < until {
+        answers.push(receiver.counters().map(|_| ()));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let refused: Vec<_> = answers.iter().filter(|a| a.is_err()).collect();
+    assert!(
+        refused.is_empty(),
+        "{} of {}: {refused:?}",
+        refused.len(),
+        answers.len()
+    );
+    assert!(reader.join().unwrap() > 5, "frames go on coming");
+    let dropped = receiver.counters().unwrap().dropped;
+    assert!(dropped > 0, "the frames it was late for are counted");
+}
+
+#[test]
+fn the_paced_bytes_are_the_ones_a_reader_checks() {
+    let mut out = vec![0u8; 1000];
+    for id in [0, 1, 7, 300] {
+        scene::fill_paced(id, &mut out);
+        for (at, byte) in out.iter().enumerate() {
+            assert_eq!(*byte, scene::paced_byte(id, at), "frame {id}, byte {at}");
+        }
     }
 }
 

@@ -652,6 +652,11 @@ impl Sim {
         self.switches().consumer = true;
     }
 
+    /// Each frame takes the receiver this much longer to draw, as on a busy machine.
+    pub fn receiver_slow(&self, by: Duration) {
+        self.switches().slow = by;
+    }
+
     /// Grants one frame: the receiver makes the next frame when a buffer is free. Lock-step only.
     /// [`Consumer::next`] grants for you; a test that drives the sensor itself uses this.
     ///

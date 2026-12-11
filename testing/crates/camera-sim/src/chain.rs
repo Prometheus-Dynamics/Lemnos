@@ -91,6 +91,8 @@ pub struct Faults {
     pub held: bool,
     /// The next tick of the receiver ends its consumer.
     pub consumer: bool,
+    /// How much longer each frame takes to draw, as on a busy machine.
+    pub slow: std::time::Duration,
     /// How many times the receiver has reported itself gone (a health query while `gone` is set).
     pub gone_reports: u64,
 }

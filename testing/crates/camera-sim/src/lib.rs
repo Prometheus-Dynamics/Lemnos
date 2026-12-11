@@ -650,6 +650,9 @@ impl Lifecycle for SimReceiver {
 /// uses when its consumer holds every buffer of the stream.
 pub const RECEIVER_HELD: &str = "the consumer holds every buffer of the stream (sim.camera hold)";
 
+/// The longest a real-paced tick spends on frames it is late for (see [`SimReceiver::tick_real`]).
+const CATCH_UP: std::time::Duration = std::time::Duration::from_millis(50);
+
 impl SimReceiver {
     /// The receiver's own block: a synthetic camera's device, else the chain's one block.
     fn block(&self) -> Option<&str> {
@@ -772,6 +775,10 @@ impl SimReceiver {
     /// when it stops, the grid is forgotten, and a new start begins a new one. Each due frame is
     /// stamped with its own grid time and made if a buffer is free; with none it is dropped and
     /// counted. Nothing waits and nothing is queued past the ring.
+    ///
+    /// The device's calls wait for this to return, so on the host's clock it spends [`CATCH_UP`] at
+    /// most on frames it is late for, and drops the rest but the newest: a machine too slow to draw
+    /// them all would otherwise be later at each tick. On an injected clock every frame is made.
     fn tick_real(&mut self, home: &Home, now_ns: u64) {
         let chain = home.chain();
         let (streaming, started, period) = self.feed(chain);
@@ -785,8 +792,14 @@ impl SimReceiver {
             now_ns
         };
         let mut next = self.real_next.unwrap_or(started + period);
+        let began = std::time::Instant::now();
         while next <= now {
-            self.start_frame(chain, next, false, Shows::Paced);
+            let late = next + period <= now;
+            if late && !chain.injected() && began.elapsed() >= CATCH_UP {
+                self.drop_start(chain, next);
+            } else {
+                self.start_frame(chain, next, false, Shows::Paced);
+            }
             next += period;
         }
         self.real_next = Some(next);
@@ -813,6 +826,15 @@ impl SimReceiver {
     fn begin(&self, chain: &Chain, id: u64) -> Option<synth::Codes> {
         let camera = self.camera.as_ref()?;
         chain.with_synth(camera, |s| s.begin_frame(id))
+    }
+
+    /// The frame that starts at `at_ns` is not made: it is dropped and counted, and keeps its place
+    /// in the sequence.
+    fn drop_start(&mut self, chain: &Chain, at_ns: u64) {
+        self.begin(chain, self.emitted);
+        self.counters.dropped += 1;
+        self.emitted += 1;
+        self.latest_ns = at_ns;
     }
 
     /// Renders frame `codes` of the synthetic camera into `buffer`, a row at a time, straight into
@@ -920,10 +942,7 @@ impl SimReceiver {
         let buffer = match taken {
             Ok(Some(buffer)) => buffer,
             Ok(None) if !wait => {
-                self.begin(chain, id);
-                self.counters.dropped += 1;
-                self.emitted += 1;
-                self.latest_ns = at_ns;
+                self.drop_start(chain, at_ns);
                 return true;
             }
             Ok(None) => return false,
@@ -932,6 +951,10 @@ impl SimReceiver {
                 return true;
             }
         };
+        let slow = chain.faults_of(self.camera.as_deref()).slow;
+        if !slow.is_zero() {
+            std::thread::sleep(slow);
+        }
         let size = self.layout.map_or(0, |l| l.size);
         let mut embedded_reg = None;
         let meta = match shows {
