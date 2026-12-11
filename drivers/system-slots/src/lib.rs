@@ -2786,6 +2786,7 @@ impl Slots for SystemSlots {
                     &self.layout,
                     &self.boot,
                     &format!("restore: {}", status.detail),
+                    "",
                 );
                 Err(self.refuse(refusal.status, refusal.reason))
             }
@@ -3069,6 +3070,7 @@ impl SystemSlots {
             &self.layout,
             &self.boot,
             &format!("restore: {}", status.detail),
+            "",
         );
         status.boot_annotated = true;
         let _ = status.save(&self.layout.data);

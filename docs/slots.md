@@ -1761,7 +1761,7 @@ moment the default's files fail to load.
 | What the previous is started as | a trial (see below) | a trial too: the previous slot is not the default, so slot-init writes `trial-init` for it and lemnosd judges it as a trial. It is not confirmed until it proves healthy, so if it also fails the count keeps rising to the rescue at 8. A boot that lands on it by the count is reported by lemnosd as described under "Boot count" |
 | Flashing mode | download mode, after three passes that started nothing | RPIBOOT, requested by slot-init after 8 restarts without a good boot, and only from a refusal slot-init itself reaches (see "Boot count"); a firmware that cannot read the default's files never runs slot-init, so Lemnos asks for nothing there and the firmware's own `BOOT_ORDER` applies |
 | Exists in generated files today | yes: `boot.cmd` (written into the image by `lemnos-ctl boot-partition`) | yes, the count filter is in `config.txt` (`lemnos_slot_store::firmware::CONFIG_TXT`); there is no Pi step that detects an unreadable default |
-| Tested | in the gate: `testing/uboot/check.py` runs the script under stock U-Boot v2026.10 (`testing/uboot/build-uboot.sh`, pinned release, Raspberry Pi 64-bit build) in QEMU's raspi3b, with the disk as the SD card over a disk with the boot partition and the `uboot-env` partition, and checks each boot's slot, the environment it leaves, and the guards; structurally in `drivers/system-slots/src/uboot/tests.rs`; slot-init's side is run on image files | on this PC the text is only compared; the firmware's behaviour is **untested on board** (`testing/board-runs/I5i6.md`, rows 3 and 15, and `I5i8.md`) |
+| Tested | in the gate: `testing/uboot/check.py` runs the script under stock U-Boot v2026.10 (`testing/uboot/build-uboot.sh`, pinned release, Raspberry Pi 64-bit build) in QEMU's raspi3b, with the disk as the SD card over a disk with the boot partition and the `uboot-env` partition, and checks each boot's slot, the environment it leaves, and the guards; structurally in `drivers/system-slots/src/uboot/tests.rs`; slot-init's side is run on image files | on this PC the text is only compared; on the reference board the count started the previous slot after three starts cut off early, and a plain restart went back to the default (`testing/board-runs/I5i6.md`, rows 3 and 15); the rest of `I5i8.md` is **untested on board** |
 
 **The U-Boot form's third step, exactly.** The previous slot is named by the environment's `previous_bay`
 alone: the environment holds no variable `previous` and no id for the previous slot (the loader needs
@@ -1827,8 +1827,10 @@ The fixed `config.txt` (`lemnos_slot_store::firmware::CONFIG_TXT`, on the Pi 5 f
 unless the firmware's `boot_count` is above 3 (`[boot_count>3]`, `conditional.adoc` at `raspberrypi/documentation`
 commit `b01a5c1a`), when it reads `previous.txt`. Boots 0 to 3 run the default and 4 and later the previous, until
 a good boot or a power loss clears the count (see "The count's life" above). `tryboot.txt` has no count filter. The filter, the `kernel_watchdog_timeout`
-keys and the count's read and clear are verified from the Raspberry Pi documentation
-(`conditional.adoc`, `config_txt_boot.adoc`), not yet on a board: `testing/board-runs/I5i6.md`.
+keys and the count's read and clear are from the Raspberry Pi documentation (`conditional.adoc`,
+`config_txt_boot.adoc`). On the reference board the fallback has run: starts cut off before they were good ran
+the default three times and the previous the fourth time, one episode was recorded, and a plain restart went
+back to the default. The other points in `testing/board-runs/I5i6.md` have not run on a board.
 
 **The rule for `previous.txt` (M36b).** `previous.txt` names the default's bay until a real previous
 slot exists, and never an empty bay. On a fresh image all three pointers name `bay0`, where the first
@@ -2985,7 +2987,8 @@ Each line is nine space-separated fields, a value's whitespace replaced by `_`:
 - `slot`: the slot the boot ran (`-` when none was known).
 - `outcome`: `on-trial` while a trial runs unresolved, `confirmed` or `fell-back` once it
   resolves (the entry is rewritten once, when the trial resolves), `power-lost` for a boot the board
-  made because its power was lost, `unknown` for any other boot. A power loss is a supply that failed
+  made because its power was lost, `previous-by-count` for a boot the count started on the previous
+  slot, `unknown` for any other boot. A power loss is a supply that failed
   or a plug taken out: the board cannot tell them apart. It is said when the firmware reads a power-on
   reset (`rsts` is `0x1000`, so on the `tryboot` form only), an earlier boot is in the history, no
   restart was asked for, and the daemon of the boot before was not stopped. A daemon that stops leaves
@@ -2997,7 +3000,9 @@ Each line is nine space-separated fields, a value's whitespace replaced by `_`:
 - `boot`: the kernel's boot id. A boot writes one entry, so a driver started again within a
   boot writes none.
 - `reason`: why a trial fell back, when its entry is `fell-back`: the resolution's reason (the
-  same text `resolved` shows), cut to 96 bytes. `-` for every other entry, and for a `fell-back`
+  same text `resolved` shows), cut to 96 bytes. When it is `previous-by-count`, what the boot found:
+  `files=match:rsts=0x20:cause=restart:episodes=0:default=<id>`, with `files` `match` or `changed`,
+  `cause` `restart`, `power` or `unknown`, and the episodes before this boot. `-` for every other entry, and for a `fell-back`
   reason that is empty.
 - `utc-unknown`: `yes` when the board's clock was not known to be set when the boot began, `no`
   when it was, `-` for a line from before the field. The clock is known when an RTC had set the

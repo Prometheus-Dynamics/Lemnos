@@ -8,10 +8,10 @@
 //!
 //! An entry is one line of nine space-separated fields, a value's whitespace replaced by `_`:
 //! `<n> <utc> <slot> <outcome> <reset> <requested> <boot> <reason> <utc-unknown>`. `outcome` is
-//! `on-trial`, `confirmed`, `fell-back`, `power-lost` (the board started because its power was lost) or
-//! `unknown`; `reset` is the raw reset reason (`none` when unreadable); `requested` is `by:<caller>` when the previous run asked for the restart through
-//! `system.reboot`, else `-`. `reason` is why a trial fell back (the resolution's reason, cut to
-//! [`MAX_FIELD`] bytes), else `-`. `utc-unknown` is `yes` when the board's clock was not known to
+//! `on-trial`, `confirmed`, `fell-back`, `power-lost` (the board started because its power was lost),
+//! `previous-by-count` (the boot count started the previous slot) or `unknown`; `reset` is the raw reset reason (`none` when unreadable); `requested` is `by:<caller>` when the previous run asked for the restart through
+//! `system.reboot`, else `-`. `reason` is why a trial fell back (the resolution's reason), or what the
+//! boot found on `previous-by-count`, cut to [`MAX_FIELD`] bytes, else `-`. `utc-unknown` is `yes` when the board's clock was not known to
 //! be set when the boot began (no RTC had set it and time sync had not), `no` when it was.
 //! A line of the first seven fields, from before `reason` and `utc-unknown`, still reads: its
 //! reason is `-` and its flag is not recorded ([`Entry::utc_unknown`] is `None`).
@@ -341,9 +341,9 @@ pub fn append(
     Ok(true)
 }
 
-/// Sets the outcome of the newest entry for `boot` (this boot's entry), so the history says what the
-/// boot found. A boot with no entry is left alone. Returns whether an entry changed.
-pub fn annotate(layout: &Layout, boot: &str, outcome: &str) -> io::Result<bool> {
+/// Sets the outcome and reason of the newest entry for `boot` (this boot's entry), so the history
+/// says what the boot found. A boot with no entry is left alone. Returns whether an entry changed.
+pub fn annotate(layout: &Layout, boot: &str, outcome: &str, reason: &str) -> io::Result<bool> {
     let mut entries = load(layout);
     let Some(entry) = entries
         .iter_mut()
@@ -353,6 +353,7 @@ pub fn annotate(layout: &Layout, boot: &str, outcome: &str) -> io::Result<bool> 
         return Ok(false);
     };
     entry.outcome = field(outcome);
+    entry.reason = field(reason);
     save(layout, &entries)?;
     Ok(true)
 }

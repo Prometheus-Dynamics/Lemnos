@@ -425,6 +425,31 @@ fn a_changed_default_demotes_at_once_and_clears_the_count_last() {
     );
 }
 
+/// The history says why in whole words however long the default's id is: only the id is cut.
+#[test]
+fn a_long_default_id_does_not_cut_the_reason_in_the_history() {
+    let (_dir, layout) = fixture("long-id", "boot-1");
+    let log = Log::default();
+    let mut r = rec(&log, None);
+    let m = Mailbox {
+        log: &log,
+        refuse: false,
+    };
+    let arrival = Arrival {
+        default: "d".repeat(90),
+        ..seen(true, 0x20, 1, 3)
+    };
+    run(&layout, &mut r, &m, &arrival).unwrap();
+    let history = boots::load(&layout);
+    let last = history.last().unwrap();
+    assert_eq!(last.outcome, "previous-by-count");
+    assert!(
+        last.reason
+            .starts_with("files=match:rsts=0x20:cause=restart:episodes=1:default=ddd"),
+        "{last:?}"
+    );
+}
+
 /// A power-type reset with the files matching: no episode, the count goes, the default stays.
 #[test]
 fn a_power_reset_records_no_episode() {

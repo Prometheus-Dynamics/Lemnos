@@ -100,9 +100,9 @@ impl<M: ClearCount> Actions for Fallback<'_, M> {
         arrival: &arrival::Arrival,
         cause: lemnos_slot_store::fallback::Cause,
     ) -> Result<(), String> {
-        let text = format!(
-            "previous-by-count:default={}:files={}:rsts={:#x}:cause={}:episodes={}",
-            arrival.default,
+        // The default's id goes last: it is the longest, so a cut to the field's length costs only it.
+        let why = format!(
+            "files={}:rsts={:#x}:cause={}:episodes={}:default={}",
             if arrival.files_match {
                 "match"
             } else {
@@ -112,11 +112,12 @@ impl<M: ClearCount> Actions for Fallback<'_, M> {
             match cause {
                 lemnos_slot_store::fallback::Cause::Power => "power",
                 lemnos_slot_store::fallback::Cause::Restart => "restart",
-                lemnos_slot_store::fallback::Cause::Unknown => "unknown (no episode counted)",
+                lemnos_slot_store::fallback::Cause::Unknown => "unknown",
             },
             arrival.episodes_before,
+            arrival.default,
         );
-        boots::annotate(self.layout, self.boot, &text)
+        boots::annotate(self.layout, self.boot, "previous-by-count", &why)
             .map(drop)
             .map_err(|e| format!("the boot history couldn't be written: {e}"))
     }
