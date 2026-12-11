@@ -28,6 +28,8 @@ pub struct Request {
     pub user: String,
     /// The group, by name or number. `None` means the user's own primary group.
     pub group: Option<String>,
+    /// The supplementary groups, each a name or a number. None of them unless the OS names them.
+    pub groups: Vec<String>,
 }
 
 /// What the privileged start knows: the board file, the socket path, and the ids the daemon will
@@ -473,20 +475,54 @@ pub fn mark_healthy(
     }
 }
 
-/// Builds the request from `--user` and `--group`, or their environment variables. A group needs a
-/// user.
+/// Builds the request from `--user`, `--group` and `--groups`, or their environment variables. A
+/// group needs a user. `groups` is a list with commas between.
 ///
 /// # Errors
 ///
 /// A group with no user.
-pub fn request(user: Option<String>, group: Option<String>) -> Result<Option<Request>, String> {
+pub fn request(
+    user: Option<String>,
+    group: Option<String>,
+    groups: Option<&str>,
+) -> Result<Option<Request>, String> {
+    let groups: Vec<String> = groups
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+        .collect();
     match (user, group) {
-        (None, None) => Ok(None),
+        (None, None) if groups.is_empty() => Ok(None),
+        (None, None) => Err("--groups needs --user (LEMNOSD_GROUPS needs LEMNOSD_USER)".to_owned()),
         (None, Some(_)) => {
             Err("--group needs --user (LEMNOSD_GROUP needs LEMNOSD_USER)".to_owned())
         }
-        (Some(user), group) => Ok(Some(Request { user, group })),
+        (Some(user), group) => Ok(Some(Request {
+            user,
+            group,
+            groups,
+        })),
     }
+}
+
+/// The ids of a request's supplementary groups, and a line for each the account database does not
+/// know. One of those is left out, which only gives the daemon less: it never stops the start.
+fn supplementary(groups: &[String]) -> (Vec<u32>, Vec<String>) {
+    let mut ids = Vec::new();
+    let mut unknown = Vec::new();
+    for group in groups {
+        match privilege::resolve_group(group) {
+            Ok(gid) => ids.push(gid),
+            Err(why) => unknown.push(format!(
+                "--groups: {why}: the daemon runs without that group"
+            )),
+        }
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    (ids, unknown)
 }
 
 /// The user id and group id a request names, looked up in the account database when it is a
@@ -591,10 +627,11 @@ pub fn start(
         &lemnos_linux::held_watchdogs(),
         &crate::notify::Notifier::from_env(),
     );
+    let (groups, mut warnings) = supplementary(&request.groups);
     let plan = Plan {
         uid,
         gid,
-        groups: Vec::new(),
+        groups,
         keep: KEEP.to_vec(),
     };
     privilege::drop_to(&plan).map_err(|error| format!("dropping to {uid}:{gid}: {error}"))?;
@@ -607,7 +644,6 @@ pub fn start(
         .group
         .clone()
         .unwrap_or_else(|| request.user.clone());
-    let mut warnings = Vec::new();
     if let Err(why) = check_nodes(&module_and_heap_nodes(board), now.euid, now.egid, &group) {
         warnings.push(why);
     }
@@ -660,9 +696,8 @@ pub fn module_and_heap_nodes(board: &BoardFile) -> Vec<PathBuf> {
 }
 
 /// Checks that each node that exists can be read and written by the user `uid` or the group `gid`,
-/// from its owner, group and mode bits. Only the owner, the group and the other bits are looked at,
-/// which is the daemon's reach after its drop: its groups are emptied by the drop, so the
-/// effective group is its only group. A node that cannot be reached is named, with the fix.
+/// from its owner, group and mode bits. A supplementary group (`--groups`) is not looked at: it is
+/// for a socket the OS names, never for a device node. A node that cannot be reached is named, with the fix.
 ///
 /// # Errors
 ///
@@ -758,14 +793,41 @@ mod tests {
 
     #[test]
     fn a_group_without_a_user_is_refused() {
-        assert_eq!(request(None, None), Ok(None));
-        assert!(request(None, Some("lemnos".to_owned())).is_err());
+        assert_eq!(request(None, None, None), Ok(None));
+        assert!(request(None, Some("lemnos".to_owned()), None).is_err());
+        assert!(request(None, None, Some("orion")).is_err());
         assert_eq!(
-            request(Some("lemnos".to_owned()), None),
+            request(Some("lemnos".to_owned()), None, None),
             Ok(Some(Request {
                 user: "lemnos".to_owned(),
-                group: None
+                group: None,
+                groups: Vec::new(),
             }))
+        );
+    }
+
+    #[test]
+    fn the_supplementary_groups_are_a_list_with_commas() {
+        let groups = |text| {
+            request(Some("lemnos".to_owned()), None, Some(text))
+                .unwrap()
+                .unwrap()
+                .groups
+        };
+        assert_eq!(groups("orion, 998,,"), ["orion", "998"]);
+        assert!(groups("").is_empty());
+    }
+
+    /// A group the account database lacks costs the daemon that group, never its start.
+    #[test]
+    fn an_unknown_supplementary_group_is_left_out_and_said() {
+        let names = ["998", "no-such-group-lemnos-test", "997", "998"].map(str::to_owned);
+        let (ids, unknown) = supplementary(&names);
+        assert_eq!(ids, [997, 998]);
+        assert_eq!(unknown.len(), 1);
+        assert!(
+            unknown[0].contains("no-such-group-lemnos-test"),
+            "{unknown:?}"
         );
     }
 
@@ -774,6 +836,7 @@ mod tests {
         let request = Request {
             user: "999".to_owned(),
             group: Some("998".to_owned()),
+            groups: Vec::new(),
         };
         assert_eq!(resolve(&request), Ok((999, 998)));
     }
@@ -783,6 +846,7 @@ mod tests {
         let request = Request {
             user: "no-such-user-lemnos-test".to_owned(),
             group: None,
+            groups: Vec::new(),
         };
         assert!(resolve(&request).is_err());
     }
@@ -792,6 +856,7 @@ mod tests {
         let request = Request {
             user: "root".to_owned(),
             group: None,
+            groups: Vec::new(),
         };
         assert_eq!(resolve(&request), Ok((0, 0)));
     }

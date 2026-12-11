@@ -241,6 +241,7 @@ fn main() -> ExitCode {
     let mut package_mode = var("LEMNOSD_PACKAGE_MODE", "signed");
     let mut user = set("LEMNOSD_USER").and_then(|value| value.into_string().ok());
     let mut group = set("LEMNOSD_GROUP").and_then(|value| value.into_string().ok());
+    let mut groups = set("LEMNOSD_GROUPS").and_then(|value| value.into_string().ok());
     let mut log_level_arg = set("LEMNOS_LOG").and_then(|value| value.into_string().ok());
     let mut sim = false;
     let mut check = false;
@@ -254,6 +255,7 @@ fn main() -> ExitCode {
             "--package-mode" => package_mode = args.next().unwrap_or_default(),
             "--user" => user = args.next(),
             "--group" => group = args.next(),
+            "--groups" => groups = args.next(),
             "--log-level" => log_level_arg = Some(args.next().unwrap_or_default()),
             "--sim" => sim = true,
             "--check" => check = true,
@@ -394,7 +396,7 @@ fn main() -> ExitCode {
     let map = if sim { None } else { soc_map(&board_file) };
     // The root phase: as root, the privileged start, then the drop to the requested user. Without
     // root there is nothing to drop, and the daemon says which capabilities it lacks.
-    let drop = match privilege::request(user, group) {
+    let drop = match privilege::request(user, group, groups.as_deref()) {
         Ok(drop) => drop,
         Err(error) => return complain(&error),
     };
