@@ -11,6 +11,7 @@ fn start(entries: &[(&str, ConfigValue<'_>)]) -> bool {
         flash: None,
         identity: None,
         orion: None,
+        operator: None,
     };
     <SystemSecurity as Lifecycle>::start(needs, &cfg).is_ok()
 }

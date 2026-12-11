@@ -875,8 +875,38 @@ other stakeholders, so its lines are named `orion: ...` in the refusal.
   between calls (Orion restarted) is found within 2 s.
 - **The boot mark.** The device has none: `apply` does nothing, since Orion keeps no mark for the switch.
 - **Tests.** `drivers/orion-precheck/tests/precheck.rs` (a fresh node, a node with an enrollment key, an Orion that restarts, a node at level
-  4, a silent node, no comm core) and `drivers/system-security/tests/orion_bound.rs` (the bound device's answer, the
-  unbound refusal, and a board without Orion not asked).
+  4, a silent node, no comm core, an operator enrolled with everything, a key or name that is not one) and
+  `drivers/system-security/tests/orion_bound.rs` (the bound device's answer, the unbound refusal, and a board without
+  Orion not asked).
+
+### Turning it on with an operator
+
+Orion refuses on while nobody but root could get in. So the person who turns the switch on is let in first, in
+the same call: `system.security/1` method 5, `set_on_with_operator(public_key, name)`. `public_key` is the
+person's Orion key as 64 hex digits; `name` is 1 to 20 bytes.
+
+1. **Enrol.** The switch must be off. The `operator` device (`uses = { operator = "<the orion-precheck device>" }`,
+   the same device as `orion`) enrols the key with every right, through its Orion session (`system.operator/1`,
+   Orion's `enroll_with_everything`). Orion allows this to any program on the board's socket while the switch is
+   off, so the daemon needs no root for it. The answer must be `enrolled` with `everything`.
+2. **Precheck.** The precheck for on, as `set` runs it. Orion now finds an operator.
+3. **Switch.** The change to on, as `set` makes it.
+
+It answers `security on`, then `operator <name> <fingerprint> <state> <may>` (the fingerprint is Orion's, of the
+person's key), then any `note:` line `set` gives. A refusal's words start with the step that stopped it:
+
+- `enroll: <why>; nothing changed`: the key or name is not one (`INVALID_ARGUMENT`), no `operator` device is bound
+  (`NOT_SUPPORTED`), or Orion refused or did not answer (`NOT_PERMITTED`).
+- `precheck: <lines>; the operator stays enrolled` and `switch: <why>; the operator stays enrolled`: the person
+  stays enrolled, which changes nothing while the switch is off.
+- `switch: it is on already; nothing was enrolled`.
+
+The call makes two Orion calls, each bounded as above. A call from one driver to another carries at most 64 bytes
+of arguments, so the key goes to the `operator` device as its 32 bytes and the name is at most 20 bytes.
+
+Tests: `drivers/system-security/tests/operator.rs` (the order, each refusal, a pending operator, no operator device,
+the switch on already) and the two enrolment tests in `drivers/orion-precheck/tests/precheck.rs`, against a real
+Orion comm core. Untested on board.
 
 ## Two ways to send a bundle
 

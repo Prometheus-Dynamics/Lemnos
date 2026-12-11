@@ -4,7 +4,8 @@
 //!
 //! # Wiring
 //!
-//! - `uses = { slots = "<id>", flash = "<id>", identity = "<id>", orion = "<id>" }` names the stakeholders:
+//! - `uses = { slots = "<id>", flash = "<id>", identity = "<id>", orion = "<id>", operator = "<id>" }`
+//!   names the stakeholders:
 //!   the `system-slots`, `system-flash` and `orion-precheck` devices, which serve
 //!   `system.security-precondition/1`. Each answers only for itself. A board with neither slots nor flash
 //!   bound judges on the trust root alone. `identity` is the `system-identity` device: its serial names
@@ -12,6 +13,9 @@
 //!   a board whose `[security]` says `orion = true` it is asked for a change to on and off, and on such a
 //!   board a change to on is refused by name while it is not bound. A board that says `orion = false` is
 //!   not asked.
+//!
+//! `operator` is the same `orion-precheck` device, as `system.operator/1`: `set_on_with_operator` enrols the
+//! person through it before the switch turns on (`docs/slots.md`, "Turning it on with an operator").
 //!
 //! `slots` and `flash` are optional. A board with slots and no flash device names `slots` only: `precheck`
 //! and `set` ask `slots` alone, `flash` is not asked and is not a fault, and the switch adds no trust-root
@@ -46,11 +50,16 @@ pub mod flow;
 
 use std::path::PathBuf;
 
-use flow::{Answer, Board, Flow, ORION_NOT_COVERED, SwitchRecord, judge, lines_of, trust_root};
+use flow::{
+    Answer, Board, Flow, ORION_NOT_COVERED, Refusal, SwitchRecord, judge, lines_of, trust_root,
+};
 use lemnos_contract_security::Security;
 use lemnos_contract_security_precondition::SecurityPrecondition;
 use lemnos_contract_system_identity::{MAX_TEXT as IDENTITY_MAX, SystemIdentity};
-use lemnos_core::{Config, ConfigError, Dev, Key, Kind, Lifecycle, Result, Status, driver};
+use lemnos_contract_system_operator::{KEY_LEN, NAME_MAX, Operator, TEXT_MAX as OPERATOR_MAX};
+use lemnos_core::{
+    Config, ConfigError, Dev, Key, Kind, Lifecycle, Reply, Result, Status, driver, say,
+};
 use lemnos_slot_store::boot_node;
 use lemnos_slot_store::security::{BootSwitch, PlainFile, RUN_DIR};
 
@@ -74,8 +83,14 @@ pub struct SystemSecurity {
     /// The `orion-precheck` device, when the board has one: Orion's answer for the switch.
     #[needs(optional)]
     orion: Option<Dev<dyn SecurityPrecondition>>,
+    /// The device that lets a person in before the switch turns on (`set_on_with_operator`): the
+    /// `orion-precheck` device, which serves `system.operator/1`.
+    #[needs(optional)]
+    operator: Option<Dev<dyn Operator>>,
     flow: Flow,
     keys: Option<PathBuf>,
+    /// Why the last call was refused, for the caller.
+    why: Option<String>,
 }
 
 /// The settings the driver reads. The board file gives none of them: the host puts the `[security]`
@@ -153,8 +168,10 @@ impl Lifecycle for SystemSecurity {
             flash: needs.flash,
             identity: needs.identity,
             orion: needs.orion,
+            operator: needs.operator,
             flow,
             keys: cfg.str("keys").map(PathBuf::from),
+            why: None,
         };
         // The start-up repair: the boot side's marks follow the record, whatever a crash left.
         let on = dev.flow.switch().on;
@@ -164,9 +181,66 @@ impl Lifecycle for SystemSecurity {
         }
         Ok(dev)
     }
+
+    fn refusal(&mut self, _status: Status, words: &mut Reply<'_>) {
+        if let Some(why) = self.why.take() {
+            say(words, &why);
+        }
+    }
 }
 
 impl SystemSecurity {
+    /// Refuses a call with `status` and says `words` to the caller.
+    fn refuse(&mut self, status: Status, words: String) -> Status {
+        self.why = Some(words);
+        status
+    }
+
+    /// Enrols the operator through the `operator` device: its line, or the refusal's words.
+    fn enroll(&mut self, public_key: &str, name: &str) -> std::result::Result<String, Refusal> {
+        let Some(key) = hex_key(public_key) else {
+            return Err((
+                Status::INVALID_ARGUMENT,
+                "the public key is not 64 hex digits".into(),
+            ));
+        };
+        let name = name.trim();
+        if name.is_empty() || name.len() > NAME_MAX {
+            return Err((
+                Status::INVALID_ARGUMENT,
+                format!("the name must be 1 to {NAME_MAX} bytes"),
+            ));
+        }
+        let Some(dev) = self.operator.as_mut() else {
+            return Err((
+                Status::NOT_SUPPORTED,
+                "no operator device is bound (uses.operator in the board file names the orion-precheck device)"
+                    .into(),
+            ));
+        };
+        let mut buffer = [0u8; OPERATOR_MAX];
+        let n = dev
+            .enroll_everything(&key, name, &mut buffer)
+            .map_err(|status| {
+                (
+                    Status::NOT_PERMITTED,
+                    format!("it did not answer ({status:?})"),
+                )
+            })?;
+        let text = String::from_utf8_lossy(&buffer[..n]).trim().to_string();
+        if let Some(why) = text.strip_prefix("refused:") {
+            return Err((Status::NOT_PERMITTED, why.trim().to_string()));
+        }
+        // Enrolled with everything, or it is not the way in the switch needs.
+        let fields: Vec<&str> = text.split_whitespace().collect();
+        match fields.as_slice() {
+            ["operator", _, _, "enrolled", "everything"] => Ok(text),
+            _ => Err((
+                Status::NOT_PERMITTED,
+                format!("not enrolled with everything: {text}"),
+            )),
+        }
+    }
     /// The board's serial, from the identity device; `None` when there is none or it does not
     /// answer.
     fn serial(&mut self) -> Option<String> {
@@ -236,6 +310,19 @@ fn apply_to(
     Ok(())
 }
 
+/// A key given as 64 hex digits, as its bytes.
+fn hex_key(text: &str) -> Option<[u8; KEY_LEN]> {
+    let text = text.trim();
+    if text.len() != KEY_LEN * 2 || !text.is_ascii() {
+        return None;
+    }
+    let mut key = [0u8; KEY_LEN];
+    for (i, byte) in key.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&text[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(key)
+}
+
 /// Writes `text` into the caller's buffer, or says it is too small.
 fn copy_out(text: &str, into: &mut [u8]) -> Result<usize> {
     let bytes = text.as_bytes();
@@ -292,6 +379,51 @@ impl Security for SystemSecurity {
             return copy_out(&text, into);
         }
         Ok(0)
+    }
+
+    fn set_on_with_operator(
+        &mut self,
+        public_key: &str,
+        name: &str,
+        into: &mut [u8],
+    ) -> Result<usize> {
+        if self.flow.switch().on {
+            return Err(self.refuse(
+                Status::NOT_PERMITTED,
+                "switch: it is on already; nothing was enrolled".into(),
+            ));
+        }
+        // 1. The person in first, while the switch is off.
+        let operator = match self.enroll(public_key, name) {
+            Ok(line) => line,
+            Err((status, why)) => {
+                return Err(self.refuse(status, format!("enroll: {why}; nothing changed")));
+            }
+        };
+        let stays = "the operator stays enrolled";
+        // 2. The precheck for on, with the operator now in.
+        let answers = self.answers(true);
+        if let Err((status, lines)) = judge(true, self.flow.orion_unasked(), &answers) {
+            self.flow.note(lines.lines().map(str::to_string).collect());
+            let lines = lines.lines().collect::<Vec<_>>().join("; ");
+            return Err(self.refuse(status, format!("precheck: {lines}; {stays}")));
+        }
+        // 3. The switch.
+        let serial = self.serial();
+        let board = Board {
+            keys: self.keys.as_deref(),
+            serial: serial.as_deref(),
+        };
+        let mut boot = |on: bool| apply_to(self.slots.as_mut(), self.flash.as_mut(), on);
+        if let Err((status, why)) = self.flow.set(true, &answers, board, &[], &mut boot) {
+            let why = why.lines().collect::<Vec<_>>().join("; ");
+            return Err(self.refuse(status, format!("switch: {why}; {stays}")));
+        }
+        let mut text = format!("security on\n{operator}\n");
+        if !self.flow.orion() {
+            text.push_str(&format!("note: {ORION_NOT_COVERED}\n"));
+        }
+        copy_out(&text, into)
     }
 
     fn request_off(&mut self, into: &mut [u8]) -> Result<usize> {

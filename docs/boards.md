@@ -44,7 +44,7 @@ reads. `lemnos-ctl validate` and the daemon's start refuse, naming the device an
 refuses that device only, as above):
 
 ```
-board.toml: device "security": `uses` key "zzz" is not a resource this driver takes (it takes: "slots", "flash", "identity")
+board.toml: device "security": `uses` key "zzz" is not a resource this driver takes (it takes: "slots", "flash", "identity", "orion", "operator")
 board.toml: device "lease": `uses` key "zzz" is not a resource this driver takes (it takes none)
 board.toml: device "security": `uses` key "flash" names device "flash", which the board does not have
 board.toml: device "security": `uses` key "flash" names device "lease", which does not serve system.security-precondition/1

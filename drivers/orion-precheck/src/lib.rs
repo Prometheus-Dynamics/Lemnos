@@ -27,8 +27,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use lemnos_contract_security_precondition::{SecurityPrecondition, TEXT_MAX};
+use lemnos_contract_system_operator::{NAME_MAX, Operator};
 use lemnos_core::{Config, ConfigError, Health, Key, Kind, Lifecycle, Result, Status, driver};
-use orion::node::SecurityTo;
+use orion::node::{Enrollment, OperatorState, SecurityTo};
 use orion::{Address, ClientError, Error, Options, Orion, Roles};
 
 /// The name the worker's session says itself as to the comm core.
@@ -79,6 +80,66 @@ fn ends_session(outcome: &std::result::Result<Vec<String>, Error>) -> bool {
     matches!(outcome, Err(error) if !matches!(error, Error::Client(ClientError::Level { .. })))
 }
 
+/// Whether an enrolment's error means the session is gone: Orion's refusal of the enrolment
+/// itself (`denied`, an older level) leaves the session as it was.
+fn is_lost(error: &Error) -> bool {
+    matches!(error, Error::Client(ClientError::Lost))
+}
+
+/// The `system.operator/1` answer for an enrolment: the operator's line, or `refused:` and why.
+#[must_use]
+pub fn enrolled_answer(
+    key: &[u8; 32],
+    name: &str,
+    outcome: std::result::Result<Enrollment, Error>,
+) -> String {
+    match outcome {
+        Ok(enrolled) => operator_line(key, name, &enrolled),
+        Err(Error::Client(ClientError::Level { needs, node, .. })) => format!(
+            "refused: orion: the node speaks interface level {node}; enrolling with everything needs level {needs}"
+        ),
+        Err(error) => format!("refused: orion: {error}"),
+    }
+}
+
+/// `operator <name> <fingerprint> <state> <may>`: the fingerprint is the operator's key's, as
+/// Orion writes it; `may` is `everything`, or the rights it has, or `nothing`.
+#[must_use]
+pub fn operator_line(key: &[u8; 32], name: &str, enrolled: &Enrollment) -> String {
+    let state = match enrolled.state {
+        OperatorState::Enrolled => "enrolled",
+        OperatorState::Pending => "pending",
+        OperatorState::Revoked => "revoked",
+        _ => "unknown",
+    };
+    let may = if enrolled.read && enrolled.all_actions {
+        "everything".to_owned()
+    } else {
+        let mut rights = Vec::new();
+        if enrolled.read {
+            rights.push("read".to_owned());
+        }
+        if enrolled.all_actions {
+            rights.push("actions:all".to_owned());
+        } else if !enrolled.actions.is_empty() {
+            rights.push(format!("actions:{}", enrolled.actions.join("+")));
+        }
+        if rights.is_empty() {
+            "nothing".to_owned()
+        } else {
+            rights.join(",")
+        }
+    };
+    let name: String = name
+        .chars()
+        .map(|c| if c.is_whitespace() { '_' } else { c })
+        .collect();
+    format!(
+        "operator {name} {} {state} {may}",
+        orion_identity::fingerprint(key)
+    )
+}
+
 fn address<'a>(cfg: &Config<'a>) -> std::result::Result<Address, ConfigError<'a>> {
     match cfg.str("address") {
         None | Some("") => Ok(Address::default()),
@@ -105,7 +166,13 @@ fn connect(address: &Address) -> std::result::Result<Orion, Error> {
 
 struct Call {
     seq: u64,
-    on: bool,
+    ask: Ask,
+}
+
+/// What the worker is asked: a precheck for the switch, or an operator's enrolment.
+enum Ask {
+    Precheck(bool),
+    Enroll { key: [u8; 32], name: String },
 }
 
 struct Reply {
@@ -145,25 +212,33 @@ fn serve(
         };
         match calls.recv_timeout(wait) {
             Ok(call) => {
-                let to = if call.on {
-                    SecurityTo::On
-                } else {
-                    SecurityTo::Off
-                };
-                let text = match orion.as_ref() {
-                    None => did_not_answer("not connected; trying again"),
-                    Some(session) => {
+                let (text, lost) = match (orion.as_ref(), &call.ask) {
+                    (None, Ask::Precheck(_)) => {
+                        (did_not_answer("not connected; trying again"), false)
+                    }
+                    (None, Ask::Enroll { .. }) => (
+                        "refused: orion: not connected; trying again".to_owned(),
+                        false,
+                    ),
+                    (Some(session), Ask::Precheck(on)) => {
+                        let to = if *on { SecurityTo::On } else { SecurityTo::Off };
                         let outcome: std::result::Result<Vec<String>, Error> =
                             session.security_precheck(to);
-                        if ends_session(&outcome) {
-                            orion = None;
-                            connected.store(false, Ordering::Relaxed);
-                            failures.store(0, Ordering::Relaxed);
-                            next_try = Instant::now();
-                        }
-                        answer_for(outcome)
+                        let lost = ends_session(&outcome);
+                        (answer_for(outcome), lost)
+                    }
+                    (Some(session), Ask::Enroll { key, name }) => {
+                        let outcome = session.enroll_with_everything(*key, name);
+                        let lost = matches!(&outcome, Err(error) if is_lost(error));
+                        (enrolled_answer(key, name, outcome), lost)
                     }
                 };
+                if lost {
+                    orion = None;
+                    connected.store(false, Ordering::Relaxed);
+                    failures.store(0, Ordering::Relaxed);
+                    next_try = Instant::now();
+                }
                 if replies
                     .send(Reply {
                         seq: call.seq,
@@ -202,7 +277,7 @@ fn serve_session(session: &Orion) -> bool {
     }
 }
 
-#[driver("orion-precheck", provides = [SecurityPrecondition])]
+#[driver("orion-precheck", provides = [SecurityPrecondition, Operator])]
 pub struct OrionPrecheck {
     calls: mpsc::Sender<Call>,
     replies: mpsc::Receiver<Reply>,
@@ -250,22 +325,27 @@ impl OrionPrecheck {
     /// Asks the worker, and waits for the reply to this call, for at most [`WAIT`]. A reply to an
     /// earlier call (one that timed out) is dropped by its number.
     fn ask(&mut self, on: bool) -> String {
+        self.call(Ask::Precheck(on)).unwrap_or_else(did_not_answer)
+    }
+
+    /// Sends `ask` to the worker and waits for its answer, within the call's deadline.
+    fn call(&mut self, ask: Ask) -> std::result::Result<String, &'static str> {
         self.seq = self.seq.wrapping_add(1);
         let seq = self.seq;
-        if self.calls.send(Call { seq, on }).is_err() {
-            return did_not_answer("the Orion session has stopped");
+        if self.calls.send(Call { seq, ask }).is_err() {
+            return Err("the Orion session has stopped");
         }
         let until = Instant::now() + WAIT;
         loop {
             let wait = until.saturating_duration_since(Instant::now());
             match self.replies.recv_timeout(wait) {
-                Ok(reply) if reply.seq == seq => return reply.text,
+                Ok(reply) if reply.seq == seq => return Ok(reply.text),
                 Ok(_) => {}
                 Err(mpsc::RecvTimeoutError::Timeout) => {
-                    return did_not_answer("no answer within the call's deadline");
+                    return Err("no answer within the call's deadline");
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    return did_not_answer("the Orion session has stopped");
+                    return Err("the Orion session has stopped");
                 }
             }
         }
@@ -298,6 +378,35 @@ impl SecurityPrecondition for OrionPrecheck {
     fn apply(&mut self, _on: bool) -> Result<()> {
         // Orion keeps no boot-side mark for the switch.
         Ok(())
+    }
+}
+
+/// Enrols an operator through Orion, so turning the switch on does not shut the person out.
+impl Operator for OrionPrecheck {
+    fn enroll_everything(
+        &mut self,
+        public_key: &[u8],
+        name: &str,
+        into: &mut [u8],
+    ) -> Result<usize> {
+        let text = match (<[u8; 32]>::try_from(public_key).ok(), name.trim()) {
+            (None, _) => "refused: the public key is not 32 bytes".to_owned(),
+            (_, "") => "refused: the operator has no name".to_owned(),
+            (_, name) if name.len() > NAME_MAX => {
+                format!("refused: the name is longer than {NAME_MAX} bytes")
+            }
+            (Some(key), name) => self
+                .call(Ask::Enroll {
+                    key,
+                    name: name.to_owned(),
+                })
+                .unwrap_or_else(|why| format!("refused: orion: it did not answer ({why})")),
+        };
+        let bytes = text.as_bytes();
+        into.get_mut(..bytes.len())
+            .ok_or(Status::BUFFER_TOO_SMALL)?
+            .copy_from_slice(bytes);
+        Ok(bytes.len())
     }
 }
 

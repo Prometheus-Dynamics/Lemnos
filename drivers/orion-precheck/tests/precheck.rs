@@ -241,3 +241,64 @@ fn no_comm_core_is_did_not_answer_at_once_and_the_driver_keeps_trying() {
     );
     assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
 }
+
+/// An operator's public key, from a seed.
+fn operator_key(seed: u8) -> [u8; 32] {
+    ed25519_dalek::SigningKey::from_bytes(&[seed; 32])
+        .verifying_key()
+        .to_bytes()
+}
+
+/// One enrolment through the operator contract, its text.
+fn enroll(dev: &mut OrionPrecheck, key: &[u8], name: &str) -> String {
+    use lemnos_contract_system_operator::{Operator, TEXT_MAX as OPERATOR_MAX};
+    let mut buffer = vec![0u8; OPERATOR_MAX];
+    let n = dev
+        .enroll_everything(key, name, &mut buffer)
+        .expect("the enrolment answers");
+    String::from_utf8_lossy(&buffer[..n]).into_owned()
+}
+
+/// While the switch is off, the daemon may let a person in with every right; the precheck for on
+/// then no longer says that nobody but root could get in.
+#[test]
+fn an_operator_enrolled_with_everything_lets_the_switch_on_precheck_pass() {
+    let dir = dir("enrol");
+    let core = Core::start(&dir, "");
+    let mut dev = device(&core.socket);
+    connected(&dev);
+    let key = operator_key(7);
+    let answer = enroll(&mut dev, &key, "the pc");
+    let fields: Vec<&str> = answer.split_whitespace().collect();
+    assert_eq!(fields.len(), 5, "{answer}");
+    assert_eq!(fields[0..2], ["operator", "the_pc"], "{answer}");
+    assert!(fields[2].starts_with("sha256:"), "{answer}");
+    assert_eq!(fields[3..], ["enrolled", "everything"], "{answer}");
+    let (on, _) = ask(&mut dev, true);
+    assert!(
+        !on.contains("nobody but root could get in"),
+        "the operator is a way in: {on}"
+    );
+}
+
+#[test]
+fn a_key_that_is_not_one_is_refused_and_orion_is_not_asked() {
+    let dir = dir("enrol-bad");
+    let core = Core::start(&dir, "");
+    let mut dev = device(&core.socket);
+    connected(&dev);
+    assert_eq!(
+        enroll(&mut dev, &[1, 2, 3], "pc"),
+        "refused: the public key is not 32 bytes"
+    );
+    assert_eq!(
+        enroll(&mut dev, &operator_key(1), "a name of 21 bytes..."),
+        "refused: the name is longer than 20 bytes"
+    );
+    assert_eq!(
+        enroll(&mut dev, &operator_key(1), " "),
+        "refused: the operator has no name"
+    );
+    let (on, _) = ask(&mut dev, true);
+    assert!(on.contains("nobody but root could get in"), "{on}");
+}

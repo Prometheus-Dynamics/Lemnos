@@ -13,6 +13,7 @@
 //!   board whose file says `orion = false`, a change to on answers
 //!   `note: orion: not covered by this switch on this board (the board file says orion = false)`.
 //! - `request_off`: the facts an authorization signs (see `docs/slots.md`, "Turning it off").
+//! - `set_on_with_operator`: `security on`, the operator's line, and any `note:` line.
 
 #![no_std]
 
@@ -54,4 +55,26 @@ pub trait Security {
     /// per line; the message is the only thing the signer signs.
     #[method(4)]
     fn request_off(&mut self, #[out(text)] into: &mut [u8]) -> Result<usize>;
+
+    /// Turns the switch on, first letting a person in so they are not shut out: enrols
+    /// `public_key` (64 hex digits) as an operator called `name` (1 to 20 bytes) with every
+    /// right, through the
+    /// board's `operator` device; runs the precheck for on; turns the switch on.
+    ///
+    /// Answers `security on`, then the operator's line (`operator <name> <fingerprint> <state>
+    /// <may>`, as `system.operator/1` says it), then any `note:` line `set` would give.
+    ///
+    /// Refused, with words that start with the step that stopped it: `enroll: <why>` with
+    /// nothing changed (`INVALID_ARGUMENT` for a key or name that is not one, `NOT_SUPPORTED` with
+    /// no `operator` device, `NOT_PERMITTED` when the remote access refused); `precheck: <lines>`
+    /// (`BUSY` or `NOT_PERMITTED`) and `switch: <why>`, each with the operator left enrolled and
+    /// said so. Refused `switch:` at once, nothing enrolled, when the switch is on already.
+    #[method(5)]
+    #[added]
+    fn set_on_with_operator(
+        &mut self,
+        public_key: &str,
+        name: &str,
+        #[out(text)] into: &mut [u8],
+    ) -> Result<usize>;
 }
