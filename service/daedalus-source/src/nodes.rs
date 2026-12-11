@@ -51,6 +51,7 @@ impl std::fmt::Debug for ImuState {
 /// Non-blocking latest IMU sample from `lemnosd` (`accelerometer/1` + `gyroscope/1`).
 #[node(
     id = "lemnos.imu",
+    label = "IMU Sensor",
     summary = "Read latest 6-axis IMU sample from lemnosd without blocking",
     inputs(config = ImuConfig),
     outputs(sample),
@@ -123,6 +124,7 @@ impl std::fmt::Debug for OrientationState {
 /// Non-blocking latest fused orientation from `lemnosd` (`orientation/1`).
 #[node(
     id = "lemnos.orientation",
+    label = "IMU Orientation",
     summary = "Read latest fused orientation from lemnosd without blocking",
     inputs(config = OrientationConfig),
     outputs(sample),
@@ -199,6 +201,7 @@ impl std::fmt::Debug for MagState {
 /// Non-blocking latest magnetometer field (µT) from `lemnosd` (`magnetometer/1`).
 #[node(
     id = "lemnos.magnetometer",
+    label = "Magnetometer",
     summary = "Read latest magnetometer field (uT) from lemnosd without blocking",
     inputs(config = MagConfig),
     outputs(sample),
@@ -271,6 +274,7 @@ impl std::fmt::Debug for PowerState {
 /// Non-blocking latest power rail reading from `lemnosd` (`power-monitor/1`).
 #[node(
     id = "lemnos.power",
+    label = "Power Monitor",
     summary = "Read latest power rail telemetry from lemnosd without blocking",
     inputs(config = PowerConfig),
     outputs(sample),
@@ -343,6 +347,7 @@ impl std::fmt::Debug for ThermalState {
 /// Non-blocking latest temperature reading (°C) from `lemnosd` (`temperature/1`).
 #[node(
     id = "lemnos.thermal",
+    label = "Temperature",
     summary = "Read latest temperature (C) from lemnosd without blocking",
     inputs(config = ThermalConfig),
     outputs(sample),
@@ -420,6 +425,7 @@ impl std::fmt::Debug for LightsState {
 /// Emits `updated = true` on ticks where a new command was submitted to `lemnosd`.
 #[node(
     id = "lemnos.lights",
+    label = "Board Lights",
     summary = "Drive board lights via lemnosd on change without blocking",
     inputs(
         config = LightsConfig,
@@ -494,7 +500,11 @@ pub struct ReadConfig {
         description = "Contract tag (e.g. temperature/1); empty auto-picks the first readable contract"
     )]
     pub contract: String,
-    #[port(default = 50_000, description = "Subscription period in microseconds")]
+    #[port(
+        default = 50_000,
+        min = 1_000,
+        description = "Subscription period in microseconds (at least 1 ms)"
+    )]
     pub period_us: u64,
 }
 
@@ -526,6 +536,7 @@ impl std::fmt::Debug for ReadState {
 /// Non-blocking generic subscriber decoding any `lemnosd` device contract to self-describing JSON.
 #[node(
     id = "lemnos.read",
+    label = "Read Device",
     summary = "Subscribe to any lemnosd device/contract dynamically as JSON without blocking",
     inputs(config = ReadConfig),
     outputs(value_json, timestamp_ns, valid),
@@ -617,6 +628,7 @@ impl std::fmt::Debug for WriteState {
 /// Non-blocking change-only generic actuator/command sink calling any `lemnosd` method from JSON.
 #[node(
     id = "lemnos.write",
+    label = "Write Device",
     summary = "Invoke any lemnosd device method from JSON on change without blocking",
     inputs(
         config = WriteConfig,
@@ -685,7 +697,8 @@ pub struct CatalogConfig {
     pub socket: String,
     #[port(
         default = 1_000,
-        description = "Refresh interval in milliseconds (events refresh earlier)"
+        min = 50,
+        description = "Refresh interval in milliseconds, at least 50 (events refresh earlier)"
     )]
     pub refresh_ms: u64,
 }
@@ -716,6 +729,7 @@ impl std::fmt::Debug for CatalogState {
 /// Non-blocking runtime discovery node listing all live `lemnosd` devices, contracts, and items.
 #[node(
     id = "lemnos.catalog",
+    label = "Device Catalog",
     summary = "List live lemnosd devices, contracts, methods, and items as JSON without blocking",
     inputs(config = CatalogConfig),
     outputs(devices_json),

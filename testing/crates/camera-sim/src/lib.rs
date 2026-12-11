@@ -553,6 +553,8 @@ pub struct SimReceiver {
     home: Home,
     /// Paced by the clock: the next frame's start (ns on the clock the chain reads).
     real_next: Option<u64>,
+    /// How long the last paced frame took to make, on the host's clock.
+    draw: std::time::Duration,
     /// One frame's bytes, made once and reused by the paced and lock-step frames.
     scratch: Vec<u8>,
     /// The synthetic camera feeding this receiver, by the board's `camera` setting.
@@ -611,6 +613,7 @@ impl Lifecycle for SimReceiver {
             scene: None,
             home: Home::lookup(cfg.board()),
             real_next: None,
+            draw: std::time::Duration::ZERO,
             scratch: Vec::new(),
             camera: cfg.str("camera").map(str::to_string),
             device: cfg.str("camera").and(cfg.str("device")).map(str::to_string),
@@ -778,7 +781,9 @@ impl SimReceiver {
     ///
     /// The device's calls wait for this to return, so on the host's clock it spends [`CATCH_UP`] at
     /// most on frames it is late for, and drops the rest but the newest: a machine too slow to draw
-    /// them all would otherwise be later at each tick. On an injected clock every frame is made.
+    /// them all would otherwise be later at each tick. A late frame is made only if the time spent so
+    /// far and the last frame's cost both fit in [`CATCH_UP`], so a machine that takes longer than
+    /// that for one frame makes only the newest. On an injected clock every frame is made.
     fn tick_real(&mut self, home: &Home, now_ns: u64) {
         let chain = home.chain();
         let (streaming, started, period) = self.feed(chain);
@@ -795,10 +800,12 @@ impl SimReceiver {
         let began = std::time::Instant::now();
         while next <= now {
             let late = next + period <= now;
-            if late && !chain.injected() && began.elapsed() >= CATCH_UP {
+            if late && !chain.injected() && began.elapsed() + self.draw >= CATCH_UP {
                 self.drop_start(chain, next);
             } else {
+                let one = std::time::Instant::now();
                 self.start_frame(chain, next, false, Shows::Paced);
+                self.draw = one.elapsed();
             }
             next += period;
         }

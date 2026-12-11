@@ -348,14 +348,14 @@ fn a_machine_too_slow_to_draw_every_frame_drops_some_and_still_answers_calls() {
     sim.receiver_slow(Duration::from_millis(200));
     let until = Instant::now() + Duration::from_secs(6);
     let reader = std::thread::spawn(move || {
-        let mut read = 0u32;
+        let mut ids = Vec::new();
         while Instant::now() < until {
             if let Ok(Event::Frame(frame)) = consumer.recv(Duration::from_millis(100)) {
-                read += 1;
+                ids.push(frame.id);
                 consumer.release(frame).unwrap();
             }
         }
-        read
+        ids
     });
     let mut answers = Vec::new();
     while Instant::now() < until {
@@ -369,7 +369,15 @@ fn a_machine_too_slow_to_draw_every_frame_drops_some_and_still_answers_calls() {
         refused.len(),
         answers.len()
     );
-    assert!(reader.join().unwrap() > 5, "frames go on coming");
+    let ids = reader.join().unwrap();
+    assert!(ids.len() > 5, "frames go on coming");
+    // A frame takes longer to draw than the catch-up allows, so a tick draws only the newest: two
+    // frames in a row are never next to each other, past those the ring held from before.
+    let late = &ids[ids.len() / 2..];
+    assert!(
+        late.windows(2).all(|pair| pair[1] > pair[0] + 1),
+        "a tick drew a frame it was late for: {late:?}"
+    );
     let dropped = receiver.counters().unwrap().dropped;
     assert!(dropped > 0, "the frames it was late for are counted");
 }
