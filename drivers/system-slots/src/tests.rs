@@ -3471,6 +3471,82 @@ fn the_boot_history_carries_the_reset_reason_the_board_reports_and_the_request_b
     );
 }
 
+/// The next boot after a reset the firmware reads as `rsts`, and its history entry's outcome and
+/// reset reason. The driver of the boot before is gone as a power cut takes it: with no last word.
+fn boot_after(board: &mut Board, n: u32, rsts: u32) -> (String, String) {
+    let tree = board.dir.0.join("device-tree");
+    let dir = tree.join("chosen/bootloader");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("rsts"), rsts.to_be_bytes()).unwrap();
+    board.slots.firmware = Some(crate::count::Firmware {
+        device_tree: tree,
+        vcio: board.dir.0.join("vcio"),
+    });
+    board.next_boot(n);
+    let last = history(board).last().cloned().unwrap();
+    (last.outcome, last.reset)
+}
+
+/// What a clean stop of the daemon leaves: the driver's own drop, over the board's own files.
+fn stop_cleanly(board: &Board) {
+    let mut going = SystemSlots::new(
+        board.layout().clone(),
+        Box::new(board.told.clone()),
+        Vec::new(),
+    );
+    going.boot = board.slots.boot.clone();
+    going.boot_recorded = true;
+    drop(going);
+}
+
+#[test]
+fn the_boot_history_says_when_power_was_lost() {
+    let mut board = Board::new("a");
+    let said = |outcome: &str, reset: &str| (outcome.to_string(), reset.to_string());
+    // The first boot of all has nothing before it that could have lost its power.
+    assert_eq!(
+        boot_after(&mut board, 1, 0x1000),
+        said("unknown", "rsts=0x1000")
+    );
+    assert_eq!(
+        boot_after(&mut board, 2, 0x1000),
+        said("power-lost", "rsts=0x1000")
+    );
+    // The two readings of a restart.
+    assert_eq!(
+        boot_after(&mut board, 3, 0x1020),
+        said("unknown", "rsts=0x1020")
+    );
+    assert_eq!(
+        boot_after(&mut board, 4, 0x20),
+        said("unknown", "rsts=0x20")
+    );
+    // Shut down, then unplugged: the same reading, and no power lost.
+    stop_cleanly(&board);
+    assert_eq!(
+        boot_after(&mut board, 5, 0x1000),
+        said("unknown", "rsts=0x1000")
+    );
+    // A clean stop counts for its own boot only.
+    assert_eq!(
+        boot_after(&mut board, 6, 0x1000),
+        said("power-lost", "rsts=0x1000")
+    );
+    // A restart that was asked for is not a power loss, whatever the firmware read.
+    crate::boot::note_request(&board.layout().state_dir(), 7);
+    assert_eq!(
+        boot_after(&mut board, 7, 0x1000),
+        said("unknown", "rsts=0x1000")
+    );
+    // The daemon was restarted, and then the power went.
+    stop_cleanly(&board);
+    board.slots.record_boot();
+    assert_eq!(
+        boot_after(&mut board, 8, 0x1000),
+        said("power-lost", "rsts=0x1000")
+    );
+}
+
 #[test]
 fn the_boot_history_keeps_only_the_newest_boots_kept() {
     let mut board = Board::new("a");

@@ -935,6 +935,10 @@ pub fn read_request(state_dir: &Path) -> String {
         .unwrap_or_else(|| "-".to_string())
 }
 
+/// The id of the boot a daemon stopped cleanly in, left in the state directory as the driver goes: a
+/// board shut down and unplugged has not lost its power, though its next reset reads the same.
+pub const CLEAN_STOP_FILE: &str = "clean-stop";
+
 /// Where the boot's clock is looked at: the RTC class (`/sys/class/rtc`) and the file time sync
 /// writes once the clock is synchronised. A test stands in its own.
 #[derive(Debug, Clone)]
@@ -969,15 +973,19 @@ pub fn utc_known(sources: &ClockSources) -> bool {
     })
 }
 
-/// The reset reason, as the board reports it: the file the board file's `reset_reason` names,
-/// else the first watchdog's `bootstatus`. The raw text; `none` when nothing reads.
-pub fn reset_reason(path: Option<&Path>) -> String {
+/// The reset reason, as the board reports it: the file the board file's `reset_reason` names, else
+/// the firmware's reset status (`rsts=0x1000`), else the first watchdog's `bootstatus`. The raw
+/// text; `none` when nothing reads.
+pub fn reset_reason(path: Option<&Path>, rsts: Option<u32>) -> String {
     if let Some(path) = path {
         return fs::read_to_string(path)
             .ok()
             .map(|text| text.trim().to_string())
             .filter(|text| !text.is_empty())
             .unwrap_or_else(|| "none".to_string());
+    }
+    if let Some(rsts) = rsts {
+        return format!("rsts={rsts:#x}");
     }
     let Ok(dirs) = fs::read_dir("/sys/class/watchdog") else {
         return "none".to_string();

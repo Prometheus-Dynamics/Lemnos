@@ -8,8 +8,8 @@
 //!
 //! An entry is one line of nine space-separated fields, a value's whitespace replaced by `_`:
 //! `<n> <utc> <slot> <outcome> <reset> <requested> <boot> <reason> <utc-unknown>`. `outcome` is
-//! `on-trial`, `confirmed`, `fell-back` or `unknown`; `reset` is the raw reset reason (`none` when
-//! unreadable); `requested` is `by:<caller>` when the previous run asked for the restart through
+//! `on-trial`, `confirmed`, `fell-back`, `power-lost` (the board started because its power was lost) or
+//! `unknown`; `reset` is the raw reset reason (`none` when unreadable); `requested` is `by:<caller>` when the previous run asked for the restart through
 //! `system.reboot`, else `-`. `reason` is why a trial fell back (the resolution's reason, cut to
 //! [`MAX_FIELD`] bytes), else `-`. `utc-unknown` is `yes` when the board's clock was not known to
 //! be set when the boot began (no RTC had set it and time sync had not), `no` when it was.
@@ -37,6 +37,9 @@ pub const BOOT_FILE: &str = "boot-history";
 pub const DEFAULT_KEEP: usize = 16;
 /// The outcome an entry has while its trial is still running.
 pub const ON_TRIAL: &str = "on-trial";
+/// The outcome of a boot the board made because its power was lost: by the supply, or by someone
+/// taking the plug out.
+pub const POWER_LOST: &str = "power-lost";
 /// The most bytes `lemnos/boots` may take (its named-file bound; `named-files` serves it with this).
 pub const FILE_BOUND: usize = 16 << 10;
 /// The most bytes of any free-text field: a slot id, an outcome, a reset reason, a request, a boot
@@ -298,7 +301,7 @@ pub fn save(layout: &Layout, entries: &[Entry]) -> io::Result<()> {
 
 /// Records boot `boot` (the kernel's id) with its slot, outcome, reset reason, request and whether
 /// its clock was unknown, keeping the newest `keep` entries. The caller says the outcome:
-/// `ON_TRIAL` for a running trial, else `unknown`. Returns `false` and writes nothing when this boot
+/// `ON_TRIAL` for a running trial, [`POWER_LOST`] after a power loss, else `unknown`. Returns `false` and writes nothing when this boot
 /// already has an entry.
 #[allow(clippy::too_many_arguments)]
 pub fn append(

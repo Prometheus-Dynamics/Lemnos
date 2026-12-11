@@ -61,7 +61,7 @@
 //!   index, and the next start's root phase clears pstore of it (see [`crash`], `docs/slots.md`,
 //!   "The crash log"). `crash_bytes` bounds the stored tail (8192 by default, at most 65536).
 //! - `reset_reason`: a file holding the board's reset reason, read at each boot for the history;
-//!   unset, the first watchdog's `bootstatus` is read.
+//!   unset, the firmware's reset status on the `tryboot` form, else the first watchdog's `bootstatus`.
 //!   The `system-reboot` driver's `data` (`/data` by default) is where it leaves the request
 //!   the next boot's history names as `requested`.
 //! - The trial settings, which [`trial`] and [`resolve`] apply: `auto_confirm` (true: the board
@@ -299,6 +299,8 @@ pub struct SystemSlots {
     crash_note: String,
     /// Where the board's reset reason is read from, when the board file names a file for it.
     reset_reason: Option<PathBuf>,
+    /// Whether this boot is in the history, so the driver's end is marked as a clean stop of it.
+    boot_recorded: bool,
     /// Where the boot's clock is looked at, for the history's `utc-unknown` flag (see [`boot`]).
     clock_sources: boot::ClockSources,
     /// The last install's signature result, and the slot it made (`""` when it was refused):
@@ -762,6 +764,7 @@ impl SystemSlots {
             crash_bytes: crash::DEFAULT_BYTES,
             crash_note: String::new(),
             reset_reason: None,
+            boot_recorded: false,
             clock_sources: boot::ClockSources::board(),
             last_signed: None,
             attempt: None,
@@ -2976,6 +2979,19 @@ impl SystemSlots {
     }
 }
 
+/// A daemon that stops cleanly lets its drivers go, so this is how the next boot knows the board was
+/// shut down and did not lose its power. A failed write says the less sure thing at worst.
+impl Drop for SystemSlots {
+    fn drop(&mut self) {
+        if self.boot_recorded && !std::thread::panicking() {
+            let _ = store::replace(
+                &self.layout.marker(boot::CLEAN_STOP_FILE),
+                boots::field(&self.boot).as_bytes(),
+            );
+        }
+    }
+}
+
 impl SystemSlots {
     /// Records this boot in the boot history, once per boot: its slot (on trial, when a trial is
     /// running), the reset reason, whether the clock was known, and the restart `system.reboot`
@@ -2988,13 +3004,16 @@ impl SystemSlots {
         } else {
             String::new()
         };
+        let requested = boot::read_request(&self.layout.state_dir());
+        let rsts = self.firmware.as_ref().and_then(|fw| fw.rsts().ok());
+        let reset = boot::reset_reason(self.reset_reason.as_deref(), rsts);
         let outcome = if !slot.is_empty() && slot == state.trial {
             boots::ON_TRIAL
+        } else if requested == "-" && self.power_was_lost(rsts) {
+            boots::POWER_LOST
         } else {
             "unknown"
         };
-        let requested = boot::read_request(&self.layout.state_dir());
-        let reset = boot::reset_reason(self.reset_reason.as_deref());
         let utc_unknown = !boot::utc_known(&self.clock_sources);
         let start = crash::Start {
             boot: &self.boot,
@@ -3014,7 +3033,21 @@ impl SystemSlots {
         if recorded.appended {
             let _ = fs::remove_file(self.layout.marker(boot::REQUEST_FILE));
         }
+        // It told of the boot before this one, or of a daemon that ran earlier in this one.
+        let _ = fs::remove_file(self.layout.marker(boot::CLEAN_STOP_FILE));
+        self.boot_recorded = true;
         self.record_restore_in_boot_history();
+    }
+
+    /// Whether the board is up because its power was lost: the firmware read a power-on reset, and
+    /// the boot before this one was never stopped cleanly. A first boot lost nothing.
+    fn power_was_lost(&self, rsts: Option<u32>) -> bool {
+        use lemnos_slot_store::fallback::{Cause, cause};
+        let Some(before) = boots::load(&self.layout).pop() else {
+            return false;
+        };
+        rsts.is_some_and(|rsts| cause(rsts) == Cause::Power)
+            && store::read_line(&self.layout.marker(boot::CLEAN_STOP_FILE)) != before.boot
     }
 
     fn resolved_board_serial(&self) -> Option<String> {

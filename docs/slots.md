@@ -2984,9 +2984,15 @@ Each line is nine space-separated fields, a value's whitespace replaced by `_`:
 - `n`: a monotonic boot number, starting at 1.
 - `slot`: the slot the boot ran (`-` when none was known).
 - `outcome`: `on-trial` while a trial runs unresolved, `confirmed` or `fell-back` once it
-  resolves (the entry is rewritten once, when the trial resolves), `unknown` for any other boot.
-- `reset`: the board's reset reason, raw: the `reset_reason` file, or the first watchdog's
-  `bootstatus`; `none` when neither reads.
+  resolves (the entry is rewritten once, when the trial resolves), `power-lost` for a boot the board
+  made because its power was lost, `unknown` for any other boot. A power loss is a supply that failed
+  or a plug taken out: the board cannot tell them apart. It is said when the firmware reads a power-on
+  reset (`rsts` is `0x1000`, so on the `tryboot` form only), an earlier boot is in the history, no
+  restart was asked for, and the daemon of the boot before was not stopped. A daemon that stops leaves
+  its boot's id in `board/slots/clean-stop`, so a board that was shut down and then unplugged does not
+  read as one that lost power.
+- `reset`: the board's reset reason, raw: the `reset_reason` file; else the firmware's reset status on
+  the `tryboot` form (`rsts=0x1000`); else the first watchdog's `bootstatus`; `none` when none reads.
 - `requested`: `by:<caller>` when the previous run restarted through `system.reboot`, else `-`.
 - `boot`: the kernel's boot id. A boot writes one entry, so a driver started again within a
   boot writes none.
