@@ -657,7 +657,9 @@ hardware says it is something else after it starts: a boot ROM that takes its fi
 comes back on the same port with other USB codes. At the next look its device's driver is let go,
 and the device waits, absent, with the reason `nothing at RESOURCE fits MATCH`. The resource is
 then free for the entry the hardware fits now, which makes or binds its own device there. When the
-hardware turns back into the first kind (power off and on, say), the roles swap back. Each device
+hardware turns back into the first kind (power off and on, say), the roles swap back. The device that
+waits while another has its hardware is not at fault, so its health is ok; when the hardware is gone
+altogether it is failed, as any device that is not there. Each device
 keeps its id and its index throughout. The waits while nothing fits are not counted as tries: when
 hardware that fits is back, a bind refused then (a device node not yet open to the daemon, say) is
 tried again after the first step of the backoff, not the cap.

@@ -728,6 +728,8 @@ struct Slot {
     /// The `[[each]]` entry that made this device, by its place in the board file, and the name
     /// of the resource it was made for. `None` for a device of the board file's own.
     made: Option<(usize, String)>,
+    /// What is at that resource did not fit the entry at the last bind.
+    unfit: AtomicBool,
     /// Why the driver refuses this device's settings, as its state says. A refused device is
     /// never made: the host records this as its failed bind, and retries it under the failure rule.
     refusal: Option<String>,
@@ -1053,6 +1055,7 @@ impl Slot {
             revision: AtomicU64::new(0),
             hung: AtomicBool::new(false),
             in_tick: AtomicBool::new(false),
+            unfit: AtomicBool::new(false),
             posted: AtomicBool::new(false),
             end: Mutex::new(None),
             keeper: OnceLock::new(),
@@ -3813,7 +3816,9 @@ impl Inner {
         if let Some((made_by, found)) = &slot.made {
             let pattern = &self.rules[*made_by].spec.pattern;
             let unfit = format!("nothing at {found} fits {pattern}");
-            if !lock(&self.backend).fits(pattern, found) {
+            let fits = lock(&self.backend).fits(pattern, found);
+            slot.unfit.store(!fits, Ordering::Release);
+            if !fits {
                 self.record_refusal(&slot, &unfit, Some(RefusalKind::Absent));
                 return;
             }
@@ -4127,9 +4132,31 @@ impl Inner {
         }
     }
 
+    /// Whether what `slot` was made for is another made device's now: a boot ROM that took its
+    /// firmware came back on its port as the running device. Nothing is at fault, so it waits for
+    /// the other to turn back with nothing to say against it. Hardware that is simply gone is
+    /// nobody's. Allocates nothing.
+    fn became_another(&self, slot: &Slot) -> bool {
+        let Some((_, found)) = &slot.made else {
+            return false;
+        };
+        slot.unfit.load(Ordering::Acquire)
+            && self
+                .slots
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .iter()
+                .any(|other| {
+                    other.index != slot.index
+                        && other.made.as_ref().is_some_and(|(_, at)| at == found)
+                        && !other.unfit.load(Ordering::Acquire)
+                })
+    }
+
     fn health_of(&self, slot: &Slot, depth: u32) -> (Health, bool) {
         let fixed = match slot.state_tag.load(Ordering::Acquire) {
             STATE_RUNNING => None,
+            STATE_BACKOFF if self.became_another(slot) => Some(Health::Ok),
             STATE_BACKOFF => Some(Health::Failed("retrying")),
             _ => Some(Health::Failed("off")),
         };

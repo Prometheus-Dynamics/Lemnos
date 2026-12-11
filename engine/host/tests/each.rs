@@ -385,6 +385,37 @@ fn a_device_that_resets_as_another_on_its_port_moves_to_the_entry_it_fits_and_ba
     }
 }
 
+fn health(rig: &Rig, id: &str) -> Health {
+    rig.host.device(id).unwrap().health
+}
+
+/// A device that has become another is not at fault: the one waiting for it to turn back reads ok,
+/// and fails only when the hardware is gone altogether.
+#[test]
+fn a_device_that_became_another_is_not_at_fault() {
+    const FAILED: Health = Health::Failed("retrying");
+    let board = SimBoard::new();
+    board.add_usb_device_as("usb:1-1", boot_rom(), &DISK);
+    let rig = Rig::start(board, &loader_and_device("boot"));
+
+    resets_as(&rig, running_device());
+    assert_eq!(health(&rig, "run@usb:1-1"), Health::Ok);
+    assert_eq!(health(&rig, "boot@usb:1-1"), Health::Ok);
+
+    resets_as(&rig, boot_rom());
+    assert_eq!(health(&rig, "boot@usb:1-1"), Health::Ok);
+    assert_eq!(health(&rig, "run@usb:1-1"), Health::Ok);
+
+    // Unplugged: neither is there, and no other device has taken its place.
+    rig.board.remove("usb:1-1");
+    for _ in 0..3 {
+        rig.clock.advance(test_options::options().retry_cap);
+        rig.deliver();
+    }
+    assert_eq!(health(&rig, "boot@usb:1-1"), FAILED);
+    assert_eq!(health(&rig, "run@usb:1-1"), FAILED);
+}
+
 /// How many starts of [`Fussy`] are refused, as a device node not yet open to the daemon is.
 static REFUSALS_LEFT: AtomicU32 = AtomicU32::new(0);
 
