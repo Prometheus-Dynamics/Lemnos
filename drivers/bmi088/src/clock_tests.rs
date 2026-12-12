@@ -196,6 +196,19 @@ impl HalI2c for Clocked {
 }
 
 /// Binds the driver to the simulated chip: the bus and the host clock are the chip's.
+/// Ticks the driver as the host does: again at once while it asks to be ticked now (each die's
+/// drain is a tick of its own).
+pub(crate) fn tick_through(dev: &mut Bmi088, now_ns: u64) -> Option<u64> {
+    let mut next = Driver::tick(dev, now_ns);
+    for _ in 0..4 {
+        if next != Some(now_ns) {
+            break;
+        }
+        next = Driver::tick(dev, now_ns);
+    }
+    next
+}
+
 struct Rig {
     _board: SimBoard,
     sim: SimI2c,
@@ -367,7 +380,7 @@ impl Harness {
         let mut dev = Bmi088::bind(&mut res, &Config::new(&entries)).unwrap();
         let mut step = 0u64;
         while Driver::health(&dev) != Health::Ok {
-            Driver::tick(&mut dev, step * 1_000_000);
+            tick_through(&mut dev, step * 1_000_000);
             step += 1;
             assert!(step < 10_000, "the device never came up");
         }
@@ -464,7 +477,7 @@ impl Harness {
         self.chip.post.store(plan.post_ns, Ordering::SeqCst);
         self.chip.calls.store(0, Ordering::SeqCst);
         // The next drain is when the driver says it is due.
-        let _ = Driver::tick(&mut self.dev, tick.saturating_sub(plan.report_early_ns));
+        let _ = tick_through(&mut self.dev, tick.saturating_sub(plan.report_early_ns));
         self.accel_due_ns = self.dev.accel.due.expect("a drain is due");
         self.note = match Driver::health(&self.dev) {
             Health::Degraded(text) => Some(text),
@@ -1144,7 +1157,7 @@ impl GyroHarness {
             chip.pre.store(0, Ordering::SeqCst);
             chip.post.store(0, Ordering::SeqCst);
             chip.calls.store(0, Ordering::SeqCst);
-            Driver::tick(&mut dev, t);
+            tick_through(&mut dev, t);
             step += 1;
             assert!(step < 10_000, "the device never came up");
         }
@@ -1201,7 +1214,7 @@ impl GyroHarness {
         self.chip.pre.store(plan.pre_ns, Ordering::SeqCst);
         self.chip.post.store(plan.post_ns, Ordering::SeqCst);
         self.chip.calls.store(0, Ordering::SeqCst);
-        let _ = Driver::tick(&mut self.dev, tick.saturating_sub(plan.report_early_ns));
+        let _ = tick_through(&mut self.dev, tick.saturating_sub(plan.report_early_ns));
         self.due_ns = self.dev.gyro.due.expect("a gyroscope drain is due");
         self.note = match Driver::health(&self.dev) {
             Health::Degraded(text) => Some(text),

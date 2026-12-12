@@ -4,7 +4,7 @@
 extern crate std;
 
 use super::*;
-use crate::clock_tests::{Harness, Jitter, Oscillator, Plan, model_only};
+use crate::clock_tests::{Harness, Jitter, Oscillator, Plan, model_only, tick_through};
 use chip::{Frame, scan_accel};
 use lemnos_contract_accelerometer::{
     RECORD_LEN as ACCEL_RECORD, STAMPED_RECORD_LEN as ACCEL_STAMPED, Sample as AccelSample,
@@ -528,6 +528,37 @@ fn fifo_chip() -> (SimBoard, SimI2c, Bmi088) {
 }
 
 #[test]
+fn a_tick_drains_one_die_and_the_other_is_due_at_once() {
+    let (_board, sim, mut dev) = fifo_chip();
+    let mut now = 0;
+    while Driver::health(&dev) != Health::Ok {
+        Driver::tick(&mut dev, now);
+        now += 1_000_000;
+        assert!(now < 10_000_000_000, "the device never came up");
+    }
+    // Far past both drains' times: both are due.
+    let at = now + 10_000_000_000;
+    for _ in 0..20 {
+        sim.fifo_push(ACCEL, &frame(1, 2, 3));
+        sim.fifo_push(GYRO, &gyro_frame(1, 2, 3));
+    }
+    assert_eq!(
+        Driver::tick(&mut dev, at),
+        Some(at),
+        "the gyroscope is due at once"
+    );
+    assert_eq!(sim.fifo_len(ACCEL), 0, "the accelerometer drained");
+    assert_eq!(
+        sim.fifo_len(GYRO),
+        20 * 6,
+        "the gyroscope waits for the next tick"
+    );
+    let next = Driver::tick(&mut dev, at + 1).unwrap();
+    assert!(next > at + 1, "nothing more is due: {next}");
+    assert_eq!(sim.fifo_len(GYRO), 0, "the gyroscope drained");
+}
+
+#[test]
 fn a_fifo_read_takes_the_data_registers_in_one_transfer_and_leaves_the_fifo() {
     let (_board, sim, mut dev) = fifo_chip();
     sim.set_bytes(ACCEL, ACC_DATA, &axes_bytes(7, 8, 9));
@@ -586,7 +617,7 @@ fn reads_between_batches_take_nothing_from_them() {
 /// these tests, so a batch's own drain leaves its samples for a tick), then every record a plain
 /// accelerometer batch returns.
 fn accel_batch(dev: &mut Bmi088, now_ns: u64) -> Vec<AccelSample> {
-    Driver::tick(dev, now_ns);
+    tick_through(dev, now_ns);
     let mut buf = std::vec![0u8; ACCEL_RECORD * 400];
     let n = Accelerometer::read_batch(dev, &mut buf).unwrap();
     buf[..n]
@@ -599,7 +630,7 @@ fn accel_batch(dev: &mut Bmi088, now_ns: u64) -> Vec<AccelSample> {
 
 /// A tick at `now_ns`, then every record a plain gyroscope batch returns (see `accel_batch`).
 fn gyro_batch(dev: &mut Bmi088, now_ns: u64) -> Vec<lemnos_contract_gyroscope::Sample> {
-    Driver::tick(dev, now_ns);
+    tick_through(dev, now_ns);
     let mut buf = std::vec![0u8; GYRO_RECORD * 400];
     let n = Gyroscope::read_batch(dev, &mut buf).unwrap();
     buf[..n]
@@ -917,7 +948,7 @@ fn fifo_device_at(accel_rate: i64) -> (SimBoard, SimI2c, Bmi088) {
 /// Four accelerometer reads: the four power-up steps, each `AGAIN`.
 fn powered(dev: &mut Bmi088) {
     for step in 0..10_000u64 {
-        Driver::tick(dev, step * 1_000_000);
+        tick_through(dev, step * 1_000_000);
         if Driver::health(dev) == Health::Ok {
             return;
         }
@@ -1102,7 +1133,7 @@ fn ticks_alone_keep_the_fifo_from_overflowing() {
     // Twenty seconds at 200 Hz with nobody reading: ticks alone.
     for _ in 0..4000 {
         clock.advance(Duration::from_millis(5));
-        Driver::tick(&mut dev, clock.now_ns());
+        tick_through(&mut dev, clock.now_ns());
     }
     assert_eq!(sim.fifo_overflowed(ACCEL), 0, "frames were dropped");
     assert_ne!(
@@ -1236,7 +1267,7 @@ fn an_overflow_found_by_a_tick_is_reported_until_the_read_after_it() {
     let mut bytes = std::vec![0x40, 4];
     bytes.extend(frame(9, 9, 9));
     sim.fifo_push(ACCEL, &bytes);
-    Driver::tick(&mut dev, 1_000_000_000);
+    tick_through(&mut dev, 1_000_000_000);
     let overflow = Health::Degraded("accelerometer: FIFO overflowed, samples lost");
     assert_eq!(Driver::health(&dev), overflow);
     assert!(Accelerometer::read(&mut dev).is_ok());
@@ -1315,7 +1346,7 @@ fn a_gyroscope_batch_before_convergence_is_delivered_from_tick_time_and_says_so(
     }
     sim.fifo_push(GYRO, &bytes);
     let now = 3_000_000_000;
-    Driver::tick(&mut dev, now);
+    tick_through(&mut dev, now);
     let mut buf = [0u8; GYRO_STAMPED * 16];
     let n = Gyroscope::read_batch_stamped(&mut dev, &mut buf).unwrap();
     assert_eq!(n, 10 * GYRO_STAMPED, "the first batch is held back");
@@ -1591,7 +1622,7 @@ fn batch_records_go_through_the_calibration_too() {
     push_numbered(&sim, 100, 4);
     let mut got = Vec::new();
     for step in 0..200u64 {
-        Driver::tick(&mut dev, 1_000_000_000 + step * 1_000_000);
+        tick_through(&mut dev, 1_000_000_000 + step * 1_000_000);
         let mut buf = [0u8; 8 * ACCEL_RECORD];
         let len = Accelerometer::read_batch(&mut dev, &mut buf).unwrap();
         for record in buf[..len].chunks(ACCEL_RECORD) {

@@ -47,7 +47,9 @@
 //! With `fifo`, the driver drains each die's FIFO into a fixed ring of its
 //! last samples, and stamps them from the host's clock:
 //!
-//! - `tick` drains each die once its drain is due. The period is half the
+//! - `tick` drains each die once its drain is due, one die a tick: with both due, the gyroscope's
+//!   drain is the next tick's, due at once, so a read queued behind a drain waits for one. The
+//!   period is half the
 //!   FIFO's depth at the configured rate (73 accelerometer frames: 365 ms at 200 Hz, 91 ms at
 //!   800 Hz; 50 gyroscope frames: 50 ms at 1000 Hz, 25 ms at 2000 Hz), so the FIFO cannot fill
 //!   while nobody calls.
@@ -797,6 +799,11 @@ impl<const RING: usize> Die<RING> {
         writer.len()
     }
 
+    /// Whether a tick at `now` would drain the FIFO.
+    fn drain_due(&self, now: u64) -> bool {
+        self.phase == Phase::Ready && self.fifo && self.due.is_none_or(|due| now >= due)
+    }
+
     /// Runs a tick: drains the FIFO if its drain is due. Returns when the next
     /// drain is due.
     fn tick(&mut self, now: u64, bus: &mut I2c, clock: &dyn HostClock) -> Option<u64> {
@@ -1186,7 +1193,14 @@ impl Lifecycle for Bmi088 {
 
     /// Drains each die whose drain is due. Returns the earliest next drain.
     fn tick(&mut self, now_ns: u64) -> Option<u64> {
+        // One die's drain per tick. A drain holds the bus, and the lane, for its whole read (a few
+        // ms on the PIO bus); with both due the gyroscope's goes to the next tick, due at once, so
+        // a read queued on the lane meanwhile waits for one drain, not two.
+        let drained = self.accel.drain_due(now_ns);
         let accel = self.accel.tick(now_ns, &mut self.bus, &*self.clock);
+        if drained && self.gyro.drain_due(now_ns) {
+            return Some(now_ns);
+        }
         let gyro = self.gyro.tick(now_ns, &mut self.bus, &*self.clock);
         match (accel, gyro) {
             (Some(a), Some(g)) => Some(a.min(g)),
