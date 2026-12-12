@@ -31,21 +31,30 @@
 //! transfer starts over at the next tick. The driver never gives up and never
 //! switches itself off.
 //!
-//! Without `fifo`, each read takes the die's current sample, and there are no
-//! batches (`read_batch` is `NOT_SUPPORTED`).
+//! A read takes the die's current sample from its data registers: one transfer, with `fifo` on or
+//! off. Without `fifo` there are no batches (`read_batch` is `NOT_SUPPORTED`).
 //!
 //! With `fifo`, the driver drains each die's FIFO into a fixed ring of its
 //! last samples, and stamps them from the host's clock:
 //!
 //! - `tick` drains each die once its drain is due. The period is half the
-//!   FIFO's depth at the configured rate (146 frames at 200 Hz for the
-//!   accelerometer: 365 ms), so the FIFO cannot fill while nobody calls.
-//! - `read` drains the FIFO too, and returns the newest sample. A read that
-//!   finds nothing new returns the last one.
+//!   FIFO's depth at the configured rate (73 accelerometer frames: 365 ms at 200 Hz, 91 ms at
+//!   800 Hz; 50 gyroscope frames: 50 ms at 1000 Hz, 25 ms at 2000 Hz), so the FIFO cannot fill
+//!   while nobody calls.
+//! - `read` leaves the FIFO alone, so a reader polling for the newest value (a fusion at 100 Hz)
+//!   costs one transfer a read, as without the FIFO, and every sample still reaches the batches.
 //! - `read_batch` drains, then returns every sample the ring holds that the
 //!   caller has not had, oldest first, as stamped records (see the contract
 //!   crates). A batch that does not fit the caller's buffer keeps the rest for
-//!   the next call.
+//!   the next call. The ring holds one FIFO's worth (146 accelerometer and 100 gyroscope samples:
+//!   182 ms at 800 Hz, 100 ms at 1000 Hz, 50 ms at 2000 Hz), so a batch reader must come back
+//!   within that or lose samples, which health reports (`batch missed samples`).
+//!
+//! The FIFO is read in bursts of 32 frames, one transfer each: on the PIO bus a transfer costs a
+//! wake-up, so the count matters more than the bytes. On the simulated chip, with a batch read
+//! after every drain (`clock_tests.rs`, `at_*_hz_*`), the drains cost: the accelerometer at 800 Hz
+//! about 77 transfers a second and 14 % of a 400 kHz bus; the gyroscope at 1000 Hz 80 and 14 %, at
+//! 2000 Hz 160 and 29 %. Reads come on top, one transfer of 9 bytes each.
 //!
 //! Stamps. Every sample is stamped when the drain that takes it runs, so no batch waits for a clock.
 //! A tick's drain stamps its samples from the die's sample clock once that has converged. Until then,
@@ -83,7 +92,9 @@
 //! Monotone. A record's time is never earlier than the last record a batch wrote: a switch between
 //! tick time and the model holds the stamp rather than moving it back. On the simulated chip the
 //! tick-time stamps were within 8.3 ms of the true time on the board-shaped run (9 ms tick outliers),
-//! and the model's within 0.13 ms (accelerometer) and 0.31 ms (gyroscope) on the same runs.
+//! and the model's within 0.13 ms (accelerometer) and 0.31 ms (gyroscope) on the same runs at
+//! 200 Hz; at 800 Hz (accelerometer) 0.09 ms, and at 1000 and 2000 Hz (gyroscope) 0.15 and 0.11 ms.
+//! Untested on board at those rates.
 //!
 //! Mode. `at_ns` is always a plain time: no flag bits. A reader that uses only `at_ns` gets monotonic,
 //! plausible times in every mode. The mode of each record is carried beside it, by
@@ -315,8 +326,6 @@ struct Die<const RING: usize> {
     fifo: bool,
     setting: Setting,
     phase: Phase,
-    /// The newest sample; a read with no new one repeats it.
-    last: Option<[i16; 3]>,
     /// The unit's calibration, which every reading and batch record goes through.
     calibration: Option<Correction>,
     note: &'static str,
@@ -374,7 +383,6 @@ impl<const RING: usize> Die<RING> {
             fifo,
             setting,
             phase: Phase::Off,
-            last: None,
             calibration: None,
             note: text(kind, Note::NotStarted),
             seq: 0,
@@ -509,12 +517,9 @@ impl<const RING: usize> Die<RING> {
         if self.phase != Phase::Ready {
             return Ok(None);
         }
-        if self.fifo {
-            self.drain(bus, None, None)?;
-            Ok(self.last)
-        } else {
-            chip::read_axes(bus, self.address, self.kind).map(Some)
-        }
+        // The data registers hold the newest sample with the FIFO on or off: one transfer, and the
+        // FIFO is left to the drains, which take every sample once.
+        chip::read_axes(bus, self.address, self.kind).map(Some)
     }
 
     /// Drains the FIFO into the ring, stamps what it took, and records any loss. A tick's drain
@@ -691,7 +696,6 @@ impl<const RING: usize> Die<RING> {
     }
 
     fn push(&mut self, raw: [i16; 3]) {
-        self.last = Some(raw);
         let slot = (self.seq % RING as u64) as usize;
         self.ring[slot] = Entry {
             seq: self.seq,
@@ -831,7 +835,6 @@ impl<const RING: usize> Die<RING> {
         );
         if wrong_id || self.phase == Phase::Ready {
             self.phase = Phase::Off;
-            self.last = None;
             if self.kind == Kind::Gyro {
                 self.gyro_clock.restart();
             }

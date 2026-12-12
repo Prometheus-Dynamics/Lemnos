@@ -82,10 +82,12 @@ const HEADER_CONFIG: u8 = 0x48;
 const HEADER_DROP: u8 = 0x50;
 
 /// Bytes of accelerometer FIFO read per burst. A frame can straddle two bursts:
-/// the bytes of a frame cut short are carried into the next burst.
-const ACCEL_CHUNK: usize = 8 * ACCEL_FRAME;
-/// Gyroscope frames read per burst.
-const GYRO_CHUNK_FRAMES: usize = 8;
+/// the bytes of a frame cut short are carried into the next burst. Each burst is one
+/// transfer, and on a bus where a transfer costs a wake-up (the PIO bus does) the count
+/// matters more than the bytes: 32 frames is a drain of 800 Hz's half FIFO in three.
+pub(crate) const ACCEL_CHUNK: usize = 32 * ACCEL_FRAME;
+/// Gyroscope frames read per burst: a drain of 1000 Hz's half FIFO in two.
+pub(crate) const GYRO_CHUNK_FRAMES: usize = 32;
 
 /// Which die.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -485,29 +485,86 @@ fn fifo_chip() -> (SimBoard, SimI2c, Bmi088) {
 }
 
 #[test]
-fn accelerometer_fifo_read_returns_the_newest_frame_and_drains_the_fifo() {
+fn a_fifo_read_takes_the_data_registers_in_one_transfer_and_leaves_the_fifo() {
     let (_board, sim, mut dev) = fifo_chip();
+    sim.set_bytes(ACCEL, ACC_DATA, &axes_bytes(7, 8, 9));
+    sim.set_bytes(GYRO, GYR_DATA, &axes_bytes(70, 0, 0));
+    powered(&mut dev);
     let mut bytes = frame(1, 2, 3);
     bytes.extend(frame(4, 5, 6));
-    bytes.extend(frame(7, 8, 9));
     sim.fifo_push(ACCEL, &bytes);
+    sim.fifo_push(GYRO, &gyro_frame(1, 1, 1));
+    let (accel_held, gyro_held) = (sim.fifo_len(ACCEL), sim.fifo_len(GYRO));
 
-    let sample = accel_up(&mut dev);
+    let before = sim.transactions();
+    let sample = Accelerometer::read(&mut dev).unwrap();
+    assert_eq!(sim.transactions() - before, 1, "one transfer for a read");
     close(sample.x, 7.0 * 9.80665 * 6.0 / 32768.0, 1e-3);
     close(sample.z, 9.0 * 9.80665 * 6.0 / 32768.0, 1e-3);
-    assert_eq!(sim.fifo_len(ACCEL), 0);
+    let before = sim.transactions();
+    let sample = Gyroscope::read(&mut dev).unwrap();
+    assert_eq!(sim.transactions() - before, 1, "one transfer for a read");
+    close(sample.x, 70.0 * 2000.0 / 32768.0 * DPS, 1e-4);
+    assert_eq!(
+        sim.fifo_len(ACCEL),
+        accel_held,
+        "the FIFO is left to the drains"
+    );
+    assert_eq!(
+        sim.fifo_len(GYRO),
+        gyro_held,
+        "the FIFO is left to the drains"
+    );
 }
 
 #[test]
-fn accelerometer_fifo_with_nothing_new_repeats_the_last_sample() {
+fn reads_between_batches_take_nothing_from_them() {
     let (_board, sim, mut dev) = fifo_chip();
-    sim.fifo_push(ACCEL, &frame(100, 0, 0));
-    let first = accel_up(&mut dev);
+    powered(&mut dev);
+    let mut bytes = frame(100, 0, 0);
+    bytes.extend(frame(200, 0, 0));
+    sim.fifo_push(ACCEL, &bytes);
+    Accelerometer::read(&mut dev).unwrap();
+    Accelerometer::read(&mut dev).unwrap();
+    sim.fifo_push(ACCEL, &frame(300, 0, 0));
+    Accelerometer::read(&mut dev).unwrap();
 
-    assert_eq!(Accelerometer::read(&mut dev), Ok(first));
-    sim.fifo_push(ACCEL, &frame(200, 0, 0));
-    let next = Accelerometer::read(&mut dev).unwrap();
-    close(next.x, 200.0 * 9.80665 * 6.0 / 32768.0, 1e-3);
+    let xs: Vec<f32> = accel_batch(&mut dev, 3_000_000_000)
+        .iter()
+        .map(|s| s.value.x)
+        .collect();
+    assert_eq!(xs.len(), 3, "every frame, once: {xs:?}");
+    for (x, raw) in xs.iter().zip([100.0, 200.0, 300.0]) {
+        close(*x, raw * 9.80665 * 6.0 / 32768.0, 1e-3);
+    }
+}
+
+/// A tick at `now_ns` (which drains and stamps what the FIFO holds: the model has not converged in
+/// these tests, so a batch's own drain leaves its samples for a tick), then every record a plain
+/// accelerometer batch returns.
+fn accel_batch(dev: &mut Bmi088, now_ns: u64) -> Vec<AccelSample> {
+    Driver::tick(dev, now_ns);
+    let mut buf = std::vec![0u8; ACCEL_RECORD * 400];
+    let n = Accelerometer::read_batch(dev, &mut buf).unwrap();
+    buf[..n]
+        .as_chunks::<ACCEL_RECORD>()
+        .0
+        .iter()
+        .map(|record| AccelSample::decode(&mut Reader::new(record)).unwrap())
+        .collect()
+}
+
+/// A tick at `now_ns`, then every record a plain gyroscope batch returns (see `accel_batch`).
+fn gyro_batch(dev: &mut Bmi088, now_ns: u64) -> Vec<lemnos_contract_gyroscope::Sample> {
+    Driver::tick(dev, now_ns);
+    let mut buf = std::vec![0u8; GYRO_RECORD * 400];
+    let n = Gyroscope::read_batch(dev, &mut buf).unwrap();
+    buf[..n]
+        .as_chunks::<GYRO_RECORD>()
+        .0
+        .iter()
+        .map(|record| lemnos_contract_gyroscope::Sample::decode(&mut Reader::new(record)).unwrap())
+        .collect()
 }
 
 #[test]
@@ -521,21 +578,23 @@ fn accelerometer_fifo_empty_before_the_first_sample_is_again() {
 }
 
 #[test]
-fn accelerometer_fifo_overflow_is_reported_on_that_read() {
+fn accelerometer_fifo_overflow_is_reported_on_that_batch() {
     let (_board, sim, mut dev) = fifo_chip();
+    powered(&mut dev);
     // Four frames lost, then one kept.
     let mut bytes = std::vec![0x40, 4];
     bytes.extend(frame(9, 9, 9));
     sim.fifo_push(ACCEL, &bytes);
-    accel_up(&mut dev);
+    let kept = accel_batch(&mut dev, 3_000_000_000);
+    assert_eq!(kept.len(), 1);
+    close(kept[0].value.x, 9.0 * 9.80665 * 6.0 / 32768.0, 1e-3);
     assert_eq!(
         Driver::health(&dev),
         Health::Degraded("accelerometer: FIFO overflowed, samples lost")
     );
 
-    // The next read finds nothing new, so the loss is no longer reported.
-    let kept = Accelerometer::read(&mut dev).unwrap();
-    close(kept.x, 9.0 * 9.80665 * 6.0 / 32768.0, 1e-3);
+    // The next batch finds nothing lost, so the loss is no longer reported.
+    assert!(accel_batch(&mut dev, 6_000_000_000).is_empty());
     assert_ne!(
         Driver::health(&dev),
         Health::Degraded("accelerometer: FIFO overflowed, samples lost")
@@ -545,35 +604,47 @@ fn accelerometer_fifo_overflow_is_reported_on_that_read() {
 #[test]
 fn accel_fifo_frames_that_straddle_bursts_are_carried() {
     let (_board, sim, mut dev) = fifo_chip();
-    // A time frame, then 16 frames: the 16th starts at byte 109 and ends at 116,
-    // so it straddles the second 56-byte burst (56 to 111) and the third. The
-    // newest sample is that straddling frame, so a lost carry would show.
+    powered(&mut dev);
+    // A time frame, then 40 frames: the 32nd starts at byte 221 and ends at 228, so it straddles
+    // the first burst's end (224); the 40th ends past the second's start. A lost carry would show.
     let mut bytes = std::vec![0x44, 1, 2, 3];
-    for i in 1..=16i16 {
+    for i in 1..=40i16 {
         bytes.extend(frame(i, -i, 2 * i));
     }
-    assert_eq!(bytes.len(), 116);
+    assert_eq!(bytes.len(), 284);
+    assert_eq!(chip::ACCEL_CHUNK, 224);
     sim.fifo_push(ACCEL, &bytes);
 
-    let sample = accel_up(&mut dev);
-    close(sample.x, 16.0 * 9.80665 * 6.0 / 32768.0, 1e-3);
-    close(sample.y, -16.0 * 9.80665 * 6.0 / 32768.0, 1e-3);
-    close(sample.z, 32.0 * 9.80665 * 6.0 / 32768.0, 1e-3);
+    let batch = accel_batch(&mut dev, 3_000_000_000);
+    assert_eq!(batch.len(), 40);
+    for (i, sample) in batch.iter().enumerate() {
+        let n = (i + 1) as f32;
+        close(sample.value.x, n * 9.80665 * 6.0 / 32768.0, 1e-3);
+        close(sample.value.y, -n * 9.80665 * 6.0 / 32768.0, 1e-3);
+        close(sample.value.z, 2.0 * n * 9.80665 * 6.0 / 32768.0, 1e-3);
+    }
     assert_eq!(sim.fifo_len(ACCEL), 0);
 }
 
 #[test]
-fn gyroscope_fifo_read_returns_the_newest_frame_and_drains_the_fifo() {
+fn gyroscope_fifo_batch_takes_every_frame_in_bursts_and_drains_the_fifo() {
     let (_board, sim, mut dev) = fifo_chip();
-    // Ten frames: more than one burst, so the drain is in two.
+    powered(&mut dev);
+    // Forty frames: more than one burst, so the drain is in two.
     let mut bytes = Vec::new();
-    for i in 1..=10i16 {
-        bytes.extend(gyro_frame(i * 100, 0, 0));
+    for i in 1..=40i16 {
+        bytes.extend(gyro_frame(i * 10, 0, 0));
     }
     sim.fifo_push(GYRO, &bytes);
 
-    let sample = gyro_up(&mut dev);
-    close(sample.x, 1000.0 * 2000.0 / 32768.0 * DPS, 1e-4);
+    // A batch's own drain: the fill, then two bursts. Its samples wait for a tick to stamp them.
+    let before = sim.transactions();
+    let mut buf = [0u8; GYRO_RECORD];
+    assert_eq!(Gyroscope::read_batch(&mut dev, &mut buf), Ok(0));
+    assert_eq!(sim.transactions() - before, 3, "the fill, then two bursts");
+    let batch = gyro_batch(&mut dev, 3_000_000_000);
+    assert_eq!(batch.len(), 40);
+    close(batch[39].value.x, 400.0 * 2000.0 / 32768.0 * DPS, 1e-4);
     assert_eq!(sim.fifo_len(GYRO), 0);
 }
 
@@ -1052,16 +1123,12 @@ fn a_tick_drains_only_when_due_and_says_when_next() {
 }
 
 #[test]
-fn a_read_after_a_tick_returns_the_newest_and_stamps_the_rest_on_the_grid() {
-    // Once converged, a tick drains a batch. A read returns its newest sample, again until one more
-    // arrives, and the batch returns the samples with stamps one sample period apart.
+fn a_batch_after_a_tick_stamps_its_samples_on_the_grid() {
+    // Once converged, a tick drains a batch, and the batch returns the samples with stamps one
+    // sample period apart.
     let mut h = converged_clean();
     let from = h.seq;
     h.fill_and_tick(Plan::clean());
-    let (value, seq) = h.read_newest();
-    assert_eq!(seq, h.seq - 1, "the read returns the newest sample");
-    close(value as f32, seq as f32 * ACC6, 1e-3);
-    assert_eq!(h.read_newest().1, seq, "no new sample: the same one again");
     let batch = h.take(160);
     assert_eq!(batch.len() as u64, h.seq - from, "the whole drain");
     for pair in batch.windows(2) {
@@ -1182,7 +1249,9 @@ fn a_fifo_length_above_the_fifo_is_clamped_to_it() {
         bytes.extend(frame(n, 0, 0));
     }
     sim.fifo_push(ACCEL, &bytes);
-    assert!(Accelerometer::read(&mut dev).is_ok());
+    // One drain, a batch's own: it reads what the length says, at most the FIFO.
+    let mut buf = [0u8; ACCEL_RECORD];
+    assert!(Accelerometer::read_batch(&mut dev, &mut buf).is_ok());
     assert_eq!(
         sim.fifo_len(ACCEL),
         bytes.len() - 1024,

@@ -36,10 +36,6 @@ const GYR_FIFO_DATA: u8 = 0x3f;
 const SENSORTIME: u8 = 0x18;
 /// Sensor ticks per second: one tick is 39.0625 us.
 pub(crate) const TICKS_PER_S: f64 = 25_600.0;
-/// Sensor ticks per sample at 200 Hz.
-pub(crate) const GRID: f64 = 128.0;
-/// The driver's batch at 200 Hz: 73 samples, 365 ms. Its tick drains once this has passed.
-pub(crate) const BATCH_NS: u64 = 365_000_000;
 /// The accelerometer's counts to m/s² at 6 g.
 pub(crate) const SCALE: f64 = 6.0 * 9.806_65 / 32_768.0;
 /// The host time between a drain's first sensor time read and its FIFO length read, and between
@@ -84,11 +80,6 @@ impl Oscillator {
             (-r + (r * r + 2.0 * self.drift * c).sqrt()) / self.drift
         }
     }
-
-    /// The true host time, in ns, of chip sample `c`. Sample `c` is made at tick `GRID * (c + 1)`.
-    pub(crate) fn sample_ns(&self, c: u64) -> f64 {
-        self.time_of(GRID * (c + 1) as f64) * 1e9
-    }
 }
 
 /// The chip and the host clock's readings, shared with the bus and the clock the driver holds.
@@ -109,9 +100,21 @@ pub(crate) struct Chip {
     pre: AtomicI64,
     post: AtomicI64,
     calls: AtomicU32,
+    /// Transfers to each die (accelerometer, gyroscope), and the bits each put on the wire.
+    transfers: [AtomicU64; 2],
+    bits: [AtomicU64; 2],
 }
 
 impl Chip {
+    /// The transfers to the die at `address` so far, and the bits they put on the wire.
+    pub(crate) fn cost(&self, address: u8) -> (u64, u64) {
+        let i = usize::from(address != ACCEL);
+        (
+            self.transfers[i].load(Ordering::SeqCst),
+            self.bits[i].load(Ordering::SeqCst),
+        )
+    }
+
     fn sensor_time(&self) -> u32 {
         let at = if self.reads.fetch_add(1, Ordering::SeqCst).is_multiple_of(2) {
             &self.drain_ns
@@ -159,6 +162,18 @@ impl HalI2c for Clocked {
         address: u8,
         operations: &mut [Operation<'_>],
     ) -> core::result::Result<(), ErrorKind> {
+        // On the wire: a START, then for each operation its address byte and its bytes, nine bits
+        // each with the acknowledge, then a STOP.
+        let bytes: usize = operations
+            .iter()
+            .map(|op| match op {
+                Operation::Write(b) => 1 + b.len(),
+                Operation::Read(b) => 1 + b.len(),
+            })
+            .sum();
+        let i = usize::from(address != ACCEL);
+        self.chip.transfers[i].fetch_add(1, Ordering::SeqCst);
+        self.chip.bits[i].fetch_add(9 * bytes as u64 + 2, Ordering::SeqCst);
         if address == ACCEL
             && self.chip.logging.load(Ordering::SeqCst)
             && let [Operation::Write(reg), Operation::Read(_)] = operations
@@ -296,6 +311,8 @@ pub(crate) struct Harness {
     pub(crate) note: Option<&'static str>,
     /// When each drain's reads fall after its tick.
     pub(crate) bus: BusTimes,
+    /// Sensor ticks per sample at the harness's rate (`GRID` at 200 Hz).
+    grid: f64,
 }
 
 impl Harness {
@@ -334,6 +351,8 @@ impl Harness {
             pre: AtomicI64::new(0),
             post: AtomicI64::new(0),
             calls: AtomicU32::new(0),
+            transfers: [AtomicU64::new(0), AtomicU64::new(0)],
+            bits: [AtomicU64::new(0), AtomicU64::new(0)],
         });
         let mut rig = Rig {
             _board: board,
@@ -353,7 +372,10 @@ impl Harness {
             assert!(step < 10_000, "the device never came up");
         }
         // The chip's samples before the start are not in the FIFO: numbering starts with the first.
-        let base = osc.ticks(START_NS as f64 * 1e-9) as u64 / GRID as u64;
+        let grid = TICKS_PER_S / rate as f64;
+        let base = (osc.ticks(START_NS as f64 * 1e-9) / grid) as u64;
+        // The driver's first drain is a half FIFO after its start: 73 samples (365 ms at 200 Hz).
+        let batch_ns = 73 * 1_000_000_000 / rate as u64;
         Self {
             dev,
             sim,
@@ -361,7 +383,7 @@ impl Harness {
             base,
             seq: 0,
             t_ns: START_NS,
-            accel_due_ns: START_NS + BATCH_NS,
+            accel_due_ns: START_NS + batch_ns,
             batch: 0,
             note: None,
             bus: BusTimes {
@@ -369,12 +391,16 @@ impl Harness {
                 lead_ns: LEAD_NS,
                 latency_ns: LATENCY_NS,
             },
+            grid,
         }
     }
 
     /// The true host time of driver sequence number `seq`.
     pub(crate) fn truth(&self, seq: u64) -> f64 {
-        self.chip.osc.sample_ns(self.base + seq)
+        self.chip
+            .osc
+            .time_of(self.grid * (self.base + seq + 1) as f64)
+            * 1e9
     }
 
     /// Runs one batch: the chip's FIFO fills to the drain time, the tick drains it and reads the
@@ -400,7 +426,7 @@ impl Harness {
         let drain = first + self.bus.lead_ns;
         self.t_ns = drain;
         let read = drain + self.bus.latency_ns;
-        let produced = (self.chip.osc.ticks(drain as f64 * 1e-9) / GRID).floor() as u64;
+        let produced = (self.chip.osc.ticks(drain as f64 * 1e-9) / self.grid).floor() as u64;
         let mut fifo = Vec::new();
         match plan.fault {
             Some(Fault::Overflow(lost)) => {
@@ -474,15 +500,6 @@ impl Harness {
             delivered.push(accel_delivered(newest, &stamped.sample, tick));
         }
         delivered
-    }
-
-    /// The newest sample a read returns, in m/s², and its sequence number.
-    pub(crate) fn read_newest(&mut self) -> (f64, u64) {
-        let sample = Accelerometer::read(&mut self.dev).unwrap();
-        let newest = self.seq;
-        let x = (sample.x as f64 / SCALE).round() as i64 as u16;
-        let back = (newest.wrapping_sub(1).wrapping_sub(u64::from(x))) & 0xffff;
-        (sample.x as f64, newest - 1 - back)
     }
 }
 
@@ -1090,6 +1107,8 @@ impl GyroHarness {
             pre: AtomicI64::new(0),
             post: AtomicI64::new(0),
             calls: AtomicU32::new(0),
+            transfers: [AtomicU64::new(0), AtomicU64::new(0)],
+            bits: [AtomicU64::new(0), AtomicU64::new(0)],
         });
         let mut rig = Rig {
             _board: board,
@@ -1098,7 +1117,7 @@ impl GyroHarness {
         };
         let entries = [
             ("fifo", ConfigValue::Bool(true)),
-            ("gyro_rate", ConfigValue::Int(GYRO_RATE)),
+            ("gyro_rate", ConfigValue::Int(osc.rate as i64)),
         ];
         let mut res = Resources::new(&mut rig, None);
         let mut dev = Bmi088::bind(&mut res, &Config::new(&entries)).unwrap();
@@ -2061,4 +2080,154 @@ fn the_accelerometers_model_publishes_on_time_on_a_slower_bus_with_a_quiet_host(
             );
         }
     }
+}
+
+/// One rate's 45 s board-shaped run on the simulated chip: the stamps' worst error once the model
+/// has converged and their widest gap per sample, and what the die's drains cost on the bus.
+struct RateRun {
+    worst_ns: f64,
+    gap_ns: u64,
+    transfers_per_s: f64,
+    bits_per_s: f64,
+}
+
+/// The accelerometer at `rate` Hz, 2.29 % fast (the B8 die), drained when the driver says, with the
+/// board run's tick jitter and outliers, and a batch read after every drain.
+fn accel_rate_run(rate: i64) -> RateRun {
+    let osc = Oscillator {
+        eps: BOARD_EPS,
+        drift: 0.0,
+    };
+    let mut h = Harness::new(osc, rate);
+    let mut jitter = Jitter::new(0x9e37_79b9);
+    let batches = 45 * rate as u64 / 73;
+    let (t0, b0) = h.chip.cost(ACCEL);
+    let from_ns = h.t_ns;
+    let mut delivered = Vec::new();
+    for b in 0..batches {
+        let out = h.step(board_plan(&mut jitter, b));
+        assert_ne!(h.note, Some(BATCH_NOTE), "{rate} Hz batch {b}: a miss");
+        delivered.extend(out.into_iter().map(|d| (b, d)));
+    }
+    contiguous(&delivered);
+    let stamps: Vec<Delivered> = delivered.iter().map(|(_, d)| *d).collect();
+    assert!(
+        no_going_back(&stamps).is_none(),
+        "{rate} Hz: a stamp went back"
+    );
+    let model = model_only(&stamps);
+    assert!(!model.is_empty(), "{rate} Hz: the clock never converged");
+    let worst = errors(&h, &model)
+        .into_iter()
+        .map(f64::abs)
+        .fold(0.0f64, f64::max);
+    let (t1, b1) = h.chip.cost(ACCEL);
+    let secs = (h.t_ns - from_ns) as f64 * 1e-9;
+    RateRun {
+        worst_ns: worst,
+        gap_ns: per_sample_gap(&model),
+        transfers_per_s: (t1 - t0) as f64 / secs,
+        bits_per_s: (b1 - b0) as f64 / secs,
+    }
+}
+
+/// The gyroscope at `rate` Hz, 2 % fast, as `a_gyroscope_board_run_of_45_s...` runs it at 200 Hz.
+fn gyro_rate_run(rate: f64) -> RateRun {
+    let osc = GyroOsc {
+        rate,
+        eps: 0.02,
+        drift: 0.0,
+    };
+    let mut h = GyroHarness::new(osc);
+    let mut jitter = Jitter::new(0x9e37_79b9);
+    // A drain every half FIFO: 50 frames.
+    let batches = (45.0 * rate / 50.0) as u64;
+    let (t0, b0) = h.chip.cost(GYRO);
+    let from_ns = h.t_ns;
+    let mut delivered = Vec::new();
+    for b in 0..batches {
+        let out = h.step(gyro_board_plan(&mut jitter, b));
+        delivered.extend(out.into_iter().map(|d| (b, d)));
+    }
+    let stamps: Vec<Delivered> = delivered.iter().map(|(_, d)| *d).collect();
+    assert!(
+        no_going_back(&stamps).is_none(),
+        "{rate} Hz: a stamp went back"
+    );
+    let model = model_only(&stamps);
+    assert!(!model.is_empty(), "{rate} Hz: the clock never converged");
+    let worst = gyro_errors(&h, &model)
+        .into_iter()
+        .map(f64::abs)
+        .fold(0.0f64, f64::max);
+    let (t1, b1) = h.chip.cost(GYRO);
+    let secs = (h.t_ns - from_ns) as f64 * 1e-9;
+    RateRun {
+        worst_ns: worst,
+        gap_ns: per_sample_gap(&model),
+        transfers_per_s: (t1 - t0) as f64 / secs,
+        bits_per_s: (b1 - b0) as f64 / secs,
+    }
+}
+
+/// Checks a run against its rate: stamps within the board limit (1 ms), no gap wider than 1.5
+/// periods, and the drains' transfers and wire bits within `transfers` a second and `share` of a
+/// 400 kHz bus. Prints the figures, which the driver's notes quote.
+#[allow(clippy::print_stderr)]
+fn check_rate(label: &str, rate: f64, run: &RateRun, transfers: f64, share: f64) {
+    std::eprintln!(
+        "{label} {rate} Hz: worst stamp error {:.0} us, widest gap {:.0} us, {:.1} transfers/s, \
+         {:.1} % of a 400 kHz bus",
+        run.worst_ns / 1e3,
+        run.gap_ns as f64 / 1e3,
+        run.transfers_per_s,
+        run.bits_per_s / 4_000.0
+    );
+    assert!(
+        run.worst_ns <= BOARD_LIMIT_NS,
+        "{label} {rate} Hz: a stamp was {} ns off",
+        run.worst_ns
+    );
+    let gap_limit = 1.5e9 / rate;
+    assert!(
+        (run.gap_ns as f64) <= gap_limit,
+        "{label} {rate} Hz: a gap of {} ns (limit {gap_limit})",
+        run.gap_ns
+    );
+    assert!(
+        run.transfers_per_s <= transfers,
+        "{label} {rate} Hz: {} transfers a second, over {transfers}",
+        run.transfers_per_s
+    );
+    assert!(
+        run.bits_per_s <= share * 400_000.0,
+        "{label} {rate} Hz: {} bits a second, over {share} of the bus",
+        run.bits_per_s
+    );
+}
+
+/// The accelerometer at 800 Hz: drained every 91 ms, each drain its three short reads and three
+/// bursts, then the batch's own length read: 7 transfers 11 times a second, about 77, and about 14 %
+/// of a 400 kHz bus. In bursts of 8 frames it would be 14 a drain, about 154.
+#[test]
+fn at_800_hz_the_accelerometer_is_stamped_within_a_millisecond_in_few_transfers() {
+    let run = accel_rate_run(800);
+    check_rate("accelerometer", 800.0, &run, 80.0, 0.15);
+}
+
+/// The gyroscope at 1000 Hz: drained every 50 ms, its fill and two bursts, then the batch's own fill
+/// read: 4 transfers 20 times a second, 80, and about 14 % of the bus. In bursts of 8 it would be 9
+/// a drain, 180.
+#[test]
+fn at_1000_hz_the_gyroscope_is_stamped_within_a_millisecond_in_few_transfers() {
+    let run = gyro_rate_run(1000.0);
+    check_rate("gyroscope", 1000.0, &run, 82.0, 0.16);
+}
+
+/// The gyroscope at 2000 Hz: drained every 25 ms, so twice the 1000 Hz cost: 160 transfers a second
+/// and about 29 % of the bus.
+#[test]
+fn at_2000_hz_the_gyroscope_is_stamped_within_a_millisecond_in_few_transfers() {
+    let run = gyro_rate_run(2000.0);
+    check_rate("gyroscope", 2000.0, &run, 162.0, 0.30);
 }

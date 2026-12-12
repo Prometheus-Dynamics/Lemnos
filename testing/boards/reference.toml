@@ -135,12 +135,15 @@ driver = "ws2812"
 bus = "pio-out:gpio=13"
 config = { count = 16, wire = "rgb", brightness = 255 }
 
-# The IMU, on the PIO block's I2C bus.
+# The IMU, on the PIO block's I2C bus, alone on it. The FIFO on, the gyroscope at 1000 Hz and the
+# accelerometer at 800 Hz, each sample stamped on the host clock (the driver's notes: drains about 157
+# transfers a second and 28 % of a 400 kHz bus, reads one transfer each on top). Untested on board at
+# these rates.
 [[devices]]
 id = "imu"
 driver = "bmi088"
 bus = "pio-i2c:sda=8,scl=7"
-config = { accel_rate = 200, gyro_rate = 200, fifo = false }
+config = { accel_rate = 800, gyro_rate = 1000, fifo = true }
 
 # The magnetometer: a BMM150 at 0x10 on i2c-1, the same bus as the power monitor. Read on the board
 # (2026-11-13): register 0x40 reads 0x32, the BMM150 chip ID. It is NOT on the PIO bus.
