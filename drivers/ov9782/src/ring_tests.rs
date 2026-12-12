@@ -166,7 +166,7 @@ impl StreamEndpoint for RingEnd {
         Ok(true)
     }
 
-    fn jobs_ring(&self) -> bool {
+    fn jobs_wake(&self) -> bool {
         self.1
     }
 }

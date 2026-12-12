@@ -21,6 +21,11 @@ every 1 s is the backstop. `ov9782` does not poll a ringing `values` consumer (b
 receiver watch every 100 ms still runs). `coral-edgetpu` does not poll a ringing `jobs` consumer
 (backstop 1 s). A consumer that does not ring is polled every 1 ms as before.
 
+A stream nothing has open is not polled either: the producer reads `jobs_wake` as true with no
+consumer attached, and the host kicks the producer when one attaches. On Raze #1 the board file
+declared `cam0-sensor`'s `values` stream and nothing opened it (Styx sets exposure by call), so
+`ov9782` polled it every 1 ms for no one.
+
 ## The check
 
 On a board with the camera chain running through the ISP at 120 frames a second, with a client
@@ -29,8 +34,8 @@ built against a `lemnos-client` that has the job bell (8e5c002b or later):
 1. Run `lemnosd` with `LEMNOSD_LANE_LOG=/run/lemnos-lane.log` for 60 s under the same load.
 2. `scripts/lane-log.py /run/lemnos-lane.log` on a copy.
 3. Expect `cam0-isp` ticks near its jobs and finished frames (a few hundred a second at 120 jobs a
-   second), not 858; `cam0-sensor` ticks near its posts plus 10 a second, not 822. Frames stay at
-   120 a second with none lost.
-4. If the ticks stay near 1000 a second, the consumer's streams are not ringing: the client did not
-   get a job bell for them.
+   second), not 858; `cam0-sensor` ticks near its posts plus 10 a second, not 822 (10 a second
+   with no `values` consumer). Frames stay at 120 a second with none lost.
+4. If the ticks stay near 1000 a second for a stream a client has open, that client's streams are
+   not ringing: it did not get a job bell for them.
 5. Remove the variable and the log, and restart `lemnosd`.

@@ -256,7 +256,7 @@ impl CoralEdgeTpu {
                 self.stream_failures = 0;
                 if read >= MAX_JOBS_PER_ROUND {
                     now_ns
-                } else if self.jobs.jobs_ring() {
+                } else if self.jobs.jobs_wake() {
                     now_ns.saturating_add(BACKSTOP_NS)
                 } else {
                     now_ns.saturating_add(POLL_NS)

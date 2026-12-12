@@ -80,7 +80,7 @@
 //! catches a wake that was lost. A function without one is looked at every [`POLL_NS`]. Either
 //! way the data stream is served at once while bytes moved and more wait. Otherwise, while a
 //! consumer has it open: a consumer that rings the job bell
-//! ([`StreamEndpoint::jobs_ring`](lemnos_hal::StreamEndpoint::jobs_ring)) wakes the driver when it
+//! ([`StreamEndpoint::jobs_wake`](lemnos_hal::StreamEndpoint::jobs_wake)) wakes the driver when it
 //! posts, so a function that wakes the driver is then not polled at all; any other consumer's
 //! stream, or any stream of a function that doesn't wake it, is served every [`SERVE_NS`].
 //! When enabling fails, or the function reports
@@ -883,7 +883,7 @@ impl UsbGadget {
         let wakes = self.function.wait_handle().is_some();
         // A consumer that rings the job bell wakes the driver when it posts, as the function does
         // when transfers move: neither is polled, and the backstop catches a lost wake.
-        let rings = self.data.as_deref().is_some_and(StreamEndpoint::jobs_ring);
+        let rings = self.data.as_deref().is_some_and(StreamEndpoint::jobs_wake);
         self.next_ns = match (serving, again) {
             (true, true) => now_ns,
             (_, false) if unread && wakes => now_ns,

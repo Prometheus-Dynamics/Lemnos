@@ -5273,14 +5273,34 @@ impl Host {
 
     /// Takes the consumer's end of a device's frame stream for `caller`, until it detaches or
     /// [`Host::caller_gone`]. A stream has one consumer: another gets `BUSY`. An unknown device or
-    /// name is `NOT_FOUND`.
+    /// name is `NOT_FOUND`. The producer's tick is made due at once: a producer that does not look
+    /// at a stream with no consumer ([`StreamEndpoint::jobs_wake`]) learns of the new one now.
+    ///
+    /// [`StreamEndpoint::jobs_wake`]: lemnos_hal::StreamEndpoint::jobs_wake
     pub fn stream_attach(
         &self,
         device: u32,
         name: &str,
         caller: CallerId,
     ) -> core::result::Result<Lease, Status> {
-        self.inner.streams.attach(device, name, caller, true)
+        self.attached(
+            device,
+            self.inner.streams.attach(device, name, caller, true),
+        )
+    }
+
+    /// Kicks `device`, the producer, after a consumer attached to one of its streams.
+    fn attached<T, E>(
+        &self,
+        device: u32,
+        attach: core::result::Result<T, E>,
+    ) -> core::result::Result<T, E> {
+        if attach.is_ok()
+            && let Some(slot) = self.inner.slot(device)
+        {
+            self.inner.kick(&slot);
+        }
+        attach
     }
 
     /// As [`stream_attach`](Self::stream_attach), for a consumer that declares it holds `hold`
@@ -5300,9 +5320,12 @@ impl Host {
         caller: CallerId,
         hold: u32,
     ) -> core::result::Result<Lease, TicketRefused> {
-        self.inner
-            .streams
-            .attach_declared(device, name, caller, hold, true)
+        self.attached(
+            device,
+            self.inner
+                .streams
+                .attach_declared(device, name, caller, hold, true),
+        )
     }
 
     /// As [`stream_attach`](Self::stream_attach) (`hold` `None`) or
@@ -5322,7 +5345,7 @@ impl Host {
         hold: Option<u32>,
         starts: bool,
     ) -> core::result::Result<Lease, TicketRefused> {
-        match hold {
+        let attach = match hold {
             Some(hold) => self
                 .inner
                 .streams
@@ -5335,14 +5358,15 @@ impl Host {
                     status,
                     text: String::from("can't open the stream"),
                 }),
-        }
+        };
+        self.attached(device, attach)
     }
 
     /// Gives `caller`, who has `device`'s stream `name` open as its consumer, the stream's job
     /// doorbell (the job-bell part): the two descriptors to pass it, its eventfd and then its page,
     /// read-only. From then on the producer sleeps on it when it finds the job ring empty, a
     /// thread of the host's waits on it, and the consumer's next post makes the producer's tick
-    /// due at once; the producer's [`StreamEndpoint::jobs_ring`] reads `true`. The bell lasts as
+    /// due at once; the producer's [`StreamEndpoint::jobs_wake`] reads `true`. The bell lasts as
     /// long as the attachment.
     ///
     /// # Errors
@@ -5350,7 +5374,7 @@ impl Host {
     /// `NOT_FOUND` (no such stream, or `caller` is not its consumer), `BUSY` (it has a bell),
     /// `IO` (the doorbell or its thread could not be made; nothing changed).
     ///
-    /// [`StreamEndpoint::jobs_ring`]: lemnos_hal::StreamEndpoint::jobs_ring
+    /// [`StreamEndpoint::jobs_wake`]: lemnos_hal::StreamEndpoint::jobs_wake
     pub fn stream_job_bell(
         &self,
         device: u32,

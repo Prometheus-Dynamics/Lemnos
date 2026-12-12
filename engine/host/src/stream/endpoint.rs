@@ -1315,9 +1315,10 @@ impl StreamCore {
         }
     }
 
-    /// Whether the attached consumer rings the job doorbell when it posts.
-    fn jobs_ring(&self) -> bool {
-        self.attached.as_ref().is_some_and(|a| a.jobs.rings())
+    /// Whether a post wakes the producer: no consumer is attached (an attach kicks the
+    /// producer), or the attached one rings the job doorbell when it posts.
+    fn jobs_wake(&self) -> bool {
+        self.attached.as_ref().is_none_or(|a| a.jobs.rings())
     }
 
     /// Whether `buffer` is one the producer holds (not published, not kept).
@@ -1701,8 +1702,8 @@ impl StreamEndpoint for ProducerEndpoint {
         lock(&self.core).next_job(out)
     }
 
-    fn jobs_ring(&self) -> bool {
-        lock(&self.core).jobs_ring()
+    fn jobs_wake(&self) -> bool {
+        lock(&self.core).jobs_wake()
     }
 
     fn write(&mut self, buffer: u32, offset: usize, data: &[u8]) -> Result<bool, ErrorKind> {

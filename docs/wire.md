@@ -476,8 +476,12 @@ rings. If the consumer's is first, the host's look finds the job and does not sl
 pass both. A ring wakes the host, which runs the producer's next tick; the producer drains the ring,
 and finds it empty again before the host sleeps again: one wake per drain, however many posts. A
 consumer that never rings (one without the part) is served as before, on the producer's own timer.
-A producer asks `StreamEndpoint::jobs_ring` whether its consumer rings; a driver loaded as a package
-reads it as `false` (the C ABI does not carry it) and keeps its own schedule. The drivers that stop polling a ringing consumer, each with a backstop tick for a lost wake: `usb-gadget` (its data stream), `ov9782` (`values`), `pisp-fe` and `pisp-be` (`config`, with the module's completion doorbell on their own stream) and `coral-edgetpu` (`jobs`). The host takes each
+A producer asks `StreamEndpoint::jobs_wake` whether a job's arrival wakes it: true while its
+consumer rings, and true while no consumer is attached, since nobody can post and the host makes
+the producer's tick due the moment a consumer attaches. So a stream the board file declares and
+nothing opens is not looked at. A driver loaded as a package reads it as `false` (the C ABI does
+not carry it) and keeps its own schedule. The drivers that stop polling while it is true, each
+with a backstop tick for a lost wake: `usb-gadget` (its data stream), `ov9782` (`values`), `pisp-fe` and `pisp-be` (`config`, with the module's completion doorbell on their own stream) and `coral-edgetpu` (`jobs`). The host takes each
 ring on a thread of its own that makes the producer's tick due; a ring that comes
 while the tick runs is not lost (the tick is due again at once). Two loom models check this shape
 (`shm/ring-doorbell/tests/job_model.rs`), with tests that fail without the second look and without

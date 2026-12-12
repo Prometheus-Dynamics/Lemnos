@@ -348,8 +348,8 @@ impl<T: StreamEndpoint<Error = ErrorKind>> StreamEndpoint for Faulty<T> {
         self.inner.buffer_kind()
     }
 
-    fn jobs_ring(&self) -> bool {
-        self.inner.jobs_ring()
+    fn jobs_wake(&self) -> bool {
+        self.inner.jobs_wake()
     }
 
     forward! {

@@ -510,7 +510,7 @@ impl PispFe {
     /// When the stream and the module are next looked at: [`POLL_NS`] on, or never on a timer of
     /// its own when both wake the driver (the module's doorbell, and a config consumer that rings).
     fn look_at(&self, now_ns: u64) -> u64 {
-        if self.hw.doorbell().is_some() && self.config.jobs_ring() {
+        if self.hw.doorbell().is_some() && self.config.jobs_wake() {
             u64::MAX
         } else {
             now_ns.saturating_add(POLL_NS)

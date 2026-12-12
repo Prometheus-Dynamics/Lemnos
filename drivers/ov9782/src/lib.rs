@@ -1160,7 +1160,7 @@ impl Ov9782 {
         let values = self.values.as_ref()?;
         Some(if self.values_left {
             now_ns
-        } else if values.jobs_ring() {
+        } else if values.jobs_wake() {
             now_ns.saturating_add(VALUES_BACKSTOP_NS)
         } else {
             now_ns.saturating_add(VALUES_POLL_NS)

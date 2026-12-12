@@ -6,7 +6,7 @@
 //! Real time and a real tick loop (as the daemon's): bursts of posts against a host that sleeps
 //! between them. Each job must come back within a bound, and no job may be taken by a backstop
 //! tick. A consumer that never asked for the bell (an old client) is served too, by the
-//! producer's own poll, and its producer reads `jobs_ring` as `false`.
+//! producer's own poll, and its producer reads `jobs_wake` as `false`.
 
 mod test_options;
 
@@ -71,7 +71,7 @@ impl Lifecycle for BellServer {
 
     fn tick(&mut self, now_ns: u64) -> Option<u64> {
         TICKS.fetch_add(1, Ordering::SeqCst);
-        let rings = self.frames.jobs_ring();
+        let rings = self.frames.jobs_wake();
         // A tick at or after the backstop the driver asked for came from it, not from a ring.
         let at_backstop = rings && self.backstop.is_some_and(|at| now_ns >= at);
         let mut job = [0u8; 16];
@@ -102,9 +102,10 @@ impl Lifecycle for BellServer {
             IDLE_TICKS.fetch_add(1, Ordering::SeqCst);
         }
         // Read again after the jobs: the bell is the consumer's to ask for, and comes after the
-        // attach.
-        let rings = self.frames.jobs_ring();
-        if rings {
+        // attach. With no consumer it reads true too, so a ring is counted only on a tick that
+        // served jobs.
+        let rings = self.frames.jobs_wake();
+        if rings && took > 0 {
             RINGS.store(true, Ordering::SeqCst);
         }
         let next = now_ns + if rings { BACKSTOP_NS } else { POLL_NS };
@@ -313,7 +314,43 @@ fn bursts_from_a_ringing_consumer_are_each_served_on_the_ring_never_at_the_backs
     });
 }
 
-/// An old client: it never asks for the bell. Its producer reads `jobs_ring` as `false`, polls, and
+/// A stream nobody has open is not looked at: its producer reads `jobs_wake` as `true` and sleeps
+/// to its backstop. A consumer attaching kicks it at once, so the first job of a consumer that
+/// never rings is served within the bound, not at the backstop, and the poll starts.
+#[test]
+fn a_stream_with_no_consumer_is_not_polled_and_an_attach_wakes_its_producer() {
+    let _one = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    reset();
+    with_loop(|host| {
+        std::thread::sleep(Duration::from_millis(300));
+        let idle = IDLE_TICKS.load(Ordering::SeqCst);
+        // The first tick, and at most a few around the start; a 1 ms poll makes hundreds.
+        assert!(
+            idle <= 5,
+            "{idle} ticks in 300 ms with nobody attached: polled"
+        );
+        let mut consumer = host
+            .stream_attach(0, "frames", CONSUMER)
+            .unwrap()
+            .consumer()
+            .unwrap();
+        assert!(!consumer.jobs_ring());
+        post(&mut consumer, 1);
+        let slowest = collect(&mut consumer, &mut vec![(1, Instant::now())]);
+        assert!(slowest < BOUND, "the attach did not wake the producer");
+        // Not ringing: polled from the attach on.
+        std::thread::sleep(Duration::from_millis(100));
+        let polled = IDLE_TICKS.load(Ordering::SeqCst) - idle;
+        assert!(
+            polled > 20,
+            "{polled} ticks in 100 ms for a consumer that does not ring"
+        );
+    });
+}
+
+/// An old client: it never asks for the bell. Its producer reads `jobs_wake` as `false`, polls, and
 /// serves every job.
 #[test]
 fn a_consumer_without_the_bell_is_served_by_the_producers_poll() {

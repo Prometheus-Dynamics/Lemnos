@@ -464,11 +464,13 @@ pub trait StreamEndpoint {
     /// Copies the consumer's next job into `out` and returns its length. What
     /// the bytes mean is between the driver and the consumer.
     fn next_job(&mut self, out: &mut [u8]) -> Result<Option<usize>, Self::Error>;
-    /// Whether the attached consumer rings when it posts a job: then a [`next_job`](Self::next_job)
-    /// that finds none leaves the producer asleep on the job doorbell, and the consumer's next post
-    /// wakes its tick. A producer that serves jobs need not look on a timer while this is true. The
-    /// default is `false`: no consumer, or one that never rings.
-    fn jobs_ring(&self) -> bool {
+    /// Whether a job's arrival wakes the producer, so a producer that serves jobs need not look
+    /// for them on a timer while this is true. It is true while no consumer is attached (nobody
+    /// can post, and a consumer attaching makes the producer's tick due at once) and while the
+    /// attached consumer rings the job doorbell when it posts (a [`next_job`](Self::next_job) that
+    /// finds none leaves the producer asleep on the doorbell, and the next post wakes its tick).
+    /// The default is `false`: a stream that cannot say is looked at on the producer's timer.
+    fn jobs_wake(&self) -> bool {
         false
     }
     /// Copies `data` into `buffer` at `offset`, for a producer whose hardware doesn't fill the

@@ -532,6 +532,8 @@ struct StreamState {
     starts: VecDeque<StreamStart>,
     /// Whether the test's consumer rings the job bell when it posts.
     jobs_ring: bool,
+    /// No consumer is attached ([`MockStream::set_attached`]).
+    detached: bool,
 }
 
 /// A stream with a test playing the consumer.
@@ -730,10 +732,16 @@ impl MockStream {
         with(&self.state, |s| s.jobs.push_back(job.to_vec()));
     }
 
-    /// Says the consumer rings the job bell when it posts ([`StreamEndpoint::jobs_ring`]). The
+    /// Says the consumer rings the job bell when it posts ([`StreamEndpoint::jobs_wake`]). The
     /// mock rings nothing: the test plays the wake by ticking the producer.
     pub fn set_jobs_ring(&self, rings: bool) {
         with(&self.state, |s| s.jobs_ring = rings);
+    }
+
+    /// Says whether a consumer is attached, for [`StreamEndpoint::jobs_wake`] only: with none,
+    /// a post cannot come and an attach would kick the producer. Attached by default.
+    pub fn set_attached(&self, attached: bool) {
+        with(&self.state, |s| s.detached = !attached);
     }
 }
 
@@ -806,8 +814,8 @@ impl StreamEndpoint for MockStream {
         }))
     }
 
-    fn jobs_ring(&self) -> bool {
-        with(&self.state, |s| s.jobs_ring)
+    fn jobs_wake(&self) -> bool {
+        with(&self.state, |s| s.detached || s.jobs_ring)
     }
 
     fn next_job(&mut self, out: &mut [u8]) -> Result<Option<usize>, ErrorKind> {
