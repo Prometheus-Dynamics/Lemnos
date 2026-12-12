@@ -788,3 +788,61 @@ fn auto_gyro_bias_locks_quickly_and_holds_zero_stationary_yaw_drift() {
         "turned {turned} rad at 30 Hz, want ~1.0"
     );
 }
+
+/// A gyroscope bias as a still log of a board gives it (rad/s).
+const BENCH_GYRO_BIAS: Vec3 = [0.0016, -0.0047, 0.0036];
+
+/// The turn rate about z (rad/s) of a drive at `t` s: turns of up to 480 °/s each way, a pause
+/// of 1.5 s, slower turns, and a final hold.
+fn drive_rate(t: f32) -> f32 {
+    let fast = 480.0_f32.to_radians();
+    match t {
+        t if t < 6.0 => fast * sin_cos(core::f32::consts::TAU * t / 1.5).0,
+        t if t < 7.5 => 0.0,
+        t if t < 13.5 => 0.25 * fast * sin_cos(core::f32::consts::TAU * (t - 7.5) / 2.0).0 + 0.3,
+        _ => 0.0,
+    }
+}
+
+#[test]
+fn a_fast_turn_read_at_200_hz_is_followed_within_half_a_degree() {
+    // A level board, 8 s still and then turned through `drive_rate` at 200 Hz, with a BMI088's
+    // noise (gyroscope 0.014 °/s/√Hz, accelerometer 175 µg/√Hz) and a bias. Each step turns by the
+    // mean of its two rates; the rate at its end alone leads by half a step's angle, 1.2° here.
+    let cfg = OrientationConfig {
+        mode: Mode::SixAxis,
+        auto_gyro_bias: true,
+        ..OrientationConfig::default()
+    };
+    let mut o = Orientation::new(cfg);
+    let mut rng = Rng::new(7);
+    let step_us = 5_000u64;
+    let dt = step_us as f32 * 1e-6;
+    // At 200 Hz a noise density n gives a sample spread of n·√100; a uniform draw of half-width w
+    // has a spread of w/√3.
+    let gyro_w = 0.014_f32.to_radians() * 10.0 * sqrt(3.0);
+    let accel_w = 175e-6 * G * 10.0 * sqrt(3.0);
+    let still = 1600u64;
+    let mut psi = 0.0_f32;
+    let mut start = None;
+    let mut worst = 0.0_f32;
+    for k in 0..=still + 14 * 200 {
+        let t = k.saturating_sub(still) as f32 * dt;
+        let rate = if k > still { drive_rate(t) } else { 0.0 };
+        if k > still {
+            psi += 0.5 * (drive_rate(t - dt) + rate) * dt;
+        }
+        let gyro: Vec3 = core::array::from_fn(|i| {
+            [0.0, 0.0, rate][i] + BENCH_GYRO_BIAS[i] + gyro_w * rng.signed()
+        });
+        let accel: Vec3 = core::array::from_fn(|i| [0.0, 0.0, G][i] + accel_w * rng.signed());
+        o.update_imu(k * step_us, gyro, accel);
+        if k < still {
+            continue;
+        }
+        let yaw = o.output().yaw;
+        let (y0, p0) = *start.get_or_insert((yaw, psi));
+        worst = math::max(worst, abs(deg(wrap_pi((yaw - y0) - (psi - p0)))));
+    }
+    assert!(worst < 0.5, "yaw off the turn by up to {worst}°");
+}

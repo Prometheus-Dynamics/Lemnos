@@ -1349,7 +1349,7 @@ fn a_full_valid_config_passes_the_check() {
         ("fifo", ConfigValue::Bool(true)),
     ];
     assert_eq!(
-        <Bmi088 as Driver>::check_config(&Config::new(&entries)),
+        <Bmi088 as Lifecycle>::check_config(&Config::new(&entries)),
         Ok(())
     );
 }
@@ -1357,17 +1357,17 @@ fn a_full_valid_config_passes_the_check() {
 #[test]
 fn an_unknown_key_is_refused_and_a_near_miss_is_suggested() {
     let bogus = [("bogus", ConfigValue::Int(1))];
-    let error = <Bmi088 as Driver>::check_config(&Config::new(&bogus)).unwrap_err();
+    let error = <Bmi088 as Lifecycle>::check_config(&Config::new(&bogus)).unwrap_err();
     assert_eq!(error.key, "bogus");
     let near = [("accel_rang", ConfigValue::Int(6))];
-    let error = <Bmi088 as Driver>::check_config(&Config::new(&near)).unwrap_err();
+    let error = <Bmi088 as Lifecycle>::check_config(&Config::new(&near)).unwrap_err();
     assert_eq!(error.suggestion, Some("accel_range"));
 }
 
 #[test]
 fn a_wrong_kind_is_refused_by_name() {
     let entries = [("fifo", ConfigValue::Int(1))];
-    let error = <Bmi088 as Driver>::check_config(&Config::new(&entries)).unwrap_err();
+    let error = <Bmi088 as Lifecycle>::check_config(&Config::new(&entries)).unwrap_err();
     assert_eq!(error.key, "fifo");
 }
 
@@ -1380,7 +1380,7 @@ fn a_range_or_rate_the_chip_cannot_set_is_refused_by_its_key() {
         ("gyro_rate", ConfigValue::Int(150), "gyro_rate"),
     ] {
         let entries = [(key, value)];
-        let error = <Bmi088 as Driver>::check_config(&Config::new(&entries)).unwrap_err();
+        let error = <Bmi088 as Lifecycle>::check_config(&Config::new(&entries)).unwrap_err();
         assert_eq!(error.key, expect, "{key}");
     }
     // The edges the chip does set are accepted.
@@ -1391,7 +1391,7 @@ fn a_range_or_rate_the_chip_cannot_set_is_refused_by_its_key() {
         ("gyro_rate", ConfigValue::Int(100)),
     ];
     assert_eq!(
-        <Bmi088 as Driver>::check_config(&Config::new(&edges)),
+        <Bmi088 as Lifecycle>::check_config(&Config::new(&edges)),
         Ok(())
     );
 }
@@ -1401,7 +1401,7 @@ fn an_address_outside_the_usable_seven_bit_range_is_refused() {
     for (value, ok) in [(0x07, false), (0x08, true), (0x77, true), (0x78, false)] {
         let entries = [("accel_address", ConfigValue::Int(value))];
         assert_eq!(
-            <Bmi088 as Driver>::check_config(&Config::new(&entries)).is_ok(),
+            <Bmi088 as Lifecycle>::check_config(&Config::new(&entries)).is_ok(),
             ok,
             "{value:#x}"
         );
@@ -1566,4 +1566,161 @@ fn batch_records_go_through_the_calibration_too() {
             "{v:?}: frame {n}"
         );
     }
+}
+
+/// `fifo_chip`, bound with `entries` on top of `fifo = true`.
+fn fifo_chip_with(entries: &[(&str, ConfigValue<'_>)]) -> (SimBoard, SimI2c, Bmi088) {
+    let (mut board, sim) = chip();
+    sim.add_fifo(
+        ACCEL,
+        ACC_FIFO_DATA,
+        FifoLevel::Bytes(ACC_FIFO_LENGTH),
+        1024,
+    );
+    sim.add_fifo(
+        GYRO,
+        GYR_FIFO_DATA,
+        FifoLevel::Frames {
+            register: GYR_FIFO_STATUS,
+            frame: 6,
+        },
+        600,
+    );
+    let mut all = std::vec![("fifo", ConfigValue::Bool(true))];
+    all.extend_from_slice(entries);
+    let dev = bind(&mut board, &all).unwrap();
+    (board, sim, dev)
+}
+
+#[test]
+fn a_mount_gives_reads_and_batches_in_the_boards_axes() {
+    // Pitch -90: the chip's x is the board's z, its z the board's -x, its y the board's y.
+    let (_board, sim, mut dev) = fifo_chip_with(&[("mount_pitch_deg", ConfigValue::Int(-90))]);
+    sim.set_bytes(ACCEL, ACC_DATA, &axes_bytes(7, 8, 9));
+    sim.set_bytes(GYRO, GYR_DATA, &axes_bytes(70, 80, 90));
+    powered(&mut dev);
+    let a = 9.80665 * 6.0 / 32768.0;
+    let sample = Accelerometer::read(&mut dev).unwrap();
+    close(sample.x, -9.0 * a, 1e-6);
+    close(sample.y, 8.0 * a, 1e-6);
+    close(sample.z, 7.0 * a, 1e-6);
+    let w = 2000.0 / 32768.0 * DPS;
+    let sample = Gyroscope::read(&mut dev).unwrap();
+    close(sample.x, -90.0 * w, 1e-7);
+    close(sample.y, 80.0 * w, 1e-7);
+    close(sample.z, 70.0 * w, 1e-7);
+
+    sim.fifo_push(GYRO, &gyro_frame(10, 20, 30));
+    sim.fifo_push(ACCEL, &frame(1, 2, 3));
+    let batch = gyro_batch(&mut dev, 3_000_000_000);
+    let last = batch.last().expect("the batch has the frame").value;
+    close(last.x, -30.0 * w, 1e-7);
+    close(last.y, 20.0 * w, 1e-7);
+    close(last.z, 10.0 * w, 1e-7);
+    let batch = accel_batch(&mut dev, 3_001_000_000);
+    let last = batch.last().expect("the batch has the frame").value;
+    close(last.x, -3.0 * a, 1e-6);
+    close(last.y, 2.0 * a, 1e-6);
+    close(last.z, 1.0 * a, 1e-6);
+}
+
+#[test]
+fn a_mount_that_is_not_a_quarter_turn_is_refused_by_name() {
+    let entries = [("mount_roll_deg", ConfigValue::Float(45.0))];
+    let refused = <Bmi088 as Lifecycle>::check_config(&Config::new(&entries)).unwrap_err();
+    assert_eq!(refused.key, "mount_roll_deg");
+    let (mut board, _sim) = chip();
+    assert!(bind(&mut board, &entries).is_err());
+    let entries = [("mount_yaw_deg", ConfigValue::Int(270))];
+    <Bmi088 as Lifecycle>::check_config(&Config::new(&entries)).unwrap();
+}
+
+/// The reference board's board file.
+const REFERENCE_BOARD: &str = include_str!("../../../testing/boards/reference.toml");
+/// The reference board's accelerometer, still on its bench as it is mounted: the mean of 400 000
+/// samples in the chip's axes, m/s² (`testing/board-runs/IMU-MOUNT.md`).
+const BENCH_GRAVITY: [f32; 3] = [9.7419, -0.2453, -1.5831];
+
+/// The `config` of the device `id` in `board`, as the driver is given it. Enough of the format
+/// for the board files' inline tables of numbers, strings and flags.
+fn board_config<'a>(board: &'a str, id: &str) -> Vec<(&'a str, ConfigValue<'a>)> {
+    let marker = std::format!("id = \"{id}\"");
+    let block = &board[board
+        .find(&marker)
+        .expect("the device is in the board file")..];
+    let line = block
+        .lines()
+        .find(|l| l.starts_with("config = {"))
+        .expect("the device has a config");
+    let inner = line
+        .trim_start_matches("config = {")
+        .trim_end()
+        .trim_end_matches('}');
+    inner
+        .split(',')
+        .map(|pair| {
+            let (key, value) = pair.split_once('=').expect("key = value");
+            let value = value.trim();
+            let value = if let Some(text) = value.strip_prefix('"') {
+                ConfigValue::Str(text.trim_end_matches('"'))
+            } else if let Ok(flag) = value.parse::<bool>() {
+                ConfigValue::Bool(flag)
+            } else if let Ok(int) = value.parse::<i64>() {
+                ConfigValue::Int(int)
+            } else {
+                ConfigValue::Float(value.parse().expect("a number"))
+            };
+            (key.trim(), value)
+        })
+        .collect()
+}
+
+#[test]
+fn the_reference_board_still_on_its_bench_reads_gravity_along_its_up() {
+    // The board file's IMU, its mount included, given the counts the bench's gravity makes in the
+    // chip's axes: the board's z is up, within the bench's own tilt of 9.3°.
+    let config = board_config(REFERENCE_BOARD, "imu");
+    let (mut board, sim) = chip();
+    let count = |v: f32| (v / (9.80665 * 6.0 / 32768.0)).round() as i16;
+    let [x, y, z] = BENCH_GRAVITY.map(count);
+    sim.set_bytes(ACCEL, ACC_DATA, &axes_bytes(x, y, z));
+    let mut dev = bind(&mut board, &config).unwrap();
+    let up = accel_up(&mut dev);
+    let length = (up.x * up.x + up.y * up.y + up.z * up.z).sqrt();
+    let off_up = (up.z / length).acos().to_degrees();
+    assert!(
+        off_up < 10.0,
+        "the board's z is {off_up}° off up: {up:?} m/s²"
+    );
+}
+
+#[test]
+fn a_calibration_is_in_the_boards_axes_after_the_mount() {
+    // An offset of 0.5 m/s² on x is taken off the board's x, the chip's -z, not the chip's x.
+    let mut entries = std::vec![
+        ("mount_pitch_deg", ConfigValue::Int(-90)),
+        ("accel_cal_offset_x", ConfigValue::Float(0.5)),
+        ("accel_cal_offset_y", ConfigValue::Float(0.0)),
+        ("accel_cal_offset_z", ConfigValue::Float(0.0)),
+    ];
+    for (key, value) in [
+        ("accel_cal_matrix_xx", 1.0),
+        ("accel_cal_matrix_xy", 0.0),
+        ("accel_cal_matrix_xz", 0.0),
+        ("accel_cal_matrix_yx", 0.0),
+        ("accel_cal_matrix_yy", 1.0),
+        ("accel_cal_matrix_yz", 0.0),
+        ("accel_cal_matrix_zx", 0.0),
+        ("accel_cal_matrix_zy", 0.0),
+        ("accel_cal_matrix_zz", 1.0),
+    ] {
+        entries.push((key, ConfigValue::Float(value)));
+    }
+    let (_board, sim, mut dev) = fifo_chip_with(&entries);
+    sim.set_bytes(ACCEL, ACC_DATA, &axes_bytes(7, 8, 9));
+    powered(&mut dev);
+    let a = 9.80665 * 6.0 / 32768.0;
+    let sample = Accelerometer::read(&mut dev).unwrap();
+    close(sample.x, -9.0 * a - 0.5, 1e-6);
+    close(sample.z, 7.0 * a, 1e-6);
 }

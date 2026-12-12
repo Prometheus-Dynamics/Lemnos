@@ -15,6 +15,14 @@
 //! - `gyro_range` (degrees per second: 125, 250, 500, 1000 or 2000; default
 //!   2000) and `gyro_rate` (Hz: 100, 200, 400, 1000 or 2000; default 2000).
 //! - `fifo` (bool; default false): read through the chip's FIFOs. See below.
+//! - `mount_roll_deg`, `mount_pitch_deg`, `mount_yaw_deg` (degrees, each a whole number of
+//!   quarter turns; default 0): how the chip sits on the board, the ZYX rotation from the chip's
+//!   axes to the board's (`Rz(yaw) Ry(pitch) Rx(roll)`, the orientation driver's convention). Every
+//!   sample, a read's and a batch's, is given in the board's axes. The mount comes before the
+//!   unit's calibration, so a calibration is in the board's axes, as a capture through this
+//!   driver sees them, and `raw_of` gives the reading before calibration in the board's axes. The board's frame is the board file's to say: z up and x forward as
+//!   it is mounted. A quarter turn is exact: each board axis is one chip axis, its sign perhaps
+//!   changed. Any other angle is refused.
 //!
 //! Power-up is timed work, and the driver never sleeps. The host ticks a device
 //! from its bind, so each die's power-up runs without any client: the first
@@ -133,6 +141,7 @@ pub use chip::{AccelRange, AccelRate, Bmi088I2c, FixedSample, GyroRange, GyroRat
 #[cfg(test)]
 mod clock_tests;
 mod gyro_clock;
+mod mount;
 mod sensor_clock;
 #[cfg(test)]
 mod tests;
@@ -147,6 +156,7 @@ use lemnos_core::{
     Item, Key, Lifecycle, MethodId, RefusalKind, Result, Status, Unit, Vector3, Writer, driver,
     status_of,
 };
+use mount::Mount;
 use sensor_clock::{Event, MAX_BRACKET_NS, SensorClock};
 
 /// The accelerometer's 7-bit address with SDO1 low.
@@ -163,6 +173,9 @@ const KEYS: &[Key] = &[
     Key::optional("gyro_range", lemnos_core::Kind::Int),
     Key::optional("gyro_rate", lemnos_core::Kind::Int),
     Key::optional("fifo", lemnos_core::Kind::Bool),
+    Key::optional("mount_roll_deg", lemnos_core::Kind::Float),
+    Key::optional("mount_pitch_deg", lemnos_core::Kind::Float),
+    Key::optional("mount_yaw_deg", lemnos_core::Kind::Float),
     Key::optional("accel_cal_offset_x", lemnos_core::Kind::Float),
     Key::optional("accel_cal_offset_y", lemnos_core::Kind::Float),
     Key::optional("accel_cal_offset_z", lemnos_core::Kind::Float),
@@ -188,6 +201,17 @@ const KEYS: &[Key] = &[
     Key::optional("gyro_cal_matrix_zy", lemnos_core::Kind::Float),
     Key::optional("gyro_cal_matrix_zz", lemnos_core::Kind::Float),
 ];
+
+/// How the chip sits on the board, from `mount_*_deg`: `None` unless each is a whole number of
+/// quarter turns.
+fn mount(cfg: &Config<'_>) -> Option<Mount> {
+    let angle = |key| cfg.float(key).unwrap_or(0.0);
+    Mount::from_degrees(
+        angle("mount_roll_deg"),
+        angle("mount_pitch_deg"),
+        angle("mount_yaw_deg"),
+    )
+}
 
 /// The unit's calibration of `sensor` from its settings (`lemnos-axis-cal`): `None` when it has none.
 fn calibration<'a>(
@@ -328,6 +352,8 @@ struct Die<const RING: usize> {
     phase: Phase,
     /// The unit's calibration, which every reading and batch record goes through.
     calibration: Option<Correction>,
+    /// The chip's axes to the board's, applied before the calibration.
+    mount: Mount,
     note: &'static str,
     /// Samples the FIFO has produced so far, the ones it dropped included. The
     /// newest is `seq - 1`.
@@ -372,7 +398,8 @@ impl<const RING: usize> Die<RING> {
     /// A sample in SI units, through the unit's calibration.
     fn reading(&self, raw: [i16; 3]) -> Vector3 {
         let v = chip::to_vector(raw, self.setting.scale);
-        let [x, y, z] = lemnos_axis_cal::apply(self.calibration.as_ref(), [v.x, v.y, v.z]);
+        let board = self.mount.apply([v.x, v.y, v.z]);
+        let [x, y, z] = lemnos_axis_cal::apply(self.calibration.as_ref(), board);
         Vector3 { x, y, z }
     }
 
@@ -384,6 +411,7 @@ impl<const RING: usize> Die<RING> {
             setting,
             phase: Phase::Off,
             calibration: None,
+            mount: Mount::IDENTITY,
             note: text(kind, Note::NotStarted),
             seq: 0,
             ring: [EMPTY; RING],
@@ -988,6 +1016,16 @@ impl Lifecycle for Bmi088 {
         cfg.check_keys(KEYS)?;
         calibration(cfg, Sensor::Accel)?;
         calibration(cfg, Sensor::Gyro)?;
+        for key in ["mount_roll_deg", "mount_pitch_deg", "mount_yaw_deg"] {
+            if let Some(degrees) = cfg.float(key)
+                && Mount::from_degrees(degrees, 0.0, 0.0).is_none()
+            {
+                return Err(ConfigError::new(
+                    key,
+                    "must be a whole number of quarter turns: 0, 90, 180, 270, or their negatives",
+                ));
+            }
+        }
         // Each range is checked at a rate the other setting never refuses (100 Hz for the
         // accelerometer, 2000 Hz for the gyroscope), so a refusal names the setting that is wrong.
         if chip::accel_setting(cfg.int("accel_range").unwrap_or(6), 100.0).is_none() {
@@ -1072,6 +1110,7 @@ impl Lifecycle for Bmi088 {
         let gyro_address = address(cfg, "gyro_address", DEFAULT_GYRO_ADDRESS)?;
         let accel_cal = calibration(cfg, Sensor::Accel).map_err(|_| Status::INVALID_ARGUMENT)?;
         let gyro_cal = calibration(cfg, Sensor::Gyro).map_err(|_| Status::INVALID_ARGUMENT)?;
+        let mount = mount(cfg).ok_or(Status::INVALID_ARGUMENT)?;
         let mut bus = needs.bus;
         identify_at_bind(&mut bus, accel_address, cfg)?;
         // Nothing fallible is left, and nothing large has been made yet.
@@ -1083,6 +1122,8 @@ impl Lifecycle for Bmi088 {
         });
         driver.accel.calibration = accel_cal;
         driver.gyro.calibration = gyro_cal;
+        driver.accel.mount = mount;
+        driver.gyro.mount = mount;
         Ok(())
     }
 

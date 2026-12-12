@@ -18,10 +18,12 @@
 //!   exists yet, so nothing is integrated: the first read shows the tilt the
 //!   sensors show, whatever the clock read before it.
 //! - **A step of up to 0.5 s** is integrated as measured. The gyroscope's rate is
-//!   known only at a read, so a step integrates that rate over its whole length.
-//!   The integrator's error on a step is about (ω·dt)²/12 of the step: 2% at
-//!   1 rad/s over 0.5 s, and far less over the few milliseconds of a normal
-//!   interval. The bound is where a step is still short enough for that.
+//!   known only at a read, so a step turns by the mean of the rates at its two
+//!   reads. The rate at its end alone would lead the turn by half a step's angle:
+//!   1.2° at 480 °/s read at 200 Hz. The integrator's error on a step is about
+//!   (ω·dt)²/12 of the step: 2% at 1 rad/s over 0.5 s, and far less over the few
+//!   milliseconds of a normal interval. The bound is where a step is still short
+//!   enough for that.
 //! - **A gap over 0.5 s** integrates nothing across it: the gyroscope's rate over
 //!   a span that long is unknown, and a stall can be seconds. The sample re-seeds
 //!   the attitude from the sensors, as the first usable sample does: the tilt from
@@ -80,7 +82,7 @@
 //! | `algorithm` | `"mahony"` | or `"madgwick"`. |
 //! | `kp`, `ki` | 1.0, 0.05 | Mahony gains. |
 //! | `beta` | 0.1 | Madgwick gain. |
-//! | `mount_roll_deg`, `mount_pitch_deg`, `mount_yaw_deg` | 0 | Sensor to body rotation. |
+//! | `mount_roll_deg`, `mount_pitch_deg`, `mount_yaw_deg` | 0 | Sensor to body rotation, for an IMU whose driver does not give the board's axes itself. |
 //! | `mag_mount_roll_deg`, `mag_mount_pitch_deg`, `mag_mount_yaw_deg` | 0 | Magnetometer to IMU sensor rotation (9-axis). |
 //! | `mag_bias_x_ut`, `mag_bias_y_ut`, `mag_bias_z_ut` | none | Magnetometer hard-iron offset in µT, subtracted before the soft iron and `mag_mount` (9-axis; part of the fit). |
 //! | `mag_soft_iron_xx`, `_yy`, `_zz`, `_xy`, `_xz`, `_yz` | none | The fit's soft-iron matrix, symmetric, applied after the offset. Set all six or none; its determinant must be from 0.5 to 2 (a fit's is 1). |
@@ -93,7 +95,16 @@
 //!
 //! The accelerometer is m/s², the gyroscope rad/s, and the magnetometer
 //! contract is tesla (the filter takes microtesla, so the field is scaled).
-//! The output is roll, pitch and yaw in radians. The `orientation/1` contract
+//! The output is roll, pitch and yaw in radians, ZYX, in the axes of its inputs. A board
+//! file gives an IMU's samples in the board's frame (the IMU driver's `mount_*_deg`), so these
+//! are the board's roll, pitch and yaw.
+//!
+//! **Not a heading source.** In 6-axis the yaw is the gyroscope summed about the board's z, from
+//! 0 at bind, with no reference: it drifts with the bias, a turn across a gap is lost, and it means a turn
+//! about up only while the board's z is up. A heading about up belongs to the consumer's own
+//! fusion, from the IMU's stamped samples (`read_batch_stamped`), not to this driver.
+//!
+//! The `orientation/1` contract
 //! carries only those three, so the quaternion, gravity, linear acceleration,
 //! and confidences of the fusion filter are not readable through it.
 

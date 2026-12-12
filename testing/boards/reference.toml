@@ -139,11 +139,25 @@ config = { count = 16, wire = "rgb", brightness = 255 }
 # accelerometer at 800 Hz, each sample stamped on the host clock (the driver's notes: drains about 157
 # transfers a second and 28 % of a 400 kHz bus, reads one transfer each on top). Untested on board at
 # these rates.
+#
+# Its samples are given in the board's frame: z up and x out of the lens, the board standing as it is
+# mounted. The chip sits on its side in it, its x the board's up, so mount_pitch_deg = -90 takes the
+# chip's x to the board's z (and the chip's z to the board's -x). Read from a still log on the bench:
+# gravity 9.3° off the chip's x (testing/board-runs/IMU-MOUNT.md). Which way the chip's z faces, toward
+# the lens or away, is not checked on the board: it sets the sign of the board's x and y, not its z.
 [[devices]]
 id = "imu"
 driver = "bmi088"
 bus = "pio-i2c:sda=8,scl=7"
-config = { accel_rate = 800, gyro_rate = 1000, fifo = true }
+config = { accel_rate = 800, gyro_rate = 1000, fifo = true, mount_pitch_deg = -90 }
+
+# Orientation from the IMU, in the board's frame, as the IMU gives it: 6-axis, the gyroscope's bias
+# learnt while still. Not a heading source (the driver's notes).
+[[devices]]
+id = "orientation"
+driver = "orientation"
+uses = { accel = "imu", gyro = "imu" }
+config = { mode = "6axis", auto_gyro_bias = true }
 
 # The magnetometer: a BMM150 at 0x10 on i2c-1, the same bus as the power monitor. Read on the board
 # (2026-11-13): register 0x40 reads 0x32, the BMM150 chip ID. It is NOT on the PIO bus.

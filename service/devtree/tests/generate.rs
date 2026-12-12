@@ -331,6 +331,8 @@ const REFERENCE_DEVICES: &[(&str, Option<&str>)] = &[
     ("ring", Some("the RP1 PIO block")),
     ("imu", Some("the RP1 PIO block")),
     ("mag", Some("the RP1 PIO block")),
+    // Orientation reads the IMU: no hardware of its own.
+    ("orientation", None),
     // The power monitor and the camera sensor: their buses' nodes enabled and aliased.
     ("power", Some("alias i2c1, the name \"i2c-1\"")),
     ("cam0-sensor", Some("alias i2c10, the name \"i2c-10\"")),

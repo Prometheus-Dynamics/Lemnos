@@ -231,6 +231,8 @@ pub struct Orientation {
     integral: Vec3,
     /// Static + optional stillness-tracked gyro zero-rate bias (rad/s, sensor frame).
     still_gyro_bias: Vec3,
+    /// The rate the last step ended on, bias taken out: the start of the next step.
+    prev_gyro: Vec3,
     /// Continuous time spent still (µs), for gating automatic gyro bias tracking.
     still_us: u64,
     /// Cumulative confirmed-still time (µs), for fast initial bias capture vs gentle tracking.
@@ -278,6 +280,7 @@ impl Orientation {
             last_t: 0,
             integral: [0.0; 3],
             still_gyro_bias: config.gyro_bias,
+            prev_gyro: [0.0; 3],
             still_us: 0,
             still_captured_us: 0,
             prev_accel: [0.0; 3],
@@ -327,6 +330,7 @@ impl Orientation {
             // Start from the first usable accelerometer sample: an unusable one
             // (no data, or a zero reading) would otherwise start level.
             if self.accel_w > 0.0 {
+                self.prev_gyro = gyro_corr;
                 self.init(t_us);
                 self.valid = true;
                 self.last_t = t_us;
@@ -350,6 +354,7 @@ impl Orientation {
             // usable sample is still a gap and re-seeds.
             self.still_us = 0;
             if self.accel_w > 0.0 {
+                self.prev_gyro = gyro_corr;
                 self.reseed(t_us);
                 self.waiting = false;
                 self.reseeded = true;
@@ -393,6 +398,11 @@ impl Orientation {
         } else {
             math::sub(gyro, self.still_gyro_bias)
         };
+        // The step turns by the mean of the rates at its two ends: the rate at its end alone
+        // leads the turn by half a step's angle (1.2° at 480 °/s read at 200 Hz).
+        let step_gyro = scale(math::add(self.prev_gyro, gyro), 0.5);
+        self.prev_gyro = gyro;
+        let gyro = step_gyro;
 
         let mag_fresh = self.mag_fresh();
         let mag = if self.config.mode == Mode::NineAxis && mag_fresh && self.mag_ok {
