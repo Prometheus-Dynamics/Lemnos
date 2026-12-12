@@ -702,3 +702,25 @@ fn ticks_with_runs_allocate_nothing() {
     }
     assert_eq!(count, 0, "allocations in 99 ticks with a run each");
 }
+
+/// A consumer that rings the job bell is not polled: the driver asks only for the backstop, and a
+/// post is run on the tick its ring brings. One that does not ring is polled every 1 ms.
+#[test]
+fn a_ringing_consumer_is_not_polled_and_its_post_runs_on_the_wake() {
+    for rings in [false, true] {
+        let (mut rig, p) = Rig::loaded();
+        rig.stream.set_jobs_ring(rings);
+        let idle = rig.npu.tick(rig.now).unwrap();
+        let want = if rings {
+            crate::driver::BACKSTOP_NS
+        } else {
+            crate::driver::POLL_NS
+        };
+        assert_eq!(idle - rig.now, want, "rings {rings}");
+        rig.post(1, p);
+        rig.now += 1;
+        let after = rig.npu.tick(rig.now).unwrap();
+        assert_eq!(rig.completion().map(|(id, _)| id), Some(1), "rings {rings}");
+        assert_eq!(after - rig.now, want, "rings {rings}");
+    }
+}

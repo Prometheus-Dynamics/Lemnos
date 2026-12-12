@@ -40,7 +40,9 @@
 //!
 //! Each tick first brings the chip up if it is not (a few register transfers per tick, see
 //! [`crate::chip::Opening`]), then takes the stream's free buffers and runs the jobs waiting,
-//! and asks again after [`POLL_NS`]. A run blocks until its last step is done or a transfer
+//! and asks again after [`POLL_NS`], or, when the stream's consumer rings the job bell on each
+//! post, only at the [`BACKSTOP_NS`] backstop, since a post wakes it. A round that took its most
+//! jobs asks again at once (untested on board: `testing/board-runs/IDLE-POLLS.md`). A run blocks until its last step is done or a transfer
 //! times out.
 //!
 //! # Failures
@@ -62,13 +64,17 @@ use lemnos_core::{
 };
 
 use crate::chip::{self, Carry, ChipError, Link, Opening};
-use crate::session::{MAX_BUFFERS, MAX_PROGRAMS, Session, WireError};
+use crate::session::{MAX_BUFFERS, MAX_JOBS_PER_ROUND, MAX_PROGRAMS, Session, WireError};
 
 /// The stream jobs come on: the need's name, and the name `job_stream` answers.
 pub const JOB_STREAM: &str = "jobs";
 
-/// How often the stream is looked at.
+/// How often the stream is looked at while its consumer does not ring the job bell.
 pub const POLL_NS: u64 = 1_000_000;
+
+/// How long the driver goes without a tick while its consumer rings the job bell on each post:
+/// the backstop for a lost wake. Such a stream is not polled; a post wakes the driver.
+pub const BACKSTOP_NS: u64 = 1_000_000_000;
 
 /// First delay before a failed bring-up starts again.
 const BACKOFF_FIRST_NS: u64 = 100_000_000;
@@ -240,9 +246,15 @@ impl CoralEdgeTpu {
             None => {}
         }
         match served {
-            Ok(_) => {
+            Ok(read) => {
                 self.stream_failures = 0;
-                now_ns.saturating_add(POLL_NS)
+                if read >= MAX_JOBS_PER_ROUND {
+                    now_ns
+                } else if self.jobs.jobs_ring() {
+                    now_ns.saturating_add(BACKSTOP_NS)
+                } else {
+                    now_ns.saturating_add(POLL_NS)
+                }
             }
             Err(_) => {
                 self.stream_failures = self.stream_failures.saturating_add(1);

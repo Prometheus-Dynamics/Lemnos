@@ -92,6 +92,11 @@ pub trait Hardware: Send {
     fn give_back(&mut self, buffer: u32) -> Result<()>;
     /// Whether the stream is still running.
     fn check(&mut self) -> Result<()>;
+    /// The doorbell the block's stream rings at each finished job: an eventfd the driver waits on
+    /// in place of a poll. `None` where there is none.
+    fn doorbell(&self) -> Option<BorrowedFd<'_>> {
+        None
+    }
 }
 
 /// Where the block is and what to allocate from.
@@ -222,6 +227,8 @@ pub struct LinuxHardware {
     settings: Settings,
     running: Option<Running>,
     hw_version: u32,
+    /// The eventfd the stream rings, made once and kept for the driver's life.
+    doorbell: Option<OwnedFd>,
 }
 
 impl LinuxHardware {
@@ -232,6 +239,7 @@ impl LinuxHardware {
             settings,
             running: None,
             hw_version: 0,
+            doorbell: sys::doorbell().ok(),
         }
     }
 
@@ -252,6 +260,7 @@ impl LinuxHardware {
                 job_slots: plan.job_slots,
             },
             pool.as_fd(),
+            self.doorbell.as_ref().map(AsFd::as_fd),
         )?;
         // A taken frame is held until give_back: the marks page, at most B - 2 at once (docs/streams.md,
         // the margin: N = B - 1 - W - held, with W = 1 for a producer that asks while it fills one).
@@ -385,6 +394,10 @@ impl Hardware for LinuxHardware {
     fn give_back(&mut self, buffer: u32) -> Result<()> {
         let r = self.running()?;
         r.stream.return_buffer(buffer).map_err(|e| status(&e))
+    }
+
+    fn doorbell(&self) -> Option<BorrowedFd<'_>> {
+        self.doorbell.as_ref().map(AsFd::as_fd)
     }
 
     fn check(&mut self) -> Result<()> {

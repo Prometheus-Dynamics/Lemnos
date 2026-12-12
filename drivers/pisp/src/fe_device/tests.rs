@@ -86,7 +86,11 @@ impl Default for Mock {
 }
 
 #[derive(Clone, Default)]
-struct Hw(Arc<Mutex<Mock>>);
+/// The mock, and the doorbell the hardware gives when a test sets one.
+struct Hw(
+    Arc<Mutex<Mock>>,
+    Arc<std::sync::OnceLock<std::os::fd::OwnedFd>>,
+);
 
 impl Hw {
     fn with<R>(&self, f: impl FnOnce(&mut Mock) -> R) -> R {
@@ -99,6 +103,10 @@ impl Hw {
 }
 
 impl Hardware for Hw {
+    fn doorbell(&self) -> Option<BorrowedFd<'_>> {
+        self.1.get().map(std::os::fd::AsFd::as_fd)
+    }
+
     fn hw_version(&self) -> u32 {
         0x0225_2700
     }
@@ -1374,5 +1382,35 @@ impl Holds {
             }
             _ => Err(Status::INVALID_ARGUMENT),
         }
+    }
+}
+
+/// The doorbell and a config consumer that rings: nothing is polled, the state check is the only
+/// timer, and the module's doorbell is what the host waits on. Without either, the 1 ms poll.
+#[test]
+fn with_the_doorbell_and_a_ringing_consumer_nothing_is_polled() {
+    for (bell, rings) in [(true, true), (true, false), (false, true), (false, false)] {
+        let mut r = rig();
+        r.config.set_jobs_ring(rings);
+        if bell {
+            r.hw.1.set(sealed_memfd(c"fe-bell", 8).unwrap()).unwrap();
+        }
+        assert_eq!(r.fe.wait_fd().is_some(), bell);
+        r.fill(1, &config(0));
+        CameraIsp::start(&mut r.fe).unwrap();
+        r.fe.tick(1);
+        r.post(&job(7, 1, 0, NO_BUFFER));
+        let next = r.fe.tick(2).unwrap();
+        assert_eq!(
+            r.hw.with(|m| m.started.len()),
+            1,
+            "the post is served on the tick it woke"
+        );
+        let want = if bell && rings {
+            1 + super::CHECK_NS
+        } else {
+            2 + super::POLL_NS
+        };
+        assert_eq!(next, want, "bell {bell}, rings {rings}");
     }
 }

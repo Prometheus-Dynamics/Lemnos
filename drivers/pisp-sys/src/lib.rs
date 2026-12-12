@@ -249,12 +249,14 @@ impl Control {
         Ok(version.hw_version)
     }
 
-    /// Makes the back end's stream on block `block`, its buffers in `pool`.
+    /// Makes the back end's stream on block `block`, its buffers in `pool`. `doorbell`, an eventfd
+    /// ([`doorbell`]), is signalled by the module at each finished job.
     pub fn create(
         &self,
         block: u32,
         params: &StreamParams,
         pool: BorrowedFd<'_>,
+        doorbell: Option<BorrowedFd<'_>>,
     ) -> io::Result<BeStream> {
         let mut create = BeCreate {
             stream: StreamCreate {
@@ -266,7 +268,7 @@ impl Control {
                 job_slots: params.job_slots,
                 job_bytes: u32::try_from(size_of::<Job>()).unwrap_or(0),
                 pool_fd: pool.as_raw_fd(),
-                doorbell_fd: -1,
+                doorbell_fd: doorbell.map_or(-1, |fd| fd.as_raw_fd()),
                 fd: -1,
                 ring_bytes: 0,
                 pool_addr: 0,
@@ -473,6 +475,12 @@ fn ioctl(fd: BorrowedFd<'_>, request: u32, arg: *mut libc::c_void) -> io::Result
             return Err(err);
         }
     }
+}
+
+/// A blocking eventfd for a stream's doorbell: the module adds to it at each finished job, and the
+/// driver's wait descriptor reads it, blocking, in place of a poll.
+pub fn doorbell() -> io::Result<OwnedFd> {
+    lemnos_linux_sys::eventfd::create_blocking()
 }
 
 #[cfg(test)]

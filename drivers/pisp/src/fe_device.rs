@@ -107,8 +107,8 @@ use lemnos_contract_isp_pisp::{
     IspPisp, LAYOUT_FRONT_END, LAYOUT_STATISTICS, OUTPUT_FRONT_END_0, OUTPUT_FRONT_END_1, PispInfo,
 };
 use lemnos_core::{
-    CallerId, Config, ConfigError, Decode, Description, Dev, Health, Item, Key, Kind, Lifecycle,
-    MethodId, Reader, RefusalKind, Result, Status, StreamHandle, driver,
+    BufferHandle, CallerId, Config, ConfigError, Decode, Description, Dev, Health, Item, Key, Kind,
+    Lifecycle, MethodId, Reader, RefusalKind, Result, Status, StreamHandle, driver,
 };
 use lemnos_driver_pisp_fe_sys::{Job, Range, Start};
 use lemnos_hal::blocks::{BufferKind, StreamFrame};
@@ -147,7 +147,10 @@ const MAX_DIMENSION: u32 = 0xffff;
 const MAX_JOB_BYTES: usize = 128;
 /// First delay between recovery attempts.
 const BACKOFF_FIRST_NS: u64 = 250_000_000;
-/// How often jobs and finished frames are looked for.
+/// How often jobs and finished frames are looked for, unless both wake the driver: the module's
+/// doorbell rings at each finished job, and a config consumer that rings the job bell wakes it at
+/// each post. Then neither is polled, and the state check every [`CHECK_NS`] is the backstop for a
+/// lost wake. Untested on board: `testing/board-runs/IDLE-POLLS.md`.
 const POLL_NS: u64 = 1_000_000;
 /// How often the module's state is read while running.
 const CHECK_NS: u64 = 1_000_000_000;
@@ -449,6 +452,10 @@ impl Lifecycle for PispFe {
         }
     }
 
+    fn wait_fd(&self) -> Option<BufferHandle<'_>> {
+        self.hw.doorbell().map(BufferHandle::from)
+    }
+
     fn tick(&mut self, now_ns: u64) -> Option<u64> {
         match self.state {
             State::Stopped => None,
@@ -469,7 +476,7 @@ impl Lifecycle for PispFe {
                 self.state = State::Running {
                     next_check: Some(check_at),
                 };
-                Some(now_ns.saturating_add(POLL_NS).min(check_at))
+                Some(self.look_at(now_ns).min(check_at))
             }
             State::Recovering { attempt, due: None } => {
                 let at = now_ns.saturating_add(backoff_ns(attempt));
@@ -500,6 +507,16 @@ impl Lifecycle for PispFe {
 }
 
 impl PispFe {
+    /// When the stream and the module are next looked at: [`POLL_NS`] on, or never on a timer of
+    /// its own when both wake the driver (the module's doorbell, and a config consumer that rings).
+    fn look_at(&self, now_ns: u64) -> u64 {
+        if self.hw.doorbell().is_some() && self.config.jobs_ring() {
+            u64::MAX
+        } else {
+            now_ns.saturating_add(POLL_NS)
+        }
+    }
+
     /// A driver over `hw` with the streams in `needs`, for a simulated board or a test.
     #[must_use]
     pub fn with_hardware(hw: Box<dyn Hardware>, needs: PispFeNeeds, options: Options) -> Self {

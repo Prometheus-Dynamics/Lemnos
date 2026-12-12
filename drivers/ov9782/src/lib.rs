@@ -52,7 +52,9 @@
 //! Values from a ring. A board that gives the sensor a `values` stream (`[devices.streams.values]`
 //! in its board entry, with `job_bytes` of at least 64) takes values as jobs: the consumer pushes an
 //! encoded `FrameValues` on that stream's job queue, and the driver reads the queue every
-//! `VALUES_POLL_NS` while streaming. Each poll applies the last decodable job it read, under group
+//! `VALUES_POLL_NS` while streaming, or, when the consumer rings the job bell on each post, when the
+//! post wakes it (with a `VALUES_BACKSTOP_NS` backstop for a lost wake; untested on board, the check
+//! is `testing/board-runs/IDLE-POLLS.md`). Each poll applies the last decodable job it read, under group
 //! hold and launched at the next vertical blanking, exactly as `post_values` does, so the same
 //! timing applies from the group's write. A value is not written until the poll that reads it: the
 //! write completes inside a frame at most one poll later than the post, and that frame is `F`. A
@@ -303,6 +305,9 @@ const BACKOFF_MAX_NS: u64 = 8_000_000_000;
 
 /// How often a streaming sensor reads its values ring. A posted value waits at most this long.
 pub const VALUES_POLL_NS: u64 = 1_000_000;
+/// How long a streaming sensor whose values consumer rings the job bell goes without looking at
+/// the ring: the backstop for a lost wake. Such a ring is not polled; a post wakes the driver.
+pub const VALUES_BACKSTOP_NS: u64 = 1_000_000_000;
 /// How often a streaming sensor with a linked receiver asks that receiver whether it is still there.
 /// A receiver that has gone (unbound, or its handle stale) takes the stream with it: see
 /// [`Ov9782::lost_receiver`].
@@ -620,6 +625,8 @@ pub struct Ov9782 {
     /// this sensor ([`LinkCheck`]); kept so the link stays in the board's hands.
     #[link]
     _receiver: Option<Dev<dyn CameraReceiver>>,
+    /// The last look at the values ring stopped at [`MAX_JOBS_PER_POLL`] with jobs perhaps left.
+    values_left: bool,
     /// What the bind found about the link; reported by `health`.
     link_check: LinkCheck,
     address: u8,
@@ -825,6 +832,7 @@ impl Lifecycle for Ov9782 {
         Ok(Self {
             bus: needs.bus,
             values: needs.values,
+            values_left: false,
             _receiver: needs._receiver,
             link_check,
             address: address_from_config(cfg)?,
@@ -1112,10 +1120,7 @@ impl Lifecycle for Ov9782 {
                 }
                 self.take_values();
                 self.write_held();
-                let poll = self
-                    .values
-                    .as_ref()
-                    .map(|_| now_ns.saturating_add(VALUES_POLL_NS));
+                let poll = self.values_due(now_ns);
                 let held = (!self.held.is_empty() && self.state == State::Streaming)
                     .then(|| now_ns.saturating_add(self.held_poll_ns()));
                 let poll = match (poll, held) {
@@ -1142,20 +1147,29 @@ impl Lifecycle for Ov9782 {
 impl Ov9782 {
     /// Clamps `next` with `VALUES_POLL_NS` when a values ring is attached.
     fn with_values_poll(&self, now_ns: u64, next: Option<u64>) -> Option<u64> {
-        if self.values.is_some() {
-            let poll = now_ns.saturating_add(VALUES_POLL_NS);
-            Some(next.map_or(poll, |at| at.min(poll)))
-        } else {
-            next
+        match self.values_due(now_ns) {
+            Some(poll) => Some(next.map_or(poll, |at| at.min(poll))),
+            None => next,
         }
+    }
+
+    /// When the values ring is next looked at, if there is one: at [`VALUES_POLL_NS`], or for a
+    /// consumer that rings the job bell at the [`VALUES_BACKSTOP_NS`] backstop, since its post
+    /// wakes the driver. At once when the last look left jobs on the ring.
+    fn values_due(&self, now_ns: u64) -> Option<u64> {
+        let values = self.values.as_ref()?;
+        Some(if self.values_left {
+            now_ns
+        } else if values.jobs_ring() {
+            now_ns.saturating_add(VALUES_BACKSTOP_NS)
+        } else {
+            now_ns.saturating_add(VALUES_POLL_NS)
+        })
     }
 
     /// Next tick once streaming starts (no held posts yet).
     fn streaming_tick(&self, now_ns: u64) -> Option<u64> {
-        let poll = self
-            .values
-            .as_ref()
-            .map(|_| now_ns.saturating_add(VALUES_POLL_NS));
+        let poll = self.values_due(now_ns);
         let watch = self
             ._receiver
             .as_ref()
@@ -1211,9 +1225,11 @@ impl Ov9782 {
         };
         let mut buf = [0u8; JOB_BYTES];
         let mut latest = None;
-        for _ in 0..MAX_JOBS_PER_POLL {
+        let mut read = 0;
+        while read < MAX_JOBS_PER_POLL {
             match values.next_job(&mut buf) {
                 Ok(Some(len)) => {
+                    read += 1;
                     if let Some(decoded) = decode_job(&buf[..len]) {
                         latest = Some(decoded);
                     }
@@ -1221,6 +1237,7 @@ impl Ov9782 {
                 _ => break,
             }
         }
+        self.values_left = read == MAX_JOBS_PER_POLL;
         if let Some(values) = latest {
             let _ = self.apply(values);
         }
@@ -1232,11 +1249,11 @@ impl Ov9782 {
             return;
         };
         let mut buf = [0u8; JOB_BYTES];
-        for _ in 0..MAX_JOBS_PER_POLL {
-            if !matches!(values.next_job(&mut buf), Ok(Some(_))) {
-                break;
-            }
+        let mut read = 0;
+        while read < MAX_JOBS_PER_POLL && matches!(values.next_job(&mut buf), Ok(Some(_))) {
+            read += 1;
         }
+        self.values_left = read == MAX_JOBS_PER_POLL;
     }
 
     /// Writes every held post whose write frame has begun, soonest first, each as its own group.

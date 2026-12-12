@@ -79,7 +79,11 @@ impl Mock {
 }
 
 #[derive(Clone, Default)]
-struct Hw(Arc<Mutex<Mock>>);
+/// The mock, and the doorbell the hardware gives when a test sets one.
+struct Hw(
+    Arc<Mutex<Mock>>,
+    Arc<std::sync::OnceLock<std::os::fd::OwnedFd>>,
+);
 
 impl Hw {
     fn with<R>(&self, f: impl FnOnce(&mut Mock) -> R) -> R {
@@ -105,6 +109,10 @@ impl Hw {
 }
 
 impl Hardware for Hw {
+    fn doorbell(&self) -> Option<BorrowedFd<'_>> {
+        self.1.get().map(std::os::fd::AsFd::as_fd)
+    }
+
     fn present(&mut self) -> lemnos_core::Result<u32> {
         Ok(0x0225_2700)
     }
@@ -1766,4 +1774,35 @@ fn a_single_upstream_lend_has_one_source() {
     run_once(&mut be, now);
     assert_eq!(hw.posted().len(), 1);
     assert_eq!(lend.lent(2), Some(9));
+}
+
+/// The doorbell and a config consumer that rings: nothing is polled, the state check is the only
+/// timer, and the module's doorbell is what the host waits on. Without either, the 1 ms poll.
+#[test]
+fn with_the_doorbell_and_a_ringing_consumer_nothing_is_polled() {
+    for (bell, rings) in [(true, true), (true, false), (false, true), (false, false)] {
+        let streams = Streams::new();
+        streams.config.set_jobs_ring(rings);
+        let (mut be, hw) = setup(&streams);
+        if bell {
+            hw.1.set(sealed_memfd(c"be-bell", 8).unwrap()).unwrap();
+        }
+        assert_eq!(be.wait_fd().is_some(), bell);
+        streams.configure(&config());
+        CameraIsp::start(&mut be).unwrap();
+        let first = run_once(&mut be, 1).unwrap();
+        streams.post(&job(1, 0, 0));
+        let next = run_once(&mut be, 2).unwrap();
+        assert_eq!(
+            hw.posted().len(),
+            1,
+            "the post is served on the tick it woke"
+        );
+        let want = if bell && rings {
+            1 + super::CHECK_NS
+        } else {
+            2 + super::POLL_NS
+        };
+        assert_eq!(next, want, "bell {bell}, rings {rings} (first {first})");
+    }
 }

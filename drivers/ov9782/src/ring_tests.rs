@@ -108,7 +108,7 @@ impl HalI2c for Bus {
 
 /// The consumer's side of the ring is `Consumer`. The driver's side is this: the host's own
 /// endpoint is a thin wrapper over the same `Producer`, and the host tests cover that.
-struct RingEnd(Harness);
+struct RingEnd(Harness, bool);
 
 impl StreamEndpoint for RingEnd {
     type Error = ErrorKind;
@@ -164,6 +164,10 @@ impl StreamEndpoint for RingEnd {
 
     fn buffer_current(&self, _buffer: u32) -> core::result::Result<bool, ErrorKind> {
         Ok(true)
+    }
+
+    fn jobs_ring(&self) -> bool {
+        self.1
     }
 }
 
@@ -248,8 +252,13 @@ struct Rig {
 }
 
 impl Rig {
-    /// A streaming sensor, mode 0, with a 64-byte job ring.
+    /// A streaming sensor, mode 0, with a 64-byte job ring whose consumer does not ring.
     fn new() -> Self {
+        Self::with_bell(false)
+    }
+
+    /// The same, its consumer ringing the job bell on each post when `rings`.
+    fn with_bell(rings: bool) -> Self {
         let clock = Arc::new(AtomicU64::new(0));
         let log = Arc::new(Mutex::new(Vec::new()));
         let mock = MockI2c::new()
@@ -267,7 +276,7 @@ impl Rig {
         let mut sensor = <Ov9782 as Lifecycle>::start(
             Ov9782Needs {
                 bus: I2c(lemnos_core::Held::boxed(Box::new(bus.clone()))),
-                values: Some(lemnos_core::Held::boxed(Box::new(RingEnd(producer)))),
+                values: Some(lemnos_core::Held::boxed(Box::new(RingEnd(producer, rings)))),
                 _receiver: None,
             },
             &Config::new(no_config),
@@ -583,4 +592,40 @@ impl Rig {
             .unwrap()
             .map(|values: FrameValues| values.identity)
     }
+}
+
+#[test]
+fn a_ringing_values_consumer_is_not_polled_and_its_post_is_read_on_the_wake() {
+    // Polled: the streaming sensor asks to look again one poll on.
+    let polled = Rig::new();
+    let at = polled.frame0;
+    assert_eq!(polled.next, Some(at + POLL_NS));
+
+    // Ringing: no poll, only the backstop. The post's ring is what ticks the driver.
+    let mut rig = Rig::with_bell(true);
+    let start = rig.frame0;
+    assert_eq!(rig.next, Some(start + VALUES_BACKSTOP_NS));
+    let mut buf = [0u8; 64];
+    let mut out = Writer::new(&mut buf);
+    FrameValues {
+        identity: 7,
+        controls: Controls {
+            exposure: Some(SHORT),
+            ..Controls::default()
+        },
+    }
+    .encode(&mut out)
+    .unwrap();
+    let len = out.len();
+    assert!(rig.jobs.jobs().post(&buf[..len]).unwrap());
+    let woken = start + 3 * MS;
+    rig.clock.store(woken, Ordering::SeqCst);
+    let next = Lifecycle::tick(&mut rig.sensor, woken).unwrap();
+    let (launched, _) = rig.launched();
+    assert_eq!(launched.len(), 1, "the post is written on the wake");
+    assert_eq!(launched[0].exposure, SHORT);
+    assert!(
+        next >= woken + VALUES_BACKSTOP_NS - MS,
+        "and then only the backstop: {next}"
+    );
 }

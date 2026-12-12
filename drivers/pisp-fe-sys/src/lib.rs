@@ -290,8 +290,13 @@ impl Node {
     }
 
     /// Makes a stream on this block with no pool: each buffer is a dma-buf of its own, given
-    /// with [`Stream::set_buffer`], and a job on a buffer without memory is refused.
-    pub fn stream_create(&self, params: &StreamParams) -> io::Result<Stream> {
+    /// with [`Stream::set_buffer`], and a job on a buffer without memory is refused. `doorbell`, an
+    /// eventfd ([`doorbell`]), is signalled by the module at each finished job.
+    pub fn stream_create(
+        &self,
+        params: &StreamParams,
+        doorbell: Option<BorrowedFd<'_>>,
+    ) -> io::Result<Stream> {
         let mut create = StreamCreate {
             flags: CREATE_BUFFERS,
             buffers: params.buffers,
@@ -300,7 +305,7 @@ impl Node {
             job_slots: params.job_slots,
             job_bytes: u32::try_from(size_of::<Job>()).unwrap_or(0),
             pool_fd: -1,
-            doorbell_fd: -1,
+            doorbell_fd: doorbell.map_or(-1, |fd| fd.as_raw_fd()),
             fd: -1,
             ..Default::default()
         };
@@ -492,6 +497,12 @@ fn ioctl(fd: BorrowedFd<'_>, request: u32, arg: *mut libc::c_void) -> io::Result
             return Err(err);
         }
     }
+}
+
+/// A blocking eventfd for a stream's doorbell: the module adds to it at each finished job, and the
+/// driver's wait descriptor reads it, blocking, in place of a poll.
+pub fn doorbell() -> io::Result<OwnedFd> {
+    lemnos_linux_sys::eventfd::create_blocking()
 }
 
 #[cfg(test)]

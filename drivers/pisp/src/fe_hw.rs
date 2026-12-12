@@ -123,6 +123,11 @@ pub trait Hardware: Send {
     fn stalled(&mut self) -> u64 {
         0
     }
+    /// The doorbell the block's stream rings at each finished job: an eventfd the driver waits on
+    /// in place of a poll. `None` where there is none.
+    fn doorbell(&self) -> Option<BorrowedFd<'_>> {
+        None
+    }
 }
 
 /// Where the block is and what to allocate from.
@@ -266,6 +271,8 @@ pub struct LinuxHardware {
     dev: &'static str,
     running: Option<Running>,
     hw_version: u32,
+    /// The eventfd the stream rings, made once and kept for the driver's life.
+    doorbell: Option<OwnedFd>,
 }
 
 /// Where the module's nodes are.
@@ -285,6 +292,7 @@ impl LinuxHardware {
             dev,
             running: None,
             hw_version: 0,
+            doorbell: sys::doorbell().ok(),
         }
     }
 
@@ -294,12 +302,15 @@ impl LinuxHardware {
         // is EBUSY, so a second front end on this block is refused, by the module.
         node.claim()?;
         let heap = std::fs::File::open(format!("/dev/dma_heap/{}", self.settings.heap))?;
-        let mut stream = node.stream_create(&StreamParams {
-            buffers: plan.buffers,
-            buffer_bytes: plan.output0_bytes,
-            frame_slots: plan.buffers.next_power_of_two(),
-            job_slots: plan.job_slots,
-        })?;
+        let mut stream = node.stream_create(
+            &StreamParams {
+                buffers: plan.buffers,
+                buffer_bytes: plan.output0_bytes,
+                frame_slots: plan.buffers.next_power_of_two(),
+                job_slots: plan.job_slots,
+            },
+            self.doorbell.as_ref().map(AsFd::as_fd),
+        )?;
         // A taken frame is held until give_back. At most B - 2 may be in hand at once: taken, and
         // not yet handed on to the `output0` stream's consumer (docs/streams.md, the margin:
         // N = B - 1 - W - held, with W = 1 for a producer that asks while it fills one). A frame
@@ -440,6 +451,10 @@ impl Hardware for LinuxHardware {
     fn give_back(&mut self, buffer: u32) -> Result<()> {
         let r = self.running()?;
         r.stream.return_buffer(buffer).map_err(|e| status(&e))
+    }
+
+    fn doorbell(&self) -> Option<BorrowedFd<'_>> {
+        self.doorbell.as_ref().map(AsFd::as_fd)
     }
 
     fn check(&mut self) -> Result<()> {
