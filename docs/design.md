@@ -99,7 +99,7 @@ pub trait Accelerometer {
 }
 
 // A driver states what it needs and provides. `Lifecycle` holds what its author writes.
-#[driver("bmi088", provides = [Accelerometer, Gyroscope])]
+#[driver("bmi088", provides = [Accelerometer, Gyroscope, Temperature])]
 pub struct Bmi088 { #[needs] bus: I2c, .. }
 
 // A device built from others needs nothing new.

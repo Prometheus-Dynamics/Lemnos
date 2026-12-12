@@ -723,6 +723,25 @@ pub const fn scale_gyro_mdps(raw: [i16; 3], range: GyroRange) -> [i32; 3] {
     ]
 }
 
+/// Decodes BMI088 `TEMP_MSB` (`0x22`) and `TEMP_LSB` (`0x23`) into degrees Celsius:
+/// `T = raw_i11 * 0.125 + 23.0` (Bosch BMI088 datasheet section 5.3.7), exact in an `f32`.
+pub fn decode_temp_c(msb: u8, lsb: u8) -> f32 {
+    let raw_u11 = (u16::from(msb) << 3) | (u16::from(lsb) >> 5);
+    let raw_i11 = if raw_u11 > 1023 {
+        i32::from(raw_u11) - 2048
+    } else {
+        i32::from(raw_u11)
+    };
+    raw_i11 as f32 * 0.125 + 23.0
+}
+
+/// Reads the die temperature, in °C, from the accelerometer die (`0x22..=0x23`): one transfer.
+pub fn read_temp_c<B: I2c>(bus: &mut B, accel_address: u8) -> Step<f32> {
+    let mut raw = [0u8; 2];
+    bus_regs(bus, accel_address).read_burst(ACC_TEMP_MSB, &mut raw)?;
+    Ok(decode_temp_c(raw[0], raw[1]))
+}
+
 /// Reads the BMI088 die temperature from the accelerometer die (`0x22..=0x23`) in tenths of °C.
 pub fn read_temp_c_x10<B: I2c>(bus: &mut B, accel_address: u8) -> Step<i16> {
     let mut raw = [0u8; 2];

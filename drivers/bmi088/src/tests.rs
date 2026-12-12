@@ -124,10 +124,50 @@ fn gyro_up(dev: &mut Bmi088) -> Vector3 {
 }
 
 #[test]
-fn the_manifest_provides_both_contracts() {
-    assert_eq!(Bmi088::MANIFEST.provides.len(), 2);
+fn the_manifest_provides_both_dies_and_the_temperature() {
+    assert_eq!(Bmi088::MANIFEST.provides.len(), 3);
     assert_eq!(Bmi088::MANIFEST.provides[0].tag.as_str(), "accelerometer/1");
     assert_eq!(Bmi088::MANIFEST.provides[1].tag.as_str(), "gyroscope/1");
+    assert_eq!(Bmi088::MANIFEST.provides[2].tag.as_str(), "temperature/1");
+}
+
+const ACC_TEMP: u8 = 0x22;
+
+#[test]
+fn the_die_temperature_reads_in_celsius_once_the_accelerometer_is_up() {
+    let (mut board, sim) = chip();
+    let mut dev = bind(&mut board, &[]).unwrap();
+    assert_eq!(
+        Temperature::read(&mut dev),
+        Err(Status::AGAIN),
+        "not before power-up"
+    );
+    accel_up(&mut dev);
+    // raw 0x0BC = 188: 23 + 188 / 8 = 46.5 °C. The low five bits of TEMP_LSB are not part of it.
+    sim.set_bytes(ACCEL, ACC_TEMP, &[0x17, 0x9f]);
+    assert_eq!(Temperature::read(&mut dev), Ok(46.5));
+    // raw 0x7F8 = 2040, negative: -8, so 23 - 1 = 22 °C.
+    sim.set_bytes(ACCEL, ACC_TEMP, &[0xff, 0x00]);
+    assert_eq!(Temperature::read(&mut dev), Ok(22.0));
+}
+
+#[test]
+fn the_temperature_decode_matches_the_integer_forms_over_every_raw_value() {
+    for raw in 0u16..2048 {
+        let (msb, lsb) = ((raw >> 3) as u8, ((raw & 7) << 5) as u8);
+        let c = chip::decode_temp_c(msb, lsb);
+        close(
+            c * 8.0,
+            f32::from(chip::decode_temp_c_x100(msb, lsb)) * 0.08,
+            0.05,
+        );
+        let signed = if raw > 1023 {
+            i32::from(raw) - 2048
+        } else {
+            i32::from(raw)
+        };
+        assert_eq!(c, signed as f32 / 8.0 + 23.0, "raw {raw}");
+    }
 }
 
 #[test]
@@ -411,7 +451,7 @@ fn describes_both_dies_in_si_units() {
     let dev = bind(&mut board, &[]).unwrap();
     let mut out = Description::new();
     Driver::describe(&dev, &mut out);
-    assert_eq!(out.items().count(), 6);
+    assert_eq!(out.items().count(), 7);
     let accel = out.find("acceleration.x").unwrap();
     assert_eq!(accel.unit, Unit::MetrePerSecondSquared);
     assert_eq!(accel.method, ACCEL_READ);
@@ -419,6 +459,9 @@ fn describes_both_dies_in_si_units() {
     assert_eq!(gyro.unit, Unit::RadianPerSecond);
     assert_eq!(gyro.method, GYRO_READ);
     assert_eq!(gyro.field, Some("z"));
+    let temperature = out.find("temperature").unwrap();
+    assert_eq!(temperature.unit, Unit::DegreeCelsius);
+    assert_eq!(temperature.method.contract, 2);
 }
 
 #[test]

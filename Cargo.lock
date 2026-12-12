@@ -1970,6 +1970,7 @@ dependencies = [
  "lemnos-contract-gyroscope",
  "lemnos-contract-imu",
  "lemnos-contract-temp-sensor",
+ "lemnos-contract-temperature",
  "lemnos-core",
  "lemnos-hal",
  "lemnos-measure",

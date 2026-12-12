@@ -19,6 +19,7 @@ lemnos-axis-cal = { path = "../axis-cal" }
 lemnos-hal = { path = "../../engine/hal" }
 lemnos-contract-accelerometer = { path = "../../contracts/accelerometer" }
 lemnos-contract-gyroscope = { path = "../../contracts/gyroscope" }
+lemnos-contract-temperature = { path = "../../contracts/temperature" }
 lemnos-contract-imu = { path = "../../contracts/imu", default-features = false }
 lemnos-contract-temp-sensor = { path = "../../contracts/temp-sensor", default-features = false }
 

@@ -1,9 +1,11 @@
 //! The BMI088 accelerometer and gyroscope, served as `accelerometer/1` (m/s²)
-//! and `gyroscope/1` (rad/s), over I2C.
+//! and `gyroscope/1` (rad/s), over I2C, with the die temperature as
+//! `temperature/1` (°C).
 //!
 //! The chip is two dies on one bus at two addresses. Each contract reads its
 //! own die, so the two are independent: a missing gyroscope leaves the
-//! accelerometer working. Health is the device's, and names the first die that
+//! accelerometer working. The temperature sensor is on the accelerometer die:
+//! one 2-byte transfer, updated by the chip every 1.28 s. Health is the device's, and names the first die that
 //! is not working. A die nobody has read yet is not working.
 //!
 //! Settings come from the device's `config` in the board file:
@@ -151,6 +153,7 @@ use gyro_clock::GyroClock;
 use lemnos_axis_cal::{Correction, Sensor};
 use lemnos_contract_accelerometer::{Accelerometer, Sample as AccelSample};
 use lemnos_contract_gyroscope::{Gyroscope, Sample as GyroSample};
+use lemnos_contract_temperature::Temperature;
 use lemnos_core::{
     Config, ConfigError, ConfigValue, Description, Encode, Health, HostClock, HostClockHandle, I2c,
     Item, Key, Lifecycle, MethodId, RefusalKind, Result, Status, Unit, Vector3, Writer, driver,
@@ -246,6 +249,10 @@ const ACCEL_READ: MethodId = MethodId {
 };
 const GYRO_READ: MethodId = MethodId {
     contract: 1,
+    method: 1,
+};
+const TEMP_READ: MethodId = MethodId {
+    contract: 2,
     method: 1,
 };
 
@@ -969,7 +976,7 @@ fn gyro_record(out: &mut Writer<'_>, at_ns: u64, value: Vector3) -> Result<()> {
 }
 
 /// The BMI088's two dies on one I2C bus.
-#[driver("bmi088", provides = [Accelerometer, Gyroscope])]
+#[driver("bmi088", provides = [Accelerometer, Gyroscope, Temperature])]
 pub struct Bmi088 {
     #[needs]
     bus: I2c,
@@ -1161,6 +1168,13 @@ impl Lifecycle for Bmi088 {
                     .real_step(gyro.step()),
             );
         }
+        // The die temperature: 11 bits, 0.125 °C a count about 23 °C.
+        out.add(
+            Item::value("temperature", TEMP_READ)
+                .unit(Unit::DegreeCelsius, 0)
+                .real_range(-105.0, 150.875)
+                .real_step(0.125),
+        );
     }
 
     fn health(&self) -> Health {
@@ -1214,6 +1228,19 @@ impl Gyroscope for Bmi088 {
 
     fn calibration(&mut self) -> Result<u32> {
         Ok(lemnos_axis_cal::id_of(self.gyro.calibration.as_ref()))
+    }
+}
+
+impl Temperature for Bmi088 {
+    /// The die temperature from the accelerometer die, in °C: one 2-byte transfer. The chip
+    /// updates it every 1.28 s, so a faster reader sees the same value again. `AGAIN` while the
+    /// accelerometer powers up; a failed transfer is that die's failure, as for its reads.
+    fn read(&mut self) -> Result<f32> {
+        if self.accel.phase != Phase::Ready {
+            return Err(self.accel.not_ready());
+        }
+        chip::read_temp_c(&mut self.bus, self.accel.address)
+            .map_err(|failure| self.accel.fail(&failure))
     }
 }
 
