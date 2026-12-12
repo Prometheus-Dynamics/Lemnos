@@ -1,3 +1,4 @@
+use lemnos_contract_npu::assembly::Assemblies;
 use lemnos_contract_npu::{
     Counters, JOB_BYTES, MAX_STREAM_NAME, Npu, NpuInfo, RESULT_BYTES, RunJob, RunResult, RunStatus,
 };
@@ -69,10 +70,25 @@ fn the_tag_and_numbers_are_stable() {
             ("attach", 5),
             ("detach", 6),
             ("counters", 7),
+            ("load_begin", 8),
+            ("load_part", 9),
+            ("load_end", 10),
         ]
     );
     assert!(INFO.methods[1].has_out_buffer);
     assert_eq!(MAX_STREAM_NAME, 32);
+}
+
+/// The base hash is the one npu/1 had before `load_begin`, `load_part` and `load_end`: they are
+/// added methods, so a client built before them still binds, and one built after binds a driver
+/// from before them and has those three refused at their call.
+#[test]
+fn the_base_hash_is_the_one_before_the_added_methods() {
+    let hash = <dyn Npu as Contract>::HASH;
+    assert_eq!(
+        hash, 0x9db6_798c_8169_083f,
+        "npu/1's base hash moved: {hash:#018x}"
+    );
 }
 
 fn round_trip<T: Encode + for<'a> Decode<'a> + PartialEq + core::fmt::Debug>(value: T) {
@@ -140,7 +156,10 @@ const BUFFERS: u32 = 6;
 const BUFFER_BYTES: usize = 128;
 const PROGRAMS: usize = 2;
 const SLOTS: usize = 2;
-const MAX_PROGRAM: u32 = 64;
+/// Larger than a buffer: a program this size loads only in parts.
+const MAX_PROGRAM: u32 = 300;
+/// The one caller the simulated NPU serves, and a second for the assemblies' own tests.
+const CALLER: lemnos_core::CallerId = lemnos_core::CallerId(1);
 const REFUSED_BY_CHIP: u8 = 0xff;
 const STOPS_MID_RUN: u8 = 0xee;
 
@@ -167,6 +186,7 @@ struct SimNpu {
     programs: Vec<Option<Program>>,
     sequence: u64,
     counters: Counters,
+    assemblies: Assemblies<PROGRAMS>,
 }
 
 impl SimNpu {
@@ -271,19 +291,26 @@ impl Npu for SimNpu {
         if !self.consumer.read(buffer, 0, &mut program) {
             return Err(Status::INVALID_ARGUMENT);
         }
-        if program.first() == Some(&REFUSED_BY_CHIP) {
-            return Err(Status::INVALID_ARGUMENT);
-        }
-        let at = self
-            .programs
-            .iter()
-            .position(Option::is_none)
-            .ok_or(Status::BUSY)?;
-        self.programs[at] = Some(Program {
-            bytes: program,
-            slots: [None; SLOTS],
-        });
-        Ok(at as u32 + 1)
+        self.load_bytes(program)
+    }
+
+    fn load_begin(&mut self, bytes: u32) -> Result<()> {
+        self.assemblies.begin(CALLER, bytes, MAX_PROGRAM)
+    }
+
+    fn load_part(&mut self, buffer: u32, bytes: u32) -> Result<()> {
+        let consumer = &self.consumer;
+        self.assemblies.part(CALLER, bytes, |out| {
+            if buffer >= BUFFERS || out.len() > BUFFER_BYTES || !consumer.read(buffer, 0, out) {
+                return Err(Status::INVALID_ARGUMENT);
+            }
+            Ok(())
+        })
+    }
+
+    fn load_end(&mut self) -> Result<u32> {
+        let program = self.assemblies.end(CALLER)?;
+        self.load_bytes(program)
     }
 
     fn unload(&mut self, program: u32) -> Result<()> {
@@ -331,6 +358,24 @@ impl Npu for SimNpu {
     }
 }
 
+impl SimNpu {
+    fn load_bytes(&mut self, program: Vec<u8>) -> Result<u32> {
+        if program.first() == Some(&REFUSED_BY_CHIP) {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+        let at = self
+            .programs
+            .iter()
+            .position(Option::is_none)
+            .ok_or(Status::BUSY)?;
+        self.programs[at] = Some(Program {
+            bytes: program,
+            slots: [None; SLOTS],
+        });
+        Ok(at as u32 + 1)
+    }
+}
+
 struct Rig {
     npu: SimNpu,
 }
@@ -346,6 +391,7 @@ impl Rig {
                 programs: vec![None; PROGRAMS],
                 sequence: 0,
                 counters: Counters::default(),
+                assemblies: Assemblies::default(),
             },
         }
     }
@@ -386,6 +432,104 @@ impl Rig {
 fn attach_pair(rig: &mut Rig, program: u32) {
     rig.npu.attach(program, 0, 1, 4).unwrap();
     rig.npu.attach(program, 1, 2, 4).unwrap();
+}
+
+/// A program larger than every buffer of the stream, loaded in parts through buffer 0 the way a
+/// caller streams it, runs as one loaded whole does.
+#[test]
+fn a_program_larger_than_a_buffer_loads_in_parts_and_runs() {
+    let mut rig = Rig::new();
+    let program: Vec<u8> = (0..250u32).map(|i| (i % 200) as u8 + 1).collect();
+    assert!(program.len() > BUFFER_BYTES);
+    // Too large for one buffer: refused whole.
+    assert!(!rig.npu.consumer.write(0, 0, &program));
+    assert_eq!(
+        rig.npu.load(0, program.len() as u32),
+        Err(Status::INVALID_ARGUMENT)
+    );
+    rig.npu.load_begin(program.len() as u32).unwrap();
+    for part in program.chunks(100) {
+        assert!(rig.npu.consumer.write(0, 0, part));
+        rig.npu.load_part(0, part.len() as u32).unwrap();
+    }
+    let loaded = rig.npu.load_end().unwrap();
+    assert_eq!(
+        rig.npu.programs[loaded as usize - 1]
+            .as_ref()
+            .unwrap()
+            .bytes,
+        program,
+        "the parts, in order, are the program"
+    );
+    attach_pair(&mut rig, loaded);
+    assert!(rig.npu.consumer.write(1, 0, &[1, 2, 3, 4]));
+    let (_, status) = rig.run(&RunJob {
+        identity: 1,
+        program: loaded,
+        result: 3,
+    });
+    assert_eq!(status, RunStatus::Done);
+}
+
+#[test]
+fn a_load_in_parts_refuses_what_does_not_fit_and_ends_only_when_whole() {
+    let mut rig = Rig::new();
+    // Nothing begun.
+    assert_eq!(rig.npu.load_part(0, 4), Err(Status::NOT_FOUND));
+    assert_eq!(rig.npu.load_end(), Err(Status::NOT_FOUND));
+    assert_eq!(rig.npu.load_begin(0), Err(Status::INVALID_ARGUMENT));
+    assert_eq!(
+        rig.npu.load_begin(MAX_PROGRAM + 1),
+        Err(Status::INVALID_ARGUMENT)
+    );
+    rig.npu.load_begin(150).unwrap();
+    assert!(rig.npu.consumer.write(0, 0, &[1; 100]));
+    rig.npu.load_part(0, 100).unwrap();
+    // Past the size begun with: refused, and nothing is appended.
+    assert_eq!(rig.npu.load_part(0, 51), Err(Status::INVALID_ARGUMENT));
+    // Past the buffer.
+    assert_eq!(
+        rig.npu.load_part(0, BUFFER_BYTES as u32 + 1),
+        Err(Status::INVALID_ARGUMENT)
+    );
+    rig.npu.load_part(0, 49).unwrap();
+    // One byte short: refused, and the assembly is gone.
+    assert_eq!(rig.npu.load_end(), Err(Status::INVALID_ARGUMENT));
+    assert_eq!(rig.npu.load_end(), Err(Status::NOT_FOUND));
+    // A second begin drops the first.
+    rig.npu.load_begin(100).unwrap();
+    rig.npu.load_part(0, 60).unwrap();
+    rig.npu.load_begin(40).unwrap();
+    rig.npu.load_part(0, 40).unwrap();
+    assert_eq!(rig.npu.load_end(), Ok(1));
+    // A program the chip refuses, in parts, is refused at the end.
+    assert!(rig.npu.consumer.write(0, 0, &[REFUSED_BY_CHIP; 8]));
+    rig.npu.load_begin(8).unwrap();
+    rig.npu.load_part(0, 8).unwrap();
+    assert_eq!(rig.npu.load_end(), Err(Status::INVALID_ARGUMENT));
+}
+
+#[test]
+fn assemblies_are_one_per_caller_and_go_with_their_caller() {
+    let other = lemnos_core::CallerId(2);
+    let third = lemnos_core::CallerId(3);
+    let mut places = Assemblies::<2>::default();
+    places.begin(CALLER, 4, 16).unwrap();
+    places.begin(other, 2, 16).unwrap();
+    assert_eq!(places.begin(third, 2, 16), Err(Status::BUSY));
+    places
+        .part(other, 2, |out| {
+            out.copy_from_slice(&[7, 8]);
+            Ok(())
+        })
+        .unwrap();
+    // A read that fails appends nothing.
+    assert_eq!(places.part(CALLER, 4, |_| Err(Status::IO)), Err(Status::IO));
+    assert_eq!(places.end(CALLER), Err(Status::INVALID_ARGUMENT));
+    assert_eq!(places.end(other), Ok(vec![7, 8]));
+    places.begin(third, 2, 16).unwrap();
+    places.drop_caller(third);
+    assert_eq!(places.end(third), Err(Status::NOT_FOUND));
 }
 
 #[test]
@@ -456,7 +600,10 @@ fn a_program_the_chip_refuses_does_not_load() {
         rig.load(&[REFUSED_BY_CHIP, 1]),
         Err(Status::INVALID_ARGUMENT)
     );
-    assert_eq!(rig.load(&[1; 65]), Err(Status::INVALID_ARGUMENT));
+    assert_eq!(
+        rig.npu.load(0, MAX_PROGRAM + 1),
+        Err(Status::INVALID_ARGUMENT)
+    );
     assert_eq!(rig.load(&[]), Err(Status::INVALID_ARGUMENT));
 }
 

@@ -19,7 +19,7 @@ workspace = true
 lemnos-driver-rknpu-sys = { path = "../rknpu-sys" }
 lemnos-core = { path = "../../engine/core", features = ["std"] }
 lemnos-hal = { path = "../../engine/hal", features = ["std"] }
-lemnos-contract-npu = { path = "../../contracts/npu" }
+lemnos-contract-npu = { path = "../../contracts/npu", features = ["assembly"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 lemnos-hal = { path = "../../engine/hal", features = ["std", "mock"] }

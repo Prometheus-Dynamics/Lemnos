@@ -60,6 +60,7 @@
 //!
 //! Loading and attaching allocate. A tick with the chip up allocates nothing.
 
+use lemnos_contract_npu::assembly::Assemblies;
 use lemnos_contract_npu::{Counters, Npu, NpuInfo};
 use lemnos_core::{
     CallerId, Config, ConfigError, Health, Key, Lifecycle, Result, Status, StreamHandle,
@@ -137,6 +138,8 @@ pub struct CoralEdgeTpu {
     owners: [Option<CallerId>; MAX_PROGRAMS],
     /// Stream errors in a row.
     stream_failures: u32,
+    /// Programs being loaded in parts, one per caller.
+    assemblies: Assemblies<MAX_PROGRAMS>,
     /// When the stream is tried again after an error.
     stream_retry_at_ns: u64,
 }
@@ -169,6 +172,7 @@ impl Lifecycle for CoralEdgeTpu {
             caller: CallerId::LOCAL,
             owners: [None; MAX_PROGRAMS],
             stream_failures: 0,
+            assemblies: Assemblies::default(),
             stream_retry_at_ns: 0,
         })
     }
@@ -229,6 +233,7 @@ impl Lifecycle for CoralEdgeTpu {
     }
 
     fn caller_gone(&mut self, caller: CallerId) {
+        self.assemblies.drop_caller(caller);
         for index in 0..MAX_PROGRAMS {
             if self.owners[index] == Some(caller) {
                 self.owners[index] = None;
@@ -288,6 +293,17 @@ impl CoralEdgeTpu {
         matches!(self.state, State::Open)
     }
 
+    /// Records the caller as the owner of the program it just loaded.
+    fn owned(&mut self, program: u32) -> u32 {
+        if let Some(index) = (program as usize)
+            .checked_sub(1)
+            .filter(|&i| i < MAX_PROGRAMS)
+        {
+            self.owners[index] = Some(self.caller);
+        }
+        program
+    }
+
     /// Whether the caller now may change program `program`.
     fn owns(&self, program: u32) -> bool {
         let index = usize::try_from(program)
@@ -334,13 +350,25 @@ impl Npu for CoralEdgeTpu {
 
     fn load(&mut self, buffer: u32, bytes: u32) -> Result<u32> {
         let program = self.session.load(&mut *self.jobs, buffer, bytes)?;
-        if let Some(index) = (program as usize)
-            .checked_sub(1)
-            .filter(|&i| i < MAX_PROGRAMS)
-        {
-            self.owners[index] = Some(self.caller);
-        }
-        Ok(program)
+        Ok(self.owned(program))
+    }
+
+    fn load_begin(&mut self, bytes: u32) -> Result<()> {
+        self.assemblies
+            .begin(self.caller, bytes, crate::program::MAX_PROGRAM_BYTES)
+    }
+
+    fn load_part(&mut self, buffer: u32, bytes: u32) -> Result<()> {
+        let (session, jobs) = (&mut self.session, &mut *self.jobs);
+        self.assemblies.part(self.caller, bytes, |out| {
+            session.read_buffer(jobs, buffer, out)
+        })
+    }
+
+    fn load_end(&mut self) -> Result<u32> {
+        let bytes = self.assemblies.end(self.caller)?;
+        let program = self.session.load_bytes(bytes)?;
+        Ok(self.owned(program))
     }
 
     fn unload(&mut self, program: u32) -> Result<()> {

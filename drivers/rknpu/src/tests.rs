@@ -1037,6 +1037,44 @@ fn a_relocation_past_the_attached_bytes_is_refused() {
     assert_eq!(claim.attach(&mut stream, program, 0, 1, 101), Ok(()));
 }
 
+/// The program streamed through one buffer in parts loads and runs as one loaded whole: its
+/// header, table and body are read from the driver's own copy of the parts.
+#[test]
+fn a_program_loaded_in_parts_runs_as_one_loaded_whole() {
+    let mut service = Service::new(Node {
+        kernel: Kernel::new(true),
+    });
+    let mut claim = service.claim(0).unwrap();
+    let mut stream = stream();
+    let alice = lemnos_core::CallerId(1);
+    let bytes = Framed::copy(4).bytes();
+    claim.load_begin(alice, bytes.len() as u32).unwrap();
+    for part in bytes.chunks(24) {
+        stream.fill(0, part);
+        claim
+            .load_part(alice, &mut stream, 0, part.len() as u32)
+            .unwrap();
+    }
+    // Another caller has none.
+    assert_eq!(
+        claim.load_end(lemnos_core::CallerId(2)),
+        Err(Status::NOT_FOUND)
+    );
+    let program = claim.load_end(alice).unwrap();
+    claim.attach(&mut stream, program, 0, 1, 4).unwrap();
+    claim.attach(&mut stream, program, 1, 2, 4).unwrap();
+    stream.fill(1, &[10, 20, 30, 40]);
+    assert_eq!(
+        run_one(&mut claim, &mut stream, job(1, program, 3)),
+        (1, RunStatus::Done)
+    );
+    assert_eq!(&stream.contents(2)[..4], &[11, 21, 31, 41]);
+    // A caller gone takes its unfinished program with it.
+    claim.load_begin(alice, bytes.len() as u32).unwrap();
+    claim.drop_assembly(alice);
+    assert_eq!(claim.load_end(alice), Err(Status::NOT_FOUND));
+}
+
 #[test]
 fn the_contract_is_served_through_its_trait() {
     let mut service = Service::new(Node {
@@ -1050,6 +1088,7 @@ fn the_contract_is_served_through_its_trait() {
         claim: &mut claim,
         stream: &mut stream,
         name: "npu0",
+        caller: lemnos_core::CallerId(1),
     };
     let mut name = [0u8; 32];
     assert_eq!(npu.job_stream(&mut name), Ok(4));

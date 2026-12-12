@@ -253,9 +253,40 @@ impl Session {
         if bytes == 0 || bytes > MAX_PROGRAM_BYTES {
             return Err(Status::INVALID_ARGUMENT);
         }
+        if self.programs.iter().all(Option::is_some) {
+            return Err(Status::BUSY);
+        }
+        // One copy, read once: the consumer may change the buffer meanwhile, and only the copy is
+        // checked and used.
+        let mut copy = vec![0u8; bytes as usize];
+        self.read_buffer(stream, buffer, &mut copy)?;
+        self.load_bytes(copy)
+    }
+
+    /// Copies the first `out.len()` bytes of `buffer` into `out`: a program, or a part of one.
+    /// `INVALID_ARGUMENT` for a buffer the caller does not hold or bytes past it.
+    pub fn read_buffer<S: StreamEndpoint + ?Sized>(
+        &mut self,
+        stream: &mut S,
+        buffer: u32,
+        out: &mut [u8],
+    ) -> Result<(), Status> {
+        let bytes = u32::try_from(out.len()).map_err(|_| Status::INVALID_ARGUMENT)?;
         self.renew(stream, buffer).map_err(|_| Status::IO)?;
         self.take_free(stream).map_err(|_| Status::IO)?;
-        if !self.fits(stream, buffer, bytes) {
+        if bytes == 0 || !self.fits(stream, buffer, bytes) {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+        if !matches!(stream.read(buffer, 0, out), Ok(true)) {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+        Ok(())
+    }
+
+    /// Loads a program from the driver's own copy of its bytes, and returns its number (from 1).
+    /// `INVALID_ARGUMENT` for a framing refused, `BUSY` when no program slot is free.
+    pub fn load_bytes(&mut self, bytes: Vec<u8>) -> Result<u32, Status> {
+        if bytes.is_empty() || bytes.len() > MAX_PROGRAM_BYTES as usize {
             return Err(Status::INVALID_ARGUMENT);
         }
         let index = self
@@ -263,13 +294,7 @@ impl Session {
             .iter()
             .position(Option::is_none)
             .ok_or(Status::BUSY)?;
-        // One copy, read once: the consumer may change the buffer meanwhile, and only the copy is
-        // checked and used.
-        let mut bytes_read = vec![0u8; bytes as usize];
-        if !matches!(stream.read(buffer, 0, &mut bytes_read), Ok(true)) {
-            return Err(Status::INVALID_ARGUMENT);
-        }
-        let program = Program::from_vec(bytes_read).map_err(|_| Status::INVALID_ARGUMENT)?;
+        let program = Program::from_vec(bytes).map_err(|_| Status::INVALID_ARGUMENT)?;
         let scratch = vec![0u8; program.header.scratch as usize];
         self.programs[index] = Some(Loaded {
             program,

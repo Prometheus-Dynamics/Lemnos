@@ -216,6 +216,9 @@ impl Lifecycle for Rknpu {
     }
 
     fn caller_gone(&mut self, caller: CallerId) {
+        if let Some(claim) = self.claim.as_mut() {
+            claim.drop_assembly(caller);
+        }
         for index in 0..MAX_PROGRAMS {
             if self.owners[index] == Some(caller) {
                 self.owners[index] = None;
@@ -330,10 +333,24 @@ impl Rknpu {
             claim,
             stream: &mut *self.jobs,
             name: JOB_STREAM,
+            caller: self.caller,
         };
         let result = f(&mut served);
         self.check_lost();
         result
+    }
+}
+
+impl Rknpu {
+    /// Records the caller as the owner of the program it just loaded.
+    fn owned(&mut self, program: u32) -> u32 {
+        if let Some(index) = (program as usize)
+            .checked_sub(1)
+            .filter(|&i| i < MAX_PROGRAMS)
+        {
+            self.owners[index] = Some(self.caller);
+        }
+        program
     }
 }
 
@@ -352,13 +369,20 @@ impl Npu for Rknpu {
 
     fn load(&mut self, buffer: u32, bytes: u32) -> Result<u32> {
         let program = self.served(|npu| npu.load(buffer, bytes))?;
-        if let Some(index) = (program as usize)
-            .checked_sub(1)
-            .filter(|&i| i < MAX_PROGRAMS)
-        {
-            self.owners[index] = Some(self.caller);
-        }
-        Ok(program)
+        Ok(self.owned(program))
+    }
+
+    fn load_begin(&mut self, bytes: u32) -> Result<()> {
+        self.served(|npu| npu.load_begin(bytes))
+    }
+
+    fn load_part(&mut self, buffer: u32, bytes: u32) -> Result<()> {
+        self.served(|npu| npu.load_part(buffer, bytes))
+    }
+
+    fn load_end(&mut self) -> Result<u32> {
+        let program = self.served(|npu| npu.load_end())?;
+        Ok(self.owned(program))
     }
 
     fn unload(&mut self, program: u32) -> Result<()> {

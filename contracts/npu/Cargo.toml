@@ -8,9 +8,15 @@ publish = false
 [lints]
 workspace = true
 
+[features]
+# `assembly::Assemblies`, for a driver: programs loaded in parts, kept in allocated memory.
+assembly = []
+
 [dependencies]
 lemnos-core = { path = "../../engine/core" }
 
 [dev-dependencies]
+# The contract's own tests use `assembly`, as a driver does.
+lemnos-contract-npu = { path = ".", features = ["assembly"] }
 lemnos-measure = { path = "../../engine/measure", features = ["alloc-count"] }
 lemnos-wire = { path = "../../engine/wire", features = ["testing"] }

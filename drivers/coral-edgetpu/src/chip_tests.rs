@@ -691,6 +691,39 @@ fn a_device_that_leaves_mid_run_fails_the_run_and_is_gone() {
     assert_eq!(rig.npu.tick(rig.now), None);
 }
 
+/// The program streamed through one buffer in parts loads and runs as one loaded whole; a part
+/// is the caller's, and its assembly goes with it.
+#[test]
+fn a_program_loaded_in_parts_runs_and_its_parts_are_its_callers() {
+    let mut rig = Rig::new(512);
+    assert!(rig.open(100));
+    rig.npu.tick(rig.now);
+    let bytes = program();
+    rig.stream
+        .fill(INPUT, &(0..100).map(|i| i as u8).collect::<Vec<_>>());
+    rig.npu.caller(ALICE);
+    rig.npu.load_begin(bytes.len() as u32).unwrap();
+    for part in bytes.chunks(37) {
+        rig.stream.fill(PROGRAM, part);
+        rig.npu.load_part(PROGRAM, part.len() as u32).unwrap();
+        // Another caller has no assembly, and cannot end Alice's.
+        rig.npu.caller(BOB);
+        assert_eq!(rig.npu.load_end(), Err(Status::NOT_FOUND));
+        rig.npu.caller(ALICE);
+    }
+    let p = rig.npu.load_end().unwrap();
+    rig.npu.attach(p, 0, INPUT, 100).unwrap();
+    rig.npu.attach(p, 1, OUTPUT, 64).unwrap();
+    assert_eq!(rig.run(1, p), RunStatus::Done);
+    // Bob's program is his; Alice's unfinished one goes with her.
+    rig.npu.caller(BOB);
+    assert_eq!(rig.npu.unload(p), Err(Status::NOT_FOUND));
+    rig.npu.caller(ALICE);
+    rig.npu.load_begin(bytes.len() as u32).unwrap();
+    rig.npu.caller_gone(ALICE);
+    assert_eq!(rig.npu.load_end(), Err(Status::NOT_FOUND));
+}
+
 #[test]
 fn a_program_is_its_callers() {
     let (mut rig, p) = Rig::loaded();

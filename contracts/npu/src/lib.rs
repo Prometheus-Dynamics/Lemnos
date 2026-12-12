@@ -8,6 +8,11 @@
 //! from 0, and the program's own tensors say which slot is which. A run is one [`RunJob`], encoded
 //! with this crate's codec and posted on the stream's job queue. No socket is used per run.
 //!
+//! A program larger than one buffer of the stream is loaded in parts: [`Npu::load_begin`] with its
+//! size, [`Npu::load_part`] for each part in order, then [`Npu::load_end`]. So the stream's buffers
+//! need only hold the program's tensors, not the program. The driver keeps the parts in memory of
+//! its own until the end, and checks only that whole copy.
+//!
 //! A run touches only the buffers attached to its program, and its result buffer. A driver enforces
 //! that with the chip's memory protection, so a program can name no address outside them. The result
 //! buffer must not be one of the program's attached buffers.
@@ -137,4 +142,136 @@ pub trait Npu {
     fn detach(&mut self, program: u32, slot: u16) -> Result<()>;
     #[method(7)]
     fn counters(&mut self) -> Result<Counters>;
+    /// Starts assembling a program of `bytes` bytes for this caller, for a program larger than
+    /// one buffer of the job stream: its parts come with [`load_part`](Self::load_part) and it is
+    /// loaded with [`load_end`](Self::load_end). A second `load_begin` from the same caller drops
+    /// its unfinished assembly. `INVALID_ARGUMENT` for 0 bytes or more than
+    /// [`NpuInfo::max_program_bytes`]. `BUSY` when every place for an assembly is taken (there is
+    /// one for each program slot). An assembly goes with the caller that began it.
+    #[method(8)]
+    #[added]
+    fn load_begin(&mut self, bytes: u32) -> Result<()>;
+    /// Appends the first `bytes` of `buffer` on the job stream to this caller's assembly. Parts
+    /// come in order. The buffer is the caller's again when this returns. `NOT_FOUND` when the
+    /// caller has no assembly. `INVALID_ARGUMENT` for a buffer not on the stream, bytes past the
+    /// buffer, or bytes past the assembly's size.
+    #[method(9)]
+    #[added]
+    fn load_part(&mut self, buffer: u32, bytes: u32) -> Result<()>;
+    /// Loads this caller's assembled program, as [`load`](Self::load) does, and returns its
+    /// number. The assembly is gone after this, whatever it answers. `NOT_FOUND` when the caller
+    /// has no assembly. `INVALID_ARGUMENT` when fewer bytes were appended than it was begun with,
+    /// or for a program the chip refuses. `BUSY` when no program slot is free.
+    #[method(10)]
+    #[added]
+    fn load_end(&mut self) -> Result<u32>;
+}
+
+/// Programs being assembled from parts ([`Npu::load_begin`]), one per caller, for a driver to hold.
+#[cfg(feature = "assembly")]
+pub mod assembly {
+    extern crate alloc;
+
+    use alloc::vec::Vec;
+    use lemnos_core::{CallerId, Result, Status};
+
+    /// One caller's program so far.
+    struct Assembly {
+        caller: CallerId,
+        bytes: Vec<u8>,
+        filled: usize,
+    }
+
+    /// At most `N` assemblies at once, one per caller.
+    pub struct Assemblies<const N: usize> {
+        places: [Option<Assembly>; N],
+    }
+
+    impl<const N: usize> Default for Assemblies<N> {
+        fn default() -> Self {
+            Self {
+                places: [const { None }; N],
+            }
+        }
+    }
+
+    impl<const N: usize> Assemblies<N> {
+        /// Starts `caller`'s assembly of `bytes` bytes, dropping any it had. Allocates the bytes.
+        ///
+        /// # Errors
+        ///
+        /// `INVALID_ARGUMENT` for 0 bytes or more than `max`, `BUSY` with every place taken.
+        pub fn begin(&mut self, caller: CallerId, bytes: u32, max: u32) -> Result<()> {
+            if bytes == 0 || bytes > max {
+                return Err(Status::INVALID_ARGUMENT);
+            }
+            self.drop_caller(caller);
+            let place = self
+                .places
+                .iter_mut()
+                .find(|place| place.is_none())
+                .ok_or(Status::BUSY)?;
+            *place = Some(Assembly {
+                caller,
+                bytes: alloc::vec![0; bytes as usize],
+                filled: 0,
+            });
+            Ok(())
+        }
+
+        /// Appends `bytes` bytes to `caller`'s assembly: `read` fills the slice it is given from
+        /// the caller's buffer, and its error is the answer. Nothing is appended when it fails.
+        ///
+        /// # Errors
+        ///
+        /// `NOT_FOUND` with no assembly, `INVALID_ARGUMENT` past its size, or `read`'s error.
+        pub fn part(
+            &mut self,
+            caller: CallerId,
+            bytes: u32,
+            read: impl FnOnce(&mut [u8]) -> Result<()>,
+        ) -> Result<()> {
+            let assembly = self
+                .places
+                .iter_mut()
+                .flatten()
+                .find(|a| a.caller == caller)
+                .ok_or(Status::NOT_FOUND)?;
+            let end = assembly
+                .filled
+                .checked_add(bytes as usize)
+                .filter(|&end| end <= assembly.bytes.len())
+                .ok_or(Status::INVALID_ARGUMENT)?;
+            read(&mut assembly.bytes[assembly.filled..end])?;
+            assembly.filled = end;
+            Ok(())
+        }
+
+        /// Takes `caller`'s assembly: its bytes when every one was appended.
+        ///
+        /// # Errors
+        ///
+        /// `NOT_FOUND` with no assembly, `INVALID_ARGUMENT` when it is not full (it is dropped).
+        pub fn end(&mut self, caller: CallerId) -> Result<Vec<u8>> {
+            let place = self
+                .places
+                .iter_mut()
+                .find(|place| place.as_ref().is_some_and(|a| a.caller == caller))
+                .ok_or(Status::NOT_FOUND)?;
+            let assembly = place.take().ok_or(Status::NOT_FOUND)?;
+            if assembly.filled != assembly.bytes.len() {
+                return Err(Status::INVALID_ARGUMENT);
+            }
+            Ok(assembly.bytes)
+        }
+
+        /// Drops `caller`'s assembly, if it has one: for a caller that has gone.
+        pub fn drop_caller(&mut self, caller: CallerId) {
+            for place in &mut self.places {
+                if place.as_ref().is_some_and(|a| a.caller == caller) {
+                    *place = None;
+                }
+            }
+        }
+    }
 }

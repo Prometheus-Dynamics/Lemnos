@@ -12,7 +12,7 @@ workspace = true
 # No `unsafe` here: every system call goes through lemnos-driver-vip9000-sys, which holds the
 # `unsafe`. The claim reaches the node through its `Module` and `Session` traits.
 [dependencies]
-lemnos-contract-npu = { path = "../../contracts/npu" }
+lemnos-contract-npu = { path = "../../contracts/npu", features = ["assembly"] }
 lemnos-core = { path = "../../engine/core", features = ["std"] }
 lemnos-hal = { path = "../../engine/hal", features = ["std"] }
 

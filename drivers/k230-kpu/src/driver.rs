@@ -198,4 +198,18 @@ impl<D: Device> Npu for Kpu<D> {
     fn counters(&mut self) -> Result<Counters> {
         Ok(Counters::default())
     }
+    fn load_begin(&mut self, bytes: u32) -> Result<()> {
+        if bytes == 0 {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+        Err(Status::NOT_SUPPORTED)
+    }
+
+    fn load_part(&mut self, _buffer: u32, _bytes: u32) -> Result<()> {
+        Err(Status::NOT_FOUND)
+    }
+
+    fn load_end(&mut self) -> Result<u32> {
+        Err(Status::NOT_FOUND)
+    }
 }

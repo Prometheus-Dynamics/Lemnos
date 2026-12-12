@@ -263,6 +263,42 @@ fn run_one(claim: &mut Claim<Node>, stream: &mut MockStream, job: RunJob) -> (u6
     completion(stream)
 }
 
+/// The program streamed through one buffer in parts loads and runs as one loaded whole; the
+/// module is handed the driver's own copy of the parts.
+#[test]
+fn a_program_loaded_in_parts_runs_as_one_loaded_whole() {
+    let shared = played();
+    let mut claim = claimed(&shared);
+    let mut stream = stream();
+    let alice = lemnos_core::CallerId(1);
+    let program = copy(slot(0), slot(1), 8);
+    // The module takes whole words of 8 bytes only.
+    assert_eq!(claim.load_begin(alice, 12), Err(Status::INVALID_ARGUMENT));
+    claim.load_begin(alice, program.len() as u32).unwrap();
+    for part in program.chunks(5) {
+        stream.fill(0, part);
+        claim
+            .load_part(alice, &mut stream, 0, part.len() as u32)
+            .unwrap();
+    }
+    assert_eq!(
+        claim.load_end(lemnos_core::CallerId(2)),
+        Err(Status::NOT_FOUND)
+    );
+    let loaded = claim.load_end(alice).unwrap();
+    claim.attach(&mut stream, loaded, 0, 1, 8).unwrap();
+    claim.attach(&mut stream, loaded, 1, 2, 8).unwrap();
+    stream.fill(1, &[1, 2, 3, 4, 5, 6, 7, 8]);
+    assert_eq!(
+        run_one(&mut claim, &mut stream, job(7, loaded, 3)),
+        (7, RunStatus::Done)
+    );
+    assert_eq!(&stream.contents(2)[..8], &[1, 2, 3, 4, 5, 6, 7, 8]);
+    claim.load_begin(alice, 8).unwrap();
+    claim.drop_assembly(alice);
+    assert_eq!(claim.load_end(alice), Err(Status::NOT_FOUND));
+}
+
 #[test]
 fn a_loaded_program_runs_on_copies_of_its_attached_buffers() {
     let shared = played();

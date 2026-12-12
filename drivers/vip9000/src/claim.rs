@@ -42,10 +42,11 @@ use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use lemnos_contract_npu::assembly::Assemblies;
 use lemnos_contract_npu::{
     Counters, JOB_BYTES, MAX_STREAM_NAME, Npu, NpuInfo, RESULT_BYTES, RunJob, RunResult, RunStatus,
 };
-use lemnos_core::{Decode, Encode, Reader, Status, Writer};
+use lemnos_core::{CallerId, Decode, Encode, Reader, Status, Writer};
 use lemnos_hal::StreamEndpoint;
 use lemnos_hal::blocks::StreamFrame;
 
@@ -248,6 +249,9 @@ pub struct Claim<M: Module> {
     held: u64,
     counters: Counters,
     last_failure: Option<Failure>,
+    /// Programs being loaded in parts, one per caller. A claim taken again starts with none: a
+    /// caller's next part is `NOT_FOUND`, and it begins again.
+    assemblies: Assemblies<MAX_PROGRAMS>,
     /// The block failed the last job it failed, and no job has succeeded since.
     block_fault: bool,
     sequence: u64,
@@ -284,6 +288,7 @@ impl<M: Module> Claim<M> {
             held: 0,
             counters: Counters::default(),
             last_failure: None,
+            assemblies: Assemblies::default(),
             block_fault: false,
             sequence: 0,
             lost: false,
@@ -411,7 +416,73 @@ impl<M: Module> Claim<M> {
         buffer: u32,
         bytes: u32,
     ) -> Result<u32, Status> {
-        if bytes == 0 || !bytes.is_multiple_of(8) || bytes > MAX_PROGRAM_BYTES {
+        if !program_size(bytes) {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+        if self.programs.iter().all(Option::is_some) {
+            return Err(Status::BUSY);
+        }
+        let mut program = vec![0u8; bytes as usize];
+        self.read_buffer(stream, buffer, &mut program)?;
+        self.load_bytes(&program)
+    }
+
+    /// Starts `caller`'s program in parts ([`Npu::load_begin`]).
+    pub fn load_begin(&mut self, caller: CallerId, bytes: u32) -> Result<(), Status> {
+        if !program_size(bytes) {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+        self.assemblies.begin(caller, bytes, MAX_PROGRAM_BYTES)
+    }
+
+    /// Appends the first `bytes` of `buffer` to `caller`'s program ([`Npu::load_part`]).
+    pub fn load_part<S: StreamEndpoint + ?Sized>(
+        &mut self,
+        caller: CallerId,
+        stream: &mut S,
+        buffer: u32,
+        bytes: u32,
+    ) -> Result<(), Status> {
+        let mut assemblies = core::mem::take(&mut self.assemblies);
+        let appended = assemblies.part(caller, bytes, |out| self.read_buffer(stream, buffer, out));
+        self.assemblies = assemblies;
+        appended
+    }
+
+    /// Loads `caller`'s program from its parts ([`Npu::load_end`]).
+    pub fn load_end(&mut self, caller: CallerId) -> Result<u32, Status> {
+        let program = self.assemblies.end(caller)?;
+        self.load_bytes(&program)
+    }
+
+    /// Drops `caller`'s unfinished program, for a caller that has gone.
+    pub fn drop_assembly(&mut self, caller: CallerId) {
+        self.assemblies.drop_caller(caller);
+    }
+
+    /// Copies the first `out.len()` bytes of `buffer` into `out`. `INVALID_ARGUMENT` for a buffer
+    /// the driver may not read or bytes past it.
+    fn read_buffer<S: StreamEndpoint + ?Sized>(
+        &mut self,
+        stream: &mut S,
+        buffer: u32,
+        out: &mut [u8],
+    ) -> Result<(), Status> {
+        let bytes = u32::try_from(out.len()).map_err(|_| Status::INVALID_ARGUMENT)?;
+        self.renew(stream, buffer).map_err(|_| Status::IO)?;
+        self.take_free(stream).map_err(|_| Status::IO)?;
+        if bytes == 0 || !self.fits(stream, buffer, bytes) {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+        if !matches!(stream.read(buffer, 0, out), Ok(true)) {
+            return Err(Status::INVALID_ARGUMENT);
+        }
+        Ok(())
+    }
+
+    /// Loads a program from the driver's own copy of its bytes; the module checks that copy.
+    fn load_bytes(&mut self, program: &[u8]) -> Result<u32, Status> {
+        if !u32::try_from(program.len()).is_ok_and(program_size) {
             return Err(Status::INVALID_ARGUMENT);
         }
         let index = self
@@ -419,16 +490,7 @@ impl<M: Module> Claim<M> {
             .iter()
             .position(Option::is_none)
             .ok_or(Status::BUSY)?;
-        self.renew(stream, buffer).map_err(|_| Status::IO)?;
-        self.take_free(stream).map_err(|_| Status::IO)?;
-        if !self.fits(stream, buffer, bytes) {
-            return Err(Status::INVALID_ARGUMENT);
-        }
-        let mut program = vec![0u8; bytes as usize];
-        if !matches!(stream.read(buffer, 0, &mut program), Ok(true)) {
-            return Err(Status::INVALID_ARGUMENT);
-        }
-        let module = match self.session.load(&program) {
+        let module = match self.session.load(program) {
             Ok(module) => module,
             Err(error) => {
                 self.seen(&error);
@@ -703,6 +765,12 @@ impl<M: Module> Drop for Claim<M> {
     }
 }
 
+/// Whether a program of `bytes` bytes is one the module could take: not empty, whole words of 8
+/// bytes, and no larger than [`MAX_PROGRAM_BYTES`].
+fn program_size(bytes: u32) -> bool {
+    bytes != 0 && bytes.is_multiple_of(8) && bytes <= MAX_PROGRAM_BYTES
+}
+
 /// `npu/1` served on a claim and a stream: the contract's calls, with the stream they need.
 pub struct Served<'c, M: Module, S: StreamEndpoint + ?Sized> {
     /// The claim.
@@ -711,6 +779,8 @@ pub struct Served<'c, M: Module, S: StreamEndpoint + ?Sized> {
     pub stream: &'c mut S,
     /// The stream's name, as [`Npu::job_stream`] answers it.
     pub name: &'c str,
+    /// Who is calling: a program loaded in parts is that caller's.
+    pub caller: CallerId,
 }
 
 impl<M: Module, S: StreamEndpoint + ?Sized> Npu for Served<'_, M, S> {
@@ -753,5 +823,18 @@ impl<M: Module, S: StreamEndpoint + ?Sized> Npu for Served<'_, M, S> {
 
     fn counters(&mut self) -> lemnos_core::Result<Counters> {
         Ok(self.claim.counters())
+    }
+
+    fn load_begin(&mut self, bytes: u32) -> lemnos_core::Result<()> {
+        self.claim.load_begin(self.caller, bytes)
+    }
+
+    fn load_part(&mut self, buffer: u32, bytes: u32) -> lemnos_core::Result<()> {
+        self.claim
+            .load_part(self.caller, self.stream, buffer, bytes)
+    }
+
+    fn load_end(&mut self) -> lemnos_core::Result<u32> {
+        self.claim.load_end(self.caller)
     }
 }

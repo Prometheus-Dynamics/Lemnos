@@ -12,7 +12,7 @@ workspace = true
 [dependencies]
 lemnos-core = { path = "../../engine/core", features = ["std"] }
 lemnos-hal = { path = "../../engine/hal", features = ["std"] }
-lemnos-contract-npu = { path = "../../contracts/npu" }
+lemnos-contract-npu = { path = "../../contracts/npu", features = ["assembly"] }
 lemnos-coral-edgetpu-frame = { path = "../coral-edgetpu-frame" }
 
 [dev-dependencies]
