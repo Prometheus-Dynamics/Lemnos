@@ -143,8 +143,8 @@ config = { count = 16, wire = "rgb", brightness = 255 }
 # Its samples are given in the board's frame: z up and x out of the lens, the board standing as it is
 # mounted. The chip sits on its side in it, its x the board's up, so mount_pitch_deg = -90 takes the
 # chip's x to the board's z (and the chip's z to the board's -x). Read from a still log on the bench:
-# gravity 9.3° off the chip's x (testing/board-runs/IMU-MOUNT.md). Which way the chip's z faces, toward
-# the lens or away, is not checked on the board: it sets the sign of the board's x and y, not its z.
+# gravity 9.3° off the chip's x (testing/board-runs/IMU-MOUNT.md). The chip's -z is out of the lens:
+# read on a board lying lens up, where the chip's z gave -9.72 m/s² (the same record).
 [[devices]]
 id = "imu"
 driver = "bmi088"
