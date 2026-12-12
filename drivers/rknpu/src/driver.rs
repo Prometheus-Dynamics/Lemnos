@@ -177,6 +177,11 @@ impl Lifecycle for Rknpu {
         if self.stream_failures > 0 {
             return Health::Degraded("the job stream failed: trying it again");
         }
+        if self.claim.as_ref().is_some_and(|claim| claim.block_fault()) {
+            return Health::Degraded(
+                "the kernel refused a job or the block did not finish it: no job has succeeded since",
+            );
+        }
         Health::Ok
     }
 

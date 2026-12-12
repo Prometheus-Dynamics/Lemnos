@@ -28,7 +28,9 @@
 //! [`ClaimError::BackingOff`] without touching the device. The delay doubles from 250 ms, is
 //! capped at 8 s, and clears when a claim is taken. The service never gives up. A run the block
 //! faults on or doesn't finish completes as [`RunStatus::Failed`] and the claim stays: the module
-//! has reset the block before the frame comes back. A session call that fails with `ENODEV`,
+//! has reset the block before the frame comes back. Until a run succeeds, [`Claim::block_fault`]
+//! says so, and the device's health is degraded with the reason; a caller's own bad job leaves it
+//! alone. A session call that fails with `ENODEV`,
 //! `EIO` (a wedged block, which the module refuses new streams on) or the stream's end marks the
 //! claim [`Claim::lost`]; its holder drops it and claims again.
 //!
@@ -246,6 +248,8 @@ pub struct Claim<M: Module> {
     held: u64,
     counters: Counters,
     last_failure: Option<Failure>,
+    /// The block failed the last job it failed, and no job has succeeded since.
+    block_fault: bool,
     sequence: u64,
     /// Whether the session is beyond use.
     lost: bool,
@@ -280,6 +284,7 @@ impl<M: Module> Claim<M> {
             held: 0,
             counters: Counters::default(),
             last_failure: None,
+            block_fault: false,
             sequence: 0,
             lost: false,
             claimed,
@@ -320,6 +325,13 @@ impl<M: Module> Claim<M> {
     /// Why the last failed job failed.
     pub fn last_failure(&self) -> Option<Failure> {
         self.last_failure
+    }
+
+    /// Whether the block failed a job ([`Failure::Device`]) and no job has succeeded since. A
+    /// caller's own bad job is not the block's and does not set it.
+    #[must_use]
+    pub const fn block_fault(&self) -> bool {
+        self.block_fault
     }
 
     /// The stream's buffers held, one bit each, to hand to the next claim on the same stream
@@ -570,6 +582,9 @@ impl<M: Module> Claim<M> {
     fn failed(&mut self, failure: Failure) {
         self.counters.errors = self.counters.errors.saturating_add(1);
         self.last_failure = Some(failure);
+        if failure == Failure::Device {
+            self.block_fault = true;
+        }
     }
 
     /// Writes the run's record into its result buffer and publishes it.
@@ -603,7 +618,10 @@ impl<M: Module> Claim<M> {
             self.sequence = self.sequence.wrapping_add(1);
         }
         match outcome {
-            Ok(()) if written => self.counters.jobs = self.counters.jobs.saturating_add(1),
+            Ok(()) if written => {
+                self.counters.jobs = self.counters.jobs.saturating_add(1);
+                self.block_fault = false;
+            }
             Ok(()) => self.failed(Failure::Completion),
             Err((_, failure)) => self.failed(failure),
         }

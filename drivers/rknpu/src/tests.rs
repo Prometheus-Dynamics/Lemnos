@@ -963,6 +963,10 @@ fn a_run_that_cannot_start_is_refused_and_nothing_reaches_the_block() {
     assert_eq!(kernel.lock().unwrap().submits, 0);
     assert_eq!(claim.counters().errors, 5);
     assert_eq!(claim.last_failure(), Some(Failure::Refused));
+    assert!(
+        !claim.block_fault(),
+        "a caller's bad job is not the block's"
+    );
 }
 
 #[test]
@@ -1195,6 +1199,7 @@ fn a_program_naming_another_programs_address_faults() {
         RunStatus::Failed
     );
     assert_eq!(claim.last_failure(), Some(Failure::Device));
+    assert!(claim.block_fault(), "the block failed the run");
     // a's slot 0 address, named from another program, is that program's own slot 0 in its own
     // domain (made in the same order), never a's bytes.
     let a_slot0 = targets[1].0;
@@ -1213,6 +1218,7 @@ fn a_program_naming_another_programs_address_faults() {
     );
     assert_eq!(&stream.contents(9)[..4], b"dddd");
     assert_eq!(&stream.contents(2)[..4], b"njof");
+    assert!(!claim.block_fault(), "a run succeeded since");
 }
 
 #[test]

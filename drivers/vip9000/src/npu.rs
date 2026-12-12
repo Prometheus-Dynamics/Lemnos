@@ -225,6 +225,11 @@ impl Lifecycle for Vip9000Driver {
         if self.stream_failures > 0 {
             return Health::Degraded("the job stream failed: trying it again");
         }
+        if self.claim.as_ref().is_some_and(|claim| claim.block_fault()) {
+            return Health::Degraded(
+                "the module refused a job, or the block faulted or ran out of time: no job has succeeded since",
+            );
+        }
         Health::Ok
     }
 

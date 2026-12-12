@@ -305,6 +305,7 @@ fn a_program_reaching_past_its_slots_fails_and_the_next_run_goes_on() {
         (1, RunStatus::Failed)
     );
     assert_eq!(claim.last_failure(), Some(Failure::Device));
+    assert!(claim.block_fault(), "the block failed the run");
     // Into a slot it didn't name.
     let other = load(
         &mut claim,
@@ -329,6 +330,7 @@ fn a_program_reaching_past_its_slots_fails_and_the_next_run_goes_on() {
         run_one(&mut claim, &mut stream, job(3, good, 3)),
         (3, RunStatus::Done)
     );
+    assert!(!claim.block_fault(), "a run succeeded since");
     assert!(!claim.lost());
     assert_eq!(claim.counters().jobs, 1);
     assert_eq!(claim.counters().errors, 2);
@@ -363,6 +365,10 @@ fn a_run_that_cannot_start_is_refused_and_nothing_reaches_the_block() {
     );
     assert_eq!(shared.lock().unwrap().runs, 0);
     assert_eq!(claim.last_failure(), Some(Failure::Refused));
+    assert!(
+        !claim.block_fault(),
+        "a caller's bad job is not the block's"
+    );
     // A detached slot is a gap again.
     claim.detach(program, 0).unwrap();
     assert_eq!(claim.detach(program, 0), Err(Status::NOT_FOUND));
