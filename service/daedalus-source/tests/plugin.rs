@@ -10,7 +10,7 @@
 //! - `lemnos.lights` drives RGB pixels on change only and switches to `indicator/1` named patterns.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -33,7 +33,8 @@ use lemnos_core::{
     Unit, Vector3, driver,
 };
 use lemnos_daedalus_source::{
-    ImuSample, MagSample, NODES, OrientationSample, PowerSample, ThermalSample,
+    ImuBatch, ImuReading, ImuSample, MagSample, NODES, OrientationSample, PowerSample,
+    ThermalSample,
 };
 use lemnos_host::board::parse;
 use lemnos_host::entry;
@@ -134,6 +135,32 @@ impl Lifecycle for FakeImu {
     }
 }
 
+/// The stamped batches the fake IMU hands out: each call, up to three samples more, numbered on from
+/// the last, `at_ns` a millisecond per number and x the number. The accelerometer's stamps say tick
+/// time, the gyroscope's the model, so the test sees each mode carried.
+static ACCEL_NEXT: AtomicU64 = AtomicU64::new(0);
+static GYRO_NEXT: AtomicU64 = AtomicU64::new(0);
+
+fn fake_batch(next: &AtomicU64, tick_time: bool, into: &mut [u8]) -> LemnosResult<usize> {
+    use lemnos_core::{Encode, Writer};
+    let room = into.len() / lemnos_contract_gyroscope::STAMPED_RECORD_LEN;
+    let mut out = Writer::new(into);
+    for _ in 0..room.min(3) {
+        let k = next.fetch_add(1, Ordering::SeqCst);
+        u8::from(tick_time).encode(&mut out)?;
+        lemnos_contract_gyroscope::Sample {
+            at_ns: 1_000_000 * (k + 1),
+            value: Vector3 {
+                x: k as f32,
+                y: -(k as f32),
+                z: 0.5,
+            },
+        }
+        .encode(&mut out)?;
+    }
+    Ok(out.len())
+}
+
 impl Accelerometer for FakeImu {
     fn read(&mut self) -> LemnosResult<Vector3> {
         Ok(Vector3 {
@@ -145,8 +172,8 @@ impl Accelerometer for FakeImu {
     fn read_batch(&mut self, _: &mut [u8]) -> LemnosResult<usize> {
         Err(Status::NOT_SUPPORTED)
     }
-    fn read_batch_stamped(&mut self, _: &mut [u8]) -> LemnosResult<usize> {
-        Err(Status::NOT_SUPPORTED)
+    fn read_batch_stamped(&mut self, into: &mut [u8]) -> LemnosResult<usize> {
+        fake_batch(&ACCEL_NEXT, true, into)
     }
     fn calibration(&mut self) -> LemnosResult<u32> {
         Ok(0)
@@ -164,8 +191,8 @@ impl Gyroscope for FakeImu {
     fn read_batch(&mut self, _: &mut [u8]) -> LemnosResult<usize> {
         Err(Status::NOT_SUPPORTED)
     }
-    fn read_batch_stamped(&mut self, _: &mut [u8]) -> LemnosResult<usize> {
-        Err(Status::NOT_SUPPORTED)
+    fn read_batch_stamped(&mut self, into: &mut [u8]) -> LemnosResult<usize> {
+        fake_batch(&GYRO_NEXT, false, into)
     }
     fn calibration(&mut self) -> LemnosResult<u32> {
         Ok(0)
@@ -507,7 +534,7 @@ driver = "fake-fan-ctrl"
 #[test]
 fn in_process_registry_and_cdylib_load_cleanly() {
     let mut reg = Registry::new();
-    reg.register_all(&NODES).expect("register all 9 nodes");
+    reg.register_all(&NODES).expect("register all 10 nodes");
     assert_eq!(
         reg.config_faults(),
         Vec::<String>::new(),
@@ -515,6 +542,7 @@ fn in_process_registry_and_cdylib_load_cleanly() {
     );
     let expected_ids = [
         "lemnos.imu",
+        "lemnos.imu_batch",
         "lemnos.orientation",
         "lemnos.magnetometer",
         "lemnos.power",
@@ -971,4 +999,92 @@ fn loaded_cdylib_dynamic_catalog_read_and_write_nodes_work_end_to_end() {
         .take_out("lemnos-daedalus-source", &mut registry, &mut backends)
         .expect("unload plugin");
     assert!(taken.library_closed);
+}
+
+/// Checks one sensor's readings, gathered over many ticks: every sample the fake handed out, each
+/// once, in order, with its stamp, value and mode.
+fn every_sample_once_in_order(name: &str, readings: &[ImuReading], model: bool) {
+    assert!(
+        readings.len() >= 30,
+        "{name}: only {} samples",
+        readings.len()
+    );
+    let first = readings[0].x as u64;
+    for (i, r) in readings.iter().enumerate() {
+        let k = first + i as u64;
+        assert_eq!(
+            r.x as u64, k,
+            "{name}: sample {i} is number {}, want {k}",
+            r.x
+        );
+        assert_eq!(r.at_ns, 1_000_000 * (k + 1), "{name}: sample {k}'s stamp");
+        assert_eq!(r.y, -(k as f64), "{name}: sample {k}'s y");
+        assert_eq!(r.z, 0.5, "{name}: sample {k}'s z");
+        assert_eq!(r.model, model, "{name}: sample {k}'s stamp mode");
+    }
+}
+
+#[test]
+fn loaded_cdylib_imu_batch_gives_every_stamped_sample_once_with_the_sensors_apart() {
+    let dir = scratch_guard();
+    let sock = socket_path(&dir, "lemnosd.sock").expect("socket path");
+    let sock_str = sock.to_str().expect("utf8 path");
+
+    let mut set = PluginSet::new();
+    let mut registry = Registry::new();
+    let mut backends: Vec<Arc<dyn Backend>> = Vec::new();
+    let plugin = Loader::new()
+        .open(plugin_cdylib())
+        .expect("open liblemnos_daedalus_source.so");
+    set.add(plugin, &mut registry, &mut backends)
+        .expect("PluginSet::add");
+    let graph_json = format!(
+        r#"{{
+          "format": "daedalus.graph",
+          "schema_version": 1,
+          "graph": {{
+            "nodes": [
+              {{"id": "host", "kind": "host_bridge", "port_types": {{"batch": "lemnos:imu_batch"}}}},
+              {{"id": "lemnos.imu_batch", "consts": {}}}
+            ],
+            "edges": [
+              {{"from": {{"node": 1, "port": "batch"}}, "to": {{"node": 0, "port": "batch"}}}}
+            ]
+          }}
+        }}"#,
+        config_consts(sock_str, "imu"),
+    );
+    let refs: Vec<&dyn Backend> = backends.iter().map(Arc::as_ref).collect();
+    let graph = GraphDoc::parse(&graph_json).expect("parse graph").graph;
+    let planned = plan(&graph, &registry, &refs, &Config::default()).expect("plan");
+    let mut host = LoadedHost::load(planned, LoadOptions::default()).expect("load host");
+
+    // Without lemnosd the tick does not wait, and says the batches are not being read.
+    let t0 = Instant::now();
+    host.step().expect("offline step");
+    assert!(
+        t0.elapsed() < Duration::from_millis(50),
+        "{:?}",
+        t0.elapsed()
+    );
+    let offline = take_wire::<ImuBatch>(&mut host, "batch");
+    assert!(!offline.valid && offline.gyro.is_empty() && offline.accel.is_empty());
+
+    let service = start_fake_lemnosd(sock.clone());
+    let (mut gyro, mut accel) = (Vec::new(), Vec::new());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while (gyro.len() < 60 || accel.len() < 60) && Instant::now() < deadline {
+        host.step().expect("step");
+        let batch = take_wire::<ImuBatch>(&mut host, "batch");
+        assert_eq!(batch.lost, 0, "the graph kept up, so nothing was dropped");
+        if batch.valid {
+            gyro.extend_from_slice(&batch.gyro);
+            accel.extend_from_slice(&batch.accel);
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    every_sample_once_in_order("gyro", &gyro, true);
+    every_sample_once_in_order("accel", &accel, false);
+    drop(host);
+    drop(service);
 }

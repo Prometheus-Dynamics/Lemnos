@@ -20,7 +20,8 @@ use crate::dynamic::{
     select_write_target,
 };
 use crate::types::{
-    ImuSample, MagSample, OrientationSample, PowerSample, ThermalSample, euler_to_quat,
+    ImuBatch, ImuReading, ImuSample, MagSample, OrientationSample, PowerSample, ThermalSample,
+    euler_to_quat,
 };
 
 /// Default `lemnosd` Unix socket path.
@@ -1380,4 +1381,212 @@ fn run_catalog_feed(socket: &str, refresh_ms: u64, latest: &Mutex<String>, stop:
         invalidate,
         stop,
     );
+}
+
+/// How many samples of each sensor the batch feed holds for the node: about 4 s at 1 kHz. Past it
+/// the oldest are dropped and counted.
+pub const IMU_BATCH_HOLD: usize = 4096;
+/// How often the batch feed reads both sensors' batches: well inside the driver's ring (100 ms at
+/// a gyroscope's 1000 Hz, 50 ms at 2000 Hz).
+const IMU_BATCH_POLL: Duration = Duration::from_millis(20);
+/// Records read per call: a call that fills it is followed at once by another.
+const IMU_BATCH_RECORDS: usize = 128;
+
+// The two contracts' stamped records are the same: a mode byte, the stamp, three `f32`s.
+const _: () = assert!(
+    lemnos_contract_accelerometer::STAMPED_RECORD_LEN
+        == lemnos_contract_gyroscope::STAMPED_RECORD_LEN
+);
+
+/// What the batch feed has read and the node has not yet taken.
+struct BatchHold {
+    gyro: Vec<ImuReading>,
+    accel: Vec<ImuReading>,
+    lost: u32,
+    valid: bool,
+}
+
+impl BatchHold {
+    /// Adds `reading`, dropping the oldest of `list` when it is full: no allocation once made.
+    fn push(list: &mut Vec<ImuReading>, lost: &mut u32, reading: ImuReading) {
+        if list.len() == IMU_BATCH_HOLD {
+            list.remove(0);
+            *lost = lost.saturating_add(1);
+        }
+        list.push(reading);
+    }
+}
+
+/// Handle to the background reader of an IMU's stamped batches. Dropping it stops and joins the
+/// thread.
+pub(crate) struct BatchFeed {
+    socket: String,
+    device: String,
+    hold: Arc<Mutex<BatchHold>>,
+    stop: Arc<StopSignal>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl BatchFeed {
+    pub(crate) fn spawn(socket: String, device: String) -> Self {
+        let hold = Arc::new(Mutex::new(BatchHold {
+            gyro: Vec::with_capacity(IMU_BATCH_HOLD),
+            accel: Vec::with_capacity(IMU_BATCH_HOLD),
+            lost: 0,
+            valid: false,
+        }));
+        let stop = Arc::new(StopSignal::new());
+        let (worker_hold, worker_stop) = (Arc::clone(&hold), Arc::clone(&stop));
+        let (worker_socket, worker_device) = (socket.clone(), device.clone());
+        let worker = thread::Builder::new()
+            .name("lemnos-daedalus-imu-batch".to_owned())
+            .spawn(move || {
+                run_imu_batch_feed(&worker_socket, &worker_device, &worker_hold, &worker_stop);
+            })
+            .ok();
+        Self {
+            socket,
+            device,
+            hold,
+            stop,
+            worker,
+        }
+    }
+
+    pub(crate) fn matches(&self, socket: &str, device: &str) -> bool {
+        self.socket == socket && self.device == device
+    }
+
+    /// Moves every sample held into `out`, oldest first, with the count dropped since the last
+    /// take. `out`'s lists are cleared first; once they have grown to the hold, nothing allocates.
+    pub(crate) fn take(&self, out: &mut ImuBatch) {
+        let mut hold = self.hold.lock().unwrap_or_else(PoisonError::into_inner);
+        out.gyro.clear();
+        out.gyro.extend_from_slice(&hold.gyro);
+        out.accel.clear();
+        out.accel.extend_from_slice(&hold.accel);
+        out.lost = hold.lost;
+        out.valid = hold.valid;
+        hold.gyro.clear();
+        hold.accel.clear();
+        hold.lost = 0;
+    }
+}
+
+impl Drop for BatchFeed {
+    fn drop(&mut self) {
+        self.stop.stop();
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Decodes a stamped batch's records into `hold`'s list for that sensor. A record that does not
+/// decode ends the batch: the rest of it cannot be framed.
+fn hold_records(bytes: &[u8], hold: &Mutex<BatchHold>, gyro: bool) -> usize {
+    use lemnos_contract_gyroscope::{STAMPED_RECORD_LEN, Stamp, Stamped};
+    let mut hold = hold.lock().unwrap_or_else(PoisonError::into_inner);
+    let hold = &mut *hold;
+    let mut count = 0;
+    for record in bytes.as_chunks::<STAMPED_RECORD_LEN>().0 {
+        let Ok(stamped) = Stamped::decode(&mut Reader::new(record)) else {
+            break;
+        };
+        let value = stamped.sample.value;
+        let reading = ImuReading {
+            at_ns: stamped.sample.at_ns,
+            x: f64::from(value.x),
+            y: f64::from(value.y),
+            z: f64::from(value.z),
+            model: stamped.stamp == Stamp::Model,
+        };
+        let list = if gyro {
+            &mut hold.gyro
+        } else {
+            &mut hold.accel
+        };
+        BatchHold::push(list, &mut hold.lost, reading);
+        count += 1;
+    }
+    count
+}
+
+/// Reads both sensors' stamped batches every [`IMU_BATCH_POLL`] into `hold`, reconnecting under
+/// the failure rule (capped at 8 s). The two contracts' stamped records have the same layout.
+fn run_imu_batch_feed(socket: &str, device: &str, hold: &Mutex<BatchHold>, stop: &StopSignal) {
+    use lemnos_client::Client;
+    use lemnos_contract_accelerometer::Accelerometer;
+    use lemnos_contract_gyroscope::{Gyroscope, STAMPED_RECORD_LEN};
+    let mut buf = vec![0u8; STAMPED_RECORD_LEN * IMU_BATCH_RECORDS];
+    let set_valid = |valid: bool| {
+        hold.lock().unwrap_or_else(PoisonError::into_inner).valid = valid;
+    };
+    run_with_backoff(
+        || {
+            let Ok(client) = Client::connect(Path::new(socket), "daedalus-imu-batch") else {
+                return false;
+            };
+            let Ok(mut accel) = client.open::<dyn Accelerometer>(device) else {
+                return false;
+            };
+            let Ok(mut gyro) = client.open::<dyn Gyroscope>(device) else {
+                return false;
+            };
+            let mut progressed = false;
+            while !stop.is_stopped() {
+                for is_gyro in [true, false] {
+                    loop {
+                        let read = if is_gyro {
+                            gyro.read_batch_stamped(&mut buf)
+                        } else {
+                            accel.read_batch_stamped(&mut buf)
+                        };
+                        let Ok(len) = read else {
+                            return progressed;
+                        };
+                        hold_records(&buf[..len], hold, is_gyro);
+                        if len + STAMPED_RECORD_LEN <= buf.len() {
+                            break;
+                        }
+                    }
+                }
+                if !progressed {
+                    set_valid(true);
+                    progressed = true;
+                }
+                if stop.sleep(IMU_BATCH_POLL) {
+                    break;
+                }
+            }
+            progressed
+        },
+        || set_valid(false),
+        stop,
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reading(k: u64) -> ImuReading {
+        ImuReading {
+            at_ns: k,
+            ..ImuReading::default()
+        }
+    }
+
+    #[test]
+    fn a_full_hold_drops_its_oldest_and_counts_them() {
+        let mut list = Vec::with_capacity(IMU_BATCH_HOLD);
+        let mut lost = 0;
+        for k in 0..IMU_BATCH_HOLD as u64 + 3 {
+            BatchHold::push(&mut list, &mut lost, reading(k));
+        }
+        assert_eq!(lost, 3);
+        assert_eq!(list.len(), IMU_BATCH_HOLD);
+        assert_eq!(list[0].at_ns, 3, "the three oldest went");
+        assert_eq!(list.capacity(), IMU_BATCH_HOLD, "nothing grew");
+    }
 }

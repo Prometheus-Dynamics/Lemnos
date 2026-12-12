@@ -95,3 +95,43 @@ fn steady_state_sensor_and_lights_ticks_allocate_nothing() {
         "expected 0 heap allocations across 200 steady-state ticks, got {delta}"
     );
 }
+
+#[test]
+fn steady_state_imu_batch_ticks_allocate_nothing() {
+    // The batch node refills the one batch it keeps; once the host has let go of the last one,
+    // a tick allocates nothing.
+    let mut registry = Registry::new();
+    registry.register_all(&NODES).expect("register nodes");
+    let sock = "/tmp/lemnos-daedalus-alloc-unused.sock";
+    let graph_json = format!(
+        r#"{{
+          "format": "daedalus.graph",
+          "schema_version": 1,
+          "graph": {{
+            "nodes": [
+              {{"id": "host", "kind": "host_bridge", "port_types": {{"batch": "lemnos:imu_batch"}}}},
+              {{"id": "lemnos.imu_batch", "consts": {}}}
+            ],
+            "edges": [
+              {{"from": {{"node": 1, "port": "batch"}}, "to": {{"node": 0, "port": "batch"}}}}
+            ]
+          }}
+        }}"#,
+        config_consts(sock, "imu"),
+    );
+    let graph = GraphDoc::parse(&graph_json).expect("parse").graph;
+    let planned = plan(&graph, &registry, &[&CpuBackend], &Config::default()).expect("plan");
+    let mut host = LoadedHost::load(planned, LoadOptions::default()).expect("load");
+    host.step().expect("warmup");
+    let _ = host.host().take_value("batch");
+    let ((), delta) = allocations(|| {
+        for _ in 0..200 {
+            host.step().expect("steady step");
+            let _ = host.host().take_value("batch");
+        }
+    });
+    assert_eq!(
+        delta, 0,
+        "expected 0 heap allocations across 200 steady-state batch ticks, got {delta}"
+    );
+}

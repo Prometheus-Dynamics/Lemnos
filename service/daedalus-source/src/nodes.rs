@@ -1,16 +1,18 @@
 //! Daedalus CPU nodes exported by `liblemnos_daedalus_source.so`.
 
+use std::sync::Arc;
+
 use daedalus_cpu_author::Ctx;
 use daedalus_derive::{NodeConfig, Type};
 use daedalus_macros::node;
 use daedalus_registry::NodeRecord;
 
 use crate::feed::{
-    CatalogFeed, DEFAULT_CATALOG_REFRESH_MS, DEFAULT_READ_PERIOD_US, DEFAULT_SOCKET,
+    BatchFeed, CatalogFeed, DEFAULT_CATALOG_REFRESH_MS, DEFAULT_READ_PERIOD_US, DEFAULT_SOCKET,
     GenericReadFeed, GenericWriteWorker, LightsWorker, SampleFeed, run_imu_feed, run_mag_feed,
     run_orientation_feed, run_power_feed, run_thermal_feed,
 };
-use crate::types::{ImuSample, MagSample, OrientationSample, PowerSample, ThermalSample};
+use crate::types::{ImuBatch, ImuSample, MagSample, OrientationSample, PowerSample, ThermalSample};
 
 /// Configuration for [`IMU_NODE`] (`lemnos.imu`).
 #[derive(Clone, Debug, PartialEq, Eq, NodeConfig, Type)]
@@ -83,6 +85,89 @@ fn imu(config: &ImuConfig, state: &mut ImuState, ctx: &Ctx) -> ImuSample {
         ctx.metric(ImuMetric::Valid, 1);
     }
     sample
+}
+
+/// Configuration for [`IMU_BATCH_NODE`] (`lemnos.imu_batch`).
+#[derive(Clone, Debug, PartialEq, Eq, NodeConfig, Type)]
+#[type_key("lemnos:imu_batch_config")]
+pub struct ImuBatchConfig {
+    #[port(
+        default = "/run/lemnos/lemnosd.sock",
+        description = "Path to the lemnosd Unix socket"
+    )]
+    pub socket: String,
+    #[port(default = "imu", description = "Device id on lemnosd")]
+    pub device: String,
+}
+
+impl Default for ImuBatchConfig {
+    fn default() -> Self {
+        Self {
+            socket: DEFAULT_SOCKET.to_owned(),
+            device: "imu".to_owned(),
+        }
+    }
+}
+
+/// Persistent per-node state for [`IMU_BATCH_NODE`]: the feed, and the batch it refills in place.
+#[derive(Default)]
+pub struct ImuBatchState {
+    feed: Option<BatchFeed>,
+    batch: Arc<ImuBatch>,
+}
+
+impl std::fmt::Debug for ImuBatchState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ImuBatchState")
+            .field("active", &self.feed.is_some())
+            .finish()
+    }
+}
+
+/// Every stamped IMU sample since the last tick, from `lemnosd`'s `read_batch_stamped` on
+/// `accelerometer/1` and `gyroscope/1`. The device needs its FIFO on (`fifo = true`). A background
+/// thread reads the batches; the node never blocks. The batch it returns is refilled in place, so a
+/// tick allocates nothing once its lists have grown, while the readers of the last one have let go.
+#[node(
+    id = "lemnos.imu_batch",
+    label = "IMU Batches",
+    summary = "Every stamped accelerometer and gyroscope sample since the last tick, kept apart",
+    inputs(config = ImuBatchConfig),
+    outputs(batch),
+    state(ImuBatchState),
+    metrics(samples = "count", lost = "count")
+)]
+fn imu_batch(config: &ImuBatchConfig, state: &mut ImuBatchState, ctx: &Ctx) -> Arc<ImuBatch> {
+    let batch = Arc::make_mut(&mut state.batch);
+    if config.socket.is_empty() || config.device.is_empty() {
+        state.feed = None;
+        batch.gyro.clear();
+        batch.accel.clear();
+        batch.lost = 0;
+        batch.valid = false;
+        return Arc::clone(&state.batch);
+    }
+    if !state
+        .feed
+        .as_ref()
+        .is_some_and(|feed| feed.matches(&config.socket, &config.device))
+    {
+        state.feed = Some(BatchFeed::spawn(
+            config.socket.clone(),
+            config.device.clone(),
+        ));
+    }
+    if let Some(feed) = &state.feed {
+        feed.take(batch);
+    }
+    ctx.metric(
+        ImuBatchMetric::Samples,
+        (batch.gyro.len() + batch.accel.len()) as u64,
+    );
+    if batch.lost > 0 {
+        ctx.metric(ImuBatchMetric::Lost, u64::from(batch.lost));
+    }
+    Arc::clone(&state.batch)
 }
 
 /// Configuration for [`ORIENTATION_NODE`] (`lemnos.orientation`).
@@ -754,8 +839,9 @@ fn catalog(config: &CatalogConfig, state: &mut CatalogState) -> String {
 }
 
 /// Every node exported by `lemnos-daedalus-source`.
-pub const NODES: [&NodeRecord; 9] = [
+pub const NODES: [&NodeRecord; 10] = [
     &IMU_NODE,
+    &IMU_BATCH_NODE,
     &ORIENTATION_NODE,
     &MAGNETOMETER_NODE,
     &POWER_NODE,
