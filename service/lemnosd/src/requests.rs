@@ -1,6 +1,7 @@
 //! Reads one client's requests and answers them.
 
 use std::io::{ErrorKind, Read};
+use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -11,10 +12,12 @@ use lemnos_host::{CallSink, CallTrace, DeviceInfo};
 use lemnos_wire::ring::fds;
 use lemnos_wire::{
     CORE_HASH, Frame, Identity, JOB_BELL_DESCRIPTORS, LEMNOS, LemnosName, MAX_FRAME, MAX_PLANES,
-    PART_BYTES, PLANE_LENGTH_BYTES, REPLY_OVERHEAD, RunningJob, Tail, VERSION, WireError,
-    check_parts, decode, encode_description, feature, handle_descriptors, package_mode,
-    running_jobs_text, stream_layout_text, stream_standby_text,
+    PART_BITS, PART_BYTES, PART_HASHES, PART_NAMES, PLANE_LENGTH_BYTES, REPLY_OVERHEAD, RunningJob,
+    Tail, VERSION, WireError, check_parts, decode, encode_description, feature, handle_descriptors,
+    package_mode, running_jobs_text, stream_layout_text, stream_standby_text,
 };
+
+use lemnos_linux_sys::unix::peer_cred;
 
 use crate::Core;
 use crate::conn::Conn;
@@ -90,9 +93,18 @@ impl Client {
         loop {
             match decode(&buf[self.start..self.end]) {
                 Ok(None) => return true,
-                Err(WireError::LayoutMismatch(_)) => {
+                Err(WireError::LayoutMismatch(build)) => {
                     // Built from another core: say which, then close. The peer checks our core
-                    // before anything else in the Welcome it gets.
+                    // before anything else in the Welcome it gets. Nothing past the prefix is
+                    // read, so the client is named by its process.
+                    self.core.log_warn(&format!(
+                        "refused {}: it speaks another core protocol (core hash {:#018x}, Lemnos {}; \
+                         here {:#018x}, Lemnos {LEMNOS}); rebuild it against this Lemnos",
+                        self.peer(),
+                        build.core,
+                        build.lemnos(),
+                        CORE_HASH,
+                    ));
                     self.conn.answer(&Frame::Welcome {
                         core: CORE_HASH,
                         parts: Tail(&PART_BYTES[..]),
@@ -228,15 +240,45 @@ impl Client {
         }
     }
 
+    /// The process at the other end, for a warning: its id, and its name when this process may
+    /// read it (under `ProtectProc=invisible` another user's process is hidden; the id stays).
+    fn peer(&self) -> String {
+        match peer_cred(self.conn.stream().as_fd()) {
+            Ok(cred) => match std::fs::read_to_string(format!("/proc/{}/comm", cred.pid)) {
+                Ok(comm) => format!("a client of pid {} ({})", cred.pid, comm.trim_end()),
+                Err(_) => format!("a client of pid {}", cred.pid),
+            },
+            Err(_) => "a client of an unknown process".to_string(),
+        }
+    }
+
     fn hello(&mut self, version: u16, events: bool, parts: &[u8]) -> Keep {
         if version != VERSION {
+            self.core.log_warn(&format!(
+                "refused client \"{}\", {}: protocol version {version}, here {VERSION}",
+                self.name,
+                self.peer()
+            ));
             self.refuse(0, Status::NOT_SUPPORTED, "another protocol version");
             return false;
         }
         let Ok(theirs) = check_parts(parts) else {
+            self.core.log_warn(&format!(
+                "refused client \"{}\", {}: malformed wire parts",
+                self.name,
+                self.peer()
+            ));
             self.refuse(0, Status::INVALID_ARGUMENT, "malformed wire parts");
             return false;
         };
+        if theirs.refused != 0 {
+            self.core.log_warn(&format!(
+                "client \"{}\", {}: its build differs on {}; those parts are off for it",
+                self.name,
+                self.peer(),
+                refused_parts(&theirs),
+            ));
+        }
         if !self.greeted {
             self.greeted = true;
             self.conn.events.store(events, Ordering::Relaxed);
@@ -1050,6 +1092,24 @@ fn call_refusal(
             status.0
         ),
     }
+}
+
+/// The parts a client's build differs on, each with its hash and this build's.
+fn refused_parts(parts: &lemnos_wire::Parts) -> String {
+    let mut out = String::new();
+    for (index, name) in PART_NAMES.iter().enumerate() {
+        if parts.refused & PART_BITS[index] == 0 {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push_str(", ");
+        }
+        out.push_str(&format!(
+            "{name} (hash {:#018x}, here {:#018x})",
+            parts.theirs[index], PART_HASHES[index]
+        ));
+    }
+    out
 }
 
 #[cfg(test)]

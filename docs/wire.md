@@ -154,6 +154,13 @@ A host that refuses a Hello for its core still answers with its own Welcome, wit
 prefix, and then closes. So the client learns the host's core and Lemnos version and can name
 both.
 
+`lemnosd` also writes a warning for every client it refuses, so a client built against another
+Lemnos that keeps retrying shows in the board's journal: the client's process id and name (read
+from the socket's peer, since nothing past the prefix is read), both core hashes and both Lemnos
+versions. A refusal for the protocol version or for malformed parts names the client by its Hello
+name as well. A client served without some parts (their hashes differ) gets one warning that names
+each part with both hashes.
+
 ## Core and parts
 
 The wire is split into units, and each has its own hash. A client, a host and a driver package

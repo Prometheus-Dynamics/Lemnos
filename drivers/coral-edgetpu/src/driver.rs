@@ -49,7 +49,10 @@
 //!
 //! A bring-up that fails starts again from reset after a backoff from 100 ms, doubling to 8 s.
 //! A run whose transfer fails completes as failed, and the chip is brought up again from reset
-//! before the next run; the programs stay loaded. The device leaving the bus (unplugged, or reset
+//! before the next run; the programs stay loaded. The health stays [`Health::Degraded`], with how
+//! the chip failed, until a run succeeds: a chip that answers its registers but fails every run
+//! does not read as healthy. A caller's own bad job is refused in that caller's result and leaves
+//! the health alone. The device leaving the bus (unplugged, or reset
 //! back to its boot ROM) leaves the handle dead: the health is then [`Health::Gone`], and the host
 //! binds the device again when it is back. The driver never turns itself off.
 //!
@@ -181,7 +184,10 @@ impl Lifecycle for CoralEdgeTpu {
             State::Open if self.stream_failures > 0 => {
                 Health::Degraded("the job stream failed: trying it again")
             }
-            State::Open => Health::Ok,
+            State::Open => match self.session.chip_fault() {
+                None => Health::Ok,
+                Some(error) => Health::Degraded(run_fault(error)),
+            },
         }
     }
 
@@ -289,6 +295,18 @@ impl CoralEdgeTpu {
             .and_then(|p| p.checked_sub(1))
             .filter(|&index| index < MAX_PROGRAMS);
         index.is_some_and(|index| self.owners[index] == Some(self.caller))
+    }
+}
+
+/// The health reason for a run the chip failed, kept until a run succeeds.
+const fn run_fault(error: WireError) -> &'static str {
+    match error {
+        WireError::Gone => "the device left the bus during a run",
+        WireError::Transfer => {
+            "a run's transfer to or from the chip failed: no run has succeeded since"
+        }
+        WireError::Protocol => "the chip answered a run out of turn: no run has succeeded since",
+        WireError::Fatal => "the chip reported a fatal error in a run: no run has succeeded since",
     }
 }
 

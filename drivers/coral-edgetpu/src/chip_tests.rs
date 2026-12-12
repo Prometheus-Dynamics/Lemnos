@@ -648,6 +648,26 @@ fn a_wrong_event_fails_the_run_and_the_chip_comes_up_again_with_programs_kept() 
 }
 
 #[test]
+fn a_run_the_chip_failed_keeps_the_health_degraded_until_a_run_succeeds() {
+    let (mut rig, p) = Rig::loaded();
+    assert_eq!(rig.npu.health(), Health::Ok);
+    rig.fake.with(|c| c.wrong_event = Some(5));
+    assert_eq!(rig.run(1, p), RunStatus::Failed);
+    assert!(rig.open(100));
+    assert!(rig.npu.is_open());
+    assert!(
+        matches!(rig.npu.health(), Health::Degraded(why) if why.contains("no run has succeeded")),
+        "the chip is up again but no run has worked: {:?}",
+        rig.npu.health()
+    );
+    assert_eq!(rig.run(2, p), RunStatus::Done);
+    assert_eq!(rig.npu.health(), Health::Ok);
+    // A caller's own bad job is not the chip's.
+    assert_eq!(rig.run(3, 7), RunStatus::Refused);
+    assert_eq!(rig.npu.health(), Health::Ok);
+}
+
+#[test]
 fn a_hang_with_the_fatal_status_set_is_the_chips_fatal_error() {
     let (mut rig, p) = Rig::loaded();
     rig.fake.with(|c| c.hang = Some(0x10));

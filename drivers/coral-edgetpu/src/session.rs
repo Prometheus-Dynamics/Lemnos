@@ -117,6 +117,8 @@ pub struct Session {
     sequence: u64,
     counters: Counters,
     last_failure: Option<Failure>,
+    /// The chip's part in the last failed run, until a run succeeds.
+    chip_fault: Option<WireError>,
     staging: Box<[u8]>,
     /// The cache token the chip holds; 0 for none known.
     cached: u64,
@@ -139,6 +141,7 @@ impl Session {
             sequence: 0,
             counters: Counters::default(),
             last_failure: None,
+            chip_fault: None,
             staging: vec![0u8; STAGING_BYTES].into_boxed_slice(),
             cached: 0,
             broken: None,
@@ -161,6 +164,13 @@ impl Session {
 
     pub const fn last_failure(&self) -> Option<Failure> {
         self.last_failure
+    }
+
+    /// How the chip failed the last run it failed, if no run has succeeded since. A caller's own
+    /// bad job (an unknown program, a slot not attached, a buffer not on the stream) is not the
+    /// chip's and does not set it.
+    pub const fn chip_fault(&self) -> Option<WireError> {
+        self.chip_fault
     }
 
     /// Why the chip is not trusted now, if a transfer failed: open it again before the next run.
@@ -381,6 +391,9 @@ impl Session {
     fn failed(&mut self, failure: Failure) {
         self.counters.errors = self.counters.errors.saturating_add(1);
         self.last_failure = Some(failure);
+        if let Failure::Chip(error) = failure {
+            self.chip_fault = Some(error);
+        }
     }
 
     /// Writes the run's record into its result buffer and publishes it.
@@ -414,7 +427,10 @@ impl Session {
             self.sequence = self.sequence.wrapping_add(1);
         }
         match outcome {
-            Ok(()) if written => self.counters.jobs = self.counters.jobs.saturating_add(1),
+            Ok(()) if written => {
+                self.counters.jobs = self.counters.jobs.saturating_add(1);
+                self.chip_fault = None;
+            }
             Ok(()) => self.failed(Failure::Completion),
             Err((_, failure)) => self.failed(failure),
         }
