@@ -1,0 +1,20 @@
+[package]
+name = "lemnos-contract-mcu-registry"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Generic zero-alloc no_std device inventory, metric slots, and writable control registry for MCU firmware"
+
+[lints]
+workspace = true
+
+[features]
+default = []
+
+[dependencies]
+lemnos-core = { path = "../../engine/core", default-features = false }
+
+[dev-dependencies]
+lemnos-measure = { path = "../../engine/measure", features = ["alloc-count"] }

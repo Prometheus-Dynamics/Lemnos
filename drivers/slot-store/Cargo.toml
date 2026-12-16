@@ -1,0 +1,31 @@
+[package]
+name = "lemnos-slot-store"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "The board's slot files: the layout, state, per-slot records and the schema 3 manifest, shared by the system-slots driver and lemnos-slot-init"
+
+[lints]
+workspace = true
+
+# Plain std: lemnos-slot-init links it into a static initramfs program. `linux` adds the UBI
+# ioctls (`ubi::System`) through lemnos-linux-sys; `fake` adds `ubi::Fake` for other crates' tests.
+[features]
+linux = ["dep:lemnos-linux-sys"]
+fake = []
+# Test seam: points this thread's security readers at a test view (`security::set_view_for_thread`). A
+# shipped binary never enables it: only the drivers' dev-dependencies do.
+testing = []
+
+# The key id (SHA-256 of a public key) and nothing else of the signing code: verification is the
+# drivers' own (they hold ed25519), so slot-init, which never verifies, does not link it.
+[dependencies]
+# SHA-256 of the boot files, the same crate system-slots uses (already in the workspace).
+sha2 = { version = "0.11", default-features = false }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+lemnos-linux-sys = { path = "../../backends/linux-sys", optional = true }
+
+[dev-dependencies]
+lemnos-scratch = { path = "../../testing/crates/scratch" }

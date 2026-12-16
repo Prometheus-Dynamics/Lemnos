@@ -1,0 +1,22 @@
+[package]
+name = "lemnos-driver-rpi-throttled"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Reads the Raspberry Pi firmware's throttled state over the held /dev/vcio mailbox without clearing sticky bits"
+
+[lints]
+workspace = true
+
+[dependencies]
+lemnos-contract-system-throttled = { path = "../../contracts/system-throttled" }
+lemnos-core = { path = "../../engine/core" }
+lemnos-driver-rpi-firmware-sys = { path = "../rpi-firmware-sys" }
+
+[dev-dependencies]
+lemnos-measure = { path = "../../engine/measure", features = ["alloc-count"] }
+lemnos-sim = { path = "../../backends/sim" }
+
+[package.metadata.lemnos]
+driver = "RpiThrottled"

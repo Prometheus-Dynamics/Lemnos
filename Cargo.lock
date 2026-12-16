@@ -3,10 +3,74 @@
 version = 4
 
 [[package]]
-name = "autocfg"
-version = "1.5.0"
+name = "adler2"
+version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c08606f8c3cbf4ce6ec8e28fb0014a2c086708fe954eaa885384a6165172e7e8"
+checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
+
+[[package]]
+name = "aead"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1973cfbc1a2daf9cf550e74e1f088c28e7f7d8c1e1418fb6c9dc5184b7e84c99"
+dependencies = [
+ "crypto-common",
+ "inout",
+]
+
+[[package]]
+name = "aes"
+version = "0.9.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fc0fc36d7440d015b45468ba08a21e80e056ebbd014c611c6298bb7503e04bd1"
+dependencies = [
+ "cipher",
+ "cpubits",
+ "cpufeatures",
+ "zeroize",
+]
+
+[[package]]
+name = "aes-gcm"
+version = "0.11.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7f2b8006a0c83f52b62ba44a97b58bf76fe2f70a329e588f67f89691d93d498f"
+dependencies = [
+ "aead",
+ "aes",
+ "cipher",
+ "ctr",
+ "ctutils",
+ "ghash",
+ "zeroize",
+]
+
+[[package]]
+name = "aho-corasick"
+version = "1.1.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c982642fa9e8606056828ee9a8505737230110bb1099153c79efe865c59d12ba"
+dependencies = [
+ "memchr",
+]
+
+[[package]]
+name = "autocfg"
+version = "1.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
+
+[[package]]
+name = "base16ct"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fd307490d624467aa6f74b0eabb77633d1f758a7b25f12bceb0b22e08d9726f6"
+
+[[package]]
+name = "base64ct"
+version = "1.8.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
 
 [[package]]
 name = "bitflags"
@@ -16,21 +80,46 @@ checksum = "bef38d45163c2f1dde094a7dfd33ccf595c92905c8f8f4fdc18d06fb1037718a"
 
 [[package]]
 name = "bitflags"
-version = "2.11.1"
+version = "2.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c4512299f36f043ab09a583e57bceb5a5aab7a73db1805848e8fef3c9e8c78b3"
+checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
+dependencies = [
+ "serde_core",
+]
+
+[[package]]
+name = "block-buffer"
+version = "0.12.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b0f73270c90b44a606fe795a9343b4dcdde2ba004e100a2657480afc6c70dfd7"
+dependencies = [
+ "hybrid-array",
+ "zeroize",
+]
+
+[[package]]
+name = "bumpalo"
+version = "3.20.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "87a0cf66fd1eb2fb7b822cb78370d82303750809bc6ba855f3f58e517d3238db"
 
 [[package]]
 name = "byteorder"
-version = "1.5.0"
+version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1fd0f2584146f6f2ef48085050886acf353beff7305ebd1ae69500e27c67f64b"
+checksum = "34fb07aac3b9f547c7af8dc897dfe73c10847b6c71130c364bdd7891d979c816"
+
+[[package]]
+name = "bytes"
+version = "1.12.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 
 [[package]]
 name = "cc"
-version = "1.2.60"
+version = "1.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "43c5703da9466b66a946814e1adf53ea2c90f10063b86290cc9eb67ce3478a20"
+checksum = "53b4e5299ae8fd0d9e848f3efafd5b4feed729b8c731df9d62375cb1efdc3f4e"
 dependencies = [
  "find-msvc-tools",
  "shlex",
@@ -38,15 +127,61 @@ dependencies = [
 
 [[package]]
 name = "cfg-if"
-version = "1.0.4"
+version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9330f8b2ff13f34540b44e946ef35111825727b38d33286ef986142615121801"
+checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
 name = "cfg_aliases"
-version = "0.2.1"
+version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "613afe47fcd5fac7ccf1db93babcb082c5994d996f20b8b159f2ad1658eb5724"
+checksum = "f079e83a288787bcd14a6aea84cee5c87a67c5a3e660c30f557a3d24761b3527"
+
+[[package]]
+name = "chacha20"
+version = "0.10.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "65c35e4b699c7e15ccbe7ee35c005e4fc0a278d22238a2857e6ce2dadeda1b06"
+dependencies = [
+ "cfg-if",
+ "cipher",
+ "cpufeatures",
+ "rand_core",
+ "zeroize",
+]
+
+[[package]]
+name = "cipher"
+version = "0.5.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e8cf2a2c93cd704877c0858356ed03480ff301ee950b43f1cbe4573b088bfa6c"
+dependencies = [
+ "block-buffer",
+ "crypto-common",
+ "inout",
+ "zeroize",
+]
+
+[[package]]
+name = "cmov"
+version = "0.5.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0c9ea0ac24bc397ab3c98583a3c9ba74fa56b09a4449bbe172b9b1ddb016027a"
+
+[[package]]
+name = "cobs"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0fa961b519f0b462e3a3b4a34b64d119eeaca1d59af726fe450bbba07a9fc0a1"
+dependencies = [
+ "thiserror",
+]
+
+[[package]]
+name = "const-oid"
+version = "0.10.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "be95d4a884358a21a199689323c29e9256b4a1b315e22f183d155422041d3a9a"
 
 [[package]]
 name = "core-foundation"
@@ -65,80 +200,690 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "773648b94d0e5d620f64f280777445740e61fe701025087ec8b57f45c791888b"
 
 [[package]]
-name = "equivalent"
-version = "1.0.2"
+name = "cpubits"
+version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "877a4ace8713b0bcf2a4e7eec82529c029f1d0619886d18145fea96c3ffe5c0f"
+checksum = "15b85f9c39137c3a891689859392b1bd49812121d0d61c9caf00d46ed5ce06ae"
+
+[[package]]
+name = "cpufeatures"
+version = "0.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5ca28b0ae3115b884660db4118d803791fd6756b6e88f39c0f3f7859060d7566"
+dependencies = [
+ "libc",
+]
+
+[[package]]
+name = "crossbeam-utils"
+version = "0.8.23"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a31eee39dddec8330830986fcd7625edb5a24ec90ea038215273bbc3adb08ac6"
+
+[[package]]
+name = "crypto-common"
+version = "0.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ce6e4c961d6cd6c9a86db418387425e8bdeaf05b3c8bc1411e6dca4c252f1453"
+dependencies = [
+ "hybrid-array",
+ "rand_core",
+]
+
+[[package]]
+name = "ctr"
+version = "0.10.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "baaca1c4b237092596f64d571e9db6ce4109c4ef9742e27590f1709594461f21"
+dependencies = [
+ "cipher",
+]
+
+[[package]]
+name = "ctutils"
+version = "0.4.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "46e5308b8efe0682b61acf9a49226e64aadfad52dfe9d6e21566550b0bc3ae13"
+dependencies = [
+ "cmov",
+]
+
+[[package]]
+name = "curve25519-dalek"
+version = "5.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "94c1aa5a9b7626ed65ac0cf5ea9d4f1547af89017fbac20bd4de40022fff516f"
+dependencies = [
+ "cfg-if",
+ "cpufeatures",
+ "curve25519-dalek-derive",
+ "digest",
+ "fiat-crypto",
+ "rand_core",
+ "rustc_version",
+ "subtle",
+ "zeroize",
+]
+
+[[package]]
+name = "curve25519-dalek-derive"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f46882e17999c6cc590af592290432be3bce0428cb0d5f8b6715e4dc7b383eb3"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
+name = "daedalus"
+version = "3.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Daedalus.git?rev=f5e7fbc3b8919191650a2ba3cf7f6a2c21332875#f5e7fbc3b8919191650a2ba3cf7f6a2c21332875"
+dependencies = [
+ "daedalus-derive",
+ "daedalus-graph",
+ "daedalus-host",
+ "daedalus-macros",
+ "daedalus-planner",
+ "daedalus-registry",
+ "daedalus-runner",
+ "daedalus-types",
+ "daedalus-value",
+]
+
+[[package]]
+name = "daedalus-abi"
+version = "3.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Daedalus.git?rev=f5e7fbc3b8919191650a2ba3cf7f6a2c21332875#f5e7fbc3b8919191650a2ba3cf7f6a2c21332875"
+
+[[package]]
+name = "daedalus-backend"
+version = "3.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Daedalus.git?rev=f5e7fbc3b8919191650a2ba3cf7f6a2c21332875#f5e7fbc3b8919191650a2ba3cf7f6a2c21332875"
+dependencies = [
+ "daedalus-abi",
+ "daedalus-graph",
+ "daedalus-types",
+ "daedalus-value",
+]
+
+[[package]]
+name = "daedalus-cpu"
+version = "3.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Daedalus.git?rev=f5e7fbc3b8919191650a2ba3cf7f6a2c21332875#f5e7fbc3b8919191650a2ba3cf7f6a2c21332875"
+dependencies = [
+ "bumpalo",
+ "daedalus-abi",
+ "daedalus-backend",
+ "daedalus-graph",
+ "daedalus-plan",
+ "daedalus-registry",
+ "daedalus-runner",
+ "daedalus-types",
+ "daedalus-value",
+]
+
+[[package]]
+name = "daedalus-cpu-author"
+version = "3.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Daedalus.git?rev=f5e7fbc3b8919191650a2ba3cf7f6a2c21332875#f5e7fbc3b8919191650a2ba3cf7f6a2c21332875"
+dependencies = [
+ "daedalus-cpu",
+ "daedalus-registry",
+]
+
+[[package]]
+name = "daedalus-cpu-plugin"
+version = "3.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Daedalus.git?rev=f5e7fbc3b8919191650a2ba3cf7f6a2c21332875#f5e7fbc3b8919191650a2ba3cf7f6a2c21332875"
+dependencies = [
+ "daedalus-abi",
+ "daedalus-cpu",
+ "daedalus-loader",
+ "daedalus-made",
+ "daedalus-registry",
+]
+
+[[package]]
+name = "daedalus-derive"
+version = "3.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Daedalus.git?rev=f5e7fbc3b8919191650a2ba3cf7f6a2c21332875#f5e7fbc3b8919191650a2ba3cf7f6a2c21332875"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
+]
+
+[[package]]
+name = "daedalus-graph"
+version = "3.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Daedalus.git?rev=f5e7fbc3b8919191650a2ba3cf7f6a2c21332875#f5e7fbc3b8919191650a2ba3cf7f6a2c21332875"
+dependencies = [
+ "daedalus-types",
+ "serde",
+ "serde_json",
+ "serde_path_to_error",
+]
+
+[[package]]
+name = "daedalus-host"
+version = "3.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Daedalus.git?rev=f5e7fbc3b8919191650a2ba3cf7f6a2c21332875#f5e7fbc3b8919191650a2ba3cf7f6a2c21332875"
+dependencies = [
+ "daedalus-abi",
+ "daedalus-backend",
+ "daedalus-graph",
+ "daedalus-made",
+ "daedalus-plan",
+ "daedalus-planner",
+ "daedalus-registry",
+ "daedalus-runner",
+ "daedalus-types",
+ "daedalus-value",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "daedalus-integrity"
+version = "3.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Daedalus.git?rev=f5e7fbc3b8919191650a2ba3cf7f6a2c21332875#f5e7fbc3b8919191650a2ba3cf7f6a2c21332875"
+dependencies = [
+ "sha2",
+]
+
+[[package]]
+name = "daedalus-loader"
+version = "3.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Daedalus.git?rev=f5e7fbc3b8919191650a2ba3cf7f6a2c21332875#f5e7fbc3b8919191650a2ba3cf7f6a2c21332875"
+dependencies = [
+ "daedalus-abi",
+ "daedalus-backend",
+ "daedalus-graph",
+ "daedalus-integrity",
+ "daedalus-made",
+ "daedalus-registry",
+ "daedalus-runner",
+ "daedalus-types",
+ "daedalus-value",
+ "libloading",
+]
+
+[[package]]
+name = "daedalus-macros"
+version = "3.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Daedalus.git?rev=f5e7fbc3b8919191650a2ba3cf7f6a2c21332875#f5e7fbc3b8919191650a2ba3cf7f6a2c21332875"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
+]
+
+[[package]]
+name = "daedalus-made"
+version = "3.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Daedalus.git?rev=f5e7fbc3b8919191650a2ba3cf7f6a2c21332875#f5e7fbc3b8919191650a2ba3cf7f6a2c21332875"
+dependencies = [
+ "daedalus-abi",
+ "daedalus-backend",
+ "daedalus-graph",
+ "daedalus-plan",
+ "daedalus-registry",
+ "daedalus-types",
+ "daedalus-wire",
+]
+
+[[package]]
+name = "daedalus-plan"
+version = "3.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Daedalus.git?rev=f5e7fbc3b8919191650a2ba3cf7f6a2c21332875#f5e7fbc3b8919191650a2ba3cf7f6a2c21332875"
+dependencies = [
+ "daedalus-types",
+]
+
+[[package]]
+name = "daedalus-planner"
+version = "3.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Daedalus.git?rev=f5e7fbc3b8919191650a2ba3cf7f6a2c21332875#f5e7fbc3b8919191650a2ba3cf7f6a2c21332875"
+dependencies = [
+ "daedalus-abi",
+ "daedalus-backend",
+ "daedalus-graph",
+ "daedalus-made",
+ "daedalus-plan",
+ "daedalus-registry",
+ "daedalus-runner",
+ "daedalus-types",
+ "daedalus-value",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "daedalus-registry"
+version = "3.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Daedalus.git?rev=f5e7fbc3b8919191650a2ba3cf7f6a2c21332875#f5e7fbc3b8919191650a2ba3cf7f6a2c21332875"
+dependencies = [
+ "daedalus-abi",
+ "daedalus-backend",
+ "daedalus-graph",
+ "daedalus-runner",
+ "daedalus-types",
+ "daedalus-value",
+]
+
+[[package]]
+name = "daedalus-runner"
+version = "3.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Daedalus.git?rev=f5e7fbc3b8919191650a2ba3cf7f6a2c21332875#f5e7fbc3b8919191650a2ba3cf7f6a2c21332875"
+dependencies = [
+ "daedalus-abi",
+ "daedalus-plan",
+ "daedalus-types",
+ "daedalus-value",
+ "libc",
+ "spin",
+]
+
+[[package]]
+name = "daedalus-types"
+version = "3.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Daedalus.git?rev=f5e7fbc3b8919191650a2ba3cf7f6a2c21332875#f5e7fbc3b8919191650a2ba3cf7f6a2c21332875"
+
+[[package]]
+name = "daedalus-value"
+version = "3.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Daedalus.git?rev=f5e7fbc3b8919191650a2ba3cf7f6a2c21332875#f5e7fbc3b8919191650a2ba3cf7f6a2c21332875"
+dependencies = [
+ "daedalus-abi",
+ "daedalus-types",
+ "spin",
+]
+
+[[package]]
+name = "daedalus-wire"
+version = "3.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Daedalus.git?rev=f5e7fbc3b8919191650a2ba3cf7f6a2c21332875#f5e7fbc3b8919191650a2ba3cf7f6a2c21332875"
+dependencies = [
+ "daedalus-abi",
+ "daedalus-types",
+]
+
+[[package]]
+name = "dashmap"
+version = "6.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e6361d5c062261c78a176addb82d4c821ae42bed6089de0e12603cd25de2059c"
+dependencies = [
+ "cfg-if",
+ "crossbeam-utils",
+ "hashbrown 0.14.5",
+ "lock_api",
+ "once_cell",
+ "parking_lot_core",
+]
+
+[[package]]
+name = "data-encoding"
+version = "2.11.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4583a4551df46e2792f82ceeac45e850d2e2d5debba0b91f102385cda5b11f06"
+
+[[package]]
+name = "delegate"
+version = "0.13.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "780eb241654bf097afb00fc5f054a09b687dad862e485fdcf8399bb056565370"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
+name = "der"
+version = "0.8.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6a996a108feb8b427a6e12fcf6af4aa83409b79d72c15337d7741368131ee004"
+dependencies = [
+ "const-oid",
+ "zeroize",
+]
+
+[[package]]
+name = "des"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "916a94e407b54f9034d71dd748234cd1e516ced6284009906ae246f177eafe5a"
+dependencies = [
+ "cipher",
+]
+
+[[package]]
+name = "digest"
+version = "0.11.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f1dd6dbb5841937940781866fa1281a1ff7bd3bf827091440879f9994983d5c2"
+dependencies = [
+ "block-buffer",
+ "const-oid",
+ "crypto-common",
+ "ctutils",
+ "zeroize",
+]
+
+[[package]]
+name = "ed25519"
+version = "3.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "29fcf32e6c73d1079f83ab4d782de2d81620346a5f38c6237a86a22f8368980a"
+dependencies = [
+ "pkcs8",
+ "signature",
+]
+
+[[package]]
+name = "ed25519-dalek"
+version = "3.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6ebaa1a2bf1290ab3bfe5a7b771d050ebffab2711c19a81691c683a5144a25de"
+dependencies = [
+ "curve25519-dalek",
+ "ed25519",
+ "rand_core",
+ "serde",
+ "sha2",
+ "signature",
+ "subtle",
+ "zeroize",
+]
+
+[[package]]
+name = "embedded-hal"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "361a90feb7004eca4019fb28352a9465666b24f840f5c3cddf0ff13920590b89"
+
+[[package]]
+name = "embedded-hal-async"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0c4c685bbef7fe13c3c6dd4da26841ed3980ef33e841cddfa15ce8a8fb3f1884"
+dependencies = [
+ "embedded-hal",
+]
+
+[[package]]
+name = "embedded-io"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ef1a6892d9eef45c8fa6b9e0086428a2cca8491aca8f787c534a3d6d0bcb3ced"
+
+[[package]]
+name = "embedded-io"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "edd0f118536f44f5ccd48bcb8b111bdc3de888b58c74639dfb034a357d0f206d"
+
+[[package]]
+name = "enum_dispatch"
+version = "0.3.13"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aa18ce2bc66555b3218614519ac839ddb759a7d6720732f979ef8d13be147ecd"
+dependencies = [
+ "once_cell",
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
+name = "equivalent"
+version = "1.0.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
+
+[[package]]
+name = "errno"
+version = "0.3.15"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
+dependencies = [
+ "libc",
+ "windows-sys 0.52.0",
+]
+
+[[package]]
+name = "fiat-crypto"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "64cd1e32ddd350061ae6edb1b082d7c54915b5c672c389143b9a63403a109f24"
 
 [[package]]
 name = "find-msvc-tools"
-version = "0.1.9"
+version = "0.1.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5baebc0774151f905a1a2cc41989300b1e6fbb29aff0ceffa1064fdd3088d582"
+checksum = "f35b0b9b788e7109a8eb0607f5c8a13495edee3ef8e246f60f0664a7cd25b277"
+
+[[package]]
+name = "futures"
+version = "0.3.34"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9a31d2a3fbaaeb2af2368bbdd904aa8e812d3c04a1ee10d3171f52d556e5d0a3"
+dependencies = [
+ "futures-channel",
+ "futures-core",
+ "futures-executor",
+ "futures-io",
+ "futures-sink",
+ "futures-task",
+ "futures-util",
+]
+
+[[package]]
+name = "futures-channel"
+version = "0.3.34"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b1f9e3d69d39e4862ffed03ed071a76f9a13ba1d9109d355b0f0aa6b15e393c4"
+dependencies = [
+ "futures-core",
+ "futures-sink",
+]
+
+[[package]]
+name = "futures-core"
+version = "0.3.34"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "92d699e522242e69e3003b94ecc1f960f3a5e015aa7c5d7486e65ad01dd94f5e"
+
+[[package]]
+name = "futures-executor"
+version = "0.3.34"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "031b47cf1a3c6cc8bc2fc76cd437f521619387907d469316e7c0bc278f1f5432"
+dependencies = [
+ "futures-core",
+ "futures-task",
+ "futures-util",
+]
+
+[[package]]
+name = "futures-io"
+version = "0.3.34"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "53c0fa8157de1303bfffdaa1cc2a673bfffb60102f76b0ef4441659124373fed"
+
+[[package]]
+name = "futures-macro"
+version = "0.3.34"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9fb9654ba8355388abeb8dcb4fc62f511300867002afc858860463bdd9fe0c44"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
+]
+
+[[package]]
+name = "futures-sink"
+version = "0.3.34"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1944426bf7d03f1d14f708785e4b33efd750b36d48a157b836b3efc15ede8e1d"
+
+[[package]]
+name = "futures-task"
+version = "0.3.34"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cd417de3d1d015fc3bfd2b1ea46dfc7bab72ef86f1cc7cc9c78e728b34a6d1fd"
+
+[[package]]
+name = "futures-util"
+version = "0.3.34"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0d50a92467f8ba5dd6e3ee5d4bd04d73ab2e4e1c44474a0674821dfce14b79bc"
+dependencies = [
+ "futures-channel",
+ "futures-core",
+ "futures-io",
+ "futures-macro",
+ "futures-sink",
+ "futures-task",
+ "memchr",
+ "pin-project-lite",
+ "slab",
+]
+
+[[package]]
+name = "generator"
+version = "0.8.13"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "66831419d9074e766421508dff218bf79d99616bc5e56e34599d3b433714a4a4"
+dependencies = [
+ "libc",
+ "log",
+ "windows-core 0.100.0",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "getrandom"
+version = "0.2.17"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ff2abc00be7fca6ebc474524697ae276ad847ad0a6b3faa4bcb027e9a4614ad0"
+dependencies = [
+ "cfg-if",
+ "libc",
+ "wasi",
+]
+
+[[package]]
+name = "getrandom"
+version = "0.4.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5f75376cdd048a779756122d303fbc591883b726d51683b0d6f681990d188f3f"
+dependencies = [
+ "cfg-if",
+ "js-sys",
+ "libc",
+ "r-efi",
+ "rand_core",
+ "wasm-bindgen",
+]
+
+[[package]]
+name = "ghash"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2eecf2d5dc9b66b732b97707a0210906b1d30523eb773193ab777c0c84b3e8d5"
+dependencies = [
+ "polyval",
+ "zeroize",
+]
 
 [[package]]
 name = "glob"
-version = "0.3.3"
+version = "0.3.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0cc23270f6e1808e30a928bdc84dea0b9b4136a8bc82338574f23baf47bbd280"
+checksum = "e4eba85ea1d0a966a983acd07deee566e67395d2d96b6fb39e62b5a833f1eb0b"
 
 [[package]]
-name = "gpio-cdev"
-version = "0.6.0"
+name = "gloo-timers"
+version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "09831ec59b80be69e75d29cf36e16afbbe5fd1af9c1bf4689ad91c77db5aa6a6"
+checksum = "a4460540da666acdb5722b2a62ac47d18f627fcfc0c728d04dc7226b3f6d40a7"
 dependencies = [
- "bitflags 2.11.1",
- "libc",
- "nix 0.27.1",
+ "futures-channel",
+ "futures-core",
+ "js-sys",
+ "wasm-bindgen",
 ]
 
 [[package]]
 name = "hashbrown"
-version = "0.17.0"
+version = "0.14.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4f467dd6dccf739c208452f8014c75c18bb8301b050ad1cfb27153803edb0f51"
+checksum = "e5274423e17b7c9fc20b6e7e208532f9b19825d82dfd615708b70edd83df41f1"
 
 [[package]]
-name = "i2cdev"
-version = "0.6.2"
+name = "hashbrown"
+version = "0.17.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9b940f7497c4f95b863b21cd34c3737b53a67d80d94cf29055d7f7eeca6ffdb4"
+checksum = "735eaa21a6a5ffb2e84362faaeb90c05ba8e19797ca30428478cb6ea3a4921bc"
+
+[[package]]
+name = "hex-literal"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e712f64ec3850b98572bffac52e2c6f282b29fe6c5fa6d42334b30be438d95c1"
+
+[[package]]
+name = "hmac"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6303bc9732ae41b04cb554b844a762b4115a61bfaa81e3e83050991eeb56863f"
 dependencies = [
- "bitflags 2.11.1",
- "byteorder",
+ "digest",
+]
+
+[[package]]
+name = "hybrid-array"
+version = "0.4.15"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "27f864f10dfb56725ce5ce5472bc52252c8f93a4ab86327122cebf62c5f59a17"
+dependencies = [
+ "ctutils",
+ "typenum",
+ "zeroize",
+]
+
+[[package]]
+name = "if-addrs"
+version = "0.16.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "66e27d2dfde140aa27f47efd755d684f7149e8144084b1ccca0c09870b1fca05"
+dependencies = [
  "libc",
- "nix 0.26.4",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "indexmap"
-version = "2.14.0"
+version = "2.14.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d466e9454f08e4a911e14806c24e16fba1b4c121d1ea474396f396069cf949d9"
+checksum = "cc4e190f5d26ca7051642629da2c52fc03bde85a03197c99408dcd291734c855"
 dependencies = [
  "equivalent",
- "hashbrown",
+ "hashbrown 0.17.2",
 ]
 
 [[package]]
-name = "inotify"
-version = "0.11.1"
+name = "inout"
+version = "0.2.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bd5b3eaf1a28b758ac0faa5a4254e8ab2705605496f1b1f3fbbc3988ad73d199"
+checksum = "3a580c13f0ffc335ef42dd3f6b1a41b726051c5e1656d9a3aa6fddb3c5dfbbf9"
 dependencies = [
- "bitflags 2.11.1",
- "inotify-sys",
- "libc",
-]
-
-[[package]]
-name = "inotify-sys"
-version = "0.1.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e05c02b5e89bff3b946cedeca278abc628fe811e604f027c45a8aa3cf793d0eb"
-dependencies = [
- "libc",
+ "hybrid-array",
 ]
 
 [[package]]
@@ -153,228 +898,4223 @@ dependencies = [
 
 [[package]]
 name = "itoa"
-version = "1.0.18"
+version = "1.0.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682"
+checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
-name = "lemnos"
-version = "1.0.0"
+name = "jiff"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "379ed44bd4e16d3926160e2b3a78b79ca0952ef5c037f124f554842ba272ef92"
 dependencies = [
- "lemnos-bus",
+ "jiff-core",
+ "jiff-static",
+ "js-sys",
+ "log",
+ "portable-atomic",
+ "portable-atomic-util",
+ "serde_core",
+ "wasm-bindgen",
+]
+
+[[package]]
+name = "jiff-core"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0df46fc314b4f458aee614afcd8676ed6cb3637413aa359d47d2646cbc038b79"
+dependencies = [
+ "log",
+]
+
+[[package]]
+name = "jiff-static"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "27b729c549d3efb5855b3c80b0ee8ee1850d56330a127382fe2760965741c1f3"
+dependencies = [
+ "jiff-core",
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
+]
+
+[[package]]
+name = "js-sys"
+version = "0.3.107"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8dc09d2154098bbf4ef54eab6b117a3c24cbbffe94046b16ee6d6d4510584d3a"
+dependencies = [
+ "cfg-if",
+ "futures-util",
+ "wasm-bindgen",
+]
+
+[[package]]
+name = "keccak"
+version = "0.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d8f198d1db720e4940b5a493201d199d9f24f568f8f746bd13706243a2f71598"
+dependencies = [
+ "cfg-if",
+ "cpufeatures",
+]
+
+[[package]]
+name = "kem"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "01737161ba802849cfd486b5bd209d38ba4943494c249a8126005170c7621edd"
+dependencies = [
+ "crypto-common",
+ "rand_core",
+]
+
+[[package]]
+name = "lazy_static"
+version = "1.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
+
+[[package]]
+name = "lemnos-abi"
+version = "2.0.0"
+dependencies = [
+ "lemnos-scratch",
+ "libc",
+]
+
+[[package]]
+name = "lemnos-allwinner-fel-blob"
+version = "2.0.0"
+
+[[package]]
+name = "lemnos-axis-cal"
+version = "2.0.0"
+
+[[package]]
+name = "lemnos-bench-stamp"
+version = "2.0.0"
+
+[[package]]
+name = "lemnos-bmi088-batch"
+version = "2.0.0"
+dependencies = [
+ "lemnos-client",
+ "lemnos-contract-accelerometer",
+ "lemnos-contract-gyroscope",
  "lemnos-core",
- "lemnos-discovery",
- "lemnos-driver-manifest",
- "lemnos-driver-sdk",
- "lemnos-drivers-gpio",
- "lemnos-drivers-i2c",
- "lemnos-drivers-pwm",
- "lemnos-drivers-spi",
- "lemnos-drivers-uart",
- "lemnos-drivers-usb",
+ "rustix",
+]
+
+[[package]]
+name = "lemnos-board-check"
+version = "2.0.0"
+dependencies = [
+ "lemnos-linux-sys",
+ "libc",
+]
+
+[[package]]
+name = "lemnos-builtin-init"
+version = "2.0.0"
+dependencies = [
+ "lemnos-linux-sys",
+ "libc",
+]
+
+[[package]]
+name = "lemnos-bus-check"
+version = "2.0.0"
+dependencies = [
+ "lemnos-linux-sys",
+ "libc",
+]
+
+[[package]]
+name = "lemnos-camera-proof"
+version = "2.0.0"
+dependencies = [
+ "lemnos-camera-sim",
+ "lemnos-client",
+ "lemnos-contract-camera-isp",
+ "lemnos-contract-camera-receiver",
+ "lemnos-contract-camera-sensor",
+ "lemnos-contract-isp-pisp",
+ "lemnos-contract-sim-camera",
+ "lemnos-core",
+ "lemnos-driver-ov9782",
+ "lemnos-driver-pisp",
+ "lemnos-driver-pisp-sys",
+ "lemnos-driver-rp1-csi2",
+ "lemnos-driver-rpi-firmware-sys",
+ "lemnos-hal",
+ "lemnos-host",
  "lemnos-linux",
+ "lemnos-linux-stream",
+ "lemnos-linux-sys",
+ "lemnos-sim",
+ "lemnos-sim-clock",
+ "lemnos-socket-dir",
+ "lemnos-test-options",
+ "lemnos-wire",
+ "lemnosd",
+]
+
+[[package]]
+name = "lemnos-camera-sim"
+version = "2.0.0"
+dependencies = [
+ "lemnos-client",
+ "lemnos-contract-camera-isp",
+ "lemnos-contract-camera-receiver",
+ "lemnos-contract-camera-sensor",
+ "lemnos-contract-codec-block",
+ "lemnos-contract-image-scaler",
+ "lemnos-contract-sim-camera",
+ "lemnos-core",
+ "lemnos-driver-gpio-power-switch",
+ "lemnos-driver-k230isp",
+ "lemnos-driver-k230isp-sys",
+ "lemnos-driver-ov4688",
+ "lemnos-driver-ov9282",
+ "lemnos-driver-ov9782",
+ "lemnos-driver-pisp",
+ "lemnos-driver-pisp-fe-sys",
+ "lemnos-driver-pisp-sys",
+ "lemnos-driver-raw-bus",
+ "lemnos-driver-rkisp",
+ "lemnos-driver-rkisp-sys",
+ "lemnos-driver-rp1-csi2",
+ "lemnos-hal",
+ "lemnos-host",
+ "lemnos-linux-stream",
+ "lemnos-linux-sys",
+ "lemnos-sim",
+ "lemnos-sim-clock",
+ "lemnos-test-options",
+ "lemnos-v4l2",
+ "lemnosd",
+ "toml",
+]
+
+[[package]]
+name = "lemnos-capi"
+version = "2.0.0"
+dependencies = [
+ "lemnos-abi",
+ "lemnos-client",
+ "lemnos-core",
+ "lemnos-fake-devices",
+ "lemnos-hal",
+ "lemnos-host",
+ "lemnos-linux-stream",
+ "lemnos-linux-sys",
+ "lemnos-measure",
+ "lemnos-sim",
+ "lemnos-socket-dir",
+ "lemnos-test-options",
+ "lemnos-wire",
+ "lemnosd",
+]
+
+[[package]]
+name = "lemnos-check-main"
+version = "2.0.0"
+dependencies = [
+ "lemnos-linux-sys",
+ "libc",
+]
+
+[[package]]
+name = "lemnos-claim-check"
+version = "2.0.0"
+dependencies = [
+ "lemnos-linux-sys",
+ "libc",
+]
+
+[[package]]
+name = "lemnos-client"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-accelerometer",
+ "lemnos-core",
+ "lemnos-linux-stream",
+ "lemnos-linux-sys",
  "lemnos-macros",
- "lemnos-mock",
- "lemnos-runtime",
+ "lemnos-measure",
+ "lemnos-socket-dir",
+ "lemnos-wire",
+ "shm-ring",
+ "shm-ring-buffers",
+ "shm-ring-doorbell",
+ "shm-ring-holds",
  "tokio",
 ]
 
 [[package]]
-name = "lemnos-bus"
-version = "1.0.0"
+name = "lemnos-contract-accel"
+version = "2.0.0"
 dependencies = [
  "lemnos-core",
- "thiserror",
 ]
+
+[[package]]
+name = "lemnos-contract-accelerometer"
+version = "2.0.0"
+dependencies = [
+ "lemnos-core",
+]
+
+[[package]]
+name = "lemnos-contract-adc"
+version = "2.0.0"
+dependencies = [
+ "lemnos-core",
+]
+
+[[package]]
+name = "lemnos-contract-ambient-light"
+version = "2.0.0"
+dependencies = [
+ "lemnos-core",
+]
+
+[[package]]
+name = "lemnos-contract-audio-codec"
+version = "2.0.0"
+dependencies = [
+ "lemnos-core",
+]
+
+[[package]]
+name = "lemnos-contract-backlight"
+version = "2.0.0"
+dependencies = [
+ "lemnos-core",
+]
+
+[[package]]
+name = "lemnos-contract-barometer"
+version = "2.0.0"
+dependencies = [
+ "lemnos-core",
+]
+
+[[package]]
+name = "lemnos-contract-battery"
+version = "2.0.0"
+dependencies = [
+ "lemnos-core",
+]
+
+[[package]]
+name = "lemnos-contract-camera-frames"
+version = "2.0.0"
+dependencies = [
+ "lemnos-core",
+]
+
+[[package]]
+name = "lemnos-contract-camera-isp"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-camera-receiver",
+ "lemnos-core",
+]
+
+[[package]]
+name = "lemnos-contract-camera-receiver"
+version = "2.0.0"
+dependencies = [
+ "lemnos-core",
+]
+
+[[package]]
+name = "lemnos-contract-camera-sensor"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-camera-receiver",
+ "lemnos-core",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-contract-codec-block"
+version = "2.0.0"
+dependencies = [
+ "lemnos-core",
+]
+
+[[package]]
+name = "lemnos-contract-dac"
+version = "2.0.0"
+dependencies = [
+ "lemnos-core",
+]
+
+[[package]]
+name = "lemnos-contract-display"
+version = "2.0.0"
+dependencies = [
+ "lemnos-core",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-contract-eeprom"
+version = "2.0.0"
+dependencies = [
+ "lemnos-core",
+]
+
+[[package]]
+name = "lemnos-contract-encoder"
+version = "2.0.0"
+dependencies = [
+ "lemnos-core",
+]
+
+[[package]]
+name = "lemnos-contract-fan"
+version = "2.0.0"
+dependencies = [
+ "lemnos-core",
+]
+
+[[package]]
+name = "lemnos-contract-fan-control"
+version = "2.0.0"
+dependencies = [
+ "lemnos-core",
+]
+
+[[package]]
+name = "lemnos-contract-focus"
+version = "2.0.0"
+dependencies = [
+ "lemnos-core",
+]
+
+[[package]]
+name = "lemnos-contract-gpu-lease"
+version = "2.0.0"
+dependencies = [
+ "lemnos-core",
+]
+
+[[package]]
+name = "lemnos-contract-gyroscope"
+version = "2.0.0"
+dependencies = [
+ "lemnos-core",
+]
+
+[[package]]
+name = "lemnos-contract-hashes"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-accelerometer",
+ "lemnos-contract-camera-frames",
+ "lemnos-contract-camera-isp",
+ "lemnos-contract-camera-receiver",
+ "lemnos-contract-camera-sensor",
+ "lemnos-contract-codec-block",
+ "lemnos-contract-display",
+ "lemnos-contract-fan",
+ "lemnos-contract-fan-control",
+ "lemnos-contract-gpu-lease",
+ "lemnos-contract-gyroscope",
+ "lemnos-contract-image-blend",
+ "lemnos-contract-image-convert",
+ "lemnos-contract-image-scaler",
+ "lemnos-contract-indicator",
+ "lemnos-contract-isp-isp600",
+ "lemnos-contract-isp-pisp",
+ "lemnos-contract-lens",
+ "lemnos-contract-light",
+ "lemnos-contract-magnetometer",
+ "lemnos-contract-named-files",
+ "lemnos-contract-npu",
+ "lemnos-contract-orientation",
+ "lemnos-contract-pixels",
+ "lemnos-contract-power-monitor",
+ "lemnos-contract-power-switch",
+ "lemnos-contract-raw-bus",
+ "lemnos-contract-security",
+ "lemnos-contract-security-precondition",
+ "lemnos-contract-self-test",
+ "lemnos-contract-sim-camera",
+ "lemnos-contract-system-flash",
+ "lemnos-contract-system-identity",
+ "lemnos-contract-system-netdev",
+ "lemnos-contract-system-operator",
+ "lemnos-contract-system-reboot",
+ "lemnos-contract-system-slots",
+ "lemnos-contract-system-start",
+ "lemnos-contract-system-stats",
+ "lemnos-contract-system-storage",
+ "lemnos-contract-system-throttled",
+ "lemnos-contract-system-usb",
+ "lemnos-contract-temperature",
+ "lemnos-contract-usb-function",
+ "lemnos-contract-voltage",
+ "lemnos-core",
+]
+
+[[package]]
+name = "lemnos-contract-humidity"
+version = "2.0.0"
+dependencies = [
+ "lemnos-core",
+]
+
+[[package]]
+name = "lemnos-contract-image-blend"
+version = "2.0.0"
+dependencies = [
+ "lemnos-core",
+ "lemnos-measure",
+ "lemnos-wire",
+]
+
+[[package]]
+name = "lemnos-contract-image-convert"
+version = "2.0.0"
+dependencies = [
+ "lemnos-core",
+ "lemnos-measure",
+ "lemnos-wire",
+]
+
+[[package]]
+name = "lemnos-contract-image-scaler"
+version = "2.0.0"
+dependencies = [
+ "lemnos-core",
+ "lemnos-measure",
+ "lemnos-wire",
+]
+
+[[package]]
+name = "lemnos-contract-imu"
+version = "2.0.0"
+dependencies = [
+ "lemnos-core",
+]
+
+[[package]]
+name = "lemnos-contract-indicator"
+version = "2.0.0"
+dependencies = [
+ "lemnos-core",
+]
+
+[[package]]
+name = "lemnos-contract-io-expander"
+version = "2.0.0"
+dependencies = [
+ "lemnos-core",
+]
+
+[[package]]
+name = "lemnos-contract-isp-isp600"
+version = "2.0.0"
+dependencies = [
+ "lemnos-core",
+]
+
+[[package]]
+name = "lemnos-contract-isp-pisp"
+version = "2.0.0"
+dependencies = [
+ "lemnos-core",
+]
+
+[[package]]
+name = "lemnos-contract-lens"
+version = "2.0.0"
+dependencies = [
+ "lemnos-core",
+]
+
+[[package]]
+name = "lemnos-contract-light"
+version = "2.0.0"
+dependencies = [
+ "lemnos-core",
+]
+
+[[package]]
+name = "lemnos-contract-mag"
+version = "2.0.0"
+dependencies = [
+ "lemnos-core",
+]
+
+[[package]]
+name = "lemnos-contract-magnetometer"
+version = "2.0.0"
+dependencies = [
+ "lemnos-core",
+]
+
+[[package]]
+name = "lemnos-contract-mcu-registry"
+version = "2.0.0"
+dependencies = [
+ "lemnos-core",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-contract-named-files"
+version = "2.0.0"
+dependencies = [
+ "lemnos-core",
+]
+
+[[package]]
+name = "lemnos-contract-net-link"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-mcu-registry",
+ "lemnos-core",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-contract-net-phy"
+version = "2.0.0"
+dependencies = [
+ "lemnos-core",
+]
+
+[[package]]
+name = "lemnos-contract-npu"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-npu",
+ "lemnos-core",
+ "lemnos-measure",
+ "lemnos-wire",
+]
+
+[[package]]
+name = "lemnos-contract-orientation"
+version = "2.0.0"
+dependencies = [
+ "lemnos-core",
+]
+
+[[package]]
+name = "lemnos-contract-pixels"
+version = "2.0.0"
+dependencies = [
+ "lemnos-core",
+]
+
+[[package]]
+name = "lemnos-contract-power"
+version = "2.0.0"
+dependencies = [
+ "lemnos-core",
+]
+
+[[package]]
+name = "lemnos-contract-power-monitor"
+version = "2.0.0"
+dependencies = [
+ "lemnos-core",
+]
+
+[[package]]
+name = "lemnos-contract-power-switch"
+version = "2.0.0"
+dependencies = [
+ "lemnos-core",
+]
+
+[[package]]
+name = "lemnos-contract-pwm-fan"
+version = "2.0.0"
+dependencies = [
+ "lemnos-core",
+]
+
+[[package]]
+name = "lemnos-contract-rangefinder"
+version = "2.0.0"
+dependencies = [
+ "lemnos-core",
+]
+
+[[package]]
+name = "lemnos-contract-raw-bus"
+version = "2.0.0"
+dependencies = [
+ "lemnos-core",
+]
+
+[[package]]
+name = "lemnos-contract-rtc"
+version = "2.0.0"
+dependencies = [
+ "lemnos-core",
+]
+
+[[package]]
+name = "lemnos-contract-security"
+version = "2.0.0"
+dependencies = [
+ "lemnos-core",
+]
+
+[[package]]
+name = "lemnos-contract-security-precondition"
+version = "2.0.0"
+dependencies = [
+ "lemnos-core",
+]
+
+[[package]]
+name = "lemnos-contract-self-test"
+version = "2.0.0"
+dependencies = [
+ "lemnos-core",
+]
+
+[[package]]
+name = "lemnos-contract-sim-camera"
+version = "2.0.0"
+dependencies = [
+ "lemnos-core",
+]
+
+[[package]]
+name = "lemnos-contract-system-flash"
+version = "2.0.0"
+dependencies = [
+ "lemnos-core",
+]
+
+[[package]]
+name = "lemnos-contract-system-identity"
+version = "2.0.0"
+dependencies = [
+ "lemnos-core",
+]
+
+[[package]]
+name = "lemnos-contract-system-netdev"
+version = "2.0.0"
+dependencies = [
+ "lemnos-core",
+]
+
+[[package]]
+name = "lemnos-contract-system-operator"
+version = "2.0.0"
+dependencies = [
+ "lemnos-core",
+]
+
+[[package]]
+name = "lemnos-contract-system-reboot"
+version = "2.0.0"
+dependencies = [
+ "lemnos-core",
+]
+
+[[package]]
+name = "lemnos-contract-system-slots"
+version = "2.0.0"
+dependencies = [
+ "lemnos-core",
+]
+
+[[package]]
+name = "lemnos-contract-system-start"
+version = "2.0.0"
+dependencies = [
+ "lemnos-core",
+]
+
+[[package]]
+name = "lemnos-contract-system-stats"
+version = "2.0.0"
+dependencies = [
+ "lemnos-core",
+]
+
+[[package]]
+name = "lemnos-contract-system-storage"
+version = "2.0.0"
+dependencies = [
+ "lemnos-core",
+]
+
+[[package]]
+name = "lemnos-contract-system-throttled"
+version = "2.0.0"
+dependencies = [
+ "lemnos-core",
+]
+
+[[package]]
+name = "lemnos-contract-system-usb"
+version = "2.0.0"
+dependencies = [
+ "lemnos-core",
+]
+
+[[package]]
+name = "lemnos-contract-temp-sensor"
+version = "2.0.0"
+dependencies = [
+ "lemnos-core",
+]
+
+[[package]]
+name = "lemnos-contract-temperature"
+version = "2.0.0"
+dependencies = [
+ "lemnos-core",
+]
+
+[[package]]
+name = "lemnos-contract-touch"
+version = "2.0.0"
+dependencies = [
+ "lemnos-core",
+]
+
+[[package]]
+name = "lemnos-contract-usb-function"
+version = "2.0.0"
+dependencies = [
+ "lemnos-core",
+]
+
+[[package]]
+name = "lemnos-contract-voltage"
+version = "2.0.0"
+dependencies = [
+ "lemnos-core",
+]
+
+[[package]]
+name = "lemnos-coral-check"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-npu",
+ "lemnos-coral-edgetpu-frame",
+ "lemnos-core",
+ "lemnos-driver-coral-edgetpu",
+ "lemnos-driver-coral-loader",
+ "lemnos-hal",
+ "lemnos-usb",
+]
+
+[[package]]
+name = "lemnos-coral-edgetpu-frame"
+version = "2.0.0"
 
 [[package]]
 name = "lemnos-core"
-version = "1.0.0"
+version = "2.0.0"
 dependencies = [
- "ordered-float",
+ "lemnos-abi",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-macros",
+]
+
+[[package]]
+name = "lemnos-crash-init"
+version = "2.0.0"
+dependencies = [
+ "lemnos-linux-sys",
+ "libc",
+]
+
+[[package]]
+name = "lemnos-ctl"
+version = "2.0.0"
+dependencies = [
+ "ed25519-dalek",
+ "lemnos-camera-sim",
+ "lemnos-client",
+ "lemnos-contract-accelerometer",
+ "lemnos-contract-camera-frames",
+ "lemnos-contract-camera-isp",
+ "lemnos-contract-camera-receiver",
+ "lemnos-contract-camera-sensor",
+ "lemnos-contract-codec-block",
+ "lemnos-contract-display",
+ "lemnos-contract-fan",
+ "lemnos-contract-fan-control",
+ "lemnos-contract-gpu-lease",
+ "lemnos-contract-gyroscope",
+ "lemnos-contract-image-blend",
+ "lemnos-contract-image-convert",
+ "lemnos-contract-image-scaler",
+ "lemnos-contract-indicator",
+ "lemnos-contract-isp-isp600",
+ "lemnos-contract-isp-pisp",
+ "lemnos-contract-lens",
+ "lemnos-contract-light",
+ "lemnos-contract-magnetometer",
+ "lemnos-contract-named-files",
+ "lemnos-contract-npu",
+ "lemnos-contract-orientation",
+ "lemnos-contract-pixels",
+ "lemnos-contract-power-monitor",
+ "lemnos-contract-power-switch",
+ "lemnos-contract-raw-bus",
+ "lemnos-contract-security",
+ "lemnos-contract-security-precondition",
+ "lemnos-contract-self-test",
+ "lemnos-contract-sim-camera",
+ "lemnos-contract-system-flash",
+ "lemnos-contract-system-identity",
+ "lemnos-contract-system-netdev",
+ "lemnos-contract-system-operator",
+ "lemnos-contract-system-reboot",
+ "lemnos-contract-system-slots",
+ "lemnos-contract-system-start",
+ "lemnos-contract-system-stats",
+ "lemnos-contract-system-storage",
+ "lemnos-contract-system-throttled",
+ "lemnos-contract-system-usb",
+ "lemnos-contract-temperature",
+ "lemnos-contract-usb-function",
+ "lemnos-contract-voltage",
+ "lemnos-core",
+ "lemnos-devtree",
+ "lemnos-driver-named-files",
+ "lemnos-driver-system-flash",
+ "lemnos-driver-system-slots",
+ "lemnos-driver-usb-gadget",
+ "lemnos-fake-devices",
+ "lemnos-firmware-check",
+ "lemnos-host",
+ "lemnos-identity",
+ "lemnos-linux",
+ "lemnos-restart",
+ "lemnos-scratch",
+ "lemnos-shipped-features",
+ "lemnos-sim",
+ "lemnos-sim-walk",
+ "lemnos-slot-store",
+ "lemnos-socket-dir",
+ "lemnos-source-rev",
+ "lemnos-test-options",
+ "lemnos-wire",
+ "lemnosd",
+ "sha2",
+ "syn 3.0.10",
+ "toml",
+]
+
+[[package]]
+name = "lemnos-daedalus-source"
+version = "2.0.0"
+dependencies = [
+ "daedalus",
+ "daedalus-backend",
+ "daedalus-cpu",
+ "daedalus-cpu-author",
+ "daedalus-cpu-plugin",
+ "daedalus-derive",
+ "daedalus-loader",
+ "daedalus-macros",
+ "daedalus-registry",
+ "daedalus-types",
+ "lemnos-client",
+ "lemnos-contract-accelerometer",
+ "lemnos-contract-fan-control",
+ "lemnos-contract-gyroscope",
+ "lemnos-contract-indicator",
+ "lemnos-contract-magnetometer",
+ "lemnos-contract-orientation",
+ "lemnos-contract-pixels",
+ "lemnos-contract-power-monitor",
+ "lemnos-contract-temperature",
+ "lemnos-core",
+ "lemnos-host",
+ "lemnos-measure",
+ "lemnos-sim",
+ "lemnos-socket-dir",
+ "lemnos-test-options",
+ "lemnos-wire",
+ "lemnosd",
+]
+
+[[package]]
+name = "lemnos-daemon-ready"
+version = "2.0.0"
+
+[[package]]
+name = "lemnos-devtree"
+version = "2.0.0"
+dependencies = [
+ "lemnos-core",
+ "lemnos-host",
+ "lemnos-linux-names",
+ "lemnos-slot-store",
+ "lemnosd",
  "serde",
- "serde_json",
- "thiserror",
+ "sha2",
+ "toml",
 ]
 
 [[package]]
-name = "lemnos-discovery"
-version = "1.0.0"
+name = "lemnos-driver-a733-di"
+version = "2.0.0"
 dependencies = [
+ "lemnos-contract-codec-block",
  "lemnos-core",
- "thiserror",
+ "lemnos-driver-a733-di-sys",
+ "lemnos-driver-codec-jobs",
+ "lemnos-hal",
+ "lemnos-host",
+ "lemnos-linux-sys",
+ "lemnos-measure",
+ "lemnos-sim",
+ "lemnos-test-options",
+ "lemnos-wire",
 ]
 
 [[package]]
-name = "lemnos-driver-manifest"
-version = "1.0.0"
+name = "lemnos-driver-a733-di-sys"
+version = "2.0.0"
+dependencies = [
+ "lemnos-linux-sys",
+ "lemnos-measure",
+ "libc",
+]
+
+[[package]]
+name = "lemnos-driver-a733-video"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-codec-block",
+ "lemnos-core",
+ "lemnos-driver-a733-video-sys",
+ "lemnos-driver-codec-jobs",
+ "lemnos-driver-regjob-sys",
+ "lemnos-hal",
+ "lemnos-host",
+ "lemnos-linux-sys",
+ "lemnos-measure",
+ "lemnos-sim",
+ "lemnos-test-options",
+ "lemnos-wire",
+ "libc",
+]
+
+[[package]]
+name = "lemnos-driver-a733-video-sys"
+version = "2.0.0"
+dependencies = [
+ "lemnos-linux-sys",
+ "lemnos-scratch",
+ "libc",
+]
+
+[[package]]
+name = "lemnos-driver-ads1115"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-adc",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-adxl345"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-accel",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-allwinner-fel-sys"
+version = "2.0.0"
+dependencies = [
+ "lemnos-allwinner-fel-blob",
+ "libc",
+]
+
+[[package]]
+name = "lemnos-driver-ar0144"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-camera-sensor",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-ar0234"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-camera-sensor",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-as5600"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-encoder",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-at24c"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-eeprom",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-aw9523"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-io-expander",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-bme280"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-barometer",
+ "lemnos-contract-humidity",
+ "lemnos-contract-temp-sensor",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-bmi088"
+version = "2.0.0"
+dependencies = [
+ "lemnos-axis-cal",
+ "lemnos-contract-accelerometer",
+ "lemnos-contract-gyroscope",
+ "lemnos-contract-imu",
+ "lemnos-contract-temp-sensor",
+ "lemnos-contract-temperature",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+ "lemnos-sim",
+ "lemnos-wire",
+]
+
+[[package]]
+name = "lemnos-driver-bmm150"
+version = "2.0.0"
+dependencies = [
+ "lemnos-axis-cal",
+ "lemnos-contract-mag",
+ "lemnos-contract-magnetometer",
+ "lemnos-contract-self-test",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+ "lemnos-sim",
+]
+
+[[package]]
+name = "lemnos-driver-bmp390"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-barometer",
+ "lemnos-contract-temp-sensor",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-board-self-test"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-self-test",
+ "lemnos-core",
+ "lemnos-fake-devices",
+ "lemnos-host",
+ "lemnos-measure",
+ "lemnos-sim",
+ "lemnos-test-options",
+]
+
+[[package]]
+name = "lemnos-driver-ch32v003-exio"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-backlight",
+ "lemnos-contract-io-expander",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-codec-jobs"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-codec-block",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-host",
+ "lemnos-linux-sys",
+ "lemnos-measure",
+ "lemnos-sim",
+ "lemnos-test-options",
+ "lemnos-wire",
+]
+
+[[package]]
+name = "lemnos-driver-coral-edgetpu"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-npu",
+ "lemnos-coral-edgetpu-frame",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-coral-loader"
+version = "2.0.0"
 dependencies = [
  "lemnos-core",
+ "lemnos-hal",
+]
+
+[[package]]
+name = "lemnos-driver-cst816"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-touch",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-dm9051"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-mcu-registry",
+ "lemnos-contract-net-link",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-dp83848"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-mcu-registry",
+ "lemnos-contract-net-link",
+ "lemnos-contract-net-phy",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-ds3231"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-rtc",
+ "lemnos-contract-temp-sensor",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-dsi-panel-mcu"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-backlight",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-dw-gmac"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-net-link",
+ "lemnos-contract-net-phy",
+ "lemnos-core",
+ "lemnos-driver-mdio-phy",
+ "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-dw9807"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-focus",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-dwc2-device"
+version = "2.0.0"
+dependencies = [
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-mcu",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-ek79007"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-display",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-emc2101"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-pwm-fan",
+ "lemnos-contract-temp-sensor",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-enc28j60"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-mcu-registry",
+ "lemnos-contract-net-link",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-es8311"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-audio-codec",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-fan-control"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-fan",
+ "lemnos-contract-fan-control",
+ "lemnos-contract-temperature",
+ "lemnos-core",
+ "lemnos-host",
+ "lemnos-sim",
+ "lemnos-test-options",
+]
+
+[[package]]
+name = "lemnos-driver-ft5x06"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-touch",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-g2d"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-image-convert",
+ "lemnos-core",
+ "lemnos-driver-g2d-sys",
+ "lemnos-fake-devices",
+ "lemnos-hal",
+ "lemnos-host",
+ "lemnos-linux-sys",
+ "lemnos-measure",
+ "lemnos-sim",
+ "lemnos-test-options",
+ "lemnos-wire",
+]
+
+[[package]]
+name = "lemnos-driver-g2d-sys"
+version = "2.0.0"
+dependencies = [
+ "lemnos-linux-sys",
+ "libc",
+]
+
+[[package]]
+name = "lemnos-driver-gc0308"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-camera-sensor",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-gc032a"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-camera-sensor",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-gc2053"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-camera-sensor",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-gc2145"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-camera-sensor",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-generic-sensor"
+version = "2.0.0"
+dependencies = [
+ "lemnos-axis-cal",
+ "lemnos-contract-accelerometer",
+ "lemnos-contract-gyroscope",
+ "lemnos-contract-magnetometer",
+ "lemnos-contract-power-monitor",
+ "lemnos-contract-temperature",
+ "lemnos-core",
+ "lemnos-driver-bmm150",
+ "lemnos-hal",
+ "lemnos-measure",
+ "lemnos-sim",
+]
+
+[[package]]
+name = "lemnos-driver-gpio-power-switch"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-power-switch",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-host",
+ "lemnos-sim",
+ "lemnos-test-options",
+]
+
+[[package]]
+name = "lemnos-driver-gpu-lease"
+version = "2.0.0"
+dependencies = [
+ "lemnos-client",
+ "lemnos-contract-gpu-lease",
+ "lemnos-core",
+ "lemnos-host",
+ "lemnos-sim",
+ "lemnos-socket-dir",
+ "lemnos-test-options",
+ "lemnosd",
+]
+
+[[package]]
+name = "lemnos-driver-gt911"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-touch",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-hm01b0"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-camera-sensor",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-host-clock"
+version = "2.0.0"
+dependencies = [
+ "lemnos-core",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-hw-watchdog"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-self-test",
+ "lemnos-core",
+ "lemnos-driver-hw-watchdog-sys",
+ "lemnos-hal",
+ "lemnos-host",
+ "lemnos-measure",
+ "lemnos-scratch",
+ "lemnos-sim",
+ "lemnos-test-options",
+]
+
+[[package]]
+name = "lemnos-driver-hw-watchdog-sys"
+version = "2.0.0"
+dependencies = [
+ "lemnos-linux-sys",
+ "libc",
+]
+
+[[package]]
+name = "lemnos-driver-hwmon-fan"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-fan",
+ "lemnos-contract-self-test",
+ "lemnos-core",
+ "lemnos-measure",
+ "lemnos-wire",
+]
+
+[[package]]
+name = "lemnos-driver-hwmon-sensor"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-power-monitor",
+ "lemnos-contract-temperature",
+ "lemnos-contract-voltage",
+ "lemnos-core",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-icm42688"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-imu",
+ "lemnos-contract-temp-sensor",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-ili9881c"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-display",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-imx219"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-camera-sensor",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-imx258"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-camera-sensor",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-imx290"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-camera-sensor",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-imx296"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-camera-sensor",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-imx327"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-camera-sensor",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-imx335"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-camera-sensor",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-imx415"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-camera-sensor",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-imx462"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-camera-sensor",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-imx477"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-camera-sensor",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-imx519"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-camera-sensor",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-imx585"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-camera-sensor",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-imx662"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-camera-sensor",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-imx678"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-camera-sensor",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-imx708"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-camera-sensor",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-ina2xx"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-power",
+ "lemnos-contract-power-monitor",
+ "lemnos-contract-self-test",
+ "lemnos-contract-temp-sensor",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+ "lemnos-sim",
+]
+
+[[package]]
+name = "lemnos-driver-ina3221"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-power",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-indicator"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-indicator",
+ "lemnos-contract-pixels",
+ "lemnos-contract-self-test",
+ "lemnos-core",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-ip101"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-mcu-registry",
+ "lemnos-contract-net-link",
+ "lemnos-contract-net-phy",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-isp600"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-camera-isp",
+ "lemnos-contract-isp-isp600",
+ "lemnos-core",
+ "lemnos-driver-isp600-sys",
+ "lemnos-hal",
+ "lemnos-measure",
+ "lemnos-v4l2",
+]
+
+[[package]]
+name = "lemnos-driver-isp600-sys"
+version = "2.0.0"
+dependencies = [
+ "lemnos-measure",
+ "libc",
+]
+
+[[package]]
+name = "lemnos-driver-jd9365"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-display",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-k230-ai2d"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-image-scaler",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-linux-sys",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-k230-capture"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-camera-receiver",
+ "lemnos-core",
+ "lemnos-driver-k230-capture-sys",
+ "lemnos-driver-regjob-sys",
+ "lemnos-hal",
+ "lemnos-linux-sys",
+ "lemnos-measure",
+ "lemnos-sim",
+]
+
+[[package]]
+name = "lemnos-driver-k230-capture-sys"
+version = "2.0.0"
+dependencies = [
+ "lemnos-driver-k230isp-sys",
+ "lemnos-hal",
+ "libc",
+]
+
+[[package]]
+name = "lemnos-driver-k230-gsdma"
+version = "2.0.0"
+dependencies = [
+ "lemnos-driver-k230-gsdma-sys",
+ "lemnos-linux-sys",
+ "lemnos-measure",
+ "libc",
+]
+
+[[package]]
+name = "lemnos-driver-k230-gsdma-sys"
+version = "2.0.0"
+dependencies = [
+ "lemnos-linux-sys",
+ "libc",
+]
+
+[[package]]
+name = "lemnos-driver-k230-kpu"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-npu",
+ "lemnos-core",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-k230-usbboot-sys"
+version = "2.0.0"
+dependencies = [
+ "lemnos-flash-stage",
+ "lemnos-flash-wire",
+ "lemnos-k230-usbboot-stage",
+]
+
+[[package]]
+name = "lemnos-driver-k230-vpu"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-codec-block",
+ "lemnos-core",
+ "lemnos-driver-codec-jobs",
+ "lemnos-driver-k230-vpu-sys",
+ "lemnos-driver-m2m-decode",
+ "lemnos-hal",
+ "lemnos-host",
+ "lemnos-linux-sys",
+ "lemnos-measure",
+ "lemnos-sim",
+ "lemnos-test-options",
+]
+
+[[package]]
+name = "lemnos-driver-k230-vpu-sys"
+version = "2.0.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
+name = "lemnos-driver-k230isp"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-camera-isp",
+ "lemnos-core",
+ "lemnos-driver-k230isp-sys",
+ "lemnos-driver-regjob-sys",
+ "lemnos-hal",
+ "lemnos-host",
+ "lemnos-linux-sys",
+ "lemnos-measure",
+ "lemnos-sim",
+ "lemnos-test-options",
+ "libc",
+]
+
+[[package]]
+name = "lemnos-driver-k230isp-sys"
+version = "2.0.0"
+dependencies = [
+ "lemnos-scratch",
+ "libc",
+]
+
+[[package]]
+name = "lemnos-driver-ksz8081"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-mcu-registry",
+ "lemnos-contract-net-link",
+ "lemnos-contract-net-phy",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-ksz8851"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-mcu-registry",
+ "lemnos-contract-net-link",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-lan8720"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-mcu-registry",
+ "lemnos-contract-net-link",
+ "lemnos-contract-net-phy",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-linux-iio"
+version = "2.0.0"
+dependencies = [
+ "lemnos-axis-cal",
+ "lemnos-contract-accelerometer",
+ "lemnos-contract-gyroscope",
+ "lemnos-core",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-linux-netdev"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-system-netdev",
+ "lemnos-core",
+ "lemnos-linux-sys",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-linux-storage"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-system-storage",
+ "lemnos-core",
+ "lemnos-linux-sys",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-linux-usb"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-system-usb",
+ "lemnos-core",
+ "lemnos-linux-sys",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-lis2dh12"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-accel",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-lis3mdl"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-mag",
+ "lemnos-contract-temp-sensor",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-lm75"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-temp-sensor",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-lps22hb"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-barometer",
+ "lemnos-contract-temp-sensor",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-lsm6dso"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-imu",
+ "lemnos-contract-temp-sensor",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-m2m-decode"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-codec-block",
+ "lemnos-core",
+ "lemnos-driver-codec-jobs",
+ "lemnos-hal",
+ "lemnos-host",
+ "lemnos-linux-sys",
+ "lemnos-measure",
+ "lemnos-scratch",
+ "lemnos-sim",
+ "lemnos-test-options",
+ "lemnos-wire",
+]
+
+[[package]]
+name = "lemnos-driver-max17048"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-battery",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-mcp23017"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-io-expander",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-mcp4725"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-dac",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-mdio-phy"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-net-phy",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-mmc5603"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-mag",
+ "lemnos-contract-temp-sensor",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-ms5611"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-barometer",
+ "lemnos-contract-temp-sensor",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-mt9v034"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-camera-sensor",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-named-files"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-named-files",
+ "lemnos-core",
+ "lemnos-linux-sys",
+ "lemnos-slot-store",
+]
+
+[[package]]
+name = "lemnos-driver-nonai2d"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-image-convert",
+ "lemnos-core",
+ "lemnos-driver-m2m-decode",
+ "lemnos-fake-devices",
+ "lemnos-hal",
+ "lemnos-host",
+ "lemnos-linux-sys",
+ "lemnos-measure",
+ "lemnos-sim",
+ "lemnos-test-options",
+ "lemnos-wire",
+]
+
+[[package]]
+name = "lemnos-driver-nt4-imu"
+version = "2.0.0"
+dependencies = [
+ "lemnos-axis-cal",
+ "lemnos-contract-accelerometer",
+ "lemnos-contract-gyroscope",
+ "lemnos-core",
+ "lemnos-measure",
+ "libc",
+]
+
+[[package]]
+name = "lemnos-driver-nt99141"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-camera-sensor",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-orientation"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-accelerometer",
+ "lemnos-contract-gyroscope",
+ "lemnos-contract-magnetometer",
+ "lemnos-contract-orientation",
+ "lemnos-core",
+ "lemnos-measure",
+ "lemnos-sim",
+]
+
+[[package]]
+name = "lemnos-driver-orion-precheck"
+version = "2.0.0"
+dependencies = [
+ "ed25519-dalek",
+ "lemnos-contract-security-precondition",
+ "lemnos-contract-system-operator",
+ "lemnos-core",
+ "lemnos-host",
+ "lemnos-sim",
+ "lemnos-socket-dir",
+ "orion",
+ "orion-comm-app",
+ "orion-config",
+ "orion-identity",
+ "orion-node-app",
+ "orion-stubs",
+ "tokio",
+]
+
+[[package]]
+name = "lemnos-driver-ov13850"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-camera-sensor",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-ov2311"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-camera-sensor",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-ov2640"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-camera-sensor",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-ov2710"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-camera-sensor",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-ov2735"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-camera-sensor",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-ov3660"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-camera-sensor",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-ov4688"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-camera-receiver",
+ "lemnos-contract-camera-sensor",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+ "lemnos-wire",
+]
+
+[[package]]
+name = "lemnos-driver-ov5640"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-camera-sensor",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-ov5647"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-camera-sensor",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-ov5693"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-camera-sensor",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-ov7251"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-camera-sensor",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-ov7670"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-camera-sensor",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-ov7725"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-camera-sensor",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-ov8856"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-camera-sensor",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-ov9282"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-camera-receiver",
+ "lemnos-contract-camera-sensor",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+ "lemnos-wire",
+]
+
+[[package]]
+name = "lemnos-driver-ov9782"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-camera-receiver",
+ "lemnos-contract-camera-sensor",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+ "lemnos-wire",
+]
+
+[[package]]
+name = "lemnos-driver-pca9685"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-backlight",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-pcf85063"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-rtc",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-pcf8574"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-io-expander",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-pisp"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-camera-isp",
+ "lemnos-contract-isp-pisp",
+ "lemnos-core",
+ "lemnos-driver-pisp-fe-sys",
+ "lemnos-driver-pisp-sys",
+ "lemnos-fake-devices",
+ "lemnos-hal",
+ "lemnos-host",
+ "lemnos-linux-sys",
+ "lemnos-measure",
+ "lemnos-scratch",
+ "lemnos-sim",
+ "lemnos-test-options",
+ "lemnos-wire",
+]
+
+[[package]]
+name = "lemnos-driver-pisp-fe-sys"
+version = "2.0.0"
+dependencies = [
+ "lemnos-linux-sys",
+ "libc",
+]
+
+[[package]]
+name = "lemnos-driver-pisp-sys"
+version = "2.0.0"
+dependencies = [
+ "lemnos-linux-sys",
+ "libc",
+]
+
+[[package]]
+name = "lemnos-driver-pwm-channel-fan"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-fan",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-host",
+ "lemnos-measure",
+ "lemnos-sim",
+ "lemnos-test-options",
+]
+
+[[package]]
+name = "lemnos-driver-qmi8658"
+version = "2.0.0"
+dependencies = [
+ "lemnos-axis-cal",
+ "lemnos-contract-accelerometer",
+ "lemnos-contract-gyroscope",
+ "lemnos-contract-imu",
+ "lemnos-contract-temp-sensor",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-raw-bus"
+version = "2.0.0"
+dependencies = [
+ "lemnos-client",
+ "lemnos-contract-raw-bus",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-host",
+ "lemnos-sim",
+ "lemnos-socket-dir",
+ "lemnos-wire",
+ "lemnosd",
+]
+
+[[package]]
+name = "lemnos-driver-regjob-sys"
+version = "2.0.0"
+dependencies = [
+ "lemnos-linux-sys",
+ "libc",
+]
+
+[[package]]
+name = "lemnos-driver-rga"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-image-blend",
+ "lemnos-contract-image-convert",
+ "lemnos-contract-image-scaler",
+ "lemnos-core",
+ "lemnos-driver-m2m-decode",
+ "lemnos-driver-rga-sys",
+ "lemnos-fake-devices",
+ "lemnos-hal",
+ "lemnos-host",
+ "lemnos-linux-sys",
+ "lemnos-measure",
+ "lemnos-sim",
+ "lemnos-test-options",
+ "lemnos-wire",
+]
+
+[[package]]
+name = "lemnos-driver-rga-sys"
+version = "2.0.0"
+dependencies = [
+ "lemnos-linux-sys",
+ "libc",
+]
+
+[[package]]
+name = "lemnos-driver-rk-iep"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-codec-block",
+ "lemnos-core",
+ "lemnos-driver-codec-jobs",
+ "lemnos-driver-rk-mpp",
+ "lemnos-driver-rk-mpp-sys",
+ "lemnos-hal",
+ "lemnos-host",
+ "lemnos-linux-sys",
+ "lemnos-measure",
+ "lemnos-sim",
+ "lemnos-test-options",
+ "lemnos-wire",
+]
+
+[[package]]
+name = "lemnos-driver-rk-jpeg"
+version = "2.0.0"
+dependencies = [
+ "lemnos-driver-rk-mpp",
+ "lemnos-driver-rk-mpp-sys",
+ "lemnos-driver-rkjpege",
+ "lemnos-linux-sys",
+ "lemnos-measure",
+ "libc",
+]
+
+[[package]]
+name = "lemnos-driver-rk-mpp"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-codec-block",
+ "lemnos-core",
+ "lemnos-driver-codec-jobs",
+ "lemnos-hal",
+ "lemnos-linux-sys",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-rk-mpp-codec"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-codec-block",
+ "lemnos-core",
+ "lemnos-driver-codec-jobs",
+ "lemnos-driver-rk-mpp",
+ "lemnos-driver-rk-mpp-sys",
+ "lemnos-driver-rkvenc",
+ "lemnos-hal",
+ "lemnos-host",
+ "lemnos-linux-sys",
+ "lemnos-measure",
+ "lemnos-sim",
+ "lemnos-test-options",
+ "lemnos-wire",
+]
+
+[[package]]
+name = "lemnos-driver-rk-mpp-sys"
+version = "2.0.0"
+dependencies = [
+ "lemnos-driver-rk-mpp",
+ "lemnos-linux-sys",
+ "lemnos-measure",
+ "libc",
+]
+
+[[package]]
+name = "lemnos-driver-rkaiisp"
+version = "2.0.0"
+dependencies = [
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-rkcif"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-camera-receiver",
+ "lemnos-core",
+ "lemnos-driver-codec-jobs",
+ "lemnos-driver-rkcif-sys",
+ "lemnos-driver-v4l2-capture",
+ "lemnos-hal",
+ "lemnos-host",
+ "lemnos-linux-sys",
+ "lemnos-measure",
+ "lemnos-sim",
+ "lemnos-test-options",
+ "lemnos-v4l2",
+ "lemnos-wire",
+ "libc",
+]
+
+[[package]]
+name = "lemnos-driver-rkcif-sys"
+version = "2.0.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
+name = "lemnos-driver-rkisp"
+version = "2.0.0"
+dependencies = [
+ "lemnos-abi",
+ "lemnos-contract-camera-isp",
+ "lemnos-core",
+ "lemnos-driver-rkisp-sys",
+ "lemnos-hal",
+ "lemnos-host",
+ "lemnos-measure",
+ "lemnos-sim",
+ "lemnos-test-options",
+ "lemnos-v4l2",
+]
+
+[[package]]
+name = "lemnos-driver-rkisp-sys"
+version = "2.0.0"
+
+[[package]]
+name = "lemnos-driver-rkjpege"
+version = "2.0.0"
+dependencies = [
+ "lemnos-driver-rk-mpp",
+ "lemnos-linux-sys",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-rknpu"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-npu",
+ "lemnos-core",
+ "lemnos-driver-rknpu-sys",
+ "lemnos-hal",
+ "lemnos-host",
+ "lemnos-measure",
+ "lemnos-scratch",
+ "lemnos-sim",
+ "lemnos-test-options",
+ "lemnos-wire",
+]
+
+[[package]]
+name = "lemnos-driver-rknpu-sys"
+version = "2.0.0"
+dependencies = [
+ "lemnos-linux-sys",
+ "libc",
+]
+
+[[package]]
+name = "lemnos-driver-rkvenc"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-codec-block",
+ "lemnos-core",
+ "lemnos-driver-codec-jobs",
+ "lemnos-driver-rk-mpp",
+ "lemnos-hal",
+ "lemnos-linux-sys",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-rkvpss"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-image-scaler",
+ "lemnos-core",
+ "lemnos-driver-rkvpss-sys",
+ "lemnos-fake-devices",
+ "lemnos-hal",
+ "lemnos-host",
+ "lemnos-linux-sys",
+ "lemnos-measure",
+ "lemnos-scratch",
+ "lemnos-sim",
+ "lemnos-test-options",
+ "lemnos-wire",
+ "libc",
+]
+
+[[package]]
+name = "lemnos-driver-rkvpss-sys"
+version = "2.0.0"
+dependencies = [
+ "lemnos-linux-sys",
+ "lemnos-scratch",
+ "libc",
+]
+
+[[package]]
+name = "lemnos-driver-rockchip-maskrom-sys"
+version = "2.0.0"
+dependencies = [
+ "lemnos-flash-stage",
+ "lemnos-flash-wire",
+ "lemnos-rockchip-maskrom-stage",
+]
+
+[[package]]
+name = "lemnos-driver-rp1-csi2"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-camera-isp",
+ "lemnos-contract-camera-receiver",
+ "lemnos-core",
+ "lemnos-driver-rp1-csi2-sys",
+ "lemnos-fake-devices",
+ "lemnos-hal",
+ "lemnos-host",
+ "lemnos-linux-sys",
+ "lemnos-measure",
+ "lemnos-sim",
+ "lemnos-test-options",
+ "lemnos-wire",
+ "shm-ring",
+]
+
+[[package]]
+name = "lemnos-driver-rp1-csi2-sys"
+version = "2.0.0"
+dependencies = [
+ "lemnos-linux-sys",
+ "libc",
+]
+
+[[package]]
+name = "lemnos-driver-rpi-firmware-sys"
+version = "2.0.0"
+dependencies = [
+ "lemnos-linux-sys",
+ "lemnos-scratch",
+ "libc",
+]
+
+[[package]]
+name = "lemnos-driver-rpi-throttled"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-system-throttled",
+ "lemnos-core",
+ "lemnos-driver-rpi-firmware-sys",
+ "lemnos-measure",
+ "lemnos-sim",
+]
+
+[[package]]
+name = "lemnos-driver-rtl8201"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-mcu-registry",
+ "lemnos-contract-net-link",
+ "lemnos-contract-net-phy",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-sc035hgs"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-camera-sensor",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-sc202cs"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-camera-sensor",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-sc2210"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-camera-sensor",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-sc2310"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-camera-sensor",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-sc2336"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-camera-sensor",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-sc3336"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-camera-sensor",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-sc4336"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-camera-sensor",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-sht3x"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-humidity",
+ "lemnos-contract-temp-sensor",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-sht4x"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-humidity",
+ "lemnos-contract-temp-sensor",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-ssd1306"
+version = "2.0.0"
+dependencies = [
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-st7701"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-display",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-st7789"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-display",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-status-light"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-light",
+ "lemnos-contract-pixels",
+ "lemnos-core",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-sunxi-vin"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-camera-receiver",
+ "lemnos-core",
+ "lemnos-driver-codec-jobs",
+ "lemnos-driver-v4l2-capture",
+ "lemnos-hal",
+ "lemnos-host",
+ "lemnos-linux-sys",
+ "lemnos-measure",
+ "lemnos-sim",
+ "lemnos-test-options",
+ "lemnos-v4l2",
+ "lemnos-wire",
+]
+
+[[package]]
+name = "lemnos-driver-system-flash"
+version = "2.0.0"
+dependencies = [
+ "ed25519-dalek",
+ "lemnos-contract-indicator",
+ "lemnos-contract-security-precondition",
+ "lemnos-contract-system-flash",
+ "lemnos-core",
+ "lemnos-driver-system-flash-sys",
+ "lemnos-measure",
+ "lemnos-scratch",
+ "lemnos-slot-store",
+ "sha2",
+]
+
+[[package]]
+name = "lemnos-driver-system-flash-sys"
+version = "2.0.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
+name = "lemnos-driver-system-identity"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-system-identity",
+ "lemnos-core",
+ "lemnos-identity",
+ "lemnos-slot-store",
+]
+
+[[package]]
+name = "lemnos-driver-system-security"
+version = "2.0.0"
+dependencies = [
+ "ed25519-dalek",
+ "lemnos-contract-security",
+ "lemnos-contract-security-precondition",
+ "lemnos-contract-system-identity",
+ "lemnos-contract-system-operator",
+ "lemnos-core",
+ "lemnos-host",
+ "lemnos-scratch",
+ "lemnos-sim",
+ "lemnos-slot-store",
+ "lemnos-test-options",
+]
+
+[[package]]
+name = "lemnos-driver-system-slots"
+version = "2.0.0"
+dependencies = [
+ "ed25519-dalek",
+ "lemnos-contract-indicator",
+ "lemnos-contract-security-precondition",
+ "lemnos-contract-system-reboot",
+ "lemnos-contract-system-slots",
+ "lemnos-contract-system-start",
+ "lemnos-core",
+ "lemnos-ctl",
+ "lemnos-driver-rpi-firmware-sys",
+ "lemnos-host",
+ "lemnos-linux-sys",
+ "lemnos-restart",
+ "lemnos-scratch",
+ "lemnos-sim",
+ "lemnos-slot-store",
+ "lemnos-socket-dir",
+ "lemnos-test-options",
+ "libc",
+ "sha2",
+]
+
+[[package]]
+name = "lemnos-driver-system-stats"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-system-stats",
+ "lemnos-core",
+ "lemnos-measure",
+ "lemnos-sim",
+]
+
+[[package]]
+name = "lemnos-driver-tca9548a"
+version = "2.0.0"
+dependencies = [
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-tca9554"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-io-expander",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-tcs3472"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-ambient-light",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-thermal-zone"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-temperature",
+ "lemnos-core",
+]
+
+[[package]]
+name = "lemnos-driver-tmp117"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-temp-sensor",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-usb-cdc"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-net-link",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-usb-gadget"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-usb-function",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-host",
+ "lemnos-linux",
+ "lemnos-measure",
+ "lemnos-scratch",
+ "lemnos-sim",
+ "lemnos-test-options",
+ "lemnos-wire",
+ "sha2",
+ "toml",
+]
+
+[[package]]
+name = "lemnos-driver-uvc"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-camera-frames",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-host",
+ "lemnos-measure",
+ "lemnos-sim",
+ "lemnos-test-options",
+ "lemnos-wire",
+]
+
+[[package]]
+name = "lemnos-driver-v4l2-capture"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-camera-receiver",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-linux-sys",
+ "lemnos-v4l2",
+]
+
+[[package]]
+name = "lemnos-driver-vcm"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-lens",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+ "lemnos-sim",
+]
+
+[[package]]
+name = "lemnos-driver-veml7700"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-ambient-light",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-vglite"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-image-convert",
+ "lemnos-contract-image-scaler",
+ "lemnos-core",
+ "lemnos-driver-vglite-sys",
+ "lemnos-fake-devices",
+ "lemnos-hal",
+ "lemnos-host",
+ "lemnos-linux-sys",
+ "lemnos-measure",
+ "lemnos-sim",
+ "lemnos-test-options",
+ "lemnos-wire",
+]
+
+[[package]]
+name = "lemnos-driver-vglite-sys"
+version = "2.0.0"
+dependencies = [
+ "lemnos-measure",
+ "libc",
+]
+
+[[package]]
+name = "lemnos-driver-vip9000"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-npu",
+ "lemnos-core",
+ "lemnos-driver-vip9000-sys",
+ "lemnos-hal",
+ "lemnos-linux-sys",
+ "lemnos-measure",
+ "libc",
+]
+
+[[package]]
+name = "lemnos-driver-vip9000-sys"
+version = "2.0.0"
+dependencies = [
+ "lemnos-linux-sys",
+ "libc",
+]
+
+[[package]]
+name = "lemnos-driver-vl53l1x"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-rangefinder",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-w5500"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-mcu-registry",
+ "lemnos-contract-net-link",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-driver-ws2812"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-pixels",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-host",
+ "lemnos-measure",
+ "lemnos-sim",
+ "lemnos-test-options",
+]
+
+[[package]]
+name = "lemnos-fake-devices"
+version = "2.0.0"
+dependencies = [
+ "lemnos-axis-cal",
+ "lemnos-contract-accelerometer",
+ "lemnos-contract-fan",
+ "lemnos-contract-gyroscope",
+ "lemnos-contract-magnetometer",
+ "lemnos-contract-self-test",
+ "lemnos-contract-temperature",
+ "lemnos-core",
+]
+
+[[package]]
+name = "lemnos-firmware-check"
+version = "2.0.0"
+dependencies = [
+ "lemnos-slot-store",
+ "miniz_oxide",
+]
+
+[[package]]
+name = "lemnos-flash-stage"
+version = "2.0.0"
+dependencies = [
+ "lemnos-flash-wire",
+]
+
+[[package]]
+name = "lemnos-flash-wire"
+version = "2.0.0"
+
+[[package]]
+name = "lemnos-flasher-check"
+version = "2.0.0"
+dependencies = [
+ "lemnos-client",
+ "lemnos-contract-system-flash",
+ "lemnos-core",
+ "lemnos-orion",
+ "orion",
+ "rustix",
+ "sha2",
+]
+
+[[package]]
+name = "lemnos-gadget-check"
+version = "2.0.0"
+dependencies = [
+ "lemnos-client",
+ "lemnos-contract-usb-function",
+ "lemnos-core",
+ "lemnos-daemon-ready",
+ "lemnos-hal",
+ "lemnos-linux",
+ "lemnos-linux-stream",
+ "lemnos-linux-sys",
+ "lemnos-usb-echo",
+ "lemnosd",
+ "libc",
+ "toml",
+]
+
+[[package]]
+name = "lemnos-good-boot"
+version = "2.0.0"
+dependencies = [
+ "lemnos-scratch",
+ "lemnos-slot-store",
+]
+
+[[package]]
+name = "lemnos-gpio-check"
+version = "2.0.0"
+dependencies = [
+ "lemnos-linux-sys",
+ "libc",
+]
+
+[[package]]
+name = "lemnos-grow-host"
+version = "2.0.0"
+dependencies = [
+ "lemnos-core",
+ "lemnos-driver-hw-watchdog",
+ "lemnos-driver-system-slots",
+ "lemnos-host",
+ "lemnos-linux",
+ "lemnos-slot-store",
+]
+
+[[package]]
+name = "lemnos-grow-live-init"
+version = "2.0.0"
+dependencies = [
+ "lemnos-linux-sys",
+]
+
+[[package]]
+name = "lemnos-gsdma-check"
+version = "2.0.0"
+dependencies = [
+ "lemnos-linux-sys",
+ "libc",
+]
+
+[[package]]
+name = "lemnos-hal"
+version = "2.0.0"
+dependencies = [
+ "embedded-hal",
+ "embedded-hal-async",
+ "lemnos-hal",
+ "lemnos-scratch",
+]
+
+[[package]]
+name = "lemnos-host"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-camera-isp",
+ "lemnos-contract-camera-receiver",
+ "lemnos-contract-camera-sensor",
+ "lemnos-contract-orientation",
+ "lemnos-contract-power-monitor",
+ "lemnos-core",
+ "lemnos-driver-bmm150",
+ "lemnos-driver-fan-control",
+ "lemnos-driver-generic-sensor",
+ "lemnos-driver-gpio-power-switch",
+ "lemnos-driver-host-clock",
+ "lemnos-driver-hw-watchdog",
+ "lemnos-driver-hwmon-fan",
+ "lemnos-driver-ina2xx",
+ "lemnos-driver-orientation",
+ "lemnos-driver-thermal-zone",
+ "lemnos-fake-devices",
+ "lemnos-hal",
+ "lemnos-measure",
+ "lemnos-sim",
+ "lemnos-wire",
+ "rustix",
  "serde",
- "serde_json",
+ "shm-measure",
+ "shm-ring",
+ "shm-ring-buffers",
+ "shm-ring-doorbell",
+ "shm-ring-holds",
+ "shm-sample-time",
+ "thiserror",
+ "toml",
+]
+
+[[package]]
+name = "lemnos-host-static"
+version = "2.0.0"
+dependencies = [
+ "embedded-hal",
+ "lemnos-core",
+ "lemnos-driver-bmi088",
+ "lemnos-driver-orientation",
+ "lemnos-mcu",
+ "lemnos-measure",
+]
+
+[[package]]
+name = "lemnos-identity"
+version = "2.0.0"
+dependencies = [
+ "sha2",
  "thiserror",
 ]
 
 [[package]]
-name = "lemnos-driver-sdk"
-version = "1.0.0"
+name = "lemnos-init"
+version = "2.0.0"
 dependencies = [
- "lemnos-bus",
- "lemnos-core",
- "lemnos-driver-manifest",
- "thiserror",
+ "lemnos-linux-sys",
+ "libc",
 ]
 
 [[package]]
-name = "lemnos-drivers-gpio"
-version = "1.0.0"
+name = "lemnos-irq-check"
+version = "2.0.0"
 dependencies = [
- "lemnos-bus",
- "lemnos-core",
- "lemnos-driver-manifest",
- "lemnos-driver-sdk",
+ "lemnos-linux-sys",
+ "libc",
 ]
 
 [[package]]
-name = "lemnos-drivers-i2c"
-version = "1.0.0"
+name = "lemnos-k230-usbboot"
+version = "2.0.0"
 dependencies = [
- "lemnos-bus",
- "lemnos-core",
- "lemnos-driver-manifest",
- "lemnos-driver-sdk",
- "lemnos-mock",
+ "lemnos-driver-k230-usbboot-sys",
+ "lemnos-flash-stage",
+ "lemnos-flash-wire",
+ "lemnos-k230-usbboot-stage",
+ "lemnos-scratch",
+ "rusb",
+ "rustix",
+ "sha2",
 ]
 
 [[package]]
-name = "lemnos-drivers-pwm"
-version = "1.0.0"
+name = "lemnos-k230-usbboot-image"
+version = "2.0.0"
 dependencies = [
- "lemnos-bus",
- "lemnos-core",
- "lemnos-driver-manifest",
- "lemnos-driver-sdk",
- "lemnos-mock",
+ "lemnos-driver-k230-usbboot-sys",
 ]
 
 [[package]]
-name = "lemnos-drivers-spi"
-version = "1.0.0"
+name = "lemnos-k230-usbboot-stage"
+version = "2.0.0"
 dependencies = [
- "lemnos-bus",
- "lemnos-core",
- "lemnos-driver-manifest",
- "lemnos-driver-sdk",
- "lemnos-mock",
+ "lemnos-flash-stage",
+ "lemnos-flash-wire",
+ "sha2",
 ]
 
 [[package]]
-name = "lemnos-drivers-uart"
-version = "1.0.0"
+name = "lemnos-layout-check"
+version = "2.0.0"
+
+[[package]]
+name = "lemnos-lend-check"
+version = "2.0.0"
 dependencies = [
- "lemnos-bus",
- "lemnos-core",
- "lemnos-driver-manifest",
- "lemnos-driver-sdk",
- "lemnos-mock",
+ "lemnos-linux-sys",
+ "libc",
 ]
 
 [[package]]
-name = "lemnos-drivers-usb"
-version = "1.0.0"
+name = "lemnos-lend-raw-check"
+version = "2.0.0"
 dependencies = [
- "lemnos-bus",
+ "lemnos-client",
+ "lemnos-contract-camera-isp",
+ "lemnos-contract-camera-receiver",
+ "lemnos-contract-isp-pisp",
  "lemnos-core",
- "lemnos-driver-manifest",
- "lemnos-driver-sdk",
- "lemnos-mock",
+ "lemnos-daemon-ready",
+ "lemnos-driver-pisp",
+ "lemnos-linux-stream",
+ "lemnos-linux-sys",
+ "lemnos-socket-dir",
+]
+
+[[package]]
+name = "lemnos-line-hold"
+version = "2.0.0"
+dependencies = [
+ "lemnos-linux",
 ]
 
 [[package]]
 name = "lemnos-linux"
-version = "1.0.0"
+version = "2.0.0"
 dependencies = [
- "gpio-cdev",
- "i2cdev",
- "inotify",
- "lemnos-bus",
  "lemnos-core",
- "lemnos-discovery",
- "rusb",
- "serialport",
- "spidev",
- "tracing",
+ "lemnos-driver-bmm150",
+ "lemnos-driver-hw-watchdog-sys",
+ "lemnos-hal",
+ "lemnos-host",
+ "lemnos-linux-hotplug",
+ "lemnos-linux-names",
+ "lemnos-linux-sys",
+ "lemnos-measure",
+ "lemnos-scratch",
+ "lemnos-sim",
+ "lemnos-test-options",
+ "lemnos-usb",
+ "libc",
+]
+
+[[package]]
+name = "lemnos-linux-hotplug"
+version = "2.0.0"
+dependencies = [
+ "lemnos-linux-sys",
+]
+
+[[package]]
+name = "lemnos-linux-names"
+version = "2.0.0"
+
+[[package]]
+name = "lemnos-linux-stream"
+version = "2.0.0"
+dependencies = [
+ "lemnos-client",
+ "lemnos-linux-sys",
+]
+
+[[package]]
+name = "lemnos-linux-sys"
+version = "2.0.0"
+dependencies = [
+ "lemnos-scratch",
+ "libc",
+ "shm-ring",
+ "shm-ring-buffers",
+ "shm-ring-holds",
 ]
 
 [[package]]
 name = "lemnos-macros"
-version = "1.0.0"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn",
-]
-
-[[package]]
-name = "lemnos-macros-tests"
-version = "1.0.0"
+version = "2.0.0"
 dependencies = [
  "lemnos-core",
- "lemnos-discovery",
- "lemnos-driver-manifest",
- "lemnos-driver-sdk",
- "lemnos-macros",
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
  "trybuild",
 ]
 
 [[package]]
-name = "lemnos-mock"
-version = "1.0.0"
+name = "lemnos-mag-fit"
+version = "2.0.0"
 dependencies = [
- "lemnos-bus",
- "lemnos-core",
- "lemnos-discovery",
+ "lemnos-linux-sys",
 ]
 
 [[package]]
-name = "lemnos-registry"
-version = "1.0.0"
+name = "lemnos-maskrom-rehearsal"
+version = "2.0.0"
 dependencies = [
- "lemnos-core",
- "lemnos-driver-manifest",
- "lemnos-driver-sdk",
- "thiserror",
+ "lemnos-flash-stage",
+ "lemnos-flash-wire",
+ "lemnos-rockchip-maskrom-stage",
 ]
 
 [[package]]
-name = "lemnos-runtime"
-version = "1.0.0"
+name = "lemnos-mcu"
+version = "2.0.0"
 dependencies = [
- "lemnos-bus",
+ "embedded-hal",
  "lemnos-core",
- "lemnos-discovery",
- "lemnos-driver-manifest",
- "lemnos-driver-sdk",
- "lemnos-drivers-gpio",
- "lemnos-drivers-i2c",
- "lemnos-drivers-pwm",
- "lemnos-drivers-spi",
- "lemnos-drivers-uart",
- "lemnos-drivers-usb",
+ "lemnos-hal",
+]
+
+[[package]]
+name = "lemnos-measure"
+version = "2.0.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
+name = "lemnos-module-check"
+version = "2.0.0"
+dependencies = [
+ "lemnos-contract-npu",
+ "lemnos-core",
+ "lemnos-driver-k230-gsdma",
+ "lemnos-driver-vip9000",
+ "lemnos-hal",
  "lemnos-linux",
- "lemnos-mock",
- "lemnos-registry",
- "serialport",
- "thiserror",
+ "lemnos-linux-sys",
+ "lemnos-measure",
+ "libc",
+]
+
+[[package]]
+name = "lemnos-nand-check"
+version = "2.0.0"
+dependencies = [
+ "lemnos-driver-system-flash",
+ "lemnos-driver-system-flash-sys",
+]
+
+[[package]]
+name = "lemnos-orion"
+version = "2.0.0"
+dependencies = [
+ "lemnos-client",
+ "lemnos-contract-indicator",
+ "lemnos-contract-self-test",
+ "lemnos-contract-system-flash",
+ "lemnos-contract-usb-function",
+ "lemnos-core",
+ "lemnos-driver-board-self-test",
+ "lemnos-driver-indicator",
+ "lemnos-driver-named-files",
+ "lemnos-driver-raw-bus",
+ "lemnos-driver-system-flash",
+ "lemnos-driver-system-identity",
+ "lemnos-driver-system-slots",
+ "lemnos-driver-usb-gadget",
+ "lemnos-driver-ws2812",
+ "lemnos-fake-devices",
+ "lemnos-hal",
+ "lemnos-host",
+ "lemnos-linux-stream",
+ "lemnos-linux-sys",
+ "lemnos-measure",
+ "lemnos-shipped-features",
+ "lemnos-sim",
+ "lemnos-sim-walk",
+ "lemnos-slot-store",
+ "lemnos-socket-dir",
+ "lemnos-test-options",
+ "lemnos-wire",
+ "lemnosd",
+ "orion",
+ "orion-action-list",
+ "orion-config",
+ "orion-connect",
+ "orion-hello",
+ "orion-keys",
+ "orion-link-serial",
+ "orion-link-usb",
+ "orion-msg-session",
+ "orion-msg-topics",
+ "orion-node-app",
+ "orion-server",
+ "orion-stubs",
+ "orion-unix",
+ "orion-wire",
+ "rustix",
+ "sha2",
  "tokio",
+]
+
+[[package]]
+name = "lemnos-orion-link-check"
+version = "2.0.0"
+dependencies = [
+ "lemnos-client",
+ "lemnos-ctl",
+ "lemnos-host",
+ "lemnos-linux-sys",
+ "orion-connect",
+ "orion-hello",
+ "orion-keys",
+ "orion-link-serial",
+ "orion-link-usb",
+ "orion-msg-session",
+ "orion-server",
+ "orion-unix",
+ "orion-wire",
+ "tokio",
+ "toml",
  "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "lemnos-package"
+version = "2.0.0"
+dependencies = [
+ "ed25519-dalek",
+ "lemnos-abi",
+ "lemnos-core",
+ "lemnos-driver-ws2812",
+ "lemnos-hal",
+ "lemnos-host",
+ "lemnos-measure",
+ "lemnos-scratch",
+ "lemnos-sim",
+ "lemnos-test-options",
+]
+
+[[package]]
+name = "lemnos-pio-check"
+version = "2.0.0"
+dependencies = [
+ "lemnos-linux-sys",
+ "libc",
+]
+
+[[package]]
+name = "lemnos-pisp-be-check"
+version = "2.0.0"
+dependencies = [
+ "lemnos-linux-sys",
+ "libc",
+]
+
+[[package]]
+name = "lemnos-pisp-be-version-check"
+version = "2.0.0"
+dependencies = [
+ "lemnos-linux-sys",
+ "libc",
+]
+
+[[package]]
+name = "lemnos-pisp-fe-check"
+version = "2.0.0"
+dependencies = [
+ "lemnos-linux-sys",
+ "libc",
+]
+
+[[package]]
+name = "lemnos-power-check"
+version = "2.0.0"
+dependencies = [
+ "lemnos-linux-sys",
+ "libc",
+]
+
+[[package]]
+name = "lemnos-read-timing"
+version = "2.0.0"
+dependencies = [
+ "lemnos-client",
+ "lemnos-contract-accelerometer",
+ "lemnos-contract-gyroscope",
+ "lemnos-contract-magnetometer",
+ "lemnos-core",
+]
+
+[[package]]
+name = "lemnos-regjob-check"
+version = "2.0.0"
+dependencies = [
+ "lemnos-linux-sys",
+ "libc",
+]
+
+[[package]]
+name = "lemnos-regjob-isp-check"
+version = "2.0.0"
+dependencies = [
+ "lemnos-linux-sys",
+ "libc",
+]
+
+[[package]]
+name = "lemnos-restart"
+version = "2.0.0"
+dependencies = [
+ "lemnos-linux-sys",
+]
+
+[[package]]
+name = "lemnos-restart-lemnosd-check"
+version = "2.0.0"
+dependencies = [
+ "lemnos-client",
+ "lemnos-core",
+ "lemnos-driver-system-slots",
+ "lemnos-firmware-check",
+ "lemnos-slot-store",
+]
+
+[[package]]
+name = "lemnos-restart-probe"
+version = "2.0.0"
+dependencies = [
+ "lemnos-restart",
+]
+
+[[package]]
+name = "lemnos-rockchip-maskrom-stage"
+version = "2.0.0"
+dependencies = [
+ "lemnos-flash-stage",
+ "lemnos-flash-wire",
+]
+
+[[package]]
+name = "lemnos-route-a-check"
+version = "2.0.0"
+dependencies = [
+ "lemnos-client",
+ "lemnos-core",
+ "lemnos-daemon-ready",
+ "lemnos-driver-system-slots",
+ "lemnos-restart",
+ "lemnos-slot-store",
+]
+
+[[package]]
+name = "lemnos-rp1-csi2-check"
+version = "2.0.0"
+dependencies = [
+ "lemnos-linux-sys",
+ "libc",
+]
+
+[[package]]
+name = "lemnos-scratch"
+version = "2.0.0"
+
+[[package]]
+name = "lemnos-sensor-power-up"
+version = "2.0.0"
+dependencies = [
+ "lemnos-core",
+ "lemnos-driver-bmi088",
+ "lemnos-driver-bmm150",
+ "lemnos-driver-ina2xx",
+ "lemnos-host",
+ "lemnos-sim",
+ "lemnos-test-options",
+]
+
+[[package]]
+name = "lemnos-shipped-features"
+version = "2.0.0"
+dependencies = [
+ "lemnos-abi",
+ "lemnos-core",
+ "lemnos-driver-usb-gadget",
+ "lemnos-hal",
+ "lemnos-slot-store",
+ "orion",
+ "serde",
+ "shm-sample-time",
+ "subtle",
+ "thiserror",
+ "typenum",
+]
+
+[[package]]
+name = "lemnos-shm-bell-check"
+version = "2.0.0"
+dependencies = [
+ "lemnos-linux-sys",
+ "shm-ring",
+ "shm-ring-buffers",
+ "shm-ring-doorbell",
+]
+
+[[package]]
+name = "lemnos-shm-holds-check"
+version = "2.0.0"
+dependencies = [
+ "lemnos-linux-sys",
+ "shm-ring",
+ "shm-ring-buffers",
+ "shm-ring-holds",
+]
+
+[[package]]
+name = "lemnos-shm-ring-check"
+version = "2.0.0"
+dependencies = [
+ "lemnos-linux-sys",
+ "shm-ring",
+ "shm-ring-buffers",
+]
+
+[[package]]
+name = "lemnos-sim"
+version = "2.0.0"
+dependencies = [
+ "lemnos-core",
+ "lemnos-hal",
+]
+
+[[package]]
+name = "lemnos-sim-clock"
+version = "2.0.0"
+
+[[package]]
+name = "lemnos-sim-walk"
+version = "2.0.0"
+dependencies = [
+ "lemnos-sim",
+]
+
+[[package]]
+name = "lemnos-slot-init"
+version = "2.0.0"
+dependencies = [
+ "lemnos-driver-hw-watchdog-sys",
+ "lemnos-driver-rpi-firmware-sys",
+ "lemnos-driver-system-slots",
+ "lemnos-identity",
+ "lemnos-linux-sys",
+ "lemnos-scratch",
+ "lemnos-shipped-features",
+ "lemnos-slot-store",
+ "lemnos-source-rev",
+ "toml",
+]
+
+[[package]]
+name = "lemnos-slot-install-check"
+version = "2.0.0"
+dependencies = [
+ "lemnos-client",
+ "lemnos-core",
+ "lemnos-driver-system-slots",
+ "lemnos-firmware-check",
+ "lemnos-slot-store",
+]
+
+[[package]]
+name = "lemnos-slot-store"
+version = "2.0.0"
+dependencies = [
+ "lemnos-linux-sys",
+ "lemnos-scratch",
+ "sha2",
+]
+
+[[package]]
+name = "lemnos-soc"
+version = "2.0.0"
+
+[[package]]
+name = "lemnos-socket-dir"
+version = "2.0.0"
+
+[[package]]
+name = "lemnos-source-rev"
+version = "2.0.0"
+
+[[package]]
+name = "lemnos-standin"
+version = "2.0.0"
+dependencies = [
+ "lemnos-client",
+ "lemnos-contract-fan",
+ "lemnos-contract-light",
+ "lemnos-contract-raw-bus",
+ "lemnos-contract-temperature",
+ "lemnos-core",
+ "lemnos-hal",
+ "lemnos-host",
+ "lemnos-sim",
+ "lemnos-socket-dir",
+ "lemnosd",
+]
+
+[[package]]
+name = "lemnos-stream-check"
+version = "2.0.0"
+dependencies = [
+ "lemnos-linux-sys",
+ "libc",
+]
+
+[[package]]
+name = "lemnos-stream-compose-check"
+version = "2.0.0"
+dependencies = [
+ "lemnos-client",
+ "lemnos-contract-camera-receiver",
+ "lemnos-daemon-ready",
+ "lemnos-linux-stream",
+ "lemnos-linux-sys",
+ "lemnos-socket-dir",
+]
+
+[[package]]
+name = "lemnos-test-options"
+version = "2.0.0"
+dependencies = [
+ "lemnos-host",
+]
+
+[[package]]
+name = "lemnos-uboot-grant-check"
+version = "2.0.0"
+dependencies = [
+ "lemnos-driver-system-slots",
+ "lemnos-linux-sys",
+ "lemnos-slot-store",
+ "rustix",
+]
+
+[[package]]
+name = "lemnos-unbind-check"
+version = "2.0.0"
+dependencies = [
+ "lemnos-linux-sys",
+ "libc",
+]
+
+[[package]]
+name = "lemnos-unit-check"
+version = "2.0.0"
+dependencies = [
+ "lemnos-client",
+ "lemnos-daemon-ready",
+ "lemnos-linux-sys",
+]
+
+[[package]]
+name = "lemnos-usb"
+version = "2.0.0"
+dependencies = [
+ "lemnos-hal",
+ "lemnos-linux-sys",
+ "lemnos-measure",
+ "libc",
+]
+
+[[package]]
+name = "lemnos-usb-board-check"
+version = "2.0.0"
+dependencies = [
+ "lemnos-hal",
+ "lemnos-linux-sys",
+ "lemnos-measure",
+ "lemnos-usb",
+]
+
+[[package]]
+name = "lemnos-usb-echo"
+version = "2.0.0"
+dependencies = [
+ "lemnos-client",
+ "lemnos-contract-usb-function",
+ "lemnos-core",
+ "lemnos-driver-usb-gadget",
+ "lemnos-hal",
+ "lemnos-host",
+ "lemnos-linux-stream",
+ "lemnos-sim",
+ "lemnos-socket-dir",
+ "lemnos-test-options",
+ "lemnosd",
+]
+
+[[package]]
+name = "lemnos-uvc-frames-check"
+version = "2.0.0"
+dependencies = [
+ "lemnos-client",
+ "lemnos-linux-stream",
+]
+
+[[package]]
+name = "lemnos-v4l2"
+version = "2.0.0"
+dependencies = [
+ "lemnos-linux-sys",
+ "lemnos-measure",
+ "lemnos-scratch",
+ "libc",
+]
+
+[[package]]
+name = "lemnos-vip-check"
+version = "2.0.0"
+dependencies = [
+ "lemnos-linux-sys",
+ "libc",
+]
+
+[[package]]
+name = "lemnos-watchdog-init"
+version = "2.0.0"
+dependencies = [
+ "lemnos-driver-hw-watchdog-sys",
+ "lemnos-linux-sys",
+ "libc",
+]
+
+[[package]]
+name = "lemnos-watchdog-user"
+version = "2.0.0"
+dependencies = [
+ "lemnos-linux-sys",
+ "libc",
+]
+
+[[package]]
+name = "lemnos-way-back"
+version = "2.0.0"
+dependencies = [
+ "lemnos-driver-rpi-firmware-sys",
+ "lemnos-scratch",
+]
+
+[[package]]
+name = "lemnos-wire"
+version = "2.0.0"
+dependencies = [
+ "lemnos-core",
+ "lemnos-measure",
+ "shm-ring",
+ "shm-ring-buffers",
+ "shm-ring-doorbell",
+ "shm-ring-holds",
+]
+
+[[package]]
+name = "lemnosd"
+version = "2.0.0"
+dependencies = [
+ "ed25519-dalek",
+ "lemnos-client",
+ "lemnos-contract-fan",
+ "lemnos-contract-fan-control",
+ "lemnos-contract-light",
+ "lemnos-contract-pixels",
+ "lemnos-contract-raw-bus",
+ "lemnos-contract-temperature",
+ "lemnos-contract-usb-function",
+ "lemnos-core",
+ "lemnos-devtree",
+ "lemnos-driver-a733-di",
+ "lemnos-driver-a733-video",
+ "lemnos-driver-bmi088",
+ "lemnos-driver-bmm150",
+ "lemnos-driver-board-self-test",
+ "lemnos-driver-coral-edgetpu",
+ "lemnos-driver-coral-loader",
+ "lemnos-driver-fan-control",
+ "lemnos-driver-g2d",
+ "lemnos-driver-generic-sensor",
+ "lemnos-driver-gpio-power-switch",
+ "lemnos-driver-gpu-lease",
+ "lemnos-driver-host-clock",
+ "lemnos-driver-hw-watchdog",
+ "lemnos-driver-hwmon-fan",
+ "lemnos-driver-hwmon-sensor",
+ "lemnos-driver-ina2xx",
+ "lemnos-driver-indicator",
+ "lemnos-driver-isp600",
+ "lemnos-driver-k230-capture",
+ "lemnos-driver-k230-vpu",
+ "lemnos-driver-k230isp",
+ "lemnos-driver-linux-iio",
+ "lemnos-driver-linux-netdev",
+ "lemnos-driver-linux-storage",
+ "lemnos-driver-linux-usb",
+ "lemnos-driver-m2m-decode",
+ "lemnos-driver-named-files",
+ "lemnos-driver-nonai2d",
+ "lemnos-driver-nt4-imu",
+ "lemnos-driver-orientation",
+ "lemnos-driver-orion-precheck",
+ "lemnos-driver-ov4688",
+ "lemnos-driver-ov9282",
+ "lemnos-driver-ov9782",
+ "lemnos-driver-pisp",
+ "lemnos-driver-pwm-channel-fan",
+ "lemnos-driver-raw-bus",
+ "lemnos-driver-rga",
+ "lemnos-driver-rk-iep",
+ "lemnos-driver-rk-mpp-codec",
+ "lemnos-driver-rkcif",
+ "lemnos-driver-rkisp",
+ "lemnos-driver-rknpu",
+ "lemnos-driver-rkvpss",
+ "lemnos-driver-rp1-csi2",
+ "lemnos-driver-rpi-throttled",
+ "lemnos-driver-status-light",
+ "lemnos-driver-sunxi-vin",
+ "lemnos-driver-system-flash",
+ "lemnos-driver-system-identity",
+ "lemnos-driver-system-security",
+ "lemnos-driver-system-slots",
+ "lemnos-driver-system-stats",
+ "lemnos-driver-thermal-zone",
+ "lemnos-driver-usb-gadget",
+ "lemnos-driver-uvc",
+ "lemnos-driver-vcm",
+ "lemnos-driver-vglite",
+ "lemnos-driver-vip9000",
+ "lemnos-driver-ws2812",
+ "lemnos-fake-devices",
+ "lemnos-hal",
+ "lemnos-host",
+ "lemnos-linux",
+ "lemnos-linux-stream",
+ "lemnos-linux-sys",
+ "lemnos-measure",
+ "lemnos-package",
+ "lemnos-scratch",
+ "lemnos-shipped-features",
+ "lemnos-sim",
+ "lemnos-slot-store",
+ "lemnos-socket-dir",
+ "lemnos-source-rev",
+ "lemnos-test-options",
+ "lemnos-wire",
+ "shm-ring",
+ "shm-ring-buffers",
+ "shm-ring-doorbell",
+ "shm-ring-holds",
+ "toml",
 ]
 
 [[package]]
 name = "libc"
-version = "0.2.185"
+version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "52ff2c0fe9bc6cb6b14a0592c2ff4fa9ceb83eea9db979b0487cd054946a2b8f"
+checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
+
+[[package]]
+name = "libloading"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a1832accd5a4ca2795ace4d05d15c4039be15b62d3b950eff99746a990e3cc10"
+dependencies = [
+ "cfg-if",
+ "windows-link 0.2.1",
+]
 
 [[package]]
 name = "libusb1-sys"
@@ -389,6 +5129,40 @@ dependencies = [
 ]
 
 [[package]]
+name = "linux-raw-sys"
+version = "0.12.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
+
+[[package]]
+name = "lock_api"
+version = "0.4.14"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "224399e74b87b5f3557511d98dff8b14089b3dadafcab6bb93eab67d3aace965"
+dependencies = [
+ "scopeguard",
+]
+
+[[package]]
+name = "log"
+version = "0.4.35"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
+
+[[package]]
+name = "loom"
+version = "0.7.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f1611ddbf89dc6ae42cfbd51fc207836140130257646eab8d6d2fb16577db2d2"
+dependencies = [
+ "cfg-if",
+ "generator",
+ "scoped-tls",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "mach2"
 version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -398,10 +5172,83 @@ dependencies = [
 ]
 
 [[package]]
-name = "memchr"
-version = "2.8.0"
+name = "matchers"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f8ca58f447f06ed17d5fc4043ce1b10dd205e060fb3ce5b979b8ed8e59ff3f79"
+checksum = "d1525a2a28c7f4fa0fc98bb91ae755d1e2d1505079e05539e35bc876b5d65ae9"
+dependencies = [
+ "regex-automata",
+]
+
+[[package]]
+name = "memchr"
+version = "2.8.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
+
+[[package]]
+name = "miniz_oxide"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b63fbc4a50860e98e7b2aa7804ded1db5cbc3aff9193adaff57a6931bf7c4b4c"
+dependencies = [
+ "adler2",
+]
+
+[[package]]
+name = "mio"
+version = "1.2.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "20521a903f02b0a573cd6840e9d0a5a0cc043d361fe924092cd70f8556cc9c4a"
+dependencies = [
+ "libc",
+ "wasi",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "ml-dsa"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6f6d49c3f3f0e10e18ca975ffda66f8da0ec36521c1d911adcbc521bf0743f5c"
+dependencies = [
+ "crypto-common",
+ "ctutils",
+ "hybrid-array",
+ "module-lattice",
+ "pkcs8",
+ "shake",
+ "signature",
+ "zeroize",
+]
+
+[[package]]
+name = "ml-kem"
+version = "0.3.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "84ca78b66f46050d49fa21693ae8adab2081d8101b65d8067316b6b70b64a0d1"
+dependencies = [
+ "hybrid-array",
+ "kem",
+ "module-lattice",
+ "pkcs8",
+ "rand_core",
+ "sha3",
+ "shake",
+ "zeroize",
+]
+
+[[package]]
+name = "module-lattice"
+version = "0.2.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c4a1e412c8ee83a1c678f427806219c49c96b2511b9f07497514f0e43fb26155"
+dependencies = [
+ "ctutils",
+ "hybrid-array",
+ "num-traits",
+ "zeroize",
+]
 
 [[package]]
 name = "nix"
@@ -416,25 +5263,23 @@ dependencies = [
 
 [[package]]
 name = "nix"
-version = "0.27.1"
+version = "0.31.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2eb04e9c688eff1c89d72b407f168cf79bb9e867a9d3323ed6c01519eb9cc053"
+checksum = "2bc81ce8148d3b4f3274da811f11cdd824ae661ee4ef732cdb229825cf5be7f7"
 dependencies = [
- "bitflags 2.11.1",
+ "bitflags 2.13.2",
  "cfg-if",
+ "cfg_aliases",
  "libc",
 ]
 
 [[package]]
-name = "nix"
-version = "0.29.0"
+name = "nu-ansi-term"
+version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "71e2746dc3a24dd78b3cfcb7be93368c6de9963d30f43a6a73998a9cf4b17b46"
+checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "bitflags 2.11.1",
- "cfg-if",
- "cfg_aliases",
- "libc",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -453,63 +5298,1221 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
-name = "ordered-float"
-version = "5.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b7d950ca161dc355eaf28f82b11345ed76c6e1f6eb1f4f4479e0323b9e2fbd0e"
+name = "orion"
+version = "1.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Orion.git?rev=30fc6dd3f54938a7c71283c3d43f4e022752d272#30fc6dd3f54938a7c71283c3d43f4e022752d272"
 dependencies = [
- "num-traits",
- "rand",
+ "orion-actions",
+ "orion-connect",
+ "orion-files",
+ "orion-identity",
+ "orion-msg-peers",
+ "orion-msg-session",
+ "orion-msg-topics",
+ "orion-provider",
+ "orion-records",
+ "orion-topics",
+ "orion-types",
+ "orion-wire",
+ "shm-ring",
+]
+
+[[package]]
+name = "orion-action-forward"
+version = "1.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Orion.git?rev=30fc6dd3f54938a7c71283c3d43f4e022752d272#30fc6dd3f54938a7c71283c3d43f4e022752d272"
+dependencies = [
+ "orion-connect",
+ "orion-dial",
+ "orion-msg-actions",
+ "orion-msg-session",
+ "orion-reply",
+ "orion-types",
+ "orion-wire",
+ "tracing",
+]
+
+[[package]]
+name = "orion-action-list"
+version = "1.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Orion.git?rev=30fc6dd3f54938a7c71283c3d43f4e022752d272#30fc6dd3f54938a7c71283c3d43f4e022752d272"
+dependencies = [
+ "orion-check",
+ "orion-msg-actions",
+ "orion-reply",
+ "orion-types",
+ "orion-wire",
+]
+
+[[package]]
+name = "orion-actions"
+version = "1.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Orion.git?rev=30fc6dd3f54938a7c71283c3d43f4e022752d272#30fc6dd3f54938a7c71283c3d43f4e022752d272"
+dependencies = [
+ "orion-check",
+ "orion-connect",
+ "orion-msg-actions",
+ "orion-types",
+ "orion-wire",
+]
+
+[[package]]
+name = "orion-audit"
+version = "1.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Orion.git?rev=30fc6dd3f54938a7c71283c3d43f4e022752d272#30fc6dd3f54938a7c71283c3d43f4e022752d272"
+dependencies = [
+ "tracing",
+]
+
+[[package]]
+name = "orion-backfill"
+version = "1.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Orion.git?rev=30fc6dd3f54938a7c71283c3d43f4e022752d272#30fc6dd3f54938a7c71283c3d43f4e022752d272"
+dependencies = [
+ "orion-msg-topics",
+ "shm-ring",
+]
+
+[[package]]
+name = "orion-broker"
+version = "1.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Orion.git?rev=30fc6dd3f54938a7c71283c3d43f4e022752d272#30fc6dd3f54938a7c71283c3d43f4e022752d272"
+dependencies = [
+ "orion-backfill",
+ "orion-config",
+ "orion-msg-topics",
+ "orion-server",
+ "orion-types",
+ "orion-wire",
+ "shm-ring",
+ "shm-ring-doorbell",
+ "tracing",
+]
+
+[[package]]
+name = "orion-broker-buffers"
+version = "1.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Orion.git?rev=30fc6dd3f54938a7c71283c3d43f4e022752d272#30fc6dd3f54938a7c71283c3d43f4e022752d272"
+dependencies = [
+ "orion-broker",
+ "orion-msg-topics",
+ "orion-server",
+ "orion-wire",
+ "tracing",
+]
+
+[[package]]
+name = "orion-broker-proxy"
+version = "1.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Orion.git?rev=30fc6dd3f54938a7c71283c3d43f4e022752d272#30fc6dd3f54938a7c71283c3d43f4e022752d272"
+dependencies = [
+ "orion-broker",
+ "orion-msg-topics",
+ "orion-server",
+ "orion-wire",
+ "shm-ring",
+]
+
+[[package]]
+name = "orion-check"
+version = "1.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Orion.git?rev=30fc6dd3f54938a7c71283c3d43f4e022752d272#30fc6dd3f54938a7c71283c3d43f4e022752d272"
+dependencies = [
+ "orion-types",
  "serde",
 ]
 
 [[package]]
-name = "pin-project-lite"
-version = "0.2.17"
+name = "orion-comm-app"
+version = "1.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Orion.git?rev=30fc6dd3f54938a7c71283c3d43f4e022752d272#30fc6dd3f54938a7c71283c3d43f4e022752d272"
+dependencies = [
+ "orion-broker",
+ "orion-broker-buffers",
+ "orion-broker-proxy",
+ "orion-check",
+ "orion-config",
+ "orion-device-gateway",
+ "orion-file-offers",
+ "orion-hello",
+ "orion-keys",
+ "orion-log",
+ "orion-mdns",
+ "orion-msg-peers",
+ "orion-nt4-client-gateway",
+ "orion-nt4-gateway",
+ "orion-outbound",
+ "orion-recovery",
+ "orion-relay",
+ "orion-self-status",
+ "orion-server",
+ "orion-shell",
+ "orion-ssh",
+ "orion-ssh-sandbox",
+ "orion-ssh-sftp",
+ "orion-supervise",
+ "orion-tcp",
+ "orion-time",
+ "orion-topic-peers",
+ "orion-types",
+ "orion-unix",
+ "orion-wire",
+ "orion-ws",
+ "rustix",
+ "sha2",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "orion-config"
+version = "1.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Orion.git?rev=30fc6dd3f54938a7c71283c3d43f4e022752d272#30fc6dd3f54938a7c71283c3d43f4e022752d272"
+dependencies = [
+ "orion-check",
+ "orion-types",
+]
+
+[[package]]
+name = "orion-connect"
+version = "1.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Orion.git?rev=30fc6dd3f54938a7c71283c3d43f4e022752d272#30fc6dd3f54938a7c71283c3d43f4e022752d272"
+dependencies = [
+ "if-addrs",
+ "orion-identity",
+ "orion-msg-session",
+ "orion-net-handshake",
+ "orion-supervise",
+ "orion-types",
+ "orion-wire",
+ "rustix",
+ "shm-fdpass",
+ "socket2",
+ "tokio",
+]
+
+[[package]]
+name = "orion-device-gateway"
+version = "1.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Orion.git?rev=30fc6dd3f54938a7c71283c3d43f4e022752d272#30fc6dd3f54938a7c71283c3d43f4e022752d272"
+dependencies = [
+ "orion-msg-actions",
+ "orion-msg-records",
+ "orion-msg-session",
+ "orion-server",
+ "orion-types",
+ "orion-wire",
+ "rustix",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "orion-dial"
+version = "1.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Orion.git?rev=30fc6dd3f54938a7c71283c3d43f4e022752d272#30fc6dd3f54938a7c71283c3d43f4e022752d272"
+dependencies = [
+ "orion-connect",
+ "orion-types",
+]
+
+[[package]]
+name = "orion-executors"
+version = "1.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Orion.git?rev=30fc6dd3f54938a7c71283c3d43f4e022752d272#30fc6dd3f54938a7c71283c3d43f4e022752d272"
+dependencies = [
+ "orion-msg-records",
+ "orion-msg-workloads",
+ "orion-placement",
+ "orion-reply",
+ "orion-store",
+ "orion-types",
+ "orion-wire",
+ "orion-workloads",
+ "tracing",
+]
+
+[[package]]
+name = "orion-file-offers"
+version = "1.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Orion.git?rev=30fc6dd3f54938a7c71283c3d43f4e022752d272#30fc6dd3f54938a7c71283c3d43f4e022752d272"
+dependencies = [
+ "orion-msg-files",
+ "orion-server",
+ "orion-types",
+ "orion-wire",
+ "sha2",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "orion-file-roots"
+version = "1.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Orion.git?rev=30fc6dd3f54938a7c71283c3d43f4e022752d272#30fc6dd3f54938a7c71283c3d43f4e022752d272"
+dependencies = [
+ "orion-check",
+ "orion-config",
+ "orion-connect",
+ "orion-file-store",
+ "orion-msg-actions",
+ "orion-msg-files",
+ "orion-reply",
+ "orion-types",
+ "orion-wire",
+ "rustix",
+ "sha2",
+ "tracing",
+]
+
+[[package]]
+name = "orion-file-store"
+version = "1.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Orion.git?rev=30fc6dd3f54938a7c71283c3d43f4e022752d272#30fc6dd3f54938a7c71283c3d43f4e022752d272"
+dependencies = [
+ "orion-msg-files",
+ "orion-reply",
+ "orion-types",
+ "orion-wire",
+ "rustix",
+ "sha2",
+ "tracing",
+]
+
+[[package]]
+name = "orion-files"
+version = "1.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Orion.git?rev=30fc6dd3f54938a7c71283c3d43f4e022752d272#30fc6dd3f54938a7c71283c3d43f4e022752d272"
+dependencies = [
+ "orion-connect",
+ "orion-msg-files",
+ "orion-types",
+ "orion-wire",
+ "sha2",
+]
+
+[[package]]
+name = "orion-files-sink"
+version = "1.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Orion.git?rev=30fc6dd3f54938a7c71283c3d43f4e022752d272#30fc6dd3f54938a7c71283c3d43f4e022752d272"
+dependencies = [
+ "orion-msg-files",
+ "orion-reply",
+ "orion-types",
+ "orion-wire",
+]
+
+[[package]]
+name = "orion-hello"
+version = "1.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Orion.git?rev=30fc6dd3f54938a7c71283c3d43f4e022752d272#30fc6dd3f54938a7c71283c3d43f4e022752d272"
+dependencies = [
+ "orion-broker",
+ "orion-config",
+ "orion-keys",
+ "orion-msg-session",
+ "orion-msg-topics",
+ "orion-server",
+ "orion-types",
+ "orion-wire",
+ "shm-ring",
+ "tracing",
+]
+
+[[package]]
+name = "orion-identity"
+version = "1.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Orion.git?rev=30fc6dd3f54938a7c71283c3d43f4e022752d272#30fc6dd3f54938a7c71283c3d43f4e022752d272"
+dependencies = [
+ "ed25519-dalek",
+ "getrandom 0.4.4",
+ "hmac",
+ "orion-msg-session",
+ "orion-types",
+ "orion-wire",
+ "sha2",
+]
+
+[[package]]
+name = "orion-keys"
+version = "1.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Orion.git?rev=30fc6dd3f54938a7c71283c3d43f4e022752d272#30fc6dd3f54938a7c71283c3d43f4e022752d272"
+dependencies = [
+ "ed25519-dalek",
+ "getrandom 0.4.4",
+ "orion-config",
+ "orion-identity",
+ "orion-msg-peers",
+ "orion-server",
+ "orion-types",
+ "orion-wire",
+ "tracing",
+]
+
+[[package]]
+name = "orion-link-serial"
+version = "1.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Orion.git?rev=30fc6dd3f54938a7c71283c3d43f4e022752d272#30fc6dd3f54938a7c71283c3d43f4e022752d272"
+dependencies = [
+ "orion-keys",
+ "orion-msg-session",
+ "orion-net-handshake",
+ "orion-server",
+ "orion-supervise",
+ "orion-types",
+ "orion-wire",
+ "rustix",
+ "serialport",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "orion-link-usb"
+version = "1.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Orion.git?rev=30fc6dd3f54938a7c71283c3d43f4e022752d272#30fc6dd3f54938a7c71283c3d43f4e022752d272"
+dependencies = [
+ "orion-link-serial",
+ "orion-msg-session",
+ "orion-server",
+ "orion-wire",
+ "rustix",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "orion-log"
+version = "1.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Orion.git?rev=30fc6dd3f54938a7c71283c3d43f4e022752d272#30fc6dd3f54938a7c71283c3d43f4e022752d272"
+dependencies = [
+ "tracing",
+]
+
+[[package]]
+name = "orion-mdns"
+version = "1.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Orion.git?rev=30fc6dd3f54938a7c71283c3d43f4e022752d272#30fc6dd3f54938a7c71283c3d43f4e022752d272"
+dependencies = [
+ "if-addrs",
+ "orion-identity",
+ "rustix",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "orion-measure"
+version = "1.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Orion.git?rev=30fc6dd3f54938a7c71283c3d43f4e022752d272#30fc6dd3f54938a7c71283c3d43f4e022752d272"
+dependencies = [
+ "libc",
+]
+
+[[package]]
+name = "orion-msg-actions"
+version = "1.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Orion.git?rev=30fc6dd3f54938a7c71283c3d43f4e022752d272#30fc6dd3f54938a7c71283c3d43f4e022752d272"
+dependencies = [
+ "orion-check",
+ "orion-types",
+ "orion-wire",
+ "serde",
+]
+
+[[package]]
+name = "orion-msg-files"
+version = "1.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Orion.git?rev=30fc6dd3f54938a7c71283c3d43f4e022752d272#30fc6dd3f54938a7c71283c3d43f4e022752d272"
+dependencies = [
+ "orion-types",
+ "orion-wire",
+ "serde",
+]
+
+[[package]]
+name = "orion-msg-peers"
+version = "1.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Orion.git?rev=30fc6dd3f54938a7c71283c3d43f4e022752d272#30fc6dd3f54938a7c71283c3d43f4e022752d272"
+dependencies = [
+ "orion-msg-records",
+ "orion-types",
+ "orion-wire",
+ "serde",
+]
+
+[[package]]
+name = "orion-msg-records"
+version = "1.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Orion.git?rev=30fc6dd3f54938a7c71283c3d43f4e022752d272#30fc6dd3f54938a7c71283c3d43f4e022752d272"
+dependencies = [
+ "orion-types",
+ "orion-wire",
+ "serde",
+]
+
+[[package]]
+name = "orion-msg-session"
+version = "1.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Orion.git?rev=30fc6dd3f54938a7c71283c3d43f4e022752d272#30fc6dd3f54938a7c71283c3d43f4e022752d272"
+dependencies = [
+ "orion-types",
+ "orion-wire",
+ "serde",
+]
+
+[[package]]
+name = "orion-msg-topics"
+version = "1.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Orion.git?rev=30fc6dd3f54938a7c71283c3d43f4e022752d272#30fc6dd3f54938a7c71283c3d43f4e022752d272"
+dependencies = [
+ "orion-types",
+ "orion-wire",
+ "serde",
+]
+
+[[package]]
+name = "orion-msg-workloads"
+version = "1.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Orion.git?rev=30fc6dd3f54938a7c71283c3d43f4e022752d272#30fc6dd3f54938a7c71283c3d43f4e022752d272"
+dependencies = [
+ "orion-types",
+ "orion-wire",
+ "serde",
+]
+
+[[package]]
+name = "orion-net-handshake"
+version = "1.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Orion.git?rev=30fc6dd3f54938a7c71283c3d43f4e022752d272#30fc6dd3f54938a7c71283c3d43f4e022752d272"
+dependencies = [
+ "hmac",
+ "orion-identity",
+ "sha2",
+ "x25519-dalek",
+]
+
+[[package]]
+name = "orion-node-app"
+version = "1.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Orion.git?rev=30fc6dd3f54938a7c71283c3d43f4e022752d272#30fc6dd3f54938a7c71283c3d43f4e022752d272"
+dependencies = [
+ "orion-action-forward",
+ "orion-action-list",
+ "orion-audit",
+ "orion-check",
+ "orion-config",
+ "orion-connect",
+ "orion-dial",
+ "orion-executors",
+ "orion-file-roots",
+ "orion-file-store",
+ "orion-files-sink",
+ "orion-msg-actions",
+ "orion-msg-files",
+ "orion-msg-peers",
+ "orion-msg-records",
+ "orion-msg-session",
+ "orion-msg-topics",
+ "orion-msg-workloads",
+ "orion-peer-links",
+ "orion-persist",
+ "orion-record-service",
+ "orion-reply",
+ "orion-resources",
+ "orion-store",
+ "orion-sync",
+ "orion-topics",
+ "orion-types",
+ "orion-wire",
+ "sha2",
+ "shm-ring",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "orion-nt4"
+version = "1.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Orion.git?rev=30fc6dd3f54938a7c71283c3d43f4e022752d272#30fc6dd3f54938a7c71283c3d43f4e022752d272"
+dependencies = [
+ "orion-ws",
+ "serde",
+ "serde_json",
+ "socket2",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "orion-nt4-client-gateway"
+version = "1.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Orion.git?rev=30fc6dd3f54938a7c71283c3d43f4e022752d272#30fc6dd3f54938a7c71283c3d43f4e022752d272"
+dependencies = [
+ "orion-broker",
+ "orion-config",
+ "orion-nt4",
+ "orion-nt4-gateway",
+ "orion-server",
+ "shm-ring",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "orion-nt4-gateway"
+version = "1.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Orion.git?rev=30fc6dd3f54938a7c71283c3d43f4e022752d272#30fc6dd3f54938a7c71283c3d43f4e022752d272"
+dependencies = [
+ "orion-broker",
+ "orion-config",
+ "orion-msg-topics",
+ "orion-nt4",
+ "orion-server",
+ "orion-types",
+ "orion-values",
+ "orion-wire",
+ "orion-ws",
+ "shm-ring",
+ "shm-ring-doorbell",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "orion-outbound"
+version = "1.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Orion.git?rev=30fc6dd3f54938a7c71283c3d43f4e022752d272#30fc6dd3f54938a7c71283c3d43f4e022752d272"
+dependencies = [
+ "orion-backfill",
+ "orion-broker",
+ "orion-config",
+ "orion-msg-topics",
+ "orion-server",
+ "orion-wire",
+ "shm-ring",
+ "shm-ring-doorbell",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "orion-peer-links"
+version = "1.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Orion.git?rev=30fc6dd3f54938a7c71283c3d43f4e022752d272#30fc6dd3f54938a7c71283c3d43f4e022752d272"
+dependencies = [
+ "orion-connect",
+ "orion-dial",
+ "orion-types",
+ "orion-wire",
+ "rustix",
+ "tracing",
+]
+
+[[package]]
+name = "orion-persist"
+version = "1.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Orion.git?rev=30fc6dd3f54938a7c71283c3d43f4e022752d272#30fc6dd3f54938a7c71283c3d43f4e022752d272"
+dependencies = [
+ "orion-msg-records",
+ "orion-store",
+ "orion-wire",
+ "tracing",
+]
+
+[[package]]
+name = "orion-placement"
+version = "1.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Orion.git?rev=30fc6dd3f54938a7c71283c3d43f4e022752d272#30fc6dd3f54938a7c71283c3d43f4e022752d272"
+dependencies = [
+ "orion-types",
+ "orion-workloads",
+]
+
+[[package]]
+name = "orion-provider"
+version = "1.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Orion.git?rev=30fc6dd3f54938a7c71283c3d43f4e022752d272#30fc6dd3f54938a7c71283c3d43f4e022752d272"
+dependencies = [
+ "orion-actions",
+ "orion-connect",
+ "orion-msg-records",
+ "orion-msg-topics",
+ "orion-records",
+ "orion-topics",
+ "orion-types",
+ "orion-wire",
+]
+
+[[package]]
+name = "orion-record-service"
+version = "1.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Orion.git?rev=30fc6dd3f54938a7c71283c3d43f4e022752d272#30fc6dd3f54938a7c71283c3d43f4e022752d272"
+dependencies = [
+ "orion-check",
+ "orion-msg-records",
+ "orion-reply",
+ "orion-resources",
+ "orion-store",
+ "orion-types",
+ "orion-wire",
+ "tracing",
+]
+
+[[package]]
+name = "orion-records"
+version = "1.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Orion.git?rev=30fc6dd3f54938a7c71283c3d43f4e022752d272#30fc6dd3f54938a7c71283c3d43f4e022752d272"
+dependencies = [
+ "orion-connect",
+ "orion-msg-records",
+ "orion-types",
+ "orion-wire",
+]
+
+[[package]]
+name = "orion-recovery"
+version = "1.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Orion.git?rev=30fc6dd3f54938a7c71283c3d43f4e022752d272#30fc6dd3f54938a7c71283c3d43f4e022752d272"
+dependencies = [
+ "orion-check",
+ "orion-keys",
+ "orion-ssh",
+ "orion-types",
+ "russh",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "orion-relay"
+version = "1.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Orion.git?rev=30fc6dd3f54938a7c71283c3d43f4e022752d272#30fc6dd3f54938a7c71283c3d43f4e022752d272"
+dependencies = [
+ "orion-msg-actions",
+ "orion-msg-session",
+ "orion-server",
+ "orion-wire",
+ "tracing",
+]
+
+[[package]]
+name = "orion-reply"
+version = "1.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Orion.git?rev=30fc6dd3f54938a7c71283c3d43f4e022752d272#30fc6dd3f54938a7c71283c3d43f4e022752d272"
+dependencies = [
+ "orion-msg-session",
+ "orion-types",
+ "orion-wire",
+]
+
+[[package]]
+name = "orion-resources"
+version = "1.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Orion.git?rev=30fc6dd3f54938a7c71283c3d43f4e022752d272#30fc6dd3f54938a7c71283c3d43f4e022752d272"
+dependencies = [
+ "orion-msg-records",
+ "orion-store",
+ "orion-types",
+ "orion-wire",
+]
+
+[[package]]
+name = "orion-scratch"
+version = "1.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Orion.git?rev=30fc6dd3f54938a7c71283c3d43f4e022752d272#30fc6dd3f54938a7c71283c3d43f4e022752d272"
+
+[[package]]
+name = "orion-self-status"
+version = "1.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Orion.git?rev=30fc6dd3f54938a7c71283c3d43f4e022752d272#30fc6dd3f54938a7c71283c3d43f4e022752d272"
+dependencies = [
+ "orion-broker",
+ "orion-msg-topics",
+ "orion-server",
+ "orion-supervise",
+ "shm-ring",
+ "tokio",
+]
+
+[[package]]
+name = "orion-server"
+version = "1.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Orion.git?rev=30fc6dd3f54938a7c71283c3d43f4e022752d272#30fc6dd3f54938a7c71283c3d43f4e022752d272"
+dependencies = [
+ "orion-check",
+ "orion-config",
+ "orion-msg-session",
+ "orion-supervise",
+ "orion-types",
+ "orion-wire",
+ "shm-fdpass",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "orion-shell"
+version = "1.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Orion.git?rev=30fc6dd3f54938a7c71283c3d43f4e022752d272#30fc6dd3f54938a7c71283c3d43f4e022752d272"
+dependencies = [
+ "orion-msg-session",
+ "orion-server",
+ "orion-ssh",
+ "orion-wire",
+ "rustix",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "orion-ssh"
+version = "1.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Orion.git?rev=30fc6dd3f54938a7c71283c3d43f4e022752d272#30fc6dd3f54938a7c71283c3d43f4e022752d272"
+dependencies = [
+ "orion-check",
+ "orion-config",
+ "orion-keys",
+ "orion-server",
+ "orion-ssh-forward",
+ "orion-tcp",
+ "orion-types",
+ "postcard",
+ "russh",
+ "rustix",
+ "serde",
+ "shm-fdpass",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "orion-ssh-forward"
+version = "1.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Orion.git?rev=30fc6dd3f54938a7c71283c3d43f4e022752d272#30fc6dd3f54938a7c71283c3d43f4e022752d272"
+dependencies = [
+ "russh",
+ "tokio",
+]
+
+[[package]]
+name = "orion-ssh-sandbox"
+version = "1.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Orion.git?rev=30fc6dd3f54938a7c71283c3d43f4e022752d272#30fc6dd3f54938a7c71283c3d43f4e022752d272"
+dependencies = [
+ "orion-check",
+ "orion-keys",
+ "orion-ssh",
+ "postcard",
+ "russh",
+ "rustix",
+ "serde",
+ "shm-fdpass",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "orion-ssh-sftp"
+version = "1.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Orion.git?rev=30fc6dd3f54938a7c71283c3d43f4e022752d272#30fc6dd3f54938a7c71283c3d43f4e022752d272"
+dependencies = [
+ "orion-ssh",
+ "russh-sftp",
+ "tokio",
+]
+
+[[package]]
+name = "orion-store"
+version = "1.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Orion.git?rev=30fc6dd3f54938a7c71283c3d43f4e022752d272#30fc6dd3f54938a7c71283c3d43f4e022752d272"
+dependencies = [
+ "orion-msg-records",
+ "orion-types",
+ "orion-wire",
+]
+
+[[package]]
+name = "orion-stubs"
+version = "1.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Orion.git?rev=30fc6dd3f54938a7c71283c3d43f4e022752d272#30fc6dd3f54938a7c71283c3d43f4e022752d272"
+dependencies = [
+ "orion-action-list",
+ "orion-broker",
+ "orion-broker-buffers",
+ "orion-broker-proxy",
+ "orion-device-gateway",
+ "orion-executors",
+ "orion-file-offers",
+ "orion-hello",
+ "orion-keys",
+ "orion-link-serial",
+ "orion-msg-actions",
+ "orion-msg-files",
+ "orion-msg-peers",
+ "orion-msg-records",
+ "orion-msg-session",
+ "orion-msg-workloads",
+ "orion-outbound",
+ "orion-relay",
+ "orion-reply",
+ "orion-scratch",
+ "orion-server",
+ "orion-shell",
+ "orion-ssh",
+ "orion-store",
+ "orion-tcp",
+ "orion-time",
+ "orion-types",
+ "orion-unix",
+ "orion-wire",
+ "orion-ws",
+ "sha2",
+ "tokio",
+]
+
+[[package]]
+name = "orion-supervise"
+version = "1.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Orion.git?rev=30fc6dd3f54938a7c71283c3d43f4e022752d272#30fc6dd3f54938a7c71283c3d43f4e022752d272"
+
+[[package]]
+name = "orion-sync"
+version = "1.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Orion.git?rev=30fc6dd3f54938a7c71283c3d43f4e022752d272#30fc6dd3f54938a7c71283c3d43f4e022752d272"
+dependencies = [
+ "orion-msg-peers",
+ "orion-msg-records",
+ "orion-store",
+ "orion-types",
+ "orion-wire",
+ "tracing",
+]
+
+[[package]]
+name = "orion-tcp"
+version = "1.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Orion.git?rev=30fc6dd3f54938a7c71283c3d43f4e022752d272#30fc6dd3f54938a7c71283c3d43f4e022752d272"
+dependencies = [
+ "hmac",
+ "orion-keys",
+ "orion-net-handshake",
+ "orion-server",
+ "orion-supervise",
+ "rustix",
+ "sha2",
+ "socket2",
+ "tokio",
+ "tracing",
+ "x25519-dalek",
+]
+
+[[package]]
+name = "orion-time"
+version = "1.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Orion.git?rev=30fc6dd3f54938a7c71283c3d43f4e022752d272#30fc6dd3f54938a7c71283c3d43f4e022752d272"
+dependencies = [
+ "orion-broker",
+ "orion-config",
+ "orion-measure",
+ "orion-msg-peers",
+ "orion-msg-topics",
+ "orion-server",
+ "orion-types",
+ "orion-wire",
+ "rustix",
+ "shm-ring",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "orion-topic-peers"
+version = "1.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Orion.git?rev=30fc6dd3f54938a7c71283c3d43f4e022752d272#30fc6dd3f54938a7c71283c3d43f4e022752d272"
+dependencies = [
+ "orion-broker",
+ "orion-msg-peers",
+ "orion-msg-session",
+ "orion-msg-topics",
+ "orion-server",
+ "orion-tcp",
+ "orion-types",
+ "orion-wire",
+ "shm-ring",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "orion-topics"
+version = "1.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Orion.git?rev=30fc6dd3f54938a7c71283c3d43f4e022752d272#30fc6dd3f54938a7c71283c3d43f4e022752d272"
+dependencies = [
+ "orion-backfill",
+ "orion-connect",
+ "orion-msg-topics",
+ "orion-types",
+ "orion-wire",
+ "rustix",
+ "shm-ring",
+ "shm-ring-doorbell",
+ "shm-ring-time",
+]
+
+[[package]]
+name = "orion-types"
+version = "1.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Orion.git?rev=30fc6dd3f54938a7c71283c3d43f4e022752d272#30fc6dd3f54938a7c71283c3d43f4e022752d272"
+dependencies = [
+ "serde",
+ "shm-sample-time",
+]
+
+[[package]]
+name = "orion-unix"
+version = "1.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Orion.git?rev=30fc6dd3f54938a7c71283c3d43f4e022752d272#30fc6dd3f54938a7c71283c3d43f4e022752d272"
+dependencies = [
+ "orion-server",
+ "rustix",
+ "shm-fdpass",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "orion-values"
+version = "1.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Orion.git?rev=30fc6dd3f54938a7c71283c3d43f4e022752d272#30fc6dd3f54938a7c71283c3d43f4e022752d272"
+dependencies = [
+ "orion-msg-topics",
+ "orion-types",
+]
+
+[[package]]
+name = "orion-wire"
+version = "1.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Orion.git?rev=30fc6dd3f54938a7c71283c3d43f4e022752d272#30fc6dd3f54938a7c71283c3d43f4e022752d272"
+dependencies = [
+ "orion-types",
+ "postcard",
+ "serde",
+]
+
+[[package]]
+name = "orion-workloads"
+version = "1.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Orion.git?rev=30fc6dd3f54938a7c71283c3d43f4e022752d272#30fc6dd3f54938a7c71283c3d43f4e022752d272"
+dependencies = [
+ "orion-msg-workloads",
+ "orion-types",
+]
+
+[[package]]
+name = "orion-ws"
+version = "1.0.1-dev"
+source = "git+https://github.com/Prometheus-Dynamics/Orion.git?rev=30fc6dd3f54938a7c71283c3d43f4e022752d272#30fc6dd3f54938a7c71283c3d43f4e022752d272"
+dependencies = [
+ "orion-server",
+ "socket2",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "pageant"
+version = "0.2.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
+checksum = "e0bc922d9aa8cfcf598de27b3c6122cb2eeda9d6fe71527a22ebcb7f633540ff"
+dependencies = [
+ "base16ct",
+ "byteorder",
+ "bytes",
+ "delegate",
+ "futures",
+ "log",
+ "rand",
+ "sha2",
+ "thiserror",
+ "tokio",
+ "windows",
+ "windows-strings 0.5.1",
+]
+
+[[package]]
+name = "parking_lot_core"
+version = "0.9.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2621685985a2ebf1c516881c026032ac7deafcda1a2c9b7850dc81e3dfcb64c1"
+dependencies = [
+ "cfg-if",
+ "libc",
+ "redox_syscall",
+ "smallvec",
+ "windows-link 0.2.1",
+]
+
+[[package]]
+name = "pem-rfc7468"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a6305423e0e7738146434843d1694d621cce767262b2a86910beab705e4493d9"
+dependencies = [
+ "base64ct",
+]
+
+[[package]]
+name = "pin-project-lite"
+version = "0.2.19"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
+
+[[package]]
+name = "pkcs8"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "451913da69c775a56034ea8d9003d27ee8948e12443eae7c038ba100a4f21cb7"
+dependencies = [
+ "der",
+ "spki",
+]
 
 [[package]]
 name = "pkg-config"
-version = "0.3.33"
+version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "19f132c84eca552bf34cab8ec81f1c1dcc229b811638f9d283dceabe58c5569e"
+checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
+
+[[package]]
+name = "poly1305"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6e2d0073b297041425c7c3df6eb4792d598a15323fe63346852b092eca02904c"
+dependencies = [
+ "cpufeatures",
+ "universal-hash",
+ "zeroize",
+]
+
+[[package]]
+name = "polyval"
+version = "0.7.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f0fa31d631f2b2cb2a544d0aa321ce847a94764d701ca2becc411138b93d49cd"
+dependencies = [
+ "cpubits",
+ "cpufeatures",
+ "universal-hash",
+ "zeroize",
+]
+
+[[package]]
+name = "portable-atomic"
+version = "1.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "05c8b63e8d9609db387f0324918f81d68fe27748f084ef092fb35954d0539a85"
+
+[[package]]
+name = "portable-atomic-util"
+version = "0.2.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "10ab3eb7f3becc3a1cbc4f2c6f20267996cfc1a6467a873763411b136a122715"
+dependencies = [
+ "portable-atomic",
+]
+
+[[package]]
+name = "postcard"
+version = "1.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5431b3dcfdf6d1985c87d11f267a171c0dec0a8cd544c6727b747d36365f1fca"
+dependencies = [
+ "cobs",
+ "embedded-io 0.4.0",
+ "embedded-io 0.6.1",
+ "serde",
+]
 
 [[package]]
 name = "proc-macro2"
-version = "1.0.106"
+version = "1.0.107"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8fd00f0bb2e90d81d1044c2b32617f68fcb9fa3bb7640c23e9c748e53fb30934"
+checksum = "985e7ec9bb745e6ce6535b544d84d6cd6f7ad8bd711c398938ae983b91a766d9"
 dependencies = [
  "unicode-ident",
 ]
 
 [[package]]
 name = "quote"
-version = "1.0.45"
+version = "1.0.47"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "41f2619966050689382d2b44f664f4bc593e129785a36d6ee376ddf37259b924"
+checksum = "1fbf4db142a473a8d80c26bbf18454ed458bf8d26c8219c331daecfdbd079001"
 dependencies = [
  "proc-macro2",
 ]
 
 [[package]]
-name = "rand"
-version = "0.8.6"
+name = "r-efi"
+version = "7.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5ca0ecfa931c29007047d1bc58e623ab12e5590e8c7cc53200d5202b69266d8a"
+checksum = "985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4"
+
+[[package]]
+name = "rand"
+version = "0.10.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8f6fa277c67e6ea590466f04c3fe82cb509f0864fe470643e5570de9514a9b11"
 dependencies = [
+ "chacha20",
+ "getrandom 0.4.4",
  "rand_core",
- "serde",
 ]
 
 [[package]]
 name = "rand_core"
-version = "0.6.4"
+version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ec0be4795e2f6a28069bec0b5ff3e2ac9bafc99e6a9a7dc3547996c5c816922c"
+checksum = "63b8176103e19a2643978565ca18b50549f6101881c443590420e4dc998a3c69"
+
+[[package]]
+name = "redox_syscall"
+version = "0.5.18"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ed2bf2547551a7053d6fdfafda3f938979645c44812fbfcda098faae3f1a362d"
 dependencies = [
- "serde",
+ "bitflags 2.13.2",
+]
+
+[[package]]
+name = "regex-automata"
+version = "0.4.19"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "41d60ef07df457506a0a1a2073112eb4aae5733dbd2813c3da77d1b0fd441158"
+dependencies = [
+ "aho-corasick",
+ "memchr",
+ "regex-syntax",
+]
+
+[[package]]
+name = "regex-syntax"
+version = "0.8.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
+
+[[package]]
+name = "ring"
+version = "0.17.14"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a4689e6c2294d81e88dc6261c768b63bc4fcdb852be6d1352498b114f61383b7"
+dependencies = [
+ "cc",
+ "cfg-if",
+ "getrandom 0.2.17",
+ "libc",
+ "untrusted",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -523,46 +6526,193 @@ dependencies = [
 ]
 
 [[package]]
+name = "russh"
+version = "0.66.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "05a1adeb032888903134d04e957178e8a961aa1978d9d964133712097e339563"
+dependencies = [
+ "bitflags 2.13.2",
+ "byteorder",
+ "bytes",
+ "curve25519-dalek",
+ "data-encoding",
+ "delegate",
+ "der",
+ "digest",
+ "ed25519-dalek",
+ "enum_dispatch",
+ "futures",
+ "getrandom 0.4.4",
+ "hex-literal",
+ "keccak",
+ "log",
+ "ml-kem",
+ "module-lattice",
+ "pageant",
+ "pkcs8",
+ "rand",
+ "rand_core",
+ "ring",
+ "russh-cryptovec",
+ "russh-util",
+ "sha2",
+ "sha3",
+ "signature",
+ "spki",
+ "ssh-encoding",
+ "ssh-key",
+ "subtle",
+ "thiserror",
+ "tokio",
+ "typenum",
+ "zeroize",
+]
+
+[[package]]
+name = "russh-cryptovec"
+version = "0.66.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2268368917138c15d6f4105abe15662d9cf4faf02cafa72c0690ddea7e9f0351"
+dependencies = [
+ "log",
+ "nix 0.31.4",
+ "ssh-encoding",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "russh-sftp"
+version = "4.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5b8067d56cde438de09db20be974be92118b85d671c7f50ea3b37cf9011760f0"
+dependencies = [
+ "bitflags 2.13.2",
+ "bytes",
+ "dashmap",
+ "gloo-timers",
+ "jiff",
+ "log",
+ "serde",
+ "serde_bytes",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+ "wasm-bindgen-futures",
+]
+
+[[package]]
+name = "russh-util"
+version = "0.66.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "39f57502a1b07a682f5591d8b3d89cccbd88c7d0984cc777d5f12295cad55603"
+dependencies = [
+ "tokio",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-time",
+]
+
+[[package]]
+name = "rustc_version"
+version = "0.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cfcb3a22ef46e85b45de6ee7e79d063319ebb6594faafcf1c225ea92ab6e9b92"
+dependencies = [
+ "semver",
+]
+
+[[package]]
+name = "rustix"
+version = "1.1.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e5e76742e5294153d4dde1207dbec5bdd81eef6fabdc0d2118babadabfd858aa"
+dependencies = [
+ "bitflags 2.13.2",
+ "errno",
+ "libc",
+ "linux-raw-sys",
+ "windows-sys 0.52.0",
+]
+
+[[package]]
+name = "rustversion"
+version = "1.0.23"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
+
+[[package]]
+name = "scoped-tls"
+version = "1.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e1cf6437eb19a8f4a6cc0f7dca544973b0b78843adbfeb3683d1a94a0024a294"
+
+[[package]]
 name = "scopeguard"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 
 [[package]]
-name = "serde"
-version = "1.0.228"
+name = "sec1"
+version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9a8e94ea7f378bd32cbbd37198a4a91436180c5bb472411e48b5ec2e2124ae9e"
+checksum = "d56d437c2f19203ce5f7122e507831de96f3d2d4d3be5af44a0b0a09d8a80e4d"
+dependencies = [
+ "base16ct",
+ "hybrid-array",
+]
+
+[[package]]
+name = "semver"
+version = "1.0.28"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8a7852d02fc848982e0c167ef163aaff9cd91dc640ba85e263cb1ce46fae51cd"
+
+[[package]]
+name = "serde"
+version = "1.0.229"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4148590afebada386688f18773da617792bf2ef03ffc1e4cbd2b1d45b023e0ba"
 dependencies = [
  "serde_core",
  "serde_derive",
 ]
 
 [[package]]
-name = "serde_core"
-version = "1.0.228"
+name = "serde_bytes"
+version = "0.11.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "41d385c7d4ca58e59fc732af25c3983b67ac852c1a25000afe1175de458b67ad"
+checksum = "a5d440709e79d88e51ac01c4b72fc6cb7314017bb7da9eeff678aa94c10e3ea8"
+dependencies = [
+ "serde",
+ "serde_core",
+]
+
+[[package]]
+name = "serde_core"
+version = "1.0.229"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "67dca2c9c51e58a4791a4b1ed58308b39c64224d349a935ab5039aa360942a48"
 dependencies = [
  "serde_derive",
 ]
 
 [[package]]
 name = "serde_derive"
-version = "1.0.228"
+version = "1.0.229"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d540f220d3187173da220f885ab66608367b6574e925011a9353e4badda91d79"
+checksum = "e7a5d71263a5a7d47b41f6b3f06ba276f10cc18b0931f1799f710578e2309348"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn",
+ "syn 3.0.10",
 ]
 
 [[package]]
 name = "serde_json"
-version = "1.0.149"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "83fc039473c5595ace860d8c4fafa220ff474b3fc6bfdb4293327f1a37e94d86"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "itoa",
  "memchr",
@@ -572,21 +6722,32 @@ dependencies = [
 ]
 
 [[package]]
-name = "serde_spanned"
-version = "1.1.1"
+name = "serde_path_to_error"
+version = "0.1.20"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6662b5879511e06e8999a8a235d848113e942c9124f211511b16466ee2995f26"
+checksum = "10a9ff822e371bb5403e391ecd83e182e0e77ba7f6fe0160b795797109d1b457"
+dependencies = [
+ "itoa",
+ "serde",
+ "serde_core",
+]
+
+[[package]]
+name = "serde_spanned"
+version = "1.1.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9c187e0a369471c550af028cba56d4f4fa2a489ad28151ae95a4d340a2a8b782"
 dependencies = [
  "serde_core",
 ]
 
 [[package]]
 name = "serialport"
-version = "4.9.0"
+version = "4.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a4d91116f97173694f1642263b2ff837f80d933aa837e2314969f6728f661df3"
+checksum = "6ba5f8f29aa20853c4e3e85a33ec580eb66be1f057142e77a333834a318bacf2"
 dependencies = [
- "bitflags 2.11.1",
+ "bitflags 2.13.2",
  "cfg-if",
  "core-foundation",
  "core-foundation-sys",
@@ -595,31 +6756,285 @@ dependencies = [
  "nix 0.26.4",
  "scopeguard",
  "unescaper",
- "windows-sys",
+ "windows-sys 0.52.0",
+]
+
+[[package]]
+name = "sha2"
+version = "0.11.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "820083d430c52864bf834423fc988cbcf61685d6f9d22a765a64e3f6cfe3521c"
+dependencies = [
+ "cfg-if",
+ "cpufeatures",
+ "digest",
+]
+
+[[package]]
+name = "sha3"
+version = "0.12.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bc9bad02c26382724b2d2692c6f179285e4b54eeecd7968f52a50059c3c11759"
+dependencies = [
+ "digest",
+ "keccak",
+ "sponge-cursor",
+]
+
+[[package]]
+name = "shake"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "09057cb2149ad4cbd2da1e26b351f9a4c354219421229c69c3063e6f61947c4a"
+dependencies = [
+ "digest",
+ "keccak",
+ "sponge-cursor",
+]
+
+[[package]]
+name = "sharded-slab"
+version = "0.1.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f40ca3c46823713e0d4209592e8d6e826aa57e928f09752619fc696c499637f6"
+dependencies = [
+ "lazy_static",
 ]
 
 [[package]]
 name = "shlex"
-version = "1.3.0"
+version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0fda2ff0d084019ba4d7c6f371c95d8fd75ce3524c3cb8fb653a3023f6323e64"
+checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
-name = "spidev"
-version = "0.7.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4f611021817865236902d15bdf8d729b0bd232141b568d56bb88409a8dc27397"
+name = "shm-fdpass"
+version = "2.0.0"
 dependencies = [
- "bitflags 2.11.1",
  "libc",
- "nix 0.29.0",
 ]
 
 [[package]]
-name = "syn"
-version = "2.0.117"
+name = "shm-measure"
+version = "2.0.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
+name = "shm-ring"
+version = "2.0.0"
+dependencies = [
+ "libc",
+ "shm-measure",
+ "shm-sample-time",
+]
+
+[[package]]
+name = "shm-ring-bench"
+version = "2.0.0"
+dependencies = [
+ "shm-fdpass",
+ "shm-measure",
+ "shm-ring",
+ "shm-ring-buffers",
+ "shm-ring-doorbell",
+ "shm-ring-holds",
+ "shm-ring-time",
+]
+
+[[package]]
+name = "shm-ring-buffers"
+version = "2.0.0"
+dependencies = [
+ "libc",
+ "shm-fdpass",
+ "shm-measure",
+ "shm-ring",
+]
+
+[[package]]
+name = "shm-ring-doorbell"
+version = "2.0.0"
+dependencies = [
+ "libc",
+ "loom",
+ "shm-measure",
+ "shm-ring",
+]
+
+[[package]]
+name = "shm-ring-holds"
+version = "2.0.0"
+dependencies = [
+ "libc",
+ "loom",
+ "shm-fdpass",
+ "shm-measure",
+ "shm-ring",
+ "shm-ring-buffers",
+]
+
+[[package]]
+name = "shm-ring-latest"
+version = "2.0.0"
+dependencies = [
+ "shm-measure",
+ "shm-ring",
+]
+
+[[package]]
+name = "shm-ring-model"
+version = "2.0.0"
+dependencies = [
+ "loom",
+ "shm-ring",
+]
+
+[[package]]
+name = "shm-ring-time"
+version = "2.0.0"
+dependencies = [
+ "shm-measure",
+ "shm-ring",
+ "shm-ring-doorbell",
+]
+
+[[package]]
+name = "shm-sample-time"
+version = "2.0.0"
+dependencies = [
+ "libc",
+ "serde",
+]
+
+[[package]]
+name = "signal-hook-registry"
+version = "1.4.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e665b8803e7b1d2a727f4023456bbbbe74da67099c585258af0ad9c5013b9b99"
+checksum = "e8688983a5d291cd2220e0f2823aa7b29a2c221ae7066b5815408ea3a3808a34"
+dependencies = [
+ "errno",
+ "libc",
+]
+
+[[package]]
+name = "signature"
+version = "3.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "28d567dcbaf0049cb8ac2608a76cd95ff9e4412e1899d389ee400918ca7537f5"
+dependencies = [
+ "digest",
+ "rand_core",
+]
+
+[[package]]
+name = "slab"
+version = "0.4.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
+
+[[package]]
+name = "smallvec"
+version = "1.16.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
+
+[[package]]
+name = "socket2"
+version = "0.6.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c3d1e2c7f27f8d4cb10542a02c49005dbd6e93095799d6f3be745fae9f8fedd4"
+dependencies = [
+ "libc",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "spin"
+version = "0.12.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0134f9043ed38b087ac4f7d4af44c79e2c9e5094421fe3164f435ce585953b10"
+
+[[package]]
+name = "spki"
+version = "0.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7ef958a98b9d5da290cfc78946e9f3e61e1e62a18db0d92cac0b83cc161491a9"
+dependencies = [
+ "base64ct",
+ "der",
+]
+
+[[package]]
+name = "sponge-cursor"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3a0219bd7d979d58245a4f41f695e1ac9f8befdffadd7f61f1bae9e39abc6620"
+dependencies = [
+ "zeroize",
+]
+
+[[package]]
+name = "ssh-cipher"
+version = "0.4.0-rc.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "10ea83b52338eaa0a55ee94b6bbb09d37c578f2d81879b4e9a80f759e11d415e"
+dependencies = [
+ "aead",
+ "aes",
+ "aes-gcm",
+ "chacha20",
+ "cipher",
+ "des",
+ "poly1305",
+ "ssh-encoding",
+ "zeroize",
+]
+
+[[package]]
+name = "ssh-encoding"
+version = "0.4.0-rc.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "eba1ca56f98e11d505435cff13941addebb68aa2a324e74cb17101897bc4db6e"
+dependencies = [
+ "base64ct",
+ "bytes",
+ "ctutils",
+ "digest",
+ "pem-rfc7468",
+ "zeroize",
+]
+
+[[package]]
+name = "ssh-key"
+version = "0.7.0-rc.13"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2ab2552014ed24ac5428e40ff546eb8eab78bd5107899295de1811fde40823da"
+dependencies = [
+ "ctutils",
+ "ed25519-dalek",
+ "ml-dsa",
+ "rand_core",
+ "sec1",
+ "sha2",
+ "signature",
+ "ssh-cipher",
+ "ssh-encoding",
+ "zeroize",
+]
+
+[[package]]
+name = "subtle"
+version = "2.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
+
+[[package]]
+name = "syn"
+version = "2.0.119"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "872831b642d1a07999a962a351ed35b955ea2cfc8f3862091e2a240a84f17297"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -627,10 +7042,21 @@ dependencies = [
 ]
 
 [[package]]
-name = "target-triple"
-version = "1.0.0"
+name = "syn"
+version = "3.0.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "591ef38edfb78ca4771ee32cf494cb8771944bee237a9b91fc9c1424ac4b777b"
+checksum = "4ae9ccbea3a7b0b09443036490c8f34a8b1b760fd345e5c0dae0aac718faea79"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "unicode-ident",
+]
+
+[[package]]
+name = "target-tuple"
+version = "1.0.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "876fef147edbcbddc8ac5cbbba92c7b86519e314e86638596c09673b2ed01e7f"
 
 [[package]]
 name = "termcolor"
@@ -643,50 +7069,79 @@ dependencies = [
 
 [[package]]
 name = "thiserror"
-version = "2.0.18"
+version = "2.0.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4288b5bcbc7920c07a1149a35cf9590a2aa808e0bc1eafaade0b80947865fbc4"
+checksum = "09e52cb86a36cede5cb101bf8908837b3e4c6e5e59fe7fd85c23fb56200d189e"
 dependencies = [
  "thiserror-impl",
 ]
 
 [[package]]
 name = "thiserror-impl"
-version = "2.0.18"
+version = "2.0.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ebc4ee7f67670e9b64d05fa4253e753e016c6c95ff35b89b7941d6b856dec1d5"
+checksum = "fe5197923287db20a58125f0bc85c062f7f2c892de97b18c356f9efb14b28524"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn",
+ "syn 3.0.10",
+]
+
+[[package]]
+name = "thread_local"
+version = "1.1.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1ad99c4c6d32803332c548b1af0540b357b3f5fc0be8f6c6bfe8b2e6ae784070"
+dependencies = [
+ "cfg-if",
 ]
 
 [[package]]
 name = "tokio"
-version = "1.52.1"
+version = "1.54.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b67dee974fe86fd92cc45b7a95fdd2f99a36a6d7b0d431a231178d3d670bbcc6"
+checksum = "b52fd3255258d26fac7264ab5a76b53c13367136dc011d3d6ad4f8ed070396a3"
 dependencies = [
+ "bytes",
+ "libc",
+ "mio",
  "pin-project-lite",
+ "signal-hook-registry",
+ "socket2",
  "tokio-macros",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "tokio-macros"
-version = "2.7.0"
+version = "2.7.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "385a6cb71ab9ab790c5fe8d67f1645e6c450a7ce006a33de03daa956cf70a496"
+checksum = "78773a2a397f451582ce068015985c33193cf6dea8b74d2a639fe457b2f07b0e"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn",
+ "syn 3.0.10",
+]
+
+[[package]]
+name = "tokio-util"
+version = "0.7.20"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e464cf451ba96ebfc6f9b6542f17ee8b8956e33f1e40d9690624e59d7a7f8a4b"
+dependencies = [
+ "bytes",
+ "futures-core",
+ "futures-sink",
+ "futures-util",
+ "pin-project-lite",
+ "tokio",
 ]
 
 [[package]]
 name = "toml"
-version = "1.1.2+spec-1.1.0"
+version = "1.2.3+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "81f3d15e84cbcd896376e6730314d59fb5a87f31e4b038454184435cd57defee"
+checksum = "26b1f26e9485c1fa43ee89fe76e9f3fb9e2e52bb227f8594b4d687496b83d073"
 dependencies = [
  "indexmap",
  "serde_core",
@@ -699,27 +7154,27 @@ dependencies = [
 
 [[package]]
 name = "toml_datetime"
-version = "1.1.1+spec-1.1.0"
+version = "1.1.3+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3165f65f62e28e0115a00b2ebdd37eb6f3b641855f9d636d3cd4103767159ad7"
+checksum = "173f25c883cd2176a2d8212155638c0a60d484a9d84546d270866f40f56b6e49"
 dependencies = [
  "serde_core",
 ]
 
 [[package]]
 name = "toml_parser"
-version = "1.1.2+spec-1.1.0"
+version = "1.1.7+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a2abe9b86193656635d2411dc43050282ca48aa31c2451210f4202550afb7526"
+checksum = "0bb28d6e049a9766c3bd91a8326e6179f5b132dec87906bb97018ef7a2f3431a"
 dependencies = [
  "winnow",
 ]
 
 [[package]]
 name = "toml_writer"
-version = "1.1.1+spec-1.1.0"
+version = "1.2.0+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "756daf9b1013ebe47a8776667b466417e2d4c5679d441c26230efd9ef78692db"
+checksum = "009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a"
 
 [[package]]
 name = "tracing"
@@ -728,7 +7183,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "63e71662fa4b2a2c3a26f570f037eb95bb1f85397f3cd8076caed2f026a6d100"
 dependencies = [
  "pin-project-lite",
+ "tracing-attributes",
  "tracing-core",
+]
+
+[[package]]
+name = "tracing-attributes"
+version = "0.1.31"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7490cfa5ec963746568740651ac6781f701c9c5ea257c58e057f3ba8cf69e8da"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -738,37 +7205,95 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "db97caf9d906fbde555dd62fa95ddba9eecfd14cb388e4f491a66d74cd5fb79a"
 dependencies = [
  "once_cell",
+ "valuable",
+]
+
+[[package]]
+name = "tracing-log"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ee855f1f400bd0e5c02d150ae5de3840039a3f54b025156404e34c23c03f47c3"
+dependencies = [
+ "log",
+ "once_cell",
+ "tracing-core",
+]
+
+[[package]]
+name = "tracing-subscriber"
+version = "0.3.23"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cb7f578e5945fb242538965c2d0b04418d38ec25c79d160cd279bf0731c8d319"
+dependencies = [
+ "matchers",
+ "nu-ansi-term",
+ "once_cell",
+ "regex-automata",
+ "sharded-slab",
+ "smallvec",
+ "thread_local",
+ "tracing",
+ "tracing-core",
+ "tracing-log",
 ]
 
 [[package]]
 name = "trybuild"
-version = "1.0.116"
+version = "1.0.126"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "47c635f0191bd3a2941013e5062667100969f8c4e9cd787c14f977265d73616e"
+checksum = "d932f611d53bd71afb08d2776f4cc9cac7903aabe5263a3dded47198f6a84194"
 dependencies = [
  "glob",
  "serde",
  "serde_derive",
  "serde_json",
- "target-triple",
+ "target-tuple",
  "termcolor",
  "toml",
 ]
 
 [[package]]
-name = "unescaper"
-version = "0.1.8"
+name = "typenum"
+version = "1.20.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4064ed685c487dbc25bd3f0e9548f2e34bab9d18cefc700f9ec2dba74ba1138e"
+checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
+
+[[package]]
+name = "unescaper"
+version = "0.1.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7285e83a80ce76f5e7bce79fa41f68d78ba62d1003cf27bf748ab24413808cf4"
 dependencies = [
  "thiserror",
 ]
 
 [[package]]
 name = "unicode-ident"
-version = "1.0.24"
+version = "1.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e6e4313cd5fcd3dad5cafa179702e2b244f760991f45397d14d4ebf38247da75"
+checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
+
+[[package]]
+name = "universal-hash"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f4987bdc12753382e0bec4a65c50738ffaabc998b9cdd1f952fb5f39b0048a96"
+dependencies = [
+ "crypto-common",
+ "ctutils",
+]
+
+[[package]]
+name = "untrusted"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
+
+[[package]]
+name = "valuable"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
 
 [[package]]
 name = "vcpkg"
@@ -777,12 +7302,243 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426"
 
 [[package]]
+name = "wasi"
+version = "0.11.1+wasi-snapshot-preview1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ccf3ec651a847eb01de73ccad15eb7d99f80485de043efb2f370cd654f4ea44b"
+
+[[package]]
+name = "wasm-bindgen"
+version = "0.2.130"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a0181c14ddd6c7b8b0b0132a5f1ea2f32be0d893cd3ea97b6e3b28886b8a3d1c"
+dependencies = [
+ "cfg-if",
+ "rustversion",
+ "wasm-bindgen-macro",
+ "wasm-bindgen-shared",
+]
+
+[[package]]
+name = "wasm-bindgen-futures"
+version = "0.4.80"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5e14e0327cb5368ad60ccb22d04a9827a693c95a926d8d125e9fa39e0baec501"
+dependencies = [
+ "js-sys",
+ "tokio",
+ "wasm-bindgen",
+]
+
+[[package]]
+name = "wasm-bindgen-macro"
+version = "0.2.130"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6e931a02a39abdbf66966fc35902b5ed58344750a70885bed4ebb3d8eaf28ed9"
+dependencies = [
+ "quote",
+ "wasm-bindgen-macro-support",
+]
+
+[[package]]
+name = "wasm-bindgen-macro-support"
+version = "0.2.130"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2ca4b54280e455bd831e33a6b8e734baf432fe63fbc35c42ac14ce67a043a53a"
+dependencies = [
+ "bumpalo",
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
+ "wasm-bindgen-shared",
+]
+
+[[package]]
+name = "wasm-bindgen-shared"
+version = "0.2.130"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3b1f9c3798725016c6ee5f2f57869ec0831e8bbc0ab0310a86e787e97f41389e"
+dependencies = [
+ "unicode-ident",
+]
+
+[[package]]
+name = "web-time"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5a6580f308b1fad9207618087a65c04e7a10bc77e02c8e84e9b00dd4b12fa0bb"
+dependencies = [
+ "js-sys",
+ "wasm-bindgen",
+]
+
+[[package]]
 name = "winapi-util"
 version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys",
+ "windows-sys 0.52.0",
+]
+
+[[package]]
+name = "windows"
+version = "0.62.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "527fadee13e0c05939a6a05d5bd6eec6cd2e3dbd648b9f8e447c6518133d8580"
+dependencies = [
+ "windows-collections",
+ "windows-core 0.62.2",
+ "windows-future",
+ "windows-numerics",
+]
+
+[[package]]
+name = "windows-collections"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "23b2d95af1a8a14a3c7367e1ed4fc9c20e0a26e79551b1454d72583c97cc6610"
+dependencies = [
+ "windows-core 0.62.2",
+]
+
+[[package]]
+name = "windows-core"
+version = "0.62.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b8e83a14d34d0623b51dce9581199302a221863196a1dde71a7663a4c2be9deb"
+dependencies = [
+ "windows-implement 0.60.2",
+ "windows-interface 0.59.3",
+ "windows-link 0.2.1",
+ "windows-result 0.4.1",
+ "windows-strings 0.5.1",
+]
+
+[[package]]
+name = "windows-core"
+version = "0.100.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "803590c6856f51d15fa2e9fabe4f4703122c8737f72ef2741b4ac09d4c2192f5"
+dependencies = [
+ "windows-implement 0.100.0",
+ "windows-interface 0.100.0",
+ "windows-link 0.100.0",
+ "windows-result 0.100.0",
+ "windows-strings 0.100.0",
+]
+
+[[package]]
+name = "windows-future"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e1d6f90251fe18a279739e78025bd6ddc52a7e22f921070ccdc67dde84c605cb"
+dependencies = [
+ "windows-core 0.62.2",
+ "windows-link 0.2.1",
+ "windows-threading",
+]
+
+[[package]]
+name = "windows-implement"
+version = "0.60.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "053e2e040ab57b9dc951b72c264860db7eb3b0200ba345b4e4c3b14f67855ddf"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
+name = "windows-implement"
+version = "0.100.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1bc1bc82e5a1b1a4d7255861b07881a0407b552f50a4d8543c0c7276fa96f6e8"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
+name = "windows-interface"
+version = "0.59.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3f316c4a2570ba26bbec722032c4099d8c8bc095efccdc15688708623367e358"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
+name = "windows-interface"
+version = "0.100.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b3f7005c3b757b9b82c2f40c0e71094ff1080adddaf3e8b6ce99b545d3c48796"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
+name = "windows-link"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f0805222e57f7521d6a62e36fa9163bc891acd422f971defe97d64e70d0a4fe5"
+
+[[package]]
+name = "windows-link"
+version = "0.100.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9b39de7c7fe78858b0144c50c3fc000bab3be17d5e9b85b1053871693c7f7415"
+
+[[package]]
+name = "windows-numerics"
+version = "0.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6e2e40844ac143cdb44aead537bbf727de9b044e107a0f1220392177d15b0f26"
+dependencies = [
+ "windows-core 0.62.2",
+ "windows-link 0.2.1",
+]
+
+[[package]]
+name = "windows-result"
+version = "0.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7781fa89eaf60850ac3d2da7af8e5242a5ea78d1a11c49bf2910bb5a73853eb5"
+dependencies = [
+ "windows-link 0.2.1",
+]
+
+[[package]]
+name = "windows-result"
+version = "0.100.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "44873a1ef61c85d5e2991db91fe656cfcf0731097e00dff1ac860f1cb3b752a0"
+dependencies = [
+ "windows-link 0.100.0",
+]
+
+[[package]]
+name = "windows-strings"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7837d08f69c77cf6b07689544538e017c1bfcf57e34b4c0ff58e6c2cd3b37091"
+dependencies = [
+ "windows-link 0.2.1",
+]
+
+[[package]]
+name = "windows-strings"
+version = "0.100.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6a70b590c684f1d2854f74999896f7c0558f1bdde62f599088599e20ea1d2f60"
+dependencies = [
+ "windows-link 0.100.0",
 ]
 
 [[package]]
@@ -792,6 +7548,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "282be5f36a8ce781fad8c8ae18fa3f9beff57ec1b52cb3de0789201425d9a33d"
 dependencies = [
  "windows-targets",
+]
+
+[[package]]
+name = "windows-sys"
+version = "0.61.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ae137229bcbd6cdf0f7b80a31df61766145077ddf49416a728b02cb3921ff3fc"
+dependencies = [
+ "windows-link 0.2.1",
 ]
 
 [[package]]
@@ -808,6 +7573,15 @@ dependencies = [
  "windows_x86_64_gnu",
  "windows_x86_64_gnullvm",
  "windows_x86_64_msvc",
+]
+
+[[package]]
+name = "windows-threading"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3949bd5b99cafdf1c7ca86b43ca564028dfe27d66958f2470940f73d86d75b37"
+dependencies = [
+ "windows-link 0.2.1",
 ]
 
 [[package]]
@@ -860,12 +7634,28 @@ checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
 
 [[package]]
 name = "winnow"
-version = "1.0.1"
+version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "09dac053f1cd375980747450bfc7250c264eaae0583872e845c0c7cd578872b5"
+checksum = "8c3b93199df0ab874cdf0c6a94f0a0dc3423fe41f1cafb62b8bd7b1deb277aef"
+
+[[package]]
+name = "x25519-dalek"
+version = "3.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e7e8131a03190127fb2263afc72b322ecadae46b6ff8c6f399ff5d02f5559af6"
+dependencies = [
+ "curve25519-dalek",
+ "rand_core",
+]
+
+[[package]]
+name = "zeroize"
+version = "1.9.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "85ccff8a4805aba1eaa4cd4afcd49f7557dd2cf5fd79ffc37f8959466effc5aa"
 
 [[package]]
 name = "zmij"
-version = "1.0.21"
+version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b8848ee67ecc8aedbaf3e4122217aff892639231befc6a1b58d29fff4c2cabaa"
+checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"

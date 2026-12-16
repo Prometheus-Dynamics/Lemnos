@@ -1,69 +1,38 @@
 [workspace]
+# Every directory directly inside these folders must be a crate. Adding a crate
+# never edits this file.
 members = [
-    "crates/lemnos",
-    "crates/lemnos-core",
-    "crates/lemnos-bus",
-    "crates/lemnos-discovery",
-    "crates/lemnos-driver-sdk",
-    "crates/lemnos-driver-manifest",
-    "crates/lemnos-registry",
-    "crates/lemnos-runtime",
-    "crates/lemnos-linux",
-    "crates/lemnos-macros",
-    "crates/lemnos-macros-tests",
-    "crates/lemnos-drivers-gpio",
-    "crates/lemnos-drivers-pwm",
-    "crates/lemnos-drivers-i2c",
-    "crates/lemnos-drivers-spi",
-    "crates/lemnos-drivers-uart",
-    "crates/lemnos-drivers-usb",
-    "crates/lemnos-mock",
+  "engine/*",
+  "backends/*",
+  "service/*",
+  "contracts/*",
+  "drivers/*",
+  "testing/crates/*",
+  # The shared-memory ring family: standalone, no dependency on anything else here.
+  "shm/*",
 ]
 resolver = "3"
 
 [workspace.package]
 edition = "2024"
-version = "1.0.0"
-license = "MIT OR Apache-2.0"
-rust-version = "1.94"
+version = "2.0.0"
+license = "GPL-2.0-or-later"
+rust-version = "1.100"
 repository = "https://github.com/Prometheus-Dynamics/Lemnos"
-homepage = "https://github.com/Prometheus-Dynamics/Lemnos"
 
 [workspace.dependencies]
-lemnos = { version = "1.0.0", path = "crates/lemnos" }
-lemnos-bus = { version = "1.0.0", path = "crates/lemnos-bus" }
-lemnos-core = { version = "1.0.0", path = "crates/lemnos-core" }
-lemnos-discovery = { version = "1.0.0", path = "crates/lemnos-discovery" }
-lemnos-driver-manifest = { version = "1.0.0", path = "crates/lemnos-driver-manifest" }
-lemnos-driver-sdk = { version = "1.0.0", path = "crates/lemnos-driver-sdk" }
-lemnos-drivers-gpio = { version = "1.0.0", path = "crates/lemnos-drivers-gpio" }
-lemnos-drivers-i2c = { version = "1.0.0", path = "crates/lemnos-drivers-i2c" }
-lemnos-drivers-pwm = { version = "1.0.0", path = "crates/lemnos-drivers-pwm" }
-lemnos-drivers-spi = { version = "1.0.0", path = "crates/lemnos-drivers-spi" }
-lemnos-drivers-uart = { version = "1.0.0", path = "crates/lemnos-drivers-uart" }
-lemnos-drivers-usb = { version = "1.0.0", path = "crates/lemnos-drivers-usb" }
-lemnos-linux = { version = "1.0.0", path = "crates/lemnos-linux", default-features = false }
-lemnos-macros = { version = "1.0.0", path = "crates/lemnos-macros" }
-lemnos-mock = { version = "1.0.0", path = "crates/lemnos-mock" }
-lemnos-registry = { version = "1.0.0", path = "crates/lemnos-registry" }
-lemnos-runtime = { version = "1.0.0", path = "crates/lemnos-runtime" }
-gpio-cdev = "0.6.0"
-i2cdev = "0.6.2"
-inotify = { version = "0.11.1", default-features = false }
-ordered-float = { version = "5.3.0", default-features = false }
-proc-macro2 = "1.0.106"
-quote = "1.0.45"
-rusb = "0.9.4"
-serde = "1.0.228"
-serde_json = "1.0.149"
-serialport = { version = "4.9.0", default-features = false }
-spidev = "0.7.1"
-syn = { version = "2.0.117", features = ["full"] }
-thiserror = "2.0.18"
-tracing = { version = "0.1.44", default-features = false, features = ["std"] }
-trybuild = "1.0.116"
-tokio = { version = "1.52.1", default-features = false }
+embedded-hal = "1.0.0"
+embedded-hal-async = "1.0.0"
+libc = "0.2.191"
+tokio = { version = "1.54.1", default-features = false }
+serde = { version = "1.0.229", default-features = false }
+toml = { version = "1.2.3", default-features = false, features = ["parse", "serde", "std"] }
+thiserror = { version = "2.0.21", default-features = false }
+proc-macro2 = "1.0.107"
+quote = "1.0.47"
+syn = { version = "3.0.10", features = ["full"] }
 
+# Crates that may use `unsafe` (see AGENTS.md) carry their own lint table.
 [workspace.lints.rust]
 unsafe_code = "forbid"
 unsafe_op_in_unsafe_fn = "deny"
@@ -76,3 +45,46 @@ print_stderr = "deny"
 print_stdout = "deny"
 todo = "deny"
 unimplemented = "deny"
+
+# Line tables keep file:line in panics; dependencies carry no debug info.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+# The slot-store unit tests run power-cut sweeps: thousands of full installs, each hashing the
+# images, which take half an hour in debug. Optimise this crate only; debug-assertions and
+# overflow-checks stay on (they are inherited from dev and test), and every sweep cut stays.
+[profile.dev.package.lemnos-slot-store]
+opt-level = 3
+
+# The sweeps hash every image at every cut: sha2 is the hot loop, so it is optimised too.
+[profile.dev.package.sha2]
+opt-level = 3
+
+# The shipped programs (lemnosd, lemnos-ctl, lemnos-orion; packaging/shipped.txt), as OS images
+# build them: `cargo build --locked --profile service --target <triple>`. The smallest reasonable
+# footprint: size-optimised, one codegen unit and fat LTO (about 1 to 2 percent smaller than the
+# default 16 units, measured on aarch64, docs/building.md), stripped. Unwinding is required: it is
+# what lets the host contain a panicking driver.
+[profile.service]
+inherits = "release"
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "unwind"
+strip = true
+
+# Orion (service/orion's client) pulls the shared-memory ring family from this repository at a
+# pinned revision. This patch points those crates at the workspace copies, so the bridge and Orion
+# share one copy of each (scripts/check-orion-copies.sh enforces it).
+[patch."https://github.com/Prometheus-Dynamics/Lemnos.git"]
+shm-sample-time = { path = "shm/sample-time" }
+shm-ring = { path = "shm/ring" }
+shm-ring-latest = { path = "shm/ring-latest" }
+shm-ring-time = { path = "shm/ring-time" }
+shm-ring-doorbell = { path = "shm/ring-doorbell" }
+shm-ring-buffers = { path = "shm/ring-buffers" }
+shm-ring-holds = { path = "shm/ring-holds" }
+shm-fdpass = { path = "shm/fdpass" }

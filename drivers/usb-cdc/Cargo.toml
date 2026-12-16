@@ -1,0 +1,20 @@
+[package]
+name = "lemnos-driver-usb-cdc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+description = "A USB serial port (CDC-ACM) and network link (CDC-NCM) at once, over any USB function"
+
+[lints]
+workspace = true
+
+[dependencies]
+lemnos-contract-net-link = { path = "../../contracts/net-link", default-features = false }
+lemnos-core = { path = "../../engine/core", default-features = false }
+lemnos-hal = { path = "../../engine/hal", default-features = false }
+
+[dev-dependencies]
+lemnos-hal = { path = "../../engine/hal", features = ["mock"] }
+lemnos-measure = { path = "../../engine/measure", features = ["alloc-count"] }

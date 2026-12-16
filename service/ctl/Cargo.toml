@@ -1,0 +1,110 @@
+[package]
+name = "lemnos-ctl"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+description = "Inspect and drive any Lemnos device from the command line"
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "lemnos-ctl"
+path = "src/main.rs"
+
+[dependencies]
+# The shipped programs' feature baseline (service/shipped-features): the same features whichever programs are built together.
+lemnos-shipped-features = { path = "../shipped-features", features = ["orion"] }
+lemnos-client = { path = "../../engine/client" }
+lemnos-core = { path = "../../engine/core", features = ["std"] }
+# For `validate`: the board file parser, the same one lemnosd reads it with.
+lemnos-host = { path = "../../engine/host" }
+# For `tree` and the live check of `validate`: the overlay generator and the SoC map.
+lemnos-devtree = { path = "../devtree" }
+# For `security render` and `tree --boot-dir`: the switch record and its view, the Pi firmware's fixed files and the slot records.
+lemnos-slot-store = { path = "../../drivers/slot-store" }
+# For `firmware-check`: a boot partition read as the Pi firmware reads it (host side only: the daemon
+# and slot-init never link it).
+lemnos-firmware-check = { path = "../firmware-check" }
+# For the identity device's serial settings on the slot command line (`serial_words`): the one parse.
+lemnos-identity = { path = "../../engine/identity" }
+lemnos-linux = { path = "../../backends/linux" }
+lemnos-wire = { path = "../../engine/wire" }
+# For the slot layout contract (`contracts/slot-layout.toml`), read by `tree --boot-dir`.
+toml = { workspace = true }
+# For `tree --bridge-env`: the gadget's composition parser, which names the link, and where a flash
+# device's pushed files go and which of them stream.
+lemnos-driver-usb-gadget = { path = "../../drivers/usb-gadget", features = ["std"] }
+lemnos-driver-system-flash = { path = "../../drivers/system-flash" }
+# For `bundle`: the Ed25519 key and signature (both already in the tree through the drivers), the SHA-256, and the
+# slot driver's own signature check and key-file reader, so a bundle is verified as it is installed.
+ed25519-dalek = { version = "3.0", default-features = false }
+sha2 = { version = "0.11", default-features = false }
+lemnos-driver-system-slots = { path = "../../drivers/system-slots" }
+# For `tree`: the built-in drivers' manifests, which say what each device needs.
+lemnosd = { path = "../lemnosd" }
+
+[dev-dependencies]
+lemnos-scratch = { path = "../../testing/crates/scratch" }
+lemnos-socket-dir = { path = "../../testing/crates/socket-dir" }
+# The restart helper on a socket, for the driver the data-partition tests build.
+lemnos-restart = { path = "../restart-helper", features = ["stand-in"] }
+lemnos-test-options = { path = "../../testing/crates/test-options" }
+syn.workspace = true
+lemnos-driver-named-files = { path = "../../drivers/named-files" }
+lemnos-contract-accelerometer = { path = "../../contracts/accelerometer" }
+lemnos-contract-camera-frames = { path = "../../contracts/camera-frames" }
+lemnos-contract-camera-isp = { path = "../../contracts/camera-isp" }
+lemnos-contract-camera-receiver = { path = "../../contracts/camera-receiver" }
+lemnos-contract-camera-sensor = { path = "../../contracts/camera-sensor" }
+lemnos-contract-codec-block = { path = "../../contracts/codec-block" }
+lemnos-contract-display = { path = "../../contracts/display" }
+lemnos-contract-fan-control = { path = "../../contracts/fan-control" }
+lemnos-contract-fan = { path = "../../contracts/fan" }
+lemnos-contract-gpu-lease = { path = "../../contracts/gpu-lease" }
+lemnos-contract-gyroscope = { path = "../../contracts/gyroscope" }
+lemnos-contract-image-blend = { path = "../../contracts/image-blend" }
+lemnos-contract-image-convert = { path = "../../contracts/image-convert" }
+lemnos-contract-image-scaler = { path = "../../contracts/image-scaler" }
+lemnos-contract-indicator = { path = "../../contracts/indicator" }
+lemnos-contract-isp-isp600 = { path = "../../contracts/isp-isp600" }
+lemnos-contract-isp-pisp = { path = "../../contracts/isp-pisp" }
+lemnos-contract-lens = { path = "../../contracts/lens" }
+lemnos-contract-light = { path = "../../contracts/light" }
+lemnos-contract-magnetometer = { path = "../../contracts/magnetometer" }
+lemnos-contract-named-files = { path = "../../contracts/named-files" }
+lemnos-contract-npu = { path = "../../contracts/npu" }
+lemnos-contract-orientation = { path = "../../contracts/orientation" }
+lemnos-contract-pixels = { path = "../../contracts/pixels" }
+lemnos-contract-power-monitor = { path = "../../contracts/power-monitor" }
+lemnos-contract-power-switch = { path = "../../contracts/power-switch" }
+lemnos-contract-raw-bus = { path = "../../contracts/raw-bus" }
+lemnos-contract-security = { path = "../../contracts/security" }
+lemnos-contract-security-precondition = { path = "../../contracts/security-precondition" }
+lemnos-contract-self-test = { path = "../../contracts/self-test" }
+lemnos-contract-sim-camera = { path = "../../contracts/sim-camera" }
+lemnos-contract-system-flash = { path = "../../contracts/system-flash" }
+lemnos-contract-system-identity = { path = "../../contracts/system-identity" }
+lemnos-contract-system-netdev = { path = "../../contracts/system-netdev" }
+lemnos-contract-system-reboot = { path = "../../contracts/system-reboot" }
+lemnos-contract-system-start = { path = "../../contracts/system-start" }
+lemnos-contract-system-operator = { path = "../../contracts/system-operator" }
+lemnos-contract-system-slots = { path = "../../contracts/system-slots" }
+lemnos-contract-system-stats = { path = "../../contracts/system-stats" }
+lemnos-contract-system-storage = { path = "../../contracts/system-storage" }
+lemnos-contract-system-throttled = { path = "../../contracts/system-throttled" }
+lemnos-contract-system-usb = { path = "../../contracts/system-usb" }
+lemnos-contract-temperature = { path = "../../contracts/temperature" }
+lemnos-contract-usb-function = { path = "../../contracts/usb-function" }
+lemnos-contract-voltage = { path = "../../contracts/voltage" }
+lemnosd = { path = "../lemnosd" }
+lemnos-fake-devices = { path = "../../testing/crates/fake-devices" }
+lemnos-sim = { path = "../../backends/sim" }
+lemnos-camera-sim = { path = "../../testing/crates/camera-sim" }
+lemnos-sim-walk = { path = "../../testing/crates/sim-walk" }
+
+[build-dependencies]
+# The commit the binary's version line carries (`--version`, the first journal line).
+lemnos-source-rev = { path = "../../engine/source-rev" }

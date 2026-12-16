@@ -1,0 +1,19 @@
+[package]
+name = "lemnos-fake-devices"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+lemnos-axis-cal = { path = "../../../drivers/axis-cal" }
+lemnos-core = { path = "../../../engine/core", features = ["std"] }
+lemnos-contract-accelerometer = { path = "../../../contracts/accelerometer" }
+lemnos-contract-gyroscope = { path = "../../../contracts/gyroscope" }
+lemnos-contract-magnetometer = { path = "../../../contracts/magnetometer" }
+lemnos-contract-fan = { path = "../../../contracts/fan" }
+lemnos-contract-temperature = { path = "../../../contracts/temperature" }
+lemnos-contract-self-test = { path = "../../../contracts/self-test" }

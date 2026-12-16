@@ -1,0 +1,25 @@
+[package]
+name = "lemnos-driver-hw-watchdog"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+lemnos-core = { path = "../../engine/core" }
+lemnos-contract-self-test = { path = "../../contracts/self-test" }
+lemnos-hal = { path = "../../engine/hal", features = ["std"] }
+lemnos-driver-hw-watchdog-sys = { path = "../hw-watchdog-sys" }
+
+[dev-dependencies]
+lemnos-scratch = { path = "../../testing/crates/scratch" }
+lemnos-host = { path = "../../engine/host" }
+lemnos-sim = { path = "../../backends/sim" }
+lemnos-measure = { path = "../../engine/measure", features = ["alloc-count"] }
+lemnos-test-options = { path = "../../testing/crates/test-options" }
+
+[package.metadata.lemnos]
+driver = "HwWatchdog"

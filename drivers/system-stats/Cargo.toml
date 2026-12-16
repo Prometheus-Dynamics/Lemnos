@@ -1,0 +1,21 @@
+[package]
+name = "lemnos-driver-system-stats"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Zero-allocation Linux /proc reader serving system.stats/1 (CPU, memory, load average, uptime)"
+
+[lints]
+workspace = true
+
+[dependencies]
+lemnos-contract-system-stats = { path = "../../contracts/system-stats" }
+lemnos-core = { path = "../../engine/core" }
+
+[dev-dependencies]
+lemnos-measure = { path = "../../engine/measure", features = ["alloc-count"] }
+lemnos-sim = { path = "../../backends/sim" }
+
+[package.metadata.lemnos]
+driver = "SystemStats"

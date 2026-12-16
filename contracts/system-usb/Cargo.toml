@@ -1,0 +1,13 @@
+[package]
+name = "lemnos-contract-system-usb"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "The system.usb/1 contract: attached USB bus device counts and power draw summary"
+
+[lints]
+workspace = true
+
+[dependencies]
+lemnos-core = { path = "../../engine/core" }

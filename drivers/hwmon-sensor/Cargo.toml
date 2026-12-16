@@ -1,0 +1,22 @@
+[package]
+name = "lemnos-driver-hwmon-sensor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Zero-allocation Linux /sys/class/hwmon readers serving power-monitor/1, temperature/1, and voltage/1"
+
+[lints]
+workspace = true
+
+[dependencies]
+lemnos-contract-power-monitor = { path = "../../contracts/power-monitor" }
+lemnos-contract-temperature = { path = "../../contracts/temperature" }
+lemnos-contract-voltage = { path = "../../contracts/voltage" }
+lemnos-core = { path = "../../engine/core" }
+
+[dev-dependencies]
+lemnos-measure = { path = "../../engine/measure", features = ["alloc-count"] }
+
+[package.metadata.lemnos]
+driver = ["HwmonPower", "HwmonTemperature", "HwmonVoltage"]

@@ -1,90 +1,127 @@
 # Lemnos
 
-Lemnos is a Rust workspace for hardware discovery, driver matching, and runtime interaction across GPIO, PWM, I2C, SPI, UART, and USB surfaces.
+Lemnos gives a program the hardware of the board it runs on. It is an engine: it runs drivers,
+keeps them running, and carries calls, values and buffers between a driver and whoever uses it. It
+does not know what any device is.
 
-The repository is split into small crates so applications, custom drivers, Linux backends, built-in generic drivers, and test helpers can evolve independently.
+What is in it:
 
-## Workspace Layout
+- **Drivers** for chips and hardware blocks, and the **contracts** they serve (`accelerometer/1`,
+  `camera.sensor/1`, `image.scaler/1` and so on).
+- **A host** that reads a board file, binds each driver to its bus, contains its panics and hangs,
+  and reconnects it to hardware that went away.
+- **A small daemon**, `lemnosd`, that owns the hardware and serves every program over one socket,
+  and a **wire protocol** any language can speak. `lemnos-ctl` is the command-line client.
+- **A client library** in Rust, and the same client as a C API.
+- **An optional kernel module**, `lemnos.ko`, for what user space cannot do safely by itself:
+  claims the kernel enforces, DMA memory, and frame paths with every address checked.
 
-- `crates/lemnos`: consumer-facing facade and builder API
-- `crates/lemnos-core`: shared types, requests, state, and descriptors
-- `crates/lemnos-bus`: typed bus/session traits for hardware access
-- `crates/lemnos-discovery`: discovery probes, inventory snapshots, and diffing
-- `crates/lemnos-driver-manifest`: driver metadata and matching rules
-- `crates/lemnos-driver-sdk`: driver authoring helpers and bind-time utilities
-- `crates/lemnos-registry`: driver registration, ranking, and selection
-- `crates/lemnos-runtime`: embeddable runtime for refresh, bind, and state
-- `crates/lemnos-linux`: Linux discovery and transport backends
-- `crates/lemnos-drivers-*`: built-in generic drivers for common bus classes
-- `crates/lemnos-macros`: proc macros for configured devices and driver boilerplate
-- `crates/lemnos-mock`: fake hardware for tests and examples
+What it is not:
 
-Additional repository notes live under [docs/README.md](docs/README.md).
+- **No vendor libraries.** A driver talks to its block through the kernel's interface or its
+  registers. Nothing closed is linked or loaded.
+- **No software stand-in for hardware.** A job the hardware cannot do fails. Lemnos does not do
+  the work on the CPU instead.
+- **What runs on a block is the caller's business.** Lemnos carries a compiled model, an ISP
+  configuration or an encoder's settings as bytes. It does not make them, tune them or read them.
 
-## Getting Started
+Most of this code is tested against simulations and models of the kernel. The camera path, the
+kernel module, the slots and the reference board's chips have also run on boards.
+[`docs/hardware-status.md`](docs/hardware-status.md) says what each run showed and what a board
+still has to show.
 
-Add the facade crate for most applications:
+## Layout
 
-```toml
-[dependencies]
-lemnos = "1.0.0"
+```text
+engine/      the driver model, the host, the wire protocol, the client, the C API, packages
+backends/    how the engine reaches hardware: Linux, USB, V4L2, a microcontroller, a simulation
+service/     lemnosd, lemnos-ctl, lemnos-orion, lemnos-slot-init (a slot's initramfs)
+contracts/   one small crate per contract
+drivers/     one crate per driver; drivers/<name>-sys holds a driver's unsafe kernel interface
+kernel/      lemnos.ko
+include/     the C headers
+testing/     test tools, test boards, the QEMU harness, the bench, board-run records
+scripts/     the gate and its checks
+docs/        the documents below
 ```
 
-Typical feature sets:
+## Build and run
 
-- `builtin-drivers`: bundles the generic GPIO/PWM/I2C/SPI/UART/USB drivers
-- `linux`: enables the Linux backend and Linux-specific feature flags
-- `macros`: re-exports `lemnos-macros`
-- `mock`: enables mock hardware support for tests and examples
-- `tokio`: enables the async runtime surface
-- `full`: enables the common bundled experience
+Rust comes from `rust-toolchain.toml`. Build the daemon and the tool. The `fake-devices` feature
+adds drivers with no hardware behind them, for trying things out:
 
-Example:
-
-```toml
-[dependencies]
-lemnos = { version = "1.0.0", features = ["builtin-drivers", "linux", "macros"] }
+```sh
+cargo build -p lemnosd -p lemnos-ctl --features lemnosd/fake-devices
+export PATH="$PWD/target/debug:$PATH"
 ```
 
-## Examples
+Start the daemon on the simulated board, and talk to it. Both programs read the socket's path from
+`LEMNOSD_SOCKET`:
 
-The facade crate includes examples for both mock and Linux-backed flows:
-
-- `cargo run -p lemnos --example mock_gpio --features "mock builtin-drivers"`
-- `cargo run -p lemnos --example mock_gpio_async --features "mock builtin-drivers tokio"`
-- `cargo run -p lemnos --example linux_led_class_driver --features "linux"`
-- `cargo run -p lemnos --example linux_device_validator --features "builtin-drivers linux macros"`
-
-## Development
-
-Common workspace commands:
-
-```bash
-./scripts/repo-clean.sh
-./scripts/check-file-sizes.sh
-cargo test --workspace
-cargo clippy --workspace --all-targets --all-features
-cargo doc --workspace --no-deps
+```sh
+export LEMNOSD_SOCKET="${TMPDIR:-/tmp}/lemnosd.sock"
+lemnosd --sim --board docs/examples/sim-board.toml &
 ```
 
-Targeted helper scripts live under `testing/`.
+```sh
+lemnos-ctl list
+lemnos-ctl describe counter
+lemnos-ctl read accel
+lemnos-ctl set counter target 7
+lemnos-ctl read counter count
+```
 
-## Documentation Index
+`list` prints one device a row: its name, driver, state, health and tags, and the reason when it
+is not running.
 
-- [docs/README.md](docs/README.md): repo documentation index
-- [docs/development.md](docs/development.md): repo layout, commands, and validation conventions
-- [docs/architecture-crate-map.md](docs/architecture-crate-map.md): crate responsibilities and relationships
-- [docs/testing.md](docs/testing.md): test surfaces, scripts, and example validation flows
-- [CHANGELOG.md](CHANGELOG.md): release history and notable workspace changes
-- [testing/README.md](testing/README.md): local and CI validation entry points
-- [scripts/ci.sh](scripts/ci.sh): shared local CI entry point
-- [scripts/repo-clean.sh](scripts/repo-clean.sh): pre-commit cleanup and verification entry point
+```text
+accel        fake-accelerometer  running  ok  accelerometer/1
+gyro         fake-gyroscope  running  ok  gyroscope/1
+mag          fake-magnetometer  running  ok  magnetometer/1
+orientation  orientation  running  ok  orientation/1
+counter      fake-counter  running  ok  example.counter/1  -> accel
+absent       bmm150  retrying  failed  magnetometer/1  (bind failed: Status(-2))
+```
 
-## License
+Stop the daemon with a signal. Stopping is what releases the hardware:
 
-Licensed under either:
+```sh
+kill %1
+wait
+```
 
-- Apache-2.0
-- MIT
+## The gate
 
-at your option.
+One script runs everything: formatting, lints, every test, the `no_std` builds, the layering
+rules and the commands in these documents. A change needs the parts of it that the change
+touches to pass on the machine it was made on; the whole gate and GitHub CI are for a release
+([`AGENTS.md`](AGENTS.md)).
+
+```sh needs:the-gate-itself
+scripts/gate.sh
+```
+
+## Read next
+
+| Document | What it covers |
+|---|---|
+| [Concepts](docs/concepts.md) | Devices, contracts, drivers, resources, health and the failure rule |
+| [Board files](docs/boards.md) | Every key, every kind of name, a complete example |
+| [The daemon and lemnos-ctl](docs/daemon.md) | Every flag and every subcommand |
+| [The client library and the C API](docs/client.md) | Using devices from a program |
+| [Frame streams](docs/streams.md) | Shared memory and dma-bufs, jobs, faults |
+| [The shared-memory ring](docs/ring.md) | The standalone `shm-*` crates every layer shares |
+| [The kernel module](docs/kernel-module.md) | What it gives, building, loading, claims |
+| [Writing a driver](docs/writing-a-driver.md) | The three forms: built in, description file, package |
+| [The microcontroller host](docs/mcu.md) | The same drivers with no allocator and no threads |
+| [Drivers and contracts](docs/drivers.md) | Each one, and the state it is in |
+| [Testing](docs/testing.md) | The gate, the QEMU harness, board runs |
+| [Hardware status](docs/hardware-status.md) | What has run on a board and what has not |
+| [The design](docs/design.md) | Why it is built this way |
+| [The socket protocol](docs/wire.md) | The specification, with test vectors |
+| [Contract base hashes](docs/contracts.md) | Every wire contract's tag and base hash at this revision |
+
+[`AGENTS.md`](AGENTS.md) has the working rules for changing this repository, and
+[`TODO.md`](TODO.md) lists what is still open.
+
+Licensed under GPL-2.0-or-later ([`LICENSE`](LICENSE)). The kernel module is GPL-2.0-only.

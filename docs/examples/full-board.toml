@@ -1,0 +1,323 @@
+# Every key a board file has, on made-up wiring. `lemnosd --check` accepts it, and `lemnosd --sim`
+# starts on it. The simulated board has none of these buses, so a device that needs one is listed
+# as retrying with its reason, which is also what a real board shows for hardware that is not
+# there. (A driver that opens its block only when it is started shows as running until then.)
+format = "lemnos.board"        # always this text
+schema_version = 1             # a file newer than the service is refused
+
+[board]
+id = "example"                 # the name the service gives itself to clients
+
+# `[host]`: how the host treats every driver. Each key may be left out; these are the defaults.
+[host]
+call_deadline_ms = 2000        # how long one driver call may run: 1 to 60000
+retry_first_ms = 1000          # the first wait before a failed device is bound again
+retry_cap_ms = 8000            # the longest wait: at most 8000, the failure rule's cap
+read_floor_ms = 10             # the fastest a subscribed reading is read: 1 to 60000
+restart_warn = 5               # restarts of a running driver in the window before it reads degraded
+restart_window_s = 60          # the window restarts are counted in: 1 to 3600
+dma_heaps = ["linux,cma"]       # the dma-heaps the drivers allocate from, by name: [] for none
+unit_settings = "/data/board/unit-settings.toml"   # this unit's own settings, if it has any
+
+# `[boot]`: the payload bays on the boot partition, for `lemnos-ctl boot-partition`. One size per role
+# in bytes, with no default: the largest stored file of that role plus 10 %, rounded up to a whole MiB
+# (kernel and initramfs) or a whole 4 KiB (the rest). The values here are made up.
+#
+# Two optional keys give the firmware what a board needs beyond the image's own text. Neither is in
+# this example, and a board with neither is written exactly as before:
+# - `config_lines`: verbatim config.txt lines, one per entry, written inside `[all]` of the boot
+#   partition's config.txt and tryboot.txt (after the GPIO lines). They are fixed at flash: the
+#   bundle carries their digest (`boot.config`) and an install whose lines differ from the boot
+#   partition's is refused with both digests named. Changing them needs a new boot partition.
+# - `firmware_overlays`: overlay names, without `.dtbo`. Each is a bay member in every bay set
+#   (`overlays/<name>.dtbo`, the board overlay's size), copied from `lemnos-ctl boot-partition
+#   --firmware DIR` and `lemnos-ctl bundle --firmware DIR`; a missing `<name>.dtbo` is refused by name.
+#   Each overlay is hashed in the bay record, compared on reinstall, and must be loaded by a
+#   `dtoverlay=<name>` line in `config_lines`; a `dtoverlay=` line naming another overlay, or an
+#   overlay no line loads, is refused by both names.
+# - `expect_nodes`: device-tree facts the merged tree must hold once the overlays are applied on the host
+#   (`lemnos-ctl boot-partition --verify FILE --layout-of BOARD --dtmerge TOOL`). Each entry gives a node's
+#   absolute `path` and its `properties`: an integer is one 32-bit cell, a string is a string property, and
+#   `"$NAME"` takes the value of parameter NAME on a `dtoverlay=` line (decimal or `0x` hex). Needs
+#   `firmware_overlays`. The merge is a host check: it runs on the machine that verifies the image, and
+#   nothing it shows is loaded by firmware.
+#
+# A board whose slot device keeps the "tryboot" record (the Raspberry Pi firmware reads the bay sets)
+# states what that firmware reads by itself. These keys are not in this example (it has no slot
+# device), and `lemnos-ctl boot-partition` refuses a tryboot board without the required ones by name:
+# - `device_tree_names` (required on tryboot): the device tree names the board's firmware loads by
+#   default, each with `.dtb`, for example ["bcm2712-rpi-5-b.dtb"]. The bay stores the slot's device tree
+#   under each name (copies); no `device_tree=` line names a file. The U-Boot form stores `board.dtb`.
+# - `firmware_files` (required on tryboot: `overlay_map.dtb` and `hat_map.dtb`): files the firmware reads
+#   from each bay's `overlays/`, copied from `--firmware DIR` like the overlays. Refused on the U-Boot
+#   form.
+# - `firmware_applied`: overlays the firmware applies by itself (no `dtoverlay=` line loads them); each
+#   must be in `firmware_overlays`, and the firmware-layout check applies it to every device tree.
+# - `firmware_filters`: the config.txt model section filters the board's firmware matches (for example
+#   ["pi5"]), which the firmware-layout check follows.
+# - `[boot.eeprom]` (required on a tryboot board whose soc is the Raspberry Pi 5's, allowed on any board
+#   of that soc, refused elsewhere): what the board's bootloader EEPROM holds, as read from the board.
+#   A description: Lemnos never writes the EEPROM and nothing compares it with the running bootloader.
+#   `build` is the bootloader's build date (YYYY-MM-DD); `max_restarts` and `reboot_on_fatal_error` are
+#   each the value the EEPROM's configuration holds, or "not set" when it holds none (the bootloader's
+#   own default then applies; nothing here assumes it). `lemnos-ctl validate`, `boot-partition`, `bundle` and
+#   `data-partition` check the form, and `boot-partition` prints the description with its
+#   firmware-layout check, which assumes nothing from it.
+#
+# [boot] config_lines = ["dtoverlay=test-gpu"]
+# [boot] firmware_overlays = ["test-gpu"]
+[boot]
+bay_kernel_bytes = 11534336      # the kernel's bay
+bay_initramfs_bytes = 1048576    # the initramfs's bay
+bay_device_tree_bytes = 90112    # the device tree's bay
+bay_cmdline_bytes = 4096         # the command line's bay
+bay_overlay_bytes = 4096         # the board overlay's bay
+
+# `bus`: the one resource this device sits on. Here an I2C adapter, by its kernel name.
+# `[security]`: the board's security switch (docs/slots.md, "The security switch"). The record is the
+# switch's truth (a path under /var/lib/lemnos, or in /data/board/slots on a board with slots, or `"boot"` on a slot board: the boot partition's SECURE.REC), `keys` is the
+# board's one trust root (the host gives it to the slots, flash and security devices; they name no keys
+# of their own), and `orion = true` means Orion ships here and answers before a switch
+# goes on. The device below gets these facts as its config; no other device does.
+[security]
+record = "/var/lib/lemnos/security.rec"
+keys = "/etc/lemnos/slot-keys"
+orion = false
+
+[[devices]]
+id = "power0"
+driver = "ina2xx"
+bus = "i2c-1"
+config = { chip = "ina238", address = 0x40, shunt_ohms = 0.010, max_current_a = 2.0, bus_warn_below_v = 10.8, bus_warn_above_v = 13.5 }
+
+# An I2C bus made from two GPIO lines by the RP1's PIO block. `hz` is optional.
+[[devices]]
+id = "imu"
+driver = "bmi088"
+bus = "pio-i2c:sda=8,scl=7,hz=400000"
+config = { accel_rate = 200, gyro_rate = 200, fifo = false }
+
+# `disabled`: listed and left alone until someone turns it on.
+[[devices]]
+id = "mag"
+driver = "bmm150"
+bus = "i2c-1"
+disabled = true
+
+# `uses`: need name to device id. A device built from other devices has no bus.
+[[devices]]
+id = "orientation"
+driver = "orientation"
+uses = { accel = "imu", gyro = "imu", mag = "mag" }
+config = { sample_rate_hz = 200 }
+
+# `uses` also names a resource for one need, when a driver has more than one.
+# A GPIO line is `gpiochipN:LINE`.
+[[devices]]
+id = "port-power"
+driver = "gpio-power-switch"
+uses = { line = "gpiochip0:16", fault = "gpiochip0:17" }
+config = { default_on = true }
+
+# An SPI device is `spidevBUS.CS`, a PWM channel `pwmchipN:CHANNEL`, a serial port its tty name.
+[[devices]]
+id = "ring-pixels"
+driver = "ws2812"
+bus = "spidev0.0"
+# Only the devices that use this strip may drive it (the indicator below): a client's `set` or
+# `show` here is refused and told to call that device. Left out, anyone may.
+callers = "users"
+config = { count = 16, wire = "rgb", brightness = 255 }
+
+# The same strip on the RP1 PIO block: a `pio-out` name instead of an SPI device. Needs the PIO
+# block's node (and the kernel module, or the stock node).
+[[devices]]
+id = "ring-pixels-pio"
+driver = "ws2812"
+bus = "pio-out:gpio=13"
+config = { count = 16, wire = "rgb", brightness = 255 }
+
+# `uses` names an `indicator`'s pixels: the indicator shows named states (`receiving`, `failed`, ...)
+# on the strip, each drawn with the pattern the board gives it. `brightness` scales every pattern.
+# The indicator is the strip's only writer: an application that animates the LEDs sends its frames
+# to the indicator (`pixels/1` on this device), never to the strip, and `locate` shows over them.
+[[devices]]
+id = "status-indicator"
+driver = "indicator"
+uses = { pixels = "ring-pixels" }
+config = { brightness = 128, "state.failed" = "blink #ff0000 period=400" }
+
+# A first-flash target: a flasher's board names its block device here and sets
+# `allow_first_flash = true`. A board that is not a flasher leaves it false, and a write is refused.
+# `uses` names the indicator that shows the write's states (an optional need).
+# A flasher's board file also names, in `proof`, the devices that only its board has (`proof = ["power"]`):
+# unless one of them is bound, every write is refused.
+[[devices]]
+id = "first-flash"
+driver = "system-flash"
+uses = { indicator = "status-indicator" }
+config = { path = "/dev/mmcblk0", allow_first_flash = false, max_dict_mb = 8 }
+
+# `auto_off_after`: this device alone opts in to being turned off after 5 failed binds in a
+# row. Every other device is retried forever.
+[[devices]]
+id = "bench"
+driver = "raw-bus"
+uses = { i2c = "i2c-1", pwm = "pwmchip0:1" }
+auto_off_after = 5
+
+# `owner = "host"`: the operating system's own driver has this hardware. Lemnos reads it and
+# changes nothing.
+[[devices]]
+id = "fan"
+driver = "hwmon-fan"
+owner = "host"
+config = { name = "pwmfan", max_rpm = 3000, warn_below_rpm = 200 }
+
+# The daemon's keep-alive: a hardware watchdog, set to 15 s. The daemon feeds it through its
+# start, and after the start only while it is healthy; see docs/daemon.md, "If the daemon dies".
+[[devices]]
+id = "watchdog"
+driver = "hw-watchdog"
+keepalive = true
+config = { device = "watchdog0", timeout_s = 15 }
+
+# A fan on a PWM channel, driven directly: no kernel fan driver in between. `tach` is optional.
+# The duty is 0 to 1000; `min_duty` is the lowest duty the fan turns at. `default_duty` (optional,
+# 0 to 1000) is where the fan goes when it is handed back, when its client goes or on `hand_back`;
+# left out, it goes to full duty. See drivers.md.
+[[devices]]
+id = "channel-fan"
+driver = "pwm-channel-fan"
+uses = { pwm = "pwmchip0:1", tach = "gpiochip0:20" }
+config = { frequency_hz = 25000, min_duty = 200, kick_ms = 500, pulses_per_rev = 2, max_rpm = 3000, warn_below_rpm = 200 }
+
+# A USB device by the port it is plugged into, or by vendor and product (`usb:1a2b:3c4d`).
+# `[devices.streams.NAME]` gives the device a frame stream of shared memory.
+[[devices]]
+id = "webcam"
+driver = "uvc"
+uses = { usb = "usb:1-1.4" }
+config = { frame_bytes = 1048576 }
+
+[devices.streams.frames]
+buffers = 4                    # how many buffers the stream has
+buffer_bytes = 1048576         # the size of each
+
+# This board as a USB device, through the controller `udc:NAME` names. Its `data` stream carries
+# jobs: `job_slots` is how many can wait, `job_bytes` the largest one.
+[[devices]]
+id = "gadget"
+driver = "usb-gadget"
+uses = { function = "udc:fe980000.usb" }
+config = { vendor = 0x1209, product = 0x0001, manufacturer = "Example", product_name = "Example", serial = "0001", interfaces = "function ffs\ninterface 0xff 0 0 example\nendpoint in bulk\nendpoint out bulk\nfunction ncm host=02:00:00:00:00:01 device=02:00:00:00:00:02 ifname=lemnos%d\nfunction acm\n" }
+
+[devices.streams.data]
+buffers = 8
+buffer_bytes = 69632
+job_slots = 16
+job_bytes = 18
+
+# A camera: sensor, receiver and ISP are three devices. `link` says what each is wired to.
+[[devices]]
+id = "cam0-sensor"
+driver = "ov9782"
+bus = "i2c-10"
+link = "cam0-receiver"
+
+# `memory = "dma-buf"`: one dma-buf per buffer, so the block writes straight into the memory the
+# consumer reads. `heap` names the dma-heap they come from ("system" when left out).
+[[devices]]
+id = "cam0-receiver"
+driver = "rp1-csi2"
+link = "cam0-isp"
+config = { device = "1f00110000.csi", embedded_bytes = 256 }
+
+# Six buffers: the consumer declares a hold of 3 (`open_stream_held`), so it keeps 3, one outside
+# reader gets the 1 left over, and the producer keeps 2. Readers slower than two frame intervals
+# are not cut. See docs/streams.md, "The consumer's declared hold".
+[devices.streams.frames]
+buffers = 6
+buffer_bytes = 2097152
+memory = "dma-buf"
+heap = "linux,cma"
+standby = true                 # capture with nobody attached; a consumer gets the newest frame
+
+# `embedded`: the sensor's embedded data lines, on the same device (a stream of the name the driver
+# asks for). One buffer per line, the frame's sequence on it; `embedded_bytes` is a line's length,
+# a multiple of 16 from 16 to 65520. Asked for only where the sensor sends embedded lines.
+[devices.streams.embedded]
+buffers = 4
+buffer_bytes = 256
+memory = "dma-buf"
+heap = "linux,cma"
+
+[[devices]]
+id = "cam0-isp"
+driver = "pisp-be"
+config = { device = "1000880000.pisp_be" }
+
+[devices.streams.config]
+buffers = 4
+buffer_bytes = 8192
+
+[devices.streams.input]
+buffers = 4
+buffer_bytes = 2097152
+memory = "dma-buf"
+heap = "linux,cma"
+
+[devices.streams.output0]
+buffers = 4
+buffer_bytes = 4194304
+memory = "dma-buf"
+heap = "linux,cma"
+
+# A receiver whose node writes each frame in two memory planes: one dma-buf per plane.
+[[devices]]
+id = "cam1-receiver"
+driver = "sunxi-vin"
+config = { capture = "vin_video0" }
+
+[devices.streams.frames]
+buffers = 4
+buffer_bytes = 3110400
+memory = "dma-buf"
+planes = [2073600, 1036800]    # the node's planes, in order: they add up to buffer_bytes
+
+# DMA memory for a block bound to the kernel module: `dma:` and the block's device name.
+[[devices]]
+id = "capture"
+driver = "k230-capture"
+uses = { dma = "dma:90009000.isp" }
+config = { isp = "/dev/vvcam-isp.0", mipi = "/dev/vvcam-mipi.0" }
+
+[devices.streams.frames]
+buffers = 4
+buffer_bytes = 4194304
+
+# `[[each]]`: a device for each resource that fits `match`, here each USB camera plugged in that
+# no device above names, whatever port it is in. Each is named `camera@` and its port.
+[[each]]
+id = "camera"
+driver = "uvc"
+match = "usb:class:0e"
+need = "usb"
+except = ["usb:1-1.3"]           # never this one
+config = { frame_bytes = 1048576 }
+
+[each.streams.frames]
+buffers = 4
+buffer_bytes = 1048576
+
+# The board's self-test: its members run in the order named. `include_intrusive = false` leaves
+# the intrusive tests out of `all`, which runs the rest.
+[[devices]]
+id = "selftest"
+driver = "board-self-test"
+config = { members = ["power0", "imu"], include_intrusive = false }
+
+# The security switch: serves system.security/1 and takes its facts from [security] above.
+[[devices]]
+id = "security"
+driver = "system-security"

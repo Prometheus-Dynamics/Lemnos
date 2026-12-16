@@ -1,0 +1,13 @@
+[package]
+name = "lemnos-contract-voltage"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "The voltage/1 contract: a single voltage rail reading in volts"
+
+[lints]
+workspace = true
+
+[dependencies]
+lemnos-core = { path = "../../engine/core" }

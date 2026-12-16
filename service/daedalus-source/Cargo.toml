@@ -1,0 +1,48 @@
+[package]
+name = "lemnos-daedalus-source"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+description = "Daedalus cdylib plugin exposing Lemnos daemon sensor and indicator contracts as non-blocking graph nodes"
+
+[lib]
+# cdylib is loaded from disk by Daedalus hosts; rlib lets in-process hosts and tests use the nodes
+# and canonical wire types directly.
+crate-type = ["cdylib", "rlib"]
+
+[lints]
+workspace = true
+
+[dependencies]
+lemnos-client = { path = "../../engine/client" }
+lemnos-core = { path = "../../engine/core", features = ["std"] }
+lemnos-wire = { path = "../../engine/wire" }
+lemnos-contract-power-monitor = { path = "../../contracts/power-monitor" }
+lemnos-contract-accelerometer = { path = "../../contracts/accelerometer" }
+lemnos-contract-gyroscope = { path = "../../contracts/gyroscope" }
+daedalus-cpu = { git = "https://github.com/Prometheus-Dynamics/Daedalus.git", rev = "f5e7fbc3b8919191650a2ba3cf7f6a2c21332875" }
+daedalus-cpu-author = { git = "https://github.com/Prometheus-Dynamics/Daedalus.git", rev = "f5e7fbc3b8919191650a2ba3cf7f6a2c21332875" }
+daedalus-cpu-plugin = { git = "https://github.com/Prometheus-Dynamics/Daedalus.git", rev = "f5e7fbc3b8919191650a2ba3cf7f6a2c21332875" }
+daedalus-derive = { git = "https://github.com/Prometheus-Dynamics/Daedalus.git", rev = "f5e7fbc3b8919191650a2ba3cf7f6a2c21332875" }
+daedalus-macros = { git = "https://github.com/Prometheus-Dynamics/Daedalus.git", rev = "f5e7fbc3b8919191650a2ba3cf7f6a2c21332875" }
+daedalus-registry = { git = "https://github.com/Prometheus-Dynamics/Daedalus.git", rev = "f5e7fbc3b8919191650a2ba3cf7f6a2c21332875" }
+daedalus-types = { git = "https://github.com/Prometheus-Dynamics/Daedalus.git", rev = "f5e7fbc3b8919191650a2ba3cf7f6a2c21332875" }
+
+[dev-dependencies]
+daedalus = { git = "https://github.com/Prometheus-Dynamics/Daedalus.git", rev = "f5e7fbc3b8919191650a2ba3cf7f6a2c21332875", features = ["std"] }
+daedalus-backend = { git = "https://github.com/Prometheus-Dynamics/Daedalus.git", rev = "f5e7fbc3b8919191650a2ba3cf7f6a2c21332875" }
+daedalus-loader = { git = "https://github.com/Prometheus-Dynamics/Daedalus.git", rev = "f5e7fbc3b8919191650a2ba3cf7f6a2c21332875" }
+lemnos-contract-fan-control = { path = "../../contracts/fan-control" }
+lemnos-contract-indicator = { path = "../../contracts/indicator" }
+lemnos-contract-magnetometer = { path = "../../contracts/magnetometer" }
+lemnos-contract-orientation = { path = "../../contracts/orientation" }
+lemnos-contract-pixels = { path = "../../contracts/pixels" }
+lemnos-contract-temperature = { path = "../../contracts/temperature" }
+lemnos-host = { path = "../../engine/host" }
+lemnos-measure = { path = "../../engine/measure", features = ["alloc-count"] }
+lemnos-sim = { path = "../../backends/sim" }
+lemnos-socket-dir = { path = "../../testing/crates/socket-dir" }
+lemnos-test-options = { path = "../../testing/crates/test-options" }
+lemnosd = { path = "../lemnosd", default-features = false }

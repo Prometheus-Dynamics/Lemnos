@@ -1,0 +1,17 @@
+[package]
+name = "lemnos-read-timing"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Board tool: times a three-axis sensor's reads through the daemon, for a read path's before/after"
+
+[lints]
+workspace = true
+
+[dependencies]
+lemnos-client = { path = "../../../engine/client" }
+lemnos-contract-accelerometer = { path = "../../../contracts/accelerometer" }
+lemnos-contract-gyroscope = { path = "../../../contracts/gyroscope" }
+lemnos-contract-magnetometer = { path = "../../../contracts/magnetometer" }
+lemnos-core = { path = "../../../engine/core", features = ["std"] }

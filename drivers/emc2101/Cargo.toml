@@ -1,0 +1,29 @@
+[package]
+name = "lemnos-driver-emc2101"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[features]
+default = []
+# Async methods over `embedded-hal-async` (`lemnos_hal::asynch::i2c::I2c`).
+async = [
+  "lemnos-hal/async",
+  "lemnos-contract-pwm-fan/async",
+  "lemnos-contract-temp-sensor/async",
+]
+
+[dependencies]
+lemnos-contract-pwm-fan = { path = "../../contracts/pwm-fan", default-features = false }
+lemnos-contract-temp-sensor = { path = "../../contracts/temp-sensor", default-features = false }
+lemnos-core = { path = "../../engine/core", default-features = false }
+lemnos-hal = { path = "../../engine/hal", default-features = false }
+
+[dev-dependencies]
+lemnos-hal = { path = "../../engine/hal", features = ["mock"] }
+lemnos-measure = { path = "../../engine/measure", features = ["alloc-count"] }

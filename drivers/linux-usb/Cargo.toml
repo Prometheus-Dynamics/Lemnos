@@ -1,0 +1,21 @@
+[package]
+name = "lemnos-driver-linux-usb"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Zero-allocation Linux /sys/bus/usb/devices summary driver serving system.usb/1"
+
+[lints]
+workspace = true
+
+[dependencies]
+lemnos-contract-system-usb = { path = "../../contracts/system-usb" }
+lemnos-core = { path = "../../engine/core" }
+lemnos-linux-sys = { path = "../../backends/linux-sys" }
+
+[dev-dependencies]
+lemnos-measure = { path = "../../engine/measure", features = ["alloc-count"] }
+
+[package.metadata.lemnos]
+driver = "LinuxUsb"

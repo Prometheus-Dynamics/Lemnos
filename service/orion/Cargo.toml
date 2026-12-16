@@ -1,0 +1,77 @@
+[package]
+name = "lemnos-orion"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+description = "Publish every Lemnos device to Orion: a lemnosd client and an Orion provider, with no code for any kind of device"
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "lemnos-orion"
+path = "src/main.rs"
+
+[dependencies]
+# The shipped programs' feature baseline (service/shipped-features): the same features whichever programs are built together.
+lemnos-shipped-features = { path = "../shipped-features", features = ["orion"] }
+lemnos-client = { path = "../../engine/client" }
+lemnos-core = { path = "../../engine/core", features = ["std"] }
+lemnos-linux-sys = { path = "../../backends/linux-sys" }
+lemnos-wire = { path = "../../engine/wire" }
+# Orion is not published: its one client crate, pinned to a revision of its `next` branch.
+orion = { git = "https://github.com/Prometheus-Dynamics/Orion.git", rev = "30fc6dd3f54938a7c71283c3d43f4e022752d272", default-features = false, features = ["provider", "files"] }
+# Sends a `LinkOffer` with a gadget's endpoints to the comm core over the board's socket.
+orion-connect = { git = "https://github.com/Prometheus-Dynamics/Orion.git", rev = "30fc6dd3f54938a7c71283c3d43f4e022752d272" }
+orion-msg-session = { git = "https://github.com/Prometheus-Dynamics/Orion.git", rev = "30fc6dd3f54938a7c71283c3d43f4e022752d272" }
+orion-wire = { git = "https://github.com/Prometheus-Dynamics/Orion.git", rev = "30fc6dd3f54938a7c71283c3d43f4e022752d272" }
+lemnos-linux-stream = { path = "../../backends/linux-stream" }
+lemnos-slot-store = { path = "../../drivers/slot-store" }
+# The write job's result fields, read the one way its contract writes them.
+lemnos-contract-system-flash = { path = "../../contracts/system-flash" }
+# Already in the tree through Orion's client: waits on the Orion session and the wake-up together.
+# The SHA-256 a file sent to a device is checked against; already in the tree.
+sha2 = { version = "0.11", default-features = false }
+rustix = { version = "1", default-features = false, features = ["std", "event"] }
+
+[dev-dependencies]
+lemnos-socket-dir = { path = "../../testing/crates/socket-dir" }
+# The test relay forwards the file descriptors Orion's transport passes with its frames.
+lemnos-test-options = { path = "../../testing/crates/test-options" }
+rustix = { version = "1", default-features = false, features = ["std", "net"] }
+# A real comm core and real node logic, in-process, for the integration tests.
+orion-node-app = { git = "https://github.com/Prometheus-Dynamics/Orion.git", rev = "30fc6dd3f54938a7c71283c3d43f4e022752d272", default-features = false }
+orion-config = { git = "https://github.com/Prometheus-Dynamics/Orion.git", rev = "30fc6dd3f54938a7c71283c3d43f4e022752d272" }
+orion-stubs = { git = "https://github.com/Prometheus-Dynamics/Orion.git", rev = "30fc6dd3f54938a7c71283c3d43f4e022752d272" }
+# A device topic's declaration, read back by the tests: its `on_subscribe` mode.
+orion-msg-topics = { git = "https://github.com/Prometheus-Dynamics/Orion.git", rev = "30fc6dd3f54938a7c71283c3d43f4e022752d272" }
+# The node's confirm window (`CONFIRM_MS`): the bridge's cancel wait must end inside it (calls.rs).
+orion-action-list = { git = "https://github.com/Prometheus-Dynamics/Orion.git", rev = "30fc6dd3f54938a7c71283c3d43f4e022752d272" }
+lemnosd = { path = "../lemnosd" }
+lemnos-fake-devices = { path = "../../testing/crates/fake-devices" }
+lemnos-driver-board-self-test = { path = "../../drivers/board-self-test" }
+lemnos-contract-self-test = { path = "../../contracts/self-test" }
+lemnos-driver-system-slots = { path = "../../drivers/system-slots" }
+lemnos-driver-system-flash = { path = "../../drivers/system-flash" }
+lemnos-driver-system-identity = { path = "../../drivers/system-identity" }
+lemnos-driver-usb-gadget = { path = "../../drivers/usb-gadget" }
+lemnos-contract-usb-function = { path = "../../contracts/usb-function" }
+lemnos-driver-raw-bus = { path = "../../drivers/raw-bus" }
+lemnos-driver-ws2812 = { path = "../../drivers/ws2812" }
+lemnos-driver-indicator = { path = "../../drivers/indicator" }
+lemnos-driver-named-files = { path = "../../drivers/named-files" }
+lemnos-contract-indicator = { path = "../../contracts/indicator" }
+lemnos-hal = { path = "../../engine/hal", features = ["std"] }
+orion-server = { git = "https://github.com/Prometheus-Dynamics/Orion.git", rev = "30fc6dd3f54938a7c71283c3d43f4e022752d272" }
+orion-link-usb = { git = "https://github.com/Prometheus-Dynamics/Orion.git", rev = "30fc6dd3f54938a7c71283c3d43f4e022752d272" }
+orion-link-serial = { git = "https://github.com/Prometheus-Dynamics/Orion.git", rev = "30fc6dd3f54938a7c71283c3d43f4e022752d272" }
+orion-unix = { git = "https://github.com/Prometheus-Dynamics/Orion.git", rev = "30fc6dd3f54938a7c71283c3d43f4e022752d272" }
+orion-hello = { git = "https://github.com/Prometheus-Dynamics/Orion.git", rev = "30fc6dd3f54938a7c71283c3d43f4e022752d272" }
+orion-keys = { git = "https://github.com/Prometheus-Dynamics/Orion.git", rev = "30fc6dd3f54938a7c71283c3d43f4e022752d272" }
+lemnos-host = { path = "../../engine/host" }
+lemnos-sim-walk = { path = "../../testing/crates/sim-walk" }
+lemnos-sim = { path = "../../backends/sim" }
+lemnos-measure = { path = "../../engine/measure", features = ["alloc-count"] }
+tokio = { workspace = true, features = ["rt", "sync", "macros", "time"] }

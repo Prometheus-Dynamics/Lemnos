@@ -1,0 +1,23 @@
+[package]
+name = "lemnos-contract-net-link"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Generic zero-alloc no_std network link state, IPv4 configuration, and telemetry contract"
+
+[lints]
+workspace = true
+
+[features]
+default = []
+# Async network link trait (`AsyncNetLink`).
+async = []
+
+[dependencies]
+lemnos-core = { path = "../../engine/core", default-features = false }
+lemnos-contract-mcu-registry = { path = "../mcu-registry", default-features = false }
+
+[dev-dependencies]
+lemnos-measure = { path = "../../engine/measure", features = ["alloc-count"] }

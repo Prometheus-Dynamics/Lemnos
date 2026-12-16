@@ -1,0 +1,28 @@
+[package]
+name = "lemnos-devtree"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+description = "Makes a device-tree overlay from a Lemnos board file and a SoC map, and checks a live device tree against both"
+
+[lints]
+workspace = true
+
+[dependencies]
+# The overlay marker's digest (the same SHA-256 the slot manifest uses).
+sha2 = { version = "0.11", default-features = false }
+lemnos-core = { path = "../../engine/core" }
+lemnos-host = { path = "../../engine/host" }
+lemnos-linux-names = { path = "../../backends/linux-names" }
+serde = { workspace = true, features = ["derive", "std"] }
+toml.workspace = true
+
+[dev-dependencies]
+# The built-in drivers' manifests, for the tests of the generator against the real drivers. The
+# daemon depends on this crate, so this is a dev-dependency only.
+lemnosd = { path = "../lemnosd" }
+# The `boot_sources` a board gives a system-slots device is parsed by the slot store; the K230 test checks its entries
+# with that parser.
+lemnos-slot-store = { path = "../../drivers/slot-store" }

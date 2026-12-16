@@ -1,0 +1,21 @@
+[package]
+name = "lemnos-usb-board-check"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "The USB backend's board run (D11): checks 1 to 8 of testing/board-runs/D11.md against one named device, one line per check; the stand-in build rehearses them on the PC"
+
+[lints]
+workspace = true
+
+[features]
+# Rehearsal build: the device is a recording stand-in for usbdevfs over a fixture sysfs tree written
+# by this program. The board build leaves it out.
+stand-in = ["dep:lemnos-linux-sys"]
+
+[dependencies]
+lemnos-hal = { path = "../../../engine/hal", features = ["std"] }
+lemnos-usb = { path = "../../../backends/usb" }
+lemnos-measure = { path = "../../../engine/measure", features = ["alloc-count"] }
+lemnos-linux-sys = { path = "../../../backends/linux-sys", features = ["test-usbfs"], optional = true }

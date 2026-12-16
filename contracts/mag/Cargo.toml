@@ -1,0 +1,18 @@
+[package]
+name = "lemnos-contract-mag"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[features]
+default = []
+# Async 3-axis magnetometer trait (`AsyncMag3Axis`).
+async = []
+
+[dependencies]
+lemnos-core = { path = "../../engine/core", default-features = false }

@@ -1,0 +1,196 @@
+# The SoC map for bcm2712 with RP1. Data only: `lemnos-ctl tree` and
+# `lemnos-ctl validate` read it, and nothing in the daemon does.
+#
+# Every path is a node of the compiled base tree (a bcm2712 module on an IO board, built as its own tree). A live tree has no
+# labels, so each node is named by its path. A pin set also has its label, which an overlay refers to:
+# the base tree keeps the labels in its symbols. The paths of the RP1 nodes are the `rp1` ones.
+soc = "bcm2712-rp1"
+
+# The GPIO chips a `gpio:LABEL:LINE` name may name. The label is the chip's own, as the kernel
+# reports it: the RP1 GPIO chip's label is a constant of its driver (`pinctrl-rp1`, drivers/pinctrl/
+# pinctrl-rp1.c in raspberrypi/linux rpi-7.2.y, `MODULE_NAME`), not something the tree sets.
+[chips.rp1]
+path = "/axi/pcie@1000120000/rp1/gpio@d0000"
+label = "pinctrl-rp1"
+reason = "the RP1 GPIO chip, on the IO board's RP1"
+
+
+# The I2C buses. The kernel numbers an I2C adapter by its alias `i2cN`, so the board's `i2c-N`
+# comes out of that alias.
+[controllers.i2c0]
+kind = "i2c"
+path = "/axi/pcie@1000120000/rp1/i2c@70000"
+alias = "i2c0"
+reason = "an I2C bus on RP1 (designware); the board's i2c-0"
+[controllers.i2c0.pins.gpio0_1]
+label = "rp1_i2c0_0_1"
+path = "/axi/pcie@1000120000/rp1/gpio@d0000/rp1_i2c0_0_1"
+gpios = [0, 1]
+[controllers.i2c0.pins.gpio8_9]
+label = "rp1_i2c0_8_9"
+path = "/axi/pcie@1000120000/rp1/gpio@d0000/rp1_i2c0_8_9"
+gpios = [8, 9]
+
+[controllers.i2c1]
+kind = "i2c"
+path = "/axi/pcie@1000120000/rp1/i2c@74000"
+alias = "i2c1"
+reason = "an I2C bus on RP1 (designware); the board's i2c-1"
+[controllers.i2c1.pins.gpio2_3]
+label = "rp1_i2c1_2_3"
+path = "/axi/pcie@1000120000/rp1/gpio@d0000/rp1_i2c1_2_3"
+gpios = [2, 3]
+[controllers.i2c1.pins.gpio10_11]
+label = "rp1_i2c1_10_11"
+path = "/axi/pcie@1000120000/rp1/gpio@d0000/rp1_i2c1_10_11"
+gpios = [10, 11]
+
+[controllers.i2c2]
+kind = "i2c"
+path = "/axi/pcie@1000120000/rp1/i2c@78000"
+alias = "i2c2"
+reason = "an I2C bus on RP1 (designware); the board's i2c-2"
+[controllers.i2c2.pins.gpio4_5]
+label = "rp1_i2c2_4_5"
+path = "/axi/pcie@1000120000/rp1/gpio@d0000/rp1_i2c2_4_5"
+gpios = [4, 5]
+[controllers.i2c2.pins.gpio12_13]
+label = "rp1_i2c2_12_13"
+path = "/axi/pcie@1000120000/rp1/gpio@d0000/rp1_i2c2_12_13"
+gpios = [12, 13]
+
+# The camera and display I2C bus: the RP1's I2C at offset 0x88000 (`rp1_i2c6`, the `i2c@88000` node
+# of rp1.dtsi, rpi-7.2.y). The base tree's `i2c10` alias is `i2c_csi_dsi0`, which is this node
+# (bcm2712-rpi.dtsi, `i2c10 = &i2c_csi_dsi0`; bcm2712-rpi-cm5io.dtsi, `i2c_csi_dsi0: &i2c6`). Its
+# pin group is `rp1_i2c6_38_39` (GPIO38 and GPIO39, rp1.dtsi), the one the CAM/DISP 0 connector's
+# bus is wired through. Not the SoC's own `i2c@7d005600`, which is a different bus.
+[controllers.i2c10]
+kind = "i2c"
+path = "/axi/pcie@1000120000/rp1/i2c@88000"
+alias = "i2c10"
+reason = "an I2C bus on RP1 (designware): the camera and display connector's bus, the board's i2c-10"
+[controllers.i2c10.pins.gpio38_39]
+label = "rp1_i2c6_38_39"
+path = "/axi/pcie@1000120000/rp1/gpio@d0000/rp1_i2c6_38_39"
+gpios = [38, 39]
+
+# The PWM channel on GPIO45, the fan header's line. A channel is named by the backend, so the
+# generator enables the block and its pin function and makes no name.
+[controllers.pwm1]
+kind = "pwm"
+path = "/axi/pcie@1000120000/rp1/pwm@9c000"
+reason = "a PWM channel on RP1; the fan's pulse output (a `pwm:NODE:CHANNEL` name's NODE is this path)"
+[controllers.pwm1.pins.gpio45]
+label = "rp1_pwm1_gpio45"
+path = "/axi/pcie@1000120000/rp1/gpio@d0000/rp1_pwm1_gpio45"
+gpios = [45]
+
+# The PIO block. A `pio-out` or `pio-i2c` name needs it enabled; the pins are claimed at run
+# time by the driver, so no pin set is written here.
+[controllers.pio]
+kind = "pio"
+path = "/axi/pcie@1000120000/rp1/pio@178000"
+reason = "the RP1 PIO block, which the module's state machines and the PIO I2C bus run on"
+
+# The CSI-2 receiver with no sensor node: the sensor is Lemnos's, and the receiver is the module's.
+# Its compatible (`raspberrypi,rp1-cfe`, the `csi@110000` node in rp1.dtsi of rpi-7.2.y) is what the
+# module's `owned=` takes; the stock receiver module is blacklisted for it.
+[controllers.csi0]
+kind = "csi"
+path = "/axi/pcie@1000120000/rp1/csi@110000"
+sysfs = "1f00110000.csi"
+stock_driver = "rp1-cfe"
+compatible = "raspberrypi,rp1-cfe"
+# The module's receiver driver (rs/rp1_csi2.rs), not its block driver.
+module_driver = "lemnos-rp1-csi2"
+stock_modules = ["rp1-cfe"]
+reason = "the camera receiver; the module drives it, and the stock receiver driver must not bind"
+
+# The SoC's USB controller in peripheral mode, for a gadget (`udc:` names).
+[controllers.usb]
+kind = "usb-peripheral"
+path = "/axi/usb@480000"
+# The UDC name a gadget's `udc:` names: the platform device's name, from the bus address 0x10_00480000
+# (`1000480000.usb`). Not checked on a board.
+sysfs = "1000480000.usb"
+# BCM2712 dwc2 (`brcm,bcm2835-usb`, `drivers/usb/dwc2/params.c`): 7 non-EP0 IN TX FIFOs
+# (`g_tx_fifo_size` has 7 entries) and 7 non-EP0 OUT endpoints besides EP0.
+endpoints_in = 7
+endpoints_out = 7
+reason = "the SoC's USB controller in peripheral mode, for a USB gadget"
+
+# What the gadget's stall watch reads of the controller at each check, read only, through the kernel
+# module, for the record of a stall (docs/device-tree.md, "A controller's look"). Offsets are from
+# the Linux dwc2 driver's register map (drivers/usb/dwc2/hw.h, rpi-7.2.y): the global registers, the
+# device-mode registers, and each of the 8 IN and 8 OUT endpoints' control, interrupt, size and DMA
+# address, with each IN endpoint's FIFO space. Left out on purpose: GRXSTSP (0x020), whose read pops
+# the receive FIFO, and the host-mode window (0x400 to 0x7ff), whose read in device mode raises a
+# mode-mismatch interrupt. dwc2 gates its own clock while the bus is suspended (PCGCTL bits 0 and 1),
+# and its registers mean nothing then, so PCGCTL is the guard. DSTS is read twice: its frame number
+# (bits 21:8) runs while the host sends start-of-frame packets.
+[controllers.usb.look]
+registers = [
+  ["GOTGCTL", 0x000], ["GOTGINT", 0x004], ["GAHBCFG", 0x008], ["GUSBCFG", 0x00c],
+  ["GRSTCTL", 0x010], ["GINTSTS", 0x014], ["GINTMSK", 0x018], ["GRXSTSR", 0x01c],
+  ["GRXFSIZ", 0x024], ["GNPTXFSIZ", 0x028], ["GNPTXSTS", 0x02c], ["DIEPTXF1", 0x104],
+  ["DIEPTXF2", 0x108], ["DIEPTXF3", 0x10c], ["DIEPTXF4", 0x110], ["DIEPTXF5", 0x114],
+  ["DIEPTXF6", 0x118], ["DIEPTXF7", 0x11c], ["DCFG", 0x800], ["DCTL", 0x804],
+  ["DSTS", 0x808], ["DIEPMSK", 0x810], ["DOEPMSK", 0x814], ["DAINT", 0x818],
+  ["DAINTMSK", 0x81c], ["DIEPEMPMSK", 0x834], ["DIEPCTL0", 0x900], ["DIEPINT0", 0x908],
+  ["DIEPTSIZ0", 0x910], ["DIEPDMA0", 0x914], ["DTXFSTS0", 0x918], ["DIEPCTL1", 0x920],
+  ["DIEPINT1", 0x928], ["DIEPTSIZ1", 0x930], ["DIEPDMA1", 0x934], ["DTXFSTS1", 0x938],
+  ["DIEPCTL2", 0x940], ["DIEPINT2", 0x948], ["DIEPTSIZ2", 0x950], ["DIEPDMA2", 0x954],
+  ["DTXFSTS2", 0x958], ["DIEPCTL3", 0x960], ["DIEPINT3", 0x968], ["DIEPTSIZ3", 0x970],
+  ["DIEPDMA3", 0x974], ["DTXFSTS3", 0x978], ["DIEPCTL4", 0x980], ["DIEPINT4", 0x988],
+  ["DIEPTSIZ4", 0x990], ["DIEPDMA4", 0x994], ["DTXFSTS4", 0x998], ["DIEPCTL5", 0x9a0],
+  ["DIEPINT5", 0x9a8], ["DIEPTSIZ5", 0x9b0], ["DIEPDMA5", 0x9b4], ["DTXFSTS5", 0x9b8],
+  ["DIEPCTL6", 0x9c0], ["DIEPINT6", 0x9c8], ["DIEPTSIZ6", 0x9d0], ["DIEPDMA6", 0x9d4],
+  ["DTXFSTS6", 0x9d8], ["DIEPCTL7", 0x9e0], ["DIEPINT7", 0x9e8], ["DIEPTSIZ7", 0x9f0],
+  ["DIEPDMA7", 0x9f4], ["DTXFSTS7", 0x9f8], ["DOEPCTL0", 0xb00], ["DOEPINT0", 0xb08],
+  ["DOEPTSIZ0", 0xb10], ["DOEPDMA0", 0xb14], ["DOEPCTL1", 0xb20], ["DOEPINT1", 0xb28],
+  ["DOEPTSIZ1", 0xb30], ["DOEPDMA1", 0xb34], ["DOEPCTL2", 0xb40], ["DOEPINT2", 0xb48],
+  ["DOEPTSIZ2", 0xb50], ["DOEPDMA2", 0xb54], ["DOEPCTL3", 0xb60], ["DOEPINT3", 0xb68],
+  ["DOEPTSIZ3", 0xb70], ["DOEPDMA3", 0xb74], ["DOEPCTL4", 0xb80], ["DOEPINT4", 0xb88],
+  ["DOEPTSIZ4", 0xb90], ["DOEPDMA4", 0xb94], ["DOEPCTL5", 0xba0], ["DOEPINT5", 0xba8],
+  ["DOEPTSIZ5", 0xbb0], ["DOEPDMA5", 0xbb4], ["DOEPCTL6", 0xbc0], ["DOEPINT6", 0xbc8],
+  ["DOEPTSIZ6", 0xbd0], ["DOEPDMA6", 0xbd4], ["DOEPCTL7", 0xbe0], ["DOEPINT7", 0xbe8],
+  ["DOEPTSIZ7", 0xbf0], ["DOEPDMA7", 0xbf4], ["PCGCTL", 0xe00],
+]
+twice = ["DSTS"]
+guard = "PCGCTL"
+guard_mask = 0x3
+reason = "the dwc2 device controller's global, device and endpoint registers, for the record of an IN path stall"
+
+# The PiSP back end, the ISP's processing block. Its node is enabled, and the kernel module drives
+# it: the module owns it as the `pisp_be` role (`raspberrypi,pispbe`, pisp_be.c, `pispbe`), and
+# the stock driver is kept off it. The node is `pisp_be@880000` under the bus, at 0x10 0x00880000
+# (bcm2712-ds.dtsi of rpi-7.2.y, line ~379, which is what the sysfs name `1000880000.pisp_be` is).
+[controllers.pisp-be]
+kind = "block"
+path = "/axi/pisp_be@880000"
+sysfs = "1000880000.pisp_be"
+stock_driver = "pispbe"
+compatible = "raspberrypi,pispbe"
+module_roles = ["pisp_be"]
+stock_modules = ["pispbe"]
+reason = "the PiSP back end, the ISP's processing block; the module drives it"
+
+# The hardware watchdog. Enabled on a managed board: a board file with this entry has it.
+[controllers.watchdog]
+kind = "watchdog"
+path = "/soc@107c000000/watchdog@7d200000"
+reason = "the hardware watchdog, on for a managed board"
+
+# What the base tree does with the lines the board may give to Lemnos. A line the board lists
+# that a base node holds is disabled in the overlay: the node is the one that drives the line.
+[bases.module-io.lines."gpio:pinctrl-rp1:34"]
+holders = ["/cam0_reg"]
+reason = "the camera power regulator's enable pin (RP1 GPIO34); a Lemnos power switch drives it"
+
+# The module's device port (`usb`, the DWC2 controller at 0x480000) has no VBUS supply in the base tree.
+# Its PHY is a plain USB PHY (`usbphy`, `usb-nop-xceiv`) with no supply, and no board tree of rpi-7.2.y
+# sets one on the port: `usb@480000` in bcm2712-ds.dtsi, and the `&usb` blocks of the board trees that
+# include it set only its power domain. The port has no PHY node in this map, so nothing is
+# replaced; a board that drives VBUS on the port states it (`vbus` or `vbus_undriven`).
+[bases.module-io.vbus.usb]
+reason = "the DWC2 device port's PHY is a plain USB PHY with no supply in the base tree (rpi-7.2.y)"

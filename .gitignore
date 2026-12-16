@@ -1,4 +1,9 @@
 target/
+/target
 target-docker/
 .cargo-docker/
-crates/lemnos-macros/wip/
+# Process records the gates' tracked start/stop scripts keep in a worktree.
+.worker-pids
+.worker-logs/
+# Python byte-code the checkers leave beside themselves.
+__pycache__/

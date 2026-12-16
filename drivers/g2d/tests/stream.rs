@@ -1,0 +1,494 @@
+//! `image.convert/1` jobs through the host's own frame stream, with dma-bufs behind its buffers:
+//! a consumer posts jobs on the real ring, the driver borrows the handles of the buffers they
+//! name from the endpoint a driver is given, and completions come back on the ring. Sealed
+//! memfds stand in for the dma-bufs, and an engine that only counts for the device.
+//!
+//! With `LEMNOS_TEST_DMA_HEAP` set to a heap (`/dev/dma_heap/system`), one test runs the same
+//! path on real dma-bufs from it. Without it that test does nothing, and no test opens a device.
+
+#![cfg(target_os = "linux")]
+#![expect(
+    clippy::print_stderr,
+    reason = "the heap test says whether it ran, for the record"
+)]
+
+use std::cell::{Cell, RefCell};
+use std::fs::File;
+use std::io;
+use std::os::fd::{AsFd, OwnedFd};
+use std::rc::Rc;
+use std::sync::Arc;
+
+use lemnos_contract_image_convert::{ConvertJob, Counters, ImageRef, JOB_BYTES};
+use lemnos_core::{CallerId, Encode, Status, Writer};
+use lemnos_driver_g2d::convert::Failure;
+use lemnos_driver_g2d::{Converter, Engine, G2d, HardwareVersion, Job};
+use lemnos_fake_devices::FakeCounter;
+use lemnos_hal::{ErrorKind, StreamEndpoint};
+use lemnos_host::board::parse;
+use lemnos_host::stream::{Access, Buffers, DmaSync, Lease, MemfdAllocator, StreamAllocator};
+use lemnos_host::{Host, entry};
+use lemnos_linux_sys::dma_buf::{self, SYNC_END, SYNC_READ, SYNC_START, SYNC_WRITE, sealed_memfd};
+use lemnos_linux_sys::dma_heap;
+use lemnos_linux_sys::mmap::Mapping;
+use lemnos_measure::test_alloc::{Counting, allocations};
+use lemnos_sim::SimBoard;
+use lemnos_wire::Planes;
+use lemnos_wire::ring::{Consumer, FrameSlot, Layout, STATE_FAULT};
+
+#[global_allocator]
+static ALLOCATOR: Counting = Counting;
+
+const BUFFERS: u32 = 4;
+/// A buffer holds a 32 by 32 frame of four bytes a pixel: one page.
+const BYTES: u32 = 4096;
+/// A stream whose buffers aren't whole pages: the dma-buf behind each is longer, 8192 bytes.
+const ODD_BYTES: u32 = 5000;
+const ARGB: u32 = u32::from_le_bytes(*b"AR24");
+const XRGB: u32 = u32::from_le_bytes(*b"XR24");
+
+/// Brackets the producer's CPU access to each dma-buf with the kernel, as a CPU must for memory a
+/// device shares. Indexed by pool index, which is the buffer with one plane.
+struct Bracket(Vec<OwnedFd>);
+
+impl Bracket {
+    fn sync(&self, index: usize, phase: u64, access: Access) {
+        let rw = match access {
+            Access::Read => SYNC_READ,
+            Access::Write => SYNC_WRITE,
+        };
+        if let Some(fd) = self.0.get(index) {
+            let _ = dma_buf::sync(fd.as_fd(), phase | rw);
+        }
+    }
+}
+
+impl DmaSync for Bracket {
+    fn begin(&self, index: usize, access: Access) {
+        self.sync(index, SYNC_START, access);
+    }
+
+    fn end(&self, index: usize, access: Access) {
+        self.sync(index, SYNC_END, access);
+    }
+}
+
+/// Makes each buffer of a stream its own descriptor, as the buffers of a heap are. From `heap`
+/// they are dma-bufs, bracketed for the producer's CPU access; without one, sealed memfds a page
+/// multiple long, as a heap rounds.
+struct PerBuffer {
+    heap: Option<File>,
+}
+
+impl StreamAllocator for PerBuffer {
+    fn allocate(&self, name: &str, layout: &Layout) -> Result<Buffers, Status> {
+        MemfdAllocator.allocate(name, layout)
+    }
+
+    fn allocate_planes(
+        &self,
+        name: &str,
+        layout: &Layout,
+        heap: &str,
+        planes: &Planes,
+    ) -> Result<Buffers, Status> {
+        let _ = (name, heap);
+        let mut fds = Vec::new();
+        for _ in 0..layout.buffers {
+            for length in planes.lengths() {
+                // A buffer of one plane keeps the whole stride, as a heap rounds up.
+                let made = if planes.count() == 1 {
+                    u64::from(layout.buffer_bytes)
+                } else {
+                    u64::from(*length)
+                };
+                let fd: OwnedFd = match &self.heap {
+                    Some(heap) => dma_heap::allocate(heap.as_fd(), made),
+                    None => sealed_memfd(c"g2d-stream-test", layout.stride()),
+                }
+                .map_err(|_| Status::IO)?;
+                fds.push(fd);
+            }
+        }
+        let sync: Option<Arc<dyn DmaSync>> = match self.heap {
+            Some(_) => {
+                let copies = fds
+                    .iter()
+                    .map(|fd| fd.try_clone().map_err(|_| Status::IO))
+                    .collect::<Result<Vec<_>, _>>()?;
+                Some(Arc::new(Bracket(copies)))
+            }
+            None => None,
+        };
+        Ok(Buffers {
+            fds,
+            dma: true,
+            sync,
+        })
+    }
+}
+
+fn start_on(heap: Option<File>) -> Host {
+    let text = format!(
+        "format = \"lemnos.board\"\nschema_version = 1\n[board]\nid = \"t\"\n\
+         [[devices]]\nid = \"a\"\ndriver = \"fake-counter\"\n\
+         [devices.streams.jobs]\nmemory = \"dma-buf\"\nbuffers = {BUFFERS}\n\
+         buffer_bytes = {BYTES}\njob_slots = 4\njob_bytes = {JOB_BYTES}\n\
+         [devices.streams.odd]\nmemory = \"dma-buf\"\nbuffers = 2\nbuffer_bytes = {ODD_BYTES}\n\
+         job_slots = 4\njob_bytes = {JOB_BYTES}\n"
+    );
+    let sim = SimBoard::new();
+    let clock = sim.clock();
+    Host::start_with_streams(
+        &parse(&text).unwrap(),
+        &[entry::<FakeCounter>()],
+        Box::new(sim),
+        Arc::new(clock),
+        lemnos_test_options::options(),
+        Arc::new(PerBuffer { heap }),
+    )
+    .unwrap()
+}
+
+fn start() -> Host {
+    start_on(None)
+}
+
+/// An engine that counts the jobs it was given.
+struct Counted(Rc<Cell<u32>>);
+
+impl Engine for Counted {
+    fn version(&self) -> io::Result<HardwareVersion> {
+        Ok(HardwareVersion {
+            g2d_version: 1,
+            chip_version: 1,
+        })
+    }
+
+    fn run(&self, _job: &Job<'_>) -> io::Result<()> {
+        self.0.set(self.0.get() + 1);
+        Ok(())
+    }
+}
+
+fn converter(runs: &Rc<Cell<u32>>) -> Converter<Counted, impl FnMut() -> io::Result<Counted>> {
+    let runs = Rc::clone(runs);
+    Converter::new(G2d::new(move || Ok(Counted(Rc::clone(&runs)))))
+}
+
+fn job(identity: u64, input: u32, output: u32, width: u32, height: u32) -> ConvertJob {
+    let image = |buffer, fourcc| ImageRef {
+        buffer,
+        width,
+        height,
+        fourcc,
+        stride: width * 4,
+    };
+    ConvertJob {
+        identity,
+        input: image(input, ARGB),
+        output: image(output, XRGB),
+    }
+}
+
+fn post(consumer: &mut Consumer, job: &ConvertJob) {
+    let mut bytes = [0u8; JOB_BYTES];
+    let mut writer = Writer::new(&mut bytes);
+    job.encode(&mut writer).unwrap();
+    let used = writer.len();
+    assert!(consumer.jobs().post(&bytes[..used]).unwrap());
+}
+
+fn consumer(lease: Lease) -> Consumer {
+    lease.consumer_writable().unwrap()
+}
+
+fn completion(consumer: &mut Consumer) -> FrameSlot {
+    consumer
+        .pop_entry()
+        .unwrap()
+        .and_then(|entry| entry.frame())
+        .expect("a completion")
+}
+
+#[test]
+fn jobs_on_the_ring_run_on_the_streams_dma_bufs_and_complete_on_the_ring() {
+    let host = start();
+    let mut producer = host.stream_producer(0, "jobs").unwrap();
+    let lease = host.stream_attach(0, "jobs", CallerId(1)).unwrap();
+    let mut consumer = consumer(lease);
+    // What a driver is given.
+    let stream: &mut dyn StreamEndpoint<Error = ErrorKind> = &mut producer;
+    let runs = Rc::new(Cell::new(0));
+    let mut converter = converter(&runs);
+    assert_eq!(converter.serve(stream, 0), Ok(0), "holds the free buffers");
+    // The consumer fills buffer 0 and asks for it converted into buffer 1.
+    assert!(consumer.write(0, 0, &[0x11; 64]));
+    post(&mut consumer, &job(0xF00D, 0, 1, 32, 32));
+    assert_eq!(converter.serve(stream, 9), Ok(1));
+    assert_eq!(runs.get(), 1);
+    let done = completion(&mut consumer);
+    assert_eq!(
+        (done.buffer, done.identity, done.bytes, done.timestamp_ns),
+        (1, 0xF00D, BYTES, 9)
+    );
+    assert_eq!(converter.counters(), Counters { jobs: 1, errors: 0 });
+    // A frame one row taller than the dma-buf behind the buffer never reaches the engine.
+    post(&mut consumer, &job(2, 0, 2, 32, 33));
+    assert_eq!(converter.serve(stream, 10), Ok(1));
+    assert_eq!(runs.get(), 1);
+    assert_eq!(converter.last_failure(), Some(Failure::Surface));
+    let failed = completion(&mut consumer);
+    assert_eq!((failed.buffer, failed.identity, failed.bytes), (2, 2, 0));
+    // Nor does a job on a buffer the consumer has: buffer 1 isn't back yet.
+    post(&mut consumer, &job(3, 1, 3, 32, 32));
+    assert_eq!(converter.serve(stream, 11), Ok(1));
+    assert_eq!(runs.get(), 1);
+    assert_eq!(converter.last_failure(), Some(Failure::Buffers));
+    assert_eq!(completion(&mut consumer).bytes, 0);
+    // Returned, it can be an input.
+    assert!(consumer.release(done.buffer));
+    assert!(consumer.release(failed.buffer));
+    post(&mut consumer, &job(4, 1, 2, 32, 32));
+    assert_eq!(converter.serve(stream, 12), Ok(1));
+    assert_eq!(runs.get(), 2);
+    assert_eq!(completion(&mut consumer).identity, 4);
+    let stats = host.stream_stats(0, "jobs").unwrap();
+    assert_eq!((stats.faults, stats.dropped), (0, 0));
+}
+
+/// An engine that lets the consumer act while it runs a job: `between` is called with the
+/// number of each run, as the engine is given it.
+struct Interleaved {
+    runs: Rc<Cell<u32>>,
+    between: Rc<RefCell<dyn FnMut(u32)>>,
+}
+
+impl Engine for Interleaved {
+    fn version(&self) -> io::Result<HardwareVersion> {
+        Ok(HardwareVersion {
+            g2d_version: 1,
+            chip_version: 1,
+        })
+    }
+
+    fn run(&self, _job: &Job<'_>) -> io::Result<()> {
+        self.runs.set(self.runs.get() + 1);
+        (self.between.borrow_mut())(self.runs.get());
+        Ok(())
+    }
+}
+
+#[test]
+fn a_buffer_given_back_and_named_again_while_a_round_runs_completes_its_job() {
+    let host = start();
+    let mut producer = host.stream_producer(0, "jobs").unwrap();
+    let lease = host.stream_attach(0, "jobs", CallerId(1)).unwrap();
+    let consumer = Rc::new(RefCell::new(consumer(lease)));
+    let runs = Rc::new(Cell::new(0));
+    // While the engine runs the second job, the consumer takes the first one's completion,
+    // gives its buffer back and posts a third job writing into that buffer.
+    let between: Rc<RefCell<dyn FnMut(u32)>> = {
+        let consumer = Rc::clone(&consumer);
+        Rc::new(RefCell::new(move |run| {
+            if run != 2 {
+                return;
+            }
+            let mut consumer = consumer.borrow_mut();
+            let done = completion(&mut consumer);
+            assert_eq!((done.buffer, done.identity, done.bytes), (1, 1, BYTES));
+            assert!(consumer.release(done.buffer));
+            post(&mut consumer, &job(3, 0, 1, 32, 32));
+        }))
+    };
+    let mut converter = {
+        let runs = Rc::clone(&runs);
+        Converter::new(G2d::new(move || {
+            Ok(Interleaved {
+                runs: Rc::clone(&runs),
+                between: Rc::clone(&between),
+            })
+        }))
+    };
+    assert_eq!(converter.serve(&mut producer, 0), Ok(0));
+    post(&mut consumer.borrow_mut(), &job(1, 0, 1, 32, 32));
+    post(&mut consumer.borrow_mut(), &job(2, 0, 2, 32, 32));
+    // One round reads all three: every job read gets its completion.
+    assert_eq!(converter.serve(&mut producer, 1), Ok(3));
+    assert_eq!(runs.get(), 3);
+    assert_eq!(converter.counters(), Counters { jobs: 3, errors: 0 });
+    let mut consumer = consumer.borrow_mut();
+    let second = completion(&mut consumer);
+    assert_eq!(
+        (second.buffer, second.identity, second.bytes),
+        (2, 2, BYTES)
+    );
+    let third = completion(&mut consumer);
+    assert_eq!((third.buffer, third.identity, third.bytes), (1, 3, BYTES));
+    assert_eq!(consumer.pop_entry().unwrap(), None);
+}
+
+#[test]
+fn bytes_that_are_no_job_end_the_consumers_stream_as_faulted_and_the_next_consumer_is_served() {
+    let host = start();
+    let mut producer = host.stream_producer(0, "jobs").unwrap();
+    let lease = host.stream_attach(0, "jobs", CallerId(1)).unwrap();
+    let mut consumer = consumer(lease);
+    let runs = Rc::new(Cell::new(0));
+    let mut converter = converter(&runs);
+    assert_eq!(converter.serve(&mut producer, 0), Ok(0));
+    assert!(consumer.jobs().post(&[1, 2, 3]).unwrap());
+    post(&mut consumer, &job(1, 0, 1, 32, 32));
+    assert_eq!(converter.serve(&mut producer, 1), Ok(1));
+    // The consumer sees the fault, and the job it posted behind the bad bytes ran nowhere.
+    assert_eq!(consumer.state(), STATE_FAULT);
+    assert_eq!(runs.get(), 0);
+    assert_eq!(converter.last_failure(), Some(Failure::Undecodable));
+    let stats = host.stream_stats(0, "jobs").unwrap();
+    assert_eq!((stats.faults, stats.attached), (1, false));
+    assert_eq!((stats.producer_held, stats.consumer_held), (0, 0));
+    // The driver carries on: the next consumer's job runs.
+    let next = host.stream_attach(0, "jobs", CallerId(2)).unwrap();
+    let mut fresh = self::consumer(next);
+    post(&mut fresh, &job(2, 0, 1, 32, 32));
+    assert_eq!(converter.serve(&mut producer, 2), Ok(1));
+    assert_eq!(runs.get(), 1);
+    assert_eq!(completion(&mut fresh).identity, 2);
+    assert_eq!(host.stream_stats(0, "jobs").unwrap().faults, 1);
+}
+
+#[test]
+fn a_new_consumers_first_job_runs_on_its_own_memory() {
+    let host = start();
+    let mut producer = host.stream_producer(0, "jobs").unwrap();
+    let runs = Rc::new(Cell::new(0));
+    let mut converter = converter(&runs);
+    let first = host.stream_attach(0, "jobs", CallerId(1)).unwrap();
+    assert_eq!(converter.serve(&mut producer, 0), Ok(0));
+    assert!((0..BUFFERS).all(|buffer| converter.holds(buffer)));
+    host.stream_detach(0, "jobs", CallerId(1)).unwrap();
+    // Everything the driver holds is from the first consumer's time.
+    let second = host.stream_attach(0, "jobs", CallerId(2)).unwrap();
+    let given_handles = second.handles.clone().unwrap();
+    let mut consumer = consumer(second);
+    post(&mut consumer, &job(7, 2, 3, 32, 32));
+    assert_eq!(converter.serve(&mut producer, 1), Ok(1));
+    assert_eq!(runs.get(), 1);
+    assert_eq!(converter.counters(), Counters { jobs: 1, errors: 0 });
+    let done = completion(&mut consumer);
+    assert_eq!((done.buffer, done.identity, done.bytes), (3, 7, BYTES));
+    assert_eq!(consumer.pop_entry().unwrap(), None);
+    // The two buffers given up reached no one, and the handles lent are the second's.
+    assert_eq!(host.stream_stats(0, "jobs").unwrap().dropped, 2);
+    let lent = producer.buffer_handle(2).unwrap().unwrap();
+    let given = &given_handles[2];
+    let same = |fd| lemnos_linux_sys::dma_buf::identity(fd).unwrap();
+    assert_eq!(same(lent.fd()), same(given.as_fd()));
+    assert_ne!(
+        same(lent.fd()),
+        same(first.handles.as_ref().unwrap()[2].as_fd())
+    );
+}
+
+#[test]
+fn a_thousand_jobs_through_the_stream_allocate_nothing() {
+    let host = start();
+    let mut producer = host.stream_producer(0, "jobs").unwrap();
+    let lease = host.stream_attach(0, "jobs", CallerId(1)).unwrap();
+    let mut consumer = consumer(lease);
+    let runs = Rc::new(Cell::new(0));
+    let mut converter = converter(&runs);
+    let mut cycle = |n: u64| {
+        let output = 1 + (n % 3) as u32;
+        post(&mut consumer, &job(n, 0, output, 32, 32));
+        assert_eq!(converter.serve(&mut producer, n), Ok(1));
+        let done = completion(&mut consumer);
+        assert_eq!((done.buffer, done.identity, done.bytes), (output, n, BYTES));
+        assert!(consumer.release(done.buffer));
+    };
+    for n in 0..10 {
+        cycle(n);
+    }
+    let ((), count) = allocations(|| {
+        for n in 10..1010 {
+            cycle(n);
+        }
+    });
+    assert_eq!(count, 0, "allocations in 1000 jobs");
+    assert_eq!(runs.get(), 1010);
+}
+
+/// A frame that fits the dma-buf but not the stream's buffer: the engine may write it, since
+/// the memory is there, and the stream refuses a completion that long.
+fn a_frame_past_the_streams_buffer_but_inside_its_dma_buf(host: &Host) {
+    let mut producer = host.stream_producer(0, "odd").unwrap();
+    let lease = host.stream_attach(0, "odd", CallerId(1)).unwrap();
+    let mut consumer = consumer(lease);
+    let runs = Rc::new(Cell::new(0));
+    let mut converter = converter(&runs);
+    assert_eq!(converter.serve(&mut producer, 0), Ok(0));
+    let lent = producer.buffer_handle(1).unwrap().unwrap();
+    assert_eq!(
+        dma_buf::size(lent.fd()).unwrap(),
+        8192,
+        "rounded up to pages"
+    );
+    // 32 by 39 is 4992 bytes: inside the stream's buffer.
+    post(&mut consumer, &job(1, 0, 1, 32, 39));
+    assert_eq!(converter.serve(&mut producer, 0), Ok(1));
+    let done = completion(&mut consumer);
+    assert_eq!((done.identity, done.bytes), (1, 4992));
+    assert!(consumer.release(done.buffer));
+    // 32 by 40 is 5120: past the stream's buffer, inside the dma-buf.
+    post(&mut consumer, &job(2, 0, 1, 32, 40));
+    assert_eq!(converter.serve(&mut producer, 0), Ok(1));
+    assert_eq!(runs.get(), 2);
+    assert_eq!(converter.last_failure(), Some(Failure::Completion));
+    let done = completion(&mut consumer);
+    assert_eq!((done.identity, done.bytes), (2, 0));
+    assert!(consumer.release(done.buffer));
+    // 32 by 65 is 8320: past the dma-buf, and the engine never sees it.
+    post(&mut consumer, &job(3, 0, 1, 32, 65));
+    assert_eq!(converter.serve(&mut producer, 0), Ok(1));
+    assert_eq!(runs.get(), 2);
+    assert_eq!(converter.last_failure(), Some(Failure::Surface));
+    assert_eq!(completion(&mut consumer).bytes, 0);
+    assert_eq!(converter.counters(), Counters { jobs: 1, errors: 2 });
+}
+
+#[test]
+fn a_dma_buf_longer_than_the_streams_buffer_is_checked_by_its_real_size() {
+    a_frame_past_the_streams_buffer_but_inside_its_dma_buf(&start());
+}
+
+#[test]
+fn the_same_on_dma_bufs_from_a_real_heap_when_one_is_named() {
+    let Some(path) = std::env::var_os("LEMNOS_TEST_DMA_HEAP") else {
+        eprintln!("skipped: LEMNOS_TEST_DMA_HEAP names no heap");
+        return;
+    };
+    let heap = File::open(&path).expect("the heap LEMNOS_TEST_DMA_HEAP names");
+    let host = start_on(Some(heap));
+    a_frame_past_the_streams_buffer_but_inside_its_dma_buf(&host);
+    // What the producer writes and what is behind the handle are one memory.
+    let mut producer = host.stream_producer(0, "jobs").unwrap();
+    let lease = host.stream_attach(0, "jobs", CallerId(1)).unwrap();
+    let buffer = producer.next_buffer().unwrap().unwrap();
+    assert_eq!(producer.write(buffer, 8, &[1, 2, 3, 4]), Ok(true));
+    let lent = producer.buffer_handle(buffer).unwrap().unwrap();
+    assert_eq!(dma_buf::size(lent.fd()).unwrap(), u64::from(BYTES));
+    let map = Mapping::new(lent.fd(), BYTES as usize, 0, false).unwrap();
+    dma_buf::sync(lent.fd(), SYNC_START | SYNC_READ).unwrap();
+    assert_eq!(map.as_slice()[8..12], [1, 2, 3, 4]);
+    dma_buf::sync(lent.fd(), SYNC_END | SYNC_READ).unwrap();
+    // And it is the dma-buf the consumer was given.
+    let given = &lease.handles.as_ref().unwrap()[buffer as usize];
+    assert_eq!(
+        dma_buf::identity(lent.fd()).unwrap(),
+        dma_buf::identity(given.as_fd()).unwrap()
+    );
+    let mut out = [0; 4];
+    assert_eq!(producer.read(buffer, 8, &mut out), Ok(true));
+    assert_eq!(out, [1, 2, 3, 4]);
+    eprintln!("ran on dma-bufs from {}", path.to_string_lossy());
+}

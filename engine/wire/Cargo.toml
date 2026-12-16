@@ -1,0 +1,41 @@
+[package]
+name = "lemnos-wire"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+description = "The Lemnos socket protocol: calls, values and streams, delivered without reading what they carry"
+
+[lints]
+workspace = true
+
+# With no features: only the frame stream's ring, which needs nothing of the engine.
+[features]
+default = ["protocol"]
+# The socket protocol: frames, calls, values, descriptions.
+protocol = ["dep:lemnos-core"]
+# The in-process producer that tests of a stream use (`testing::Harness`).
+testing = []
+
+[dependencies]
+lemnos-core = { path = "../core", features = ["std"], optional = true }
+# The stream's shared memory is the shm family's (docs/ring.md).
+shm-ring = { path = "../../shm/ring" }
+shm-ring-buffers = { path = "../../shm/ring-buffers" }
+shm-ring-holds = { path = "../../shm/ring-holds" }
+shm-ring-doorbell = { path = "../../shm/ring-doorbell" }
+
+[dev-dependencies]
+lemnos-measure = { path = "../measure", features = ["alloc-count"] }
+
+# The protocol's own allocation test.
+[[test]]
+name = "alloc"
+required-features = ["protocol"]
+
+# Publish to hold through the shared memory, for the record in docs/streams.md.
+[[example]]
+name = "stream_hold"
+required-features = ["testing"]
+

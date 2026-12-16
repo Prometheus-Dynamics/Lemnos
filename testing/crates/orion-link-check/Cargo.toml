@@ -1,0 +1,35 @@
+[package]
+name = "lemnos-orion-link-check"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Board-check in the QEMU harness: the real lemnosd and the real lemnos-orion bridge, a comm core and a host session over the emulated USB bus, end to end"
+
+[lints]
+workspace = true
+
+# The bounce trace (src/trace.rs): off by default, on with the `trace` feature (LINK_CHECK_TRACE=1 in run.sh).
+[features]
+trace = ["dep:tracing", "dep:tracing-subscriber"]
+
+[dependencies]
+tracing = { version = "0.1", optional = true }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std", "env-filter"], optional = true }
+toml = { workspace = true }
+tokio = { workspace = true, features = ["rt", "sync", "macros", "time"] }
+lemnos-client = { path = "../../../engine/client" }
+lemnos-host = { path = "../../../engine/host" }
+lemnos-linux-sys = { path = "../../../backends/linux-sys", features = ["test-hold"] }
+# The setting the bridge is started with comes from the tool an image builder runs: `tree --bridge-env`.
+lemnos-ctl = { path = "../../../service/ctl" }
+# The comm core and the host's session, from the one pinned Orion the bridge uses (service/orion).
+orion-connect = { git = "https://github.com/Prometheus-Dynamics/Orion.git", rev = "30fc6dd3f54938a7c71283c3d43f4e022752d272" }
+orion-msg-session = { git = "https://github.com/Prometheus-Dynamics/Orion.git", rev = "30fc6dd3f54938a7c71283c3d43f4e022752d272" }
+orion-wire = { git = "https://github.com/Prometheus-Dynamics/Orion.git", rev = "30fc6dd3f54938a7c71283c3d43f4e022752d272" }
+orion-server = { git = "https://github.com/Prometheus-Dynamics/Orion.git", rev = "30fc6dd3f54938a7c71283c3d43f4e022752d272" }
+orion-link-usb = { git = "https://github.com/Prometheus-Dynamics/Orion.git", rev = "30fc6dd3f54938a7c71283c3d43f4e022752d272" }
+orion-link-serial = { git = "https://github.com/Prometheus-Dynamics/Orion.git", rev = "30fc6dd3f54938a7c71283c3d43f4e022752d272" }
+orion-unix = { git = "https://github.com/Prometheus-Dynamics/Orion.git", rev = "30fc6dd3f54938a7c71283c3d43f4e022752d272" }
+orion-hello = { git = "https://github.com/Prometheus-Dynamics/Orion.git", rev = "30fc6dd3f54938a7c71283c3d43f4e022752d272" }
+orion-keys = { git = "https://github.com/Prometheus-Dynamics/Orion.git", rev = "30fc6dd3f54938a7c71283c3d43f4e022752d272" }

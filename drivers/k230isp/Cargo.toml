@@ -1,0 +1,46 @@
+[package]
+name = "lemnos-driver-k230isp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "The ISP8000 as camera.isp/1: behind the vendor vvcam-isp device (register writes in, statistics out), or run by lemnos.ko with frames into the caller's dma-bufs at addresses the module writes and checks. Carried, never read"
+
+[lints]
+workspace = true
+
+# With no features: the library half, used without the daemon. The configuration layout and its
+# check, the statistics layout and its decoder, and the register map; no driver, no engine.
+[features]
+default = ["device"]
+# The `camera.isp/1` driver.
+device = [
+    "dep:lemnos-core",
+    "dep:lemnos-hal",
+    "dep:lemnos-contract-camera-isp",
+    "dep:lemnos-driver-regjob-sys",
+    "dep:lemnos-linux-sys",
+    "dep:libc",
+]
+# Lets a simulated board stand in for the block under the real driver (`testing/crates/camera-sim`).
+# Off in every shipped build.
+sim-hardware = ["device"]
+
+[dependencies]
+lemnos-core = { path = "../../engine/core", features = ["std"], optional = true }
+lemnos-hal = { path = "../../engine/hal", features = ["std"], optional = true }
+lemnos-contract-camera-isp = { path = "../../contracts/camera-isp", optional = true }
+lemnos-driver-k230isp-sys = { path = "../k230isp-sys" }
+lemnos-driver-regjob-sys = { path = "../regjob-sys", optional = true }
+lemnos-linux-sys = { path = "../../backends/linux-sys", optional = true }
+libc = { workspace = true, optional = true }
+
+[dev-dependencies]
+lemnos-hal = { path = "../../engine/hal", features = ["std", "mock"] }
+lemnos-sim = { path = "../../backends/sim" }
+lemnos-measure = { path = "../../engine/measure", features = ["alloc-count"] }
+lemnos-host = { path = "../../engine/host" }
+lemnos-test-options = { path = "../../testing/crates/test-options" }
+
+[package.metadata.lemnos]
+driver = ["K230Isp", "K230IspFrames"]

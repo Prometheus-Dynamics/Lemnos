@@ -1,0 +1,10 @@
+[package]
+name = "lemnos-axis-cal"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "A three-axis sensor's stored calibration, M (raw - offset), as twelve settings: no_std, no allocation, no dependencies"
+
+[lints]
+workspace = true

@@ -1,0 +1,13 @@
+[package]
+name = "lemnos-coral-edgetpu-frame"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "The coral-edgetpu program format, and an Edge TPU model's custom-op options framed in it. no_std with alloc, no dependencies"
+
+[lints]
+workspace = true
+
+[features]
+default = []

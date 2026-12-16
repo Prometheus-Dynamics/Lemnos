@@ -1,0 +1,35 @@
+[package]
+name = "lemnos-driver-a733-video"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "The A733 video engine: encode jobs through lemnos.ko, which checks every register and buffer range; register reads through the vendor kernel's node. No vendor library"
+
+[dev-dependencies]
+lemnos-test-options = { path = "../../testing/crates/test-options" }
+
+[lints]
+workspace = true
+
+# Linux only: a dma-buf's size and the module's ioctls, from the crate allowed `unsafe`.
+[target.'cfg(target_os = "linux")'.dependencies]
+lemnos-linux-sys = { path = "../../backends/linux-sys" }
+lemnos-driver-a733-video-sys = { path = "../a733-video-sys" }
+lemnos-driver-regjob-sys = { path = "../regjob-sys" }
+lemnos-core = { path = "../../engine/core", features = ["std"] }
+lemnos-hal = { path = "../../engine/hal", features = ["std"] }
+lemnos-contract-codec-block = { path = "../../contracts/codec-block" }
+lemnos-driver-codec-jobs = { path = "../codec-jobs" }
+libc.workspace = true
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+lemnos-measure = { path = "../../engine/measure", features = ["alloc-count"] }
+lemnos-hal = { path = "../../engine/hal", features = ["std", "mock"] }
+lemnos-host = { path = "../../engine/host" }
+lemnos-sim = { path = "../../backends/sim" }
+lemnos-wire = { path = "../../engine/wire" }
+lemnos-driver-codec-jobs = { path = "../codec-jobs", features = ["testing"] }
+
+[package.metadata.lemnos]
+driver = "A733Video"

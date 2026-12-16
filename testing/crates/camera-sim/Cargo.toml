@@ -1,0 +1,45 @@
+[package]
+name = "lemnos-camera-sim"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "The camera chain on a PC: simulated sensor, receiver and PiSP blocks under the real host, service and drivers, for tests and the off-board pass"
+
+[lints]
+workspace = true
+
+[dependencies]
+lemnos-core = { path = "../../../engine/core", features = ["std"] }
+lemnos-host = { path = "../../../engine/host" }
+lemnos-hal = { path = "../../../engine/hal", features = ["std"] }
+lemnos-sim = { path = "../../../backends/sim" }
+lemnos-linux-sys = { path = "../../../backends/linux-sys" }
+lemnos-sim-clock = { path = "../sim-clock" }
+lemnos-client = { path = "../../../engine/client" }
+lemnos-linux-stream = { path = "../../../backends/linux-stream" }
+lemnos-contract-camera-sensor = { path = "../../../contracts/camera-sensor" }
+lemnos-test-options = { path = "../test-options" }
+lemnosd = { path = "../../../service/lemnosd", default-features = false }
+toml = { workspace = true }
+lemnos-contract-camera-isp = { path = "../../../contracts/camera-isp" }
+lemnos-contract-camera-receiver = { path = "../../../contracts/camera-receiver" }
+lemnos-contract-codec-block = { path = "../../../contracts/codec-block" }
+lemnos-contract-image-scaler = { path = "../../../contracts/image-scaler" }
+lemnos-contract-sim-camera = { path = "../../../contracts/sim-camera" }
+lemnos-driver-ov4688 = { path = "../../../drivers/ov4688" }
+lemnos-driver-ov9282 = { path = "../../../drivers/ov9282" }
+lemnos-driver-ov9782 = { path = "../../../drivers/ov9782" }
+lemnos-driver-raw-bus = { path = "../../../drivers/raw-bus" }
+lemnos-driver-gpio-power-switch = { path = "../../../drivers/gpio-power-switch" }
+lemnos-driver-pisp = { path = "../../../drivers/pisp", features = ["sim-hardware"] }
+lemnos-driver-pisp-sys = { path = "../../../drivers/pisp-sys" }
+lemnos-driver-pisp-fe-sys = { path = "../../../drivers/pisp-fe-sys" }
+lemnos-driver-k230isp = { path = "../../../drivers/k230isp", features = ["sim-hardware"] }
+lemnos-driver-k230isp-sys = { path = "../../../drivers/k230isp-sys" }
+lemnos-driver-rkisp = { path = "../../../drivers/rkisp", features = ["sim-hardware"] }
+lemnos-driver-rkisp-sys = { path = "../../../drivers/rkisp-sys" }
+lemnos-v4l2 = { path = "../../../backends/v4l2" }
+
+[dev-dependencies]
+lemnos-driver-rp1-csi2 = { path = "../../../drivers/rp1-csi2" }

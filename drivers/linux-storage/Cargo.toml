@@ -1,0 +1,21 @@
+[package]
+name = "lemnos-driver-linux-storage"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Zero-allocation Linux filesystem and block telemetry driver serving system.storage/1"
+
+[lints]
+workspace = true
+
+[dependencies]
+lemnos-contract-system-storage = { path = "../../contracts/system-storage" }
+lemnos-core = { path = "../../engine/core" }
+lemnos-linux-sys = { path = "../../backends/linux-sys" }
+
+[dev-dependencies]
+lemnos-measure = { path = "../../engine/measure", features = ["alloc-count"] }
+
+[package.metadata.lemnos]
+driver = "LinuxStorage"

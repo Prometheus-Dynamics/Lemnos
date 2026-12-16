@@ -1,0 +1,30 @@
+[package]
+name = "lemnos-driver-bmm150"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[features]
+default = []
+# Async chip functions and `Bmm150I2c` methods over `embedded-hal-async`.
+async = ["lemnos-contract-mag/async"]
+
+[dependencies]
+lemnos-core = { path = "../../engine/core" }
+lemnos-axis-cal = { path = "../axis-cal" }
+lemnos-hal = { path = "../../engine/hal" }
+lemnos-contract-mag = { path = "../../contracts/mag", default-features = false }
+lemnos-contract-magnetometer = { path = "../../contracts/magnetometer" }
+lemnos-contract-self-test = { path = "../../contracts/self-test" }
+
+[dev-dependencies]
+lemnos-hal = { path = "../../engine/hal", features = ["mock"] }
+lemnos-measure = { path = "../../engine/measure", features = ["alloc-count"] }
+lemnos-sim = { path = "../../backends/sim" }
+
+[package.metadata.lemnos]
+driver = "Bmm150"

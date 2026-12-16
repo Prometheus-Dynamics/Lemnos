@@ -1,0 +1,16 @@
+[package]
+name = "lemnos-identity"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+description = "A board's identity facts (family, serial, model, running slot) read from its board file and the slot files, as a library: no daemon, no device code"
+
+[lints]
+workspace = true
+
+[dependencies]
+thiserror = { workspace = true, features = ["std"] }
+# The machine id's SHA-256 (`machine_id::derive`): the crate slot-store already links.
+sha2 = { version = "0.11", default-features = false }

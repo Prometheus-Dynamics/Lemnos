@@ -1,0 +1,13 @@
+[package]
+name = "lemnos-contract-system-netdev"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "The system.netdev/1 contract: Linux network and SocketCAN interface state and counters"
+
+[lints]
+workspace = true
+
+[dependencies]
+lemnos-core = { path = "../../engine/core" }

@@ -1,0 +1,30 @@
+[package]
+name = "lemnos-driver-lan8720"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[features]
+default = []
+# Async methods over `lemnos_hal::AsyncMdioBus` and `embedded-hal-async`.
+async = [
+    "lemnos-hal/async",
+    "lemnos-contract-net-phy/async",
+    "lemnos-contract-net-link/async",
+]
+
+[dependencies]
+lemnos-contract-net-link = { path = "../../contracts/net-link", default-features = false }
+lemnos-contract-net-phy = { path = "../../contracts/net-phy", default-features = false }
+lemnos-core = { path = "../../engine/core", default-features = false }
+lemnos-hal = { path = "../../engine/hal", default-features = false }
+
+[dev-dependencies]
+lemnos-contract-mcu-registry = { path = "../../contracts/mcu-registry", default-features = false }
+lemnos-hal = { path = "../../engine/hal", features = ["mock"] }
+lemnos-measure = { path = "../../engine/measure", features = ["alloc-count"] }

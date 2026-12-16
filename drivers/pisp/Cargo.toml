@@ -1,0 +1,54 @@
+[package]
+name = "lemnos-driver-pisp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "PiSP (BCM2712 ISP) configuration: uAPI layouts, front and back end builders, tiling, statistics. No hardware access in the library; the back end and front end drivers are behind the `device` feature."
+
+[lints]
+workspace = true
+
+# With no features: always `no_std`, no allocator, no dependencies. The configuration library.
+[features]
+default = ["device"]
+device = [
+  "dep:lemnos-core",
+  "dep:lemnos-hal",
+  "dep:lemnos-contract-camera-isp",
+  "dep:lemnos-contract-isp-pisp",
+  "dep:lemnos-driver-pisp-sys",
+  "dep:lemnos-driver-pisp-fe-sys",
+  "dep:lemnos-linux-sys",
+  "dep:lemnos-wire",
+]
+
+# A simulated board gives the drivers a block of its own in place of the module's node (`be_hw::install_simulated`, `fe_hw::install_simulated`).
+sim-hardware = ["device"]
+
+[dependencies]
+lemnos-core = { path = "../../engine/core", features = ["std"], optional = true }
+lemnos-hal = { path = "../../engine/hal", features = ["std"], optional = true }
+lemnos-contract-camera-isp = { path = "../../contracts/camera-isp", optional = true }
+lemnos-contract-isp-pisp = { path = "../../contracts/isp-pisp", optional = true }
+lemnos-driver-pisp-sys = { path = "../pisp-sys", optional = true }
+lemnos-driver-pisp-fe-sys = { path = "../pisp-fe-sys", optional = true }
+lemnos-linux-sys = { path = "../../backends/linux-sys", optional = true }
+lemnos-wire = { path = "../../engine/wire", optional = true }
+
+[dev-dependencies]
+lemnos-scratch = { path = "../../testing/crates/scratch" }
+lemnos-hal = { path = "../../engine/hal", features = ["std", "mock"] }
+lemnos-measure = { path = "../../engine/measure", features = ["alloc-count"] }
+lemnos-test-options = { path = "../../testing/crates/test-options" }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+lemnos-host = { path = "../../engine/host" }
+lemnos-sim = { path = "../../backends/sim" }
+lemnos-wire = { path = "../../engine/wire" }
+lemnos-fake-devices = { path = "../../testing/crates/fake-devices" }
+lemnos-linux-sys = { path = "../../backends/linux-sys" }
+lemnos-driver-pisp-sys = { path = "../pisp-sys" }
+
+[package.metadata.lemnos]
+driver = ["PispBe", "PispFe"]
