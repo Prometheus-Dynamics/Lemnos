@@ -22,18 +22,18 @@ lemnos-wire = { path = "../../engine/wire" }
 lemnos-contract-power-monitor = { path = "../../contracts/power-monitor" }
 lemnos-contract-accelerometer = { path = "../../contracts/accelerometer" }
 lemnos-contract-gyroscope = { path = "../../contracts/gyroscope" }
-daedalus-cpu = { git = "https://github.com/Prometheus-Dynamics/Daedalus.git", rev = "f5e7fbc3b8919191650a2ba3cf7f6a2c21332875" }
-daedalus-cpu-author = { git = "https://github.com/Prometheus-Dynamics/Daedalus.git", rev = "f5e7fbc3b8919191650a2ba3cf7f6a2c21332875" }
-daedalus-cpu-plugin = { git = "https://github.com/Prometheus-Dynamics/Daedalus.git", rev = "f5e7fbc3b8919191650a2ba3cf7f6a2c21332875" }
-daedalus-derive = { git = "https://github.com/Prometheus-Dynamics/Daedalus.git", rev = "f5e7fbc3b8919191650a2ba3cf7f6a2c21332875" }
-daedalus-macros = { git = "https://github.com/Prometheus-Dynamics/Daedalus.git", rev = "f5e7fbc3b8919191650a2ba3cf7f6a2c21332875" }
-daedalus-registry = { git = "https://github.com/Prometheus-Dynamics/Daedalus.git", rev = "f5e7fbc3b8919191650a2ba3cf7f6a2c21332875" }
-daedalus-types = { git = "https://github.com/Prometheus-Dynamics/Daedalus.git", rev = "f5e7fbc3b8919191650a2ba3cf7f6a2c21332875" }
+daedalus-cpu = { git = "https://github.com/Prometheus-Dynamics/Daedalus.git", rev = "9225bc39a2232efa49e75db883db891d389cb178" }
+daedalus-cpu-author = { git = "https://github.com/Prometheus-Dynamics/Daedalus.git", rev = "9225bc39a2232efa49e75db883db891d389cb178" }
+daedalus-cpu-plugin = { git = "https://github.com/Prometheus-Dynamics/Daedalus.git", rev = "9225bc39a2232efa49e75db883db891d389cb178" }
+daedalus-derive = { git = "https://github.com/Prometheus-Dynamics/Daedalus.git", rev = "9225bc39a2232efa49e75db883db891d389cb178" }
+daedalus-macros = { git = "https://github.com/Prometheus-Dynamics/Daedalus.git", rev = "9225bc39a2232efa49e75db883db891d389cb178" }
+daedalus-registry = { git = "https://github.com/Prometheus-Dynamics/Daedalus.git", rev = "9225bc39a2232efa49e75db883db891d389cb178" }
+daedalus-types = { git = "https://github.com/Prometheus-Dynamics/Daedalus.git", rev = "9225bc39a2232efa49e75db883db891d389cb178" }
 
 [dev-dependencies]
-daedalus = { git = "https://github.com/Prometheus-Dynamics/Daedalus.git", rev = "f5e7fbc3b8919191650a2ba3cf7f6a2c21332875", features = ["std"] }
-daedalus-backend = { git = "https://github.com/Prometheus-Dynamics/Daedalus.git", rev = "f5e7fbc3b8919191650a2ba3cf7f6a2c21332875" }
-daedalus-loader = { git = "https://github.com/Prometheus-Dynamics/Daedalus.git", rev = "f5e7fbc3b8919191650a2ba3cf7f6a2c21332875" }
+daedalus = { git = "https://github.com/Prometheus-Dynamics/Daedalus.git", rev = "9225bc39a2232efa49e75db883db891d389cb178", features = ["std"] }
+daedalus-backend = { git = "https://github.com/Prometheus-Dynamics/Daedalus.git", rev = "9225bc39a2232efa49e75db883db891d389cb178" }
+daedalus-loader = { git = "https://github.com/Prometheus-Dynamics/Daedalus.git", rev = "9225bc39a2232efa49e75db883db891d389cb178" }
 lemnos-contract-fan-control = { path = "../../contracts/fan-control" }
 lemnos-contract-indicator = { path = "../../contracts/indicator" }
 lemnos-contract-magnetometer = { path = "../../contracts/magnetometer" }

@@ -24,12 +24,12 @@ lemnos-linux-sys = { path = "../../../backends/linux-sys", features = ["test-hol
 # The setting the bridge is started with comes from the tool an image builder runs: `tree --bridge-env`.
 lemnos-ctl = { path = "../../../service/ctl" }
 # The comm core and the host's session, from the one pinned Orion the bridge uses (service/orion).
-orion-connect = { git = "https://github.com/Prometheus-Dynamics/Orion.git", rev = "30fc6dd3f54938a7c71283c3d43f4e022752d272" }
-orion-msg-session = { git = "https://github.com/Prometheus-Dynamics/Orion.git", rev = "30fc6dd3f54938a7c71283c3d43f4e022752d272" }
-orion-wire = { git = "https://github.com/Prometheus-Dynamics/Orion.git", rev = "30fc6dd3f54938a7c71283c3d43f4e022752d272" }
-orion-server = { git = "https://github.com/Prometheus-Dynamics/Orion.git", rev = "30fc6dd3f54938a7c71283c3d43f4e022752d272" }
-orion-link-usb = { git = "https://github.com/Prometheus-Dynamics/Orion.git", rev = "30fc6dd3f54938a7c71283c3d43f4e022752d272" }
-orion-link-serial = { git = "https://github.com/Prometheus-Dynamics/Orion.git", rev = "30fc6dd3f54938a7c71283c3d43f4e022752d272" }
-orion-unix = { git = "https://github.com/Prometheus-Dynamics/Orion.git", rev = "30fc6dd3f54938a7c71283c3d43f4e022752d272" }
-orion-hello = { git = "https://github.com/Prometheus-Dynamics/Orion.git", rev = "30fc6dd3f54938a7c71283c3d43f4e022752d272" }
-orion-keys = { git = "https://github.com/Prometheus-Dynamics/Orion.git", rev = "30fc6dd3f54938a7c71283c3d43f4e022752d272" }
+orion-connect = { git = "https://github.com/Prometheus-Dynamics/Orion.git", rev = "1bc352224b98632615a802d7089e7d4fd5f48f6e" }
+orion-msg-session = { git = "https://github.com/Prometheus-Dynamics/Orion.git", rev = "1bc352224b98632615a802d7089e7d4fd5f48f6e" }
+orion-wire = { git = "https://github.com/Prometheus-Dynamics/Orion.git", rev = "1bc352224b98632615a802d7089e7d4fd5f48f6e" }
+orion-server = { git = "https://github.com/Prometheus-Dynamics/Orion.git", rev = "1bc352224b98632615a802d7089e7d4fd5f48f6e" }
+orion-link-usb = { git = "https://github.com/Prometheus-Dynamics/Orion.git", rev = "1bc352224b98632615a802d7089e7d4fd5f48f6e" }
+orion-link-serial = { git = "https://github.com/Prometheus-Dynamics/Orion.git", rev = "1bc352224b98632615a802d7089e7d4fd5f48f6e" }
+orion-unix = { git = "https://github.com/Prometheus-Dynamics/Orion.git", rev = "1bc352224b98632615a802d7089e7d4fd5f48f6e" }
+orion-hello = { git = "https://github.com/Prometheus-Dynamics/Orion.git", rev = "1bc352224b98632615a802d7089e7d4fd5f48f6e" }
+orion-keys = { git = "https://github.com/Prometheus-Dynamics/Orion.git", rev = "1bc352224b98632615a802d7089e7d4fd5f48f6e" }

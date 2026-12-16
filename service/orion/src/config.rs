@@ -204,6 +204,12 @@ pub fn publishes_on(address: &Address) -> Result<(), String> {
                 .to_owned(),
         ),
         Address::Serial { key: None, .. } => Ok(()),
+        Address::Through { .. } => Err(
+            "this carrier cannot publish: a routed Address::Through peer offers only client access, and the \
+             bridge publishes as a provider. Leave ORION_ADDRESS unset to use the board's own socket, or \
+             give a unix:<path> socket"
+                .to_owned(),
+        ),
     }
 }
 
